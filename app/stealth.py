@@ -473,11 +473,13 @@ class AutoThrottle:
         target_concurrency: float = 2.0,
         block_backoff: bool = True,
         min_delay: Optional[float] = None,
+        jitter: float = 0.15,
     ):
         self.start_delay = min_delay if min_delay is not None else start_delay
         self.max_delay = max_delay
         self.target_concurrency = max(target_concurrency, 1.0)
         self.block_backoff = block_backoff
+        self.jitter = min(max(float(jitter or 0.0), 0.0), 0.5)
         self._delays: Dict[str, float] = {}
         self._lock = asyncio.Lock()
 
@@ -492,9 +494,9 @@ class AutoThrottle:
         base = self.get_delay(domain, floor)
         if base <= 0.0:
             return 0.0
-        # Add ±15% anti-fingerprint jitter so requests don't have predictable machine cadence
-        jittered = base * random.uniform(0.85, 1.15)
-        return min(max(floor, jittered), self.max_delay)
+        # Profile-bounded jitter; never below the operator/profile floor.
+        jittered = base * random.uniform(1.0 - self.jitter, 1.0 + self.jitter)
+        return min(max(floor, base, jittered), self.max_delay)
 
     def record_response(
         self,

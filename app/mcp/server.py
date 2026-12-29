@@ -124,7 +124,23 @@ TOOLS: List[Dict[str, Any]] = [
                 "scan_mcptarget": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Enable Model Context Protocol target auditor"
+                    "description": "Enable MCP target auditor"
+                },
+                "noise_profile": {
+                    "type": "string",
+                    "enum": ["quiet", "normal", "loud"],
+                    "default": "normal",
+                    "description": "Pacing preset; never loosens delay"
+                },
+                "approval_policy": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Per-class policy e.g. 'state-changing=deny' (ask fails closed over MCP: no interactive prompt)"
+                },
+                "scan_client_discovery": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Client-side JS/source-map discovery"
                 }
             }
         }
@@ -395,6 +411,10 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             engagement_memory=False,
             scan_llmapp=scan_llmapp,
             scan_mcptarget=scan_mcptarget,
+            noise_profile=str(args.get("noise_profile") or "normal"),
+            approval_policy=str(args.get("approval_policy") or ""),
+            approval_decider="mcp",
+            scan_client_discovery=bool(args.get("scan_client_discovery", True)),
             scan_scenarios=True,
             use_external_tools=False,
         )

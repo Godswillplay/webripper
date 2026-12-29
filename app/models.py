@@ -178,6 +178,12 @@ class RipperSettings:
     scan_access: bool = True   # forwarding-header trust / SSRF canary
     scan_business_logic: bool = False  # coupon/negative-value/mass-assignment (state-changing, opt-in)
     scan_javascript: bool = True
+    scan_client_discovery: bool = True  # SPA routes/API/flags/keys from JS + source maps
+    noise_profile: str = "normal"       # quiet / normal / loud pacing preset
+    ua_rotation: bool = False           # rotate User-Agent (off by default)
+    approval_policy: str = ""           # e.g. "active-probe=ask,state-changing=deny"
+    approval_decider: str = "operator"  # name recorded on approval decisions
+    import_files: List[str] = field(default_factory=list)  # HAR / raw-request files
     scan_forms: bool = True
     scan_tls: bool = True
     scan_cookies: bool = True
@@ -237,6 +243,12 @@ class RipperSettings:
             self.delay = self.rate_limit_delay
         elif self.delay:
             self.rate_limit_delay = self.delay
+        # Noise profile only tightens delay/workers; operator limits win.
+        from .noise import apply_noise_profile
+        apply_noise_profile(self)
+        # Validate approval policy eagerly so typos fail at startup.
+        from .approvals import parse_approval_policy
+        parse_approval_policy(self.approval_policy)
 
     def to_dict(self) -> dict:
         return {
@@ -277,6 +289,12 @@ class RipperSettings:
             "scan_access": self.scan_access,
             "scan_business_logic": self.scan_business_logic,
             "scan_javascript": self.scan_javascript,
+            "scan_client_discovery": self.scan_client_discovery,
+            "noise_profile": self.noise_profile,
+            "ua_rotation": self.ua_rotation,
+            "approval_policy": self.approval_policy,
+            "approval_decider": self.approval_decider,
+            "import_files": list(self.import_files),
             "scan_forms": self.scan_forms,
             "scan_tls": self.scan_tls,
             "scan_cookies": self.scan_cookies,
@@ -775,6 +793,9 @@ class ReconReport:
     candidate_queue: dict = field(default_factory=dict)
     whitebox: dict = field(default_factory=dict)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
+    noise_profile: dict = field(default_factory=dict)   # effective pacing preset
+    approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
+    imported_surface: dict = field(default_factory=dict)  # HAR/raw import summary
 
     @property
     def scans(self) -> List[ScanResult]:
@@ -860,6 +881,9 @@ class ReconReport:
             "candidate_queue": self.candidate_queue,
             "whitebox": self.whitebox,
             "engagement": self.engagement,
+            "noise_profile": self.noise_profile,
+            "approval_gates": self.approval_gates,
+            "imported_surface": self.imported_surface,
         }
         if getattr(self, "unreachable", False):
             d["unreachable"] = True

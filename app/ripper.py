@@ -339,10 +339,15 @@ class WebRipper:
         self._errors: List[str] = []
         self._unreachable = False
         self._blocked_status: Optional[int] = None
+        from .noise import resolve_noise_profile
+        _noise = resolve_noise_profile(
+            getattr(settings, "noise_profile", "normal") or "normal",
+            ua_rotation=bool(getattr(settings, "ua_rotation", False)))
         self._throttle = AutoThrottle(
             start_delay=settings.delay,
             max_delay=30.0,
             target_concurrency=max(settings.workers, 1),
+            jitter=_noise.jitter,
         )
 
     # ------------------------------------------------------------------

@@ -65,6 +65,11 @@ KNOWN_TOP_KEYS = frozenset({
     "authorized",
     "proxy",
     "user_agent",
+    "noise_profile",
+    "ua_rotation",
+    "approval_policy",
+    "approval_decider",
+    "import_files",
 })
 KNOWN_BUDGET_KEYS = frozenset({
     "max_depth",
@@ -144,6 +149,11 @@ class AutomationPlan:
     authorized: bool = False
     proxy: str = ""
     user_agent: str = ""
+    noise_profile: str = "normal"
+    ua_rotation: bool = False
+    approval_policy: str = ""
+    approval_decider: str = "operator"
+    import_files: List[str] = field(default_factory=list)
     source_path: str = ""
 
 
@@ -403,6 +413,29 @@ def parse_plan(data: Any, *, source_path: str = "", base_dir: str = "") -> Autom
     if proxy and not _is_valid_http_url(proxy):
         errors.append(f"proxy: must be a valid http:// or https:// URL (got {proxy!r})")
 
+    noise_profile = str(data.get("noise_profile") or "normal").strip().lower()
+    if noise_profile not in ("quiet", "normal", "loud"):
+        errors.append(
+            f"noise_profile: must be quiet, normal or loud (got {noise_profile!r})")
+    approval_policy = str(data.get("approval_policy") or "").strip()
+    if approval_policy:
+        from .approvals import parse_approval_policy
+        try:
+            parse_approval_policy(approval_policy)
+        except ValueError as exc:
+            errors.append(f"approval_policy: {exc}")
+    raw_imports = data.get("import_files")
+    import_files: List[str] = []
+    if raw_imports is not None:
+        if isinstance(raw_imports, str):
+            raw_imports = [raw_imports]
+        if not isinstance(raw_imports, list) or not all(
+                isinstance(x, str) and x.strip() for x in raw_imports):
+            errors.append("import_files: must be a list of non-empty file paths")
+        else:
+            import_files = [_resolve_relative(x.strip(), base_dir)
+                            for x in raw_imports]
+
     plan = AutomationPlan(
         name=name,
         description=description,
@@ -432,6 +465,11 @@ def parse_plan(data: Any, *, source_path: str = "", base_dir: str = "") -> Autom
         authorized=_opt_bool("authorized"),
         proxy=proxy,
         user_agent=str(data.get("user_agent") or "").strip(),
+        noise_profile=noise_profile,
+        ua_rotation=_opt_bool("ua_rotation"),
+        approval_policy=approval_policy,
+        approval_decider=str(data.get("approval_decider") or "operator").strip(),
+        import_files=import_files,
         source_path=source_path,
     )
 
@@ -569,6 +607,16 @@ def plan_to_cli_args(plan: AutomationPlan) -> List[str]:
         args.extend(["--proxy", plan.proxy])
     if plan.user_agent:
         args.extend(["--user-agent", plan.user_agent])
+    if plan.noise_profile and plan.noise_profile != "normal":
+        args.extend(["--noise", plan.noise_profile])
+    if plan.ua_rotation:
+        args.append("--ua-rotation")
+    if plan.approval_policy:
+        args.extend(["--approval-policy", plan.approval_policy])
+    if plan.approval_decider and plan.approval_decider != "operator":
+        args.extend(["--approval-decider", plan.approval_decider])
+    for import_file in plan.import_files:
+        args.extend(["--import", import_file])
     return args
 
 
@@ -621,6 +669,11 @@ def plan_to_settings(
         auto_skills=plan.auto_skills,
         auth_context_name=plan.auth_context,
         auth_contexts_file=plan.auth_contexts_file,
+        noise_profile=plan.noise_profile,
+        ua_rotation=plan.ua_rotation,
+        approval_policy=plan.approval_policy,
+        approval_decider=plan.approval_decider,
+        import_files=list(plan.import_files),
     )
     if plan.user_agent:
         settings.user_agent = plan.user_agent

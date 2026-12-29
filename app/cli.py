@@ -143,6 +143,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm", "--llmapp", dest="llmapp", action="store_true", help="Enable AI/LLM prompt injection canary scanner")
     p.add_argument("--mcp-target", dest="mcptarget", action="store_true", help="Enable MCP target auditor")
     p.add_argument("--authorized", action="store_true", help="Explicit target authorization scope for active modules")
+    p.add_argument("--noise", dest="noise_profile", choices=["quiet", "normal", "loud"], default="normal", help="Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay")
+    p.add_argument("--ua-rotation", dest="ua_rotation", action="store_true", help="Rotate User-Agent between requests (default: off, stable identity)")
+    p.add_argument("--approval-policy", dest="approval_policy", default="", help="Approval policy per action class, e.g. 'active-probe=ask,state-changing=deny' (classes: passive, active-probe, state-changing; policies: auto, ask, deny)")
+    p.add_argument("--approval-decider", dest="approval_decider", default="operator", help="Name recorded as decider on approval decisions")
+    p.add_argument("--import", dest="import_files", action="append", default=[], metavar="FILE", help="Import recorded traffic (HAR or raw HTTP requests) as scan surface; repeatable")
+    p.add_argument("--no-client-discovery", dest="scan_client_discovery", action="store_false", default=True, help="Disable client-side JS/source-map discovery")
     p.add_argument("--no-dedup", action="store_true", help="Disable SimHash clustering deduplication")
     p.add_argument("--feedback-profile", dest="feedback_profile", default="", help="Local false-positive feedback profile name")
     p.add_argument("--watch", action="store_true", help="Start continuous monitoring watch mode")
@@ -570,6 +576,104 @@ def _execute_history(args: List[str]) -> int:
             print(f"    {_green('[FIXED]')} {f.get('title')} ({f.get('url')})")
     return 0
 
+def _approval_prompt(action_class: str, action_name: str) -> bool:
+    """Interactive CLI approval prompt; non-TTY stdin fails closed."""
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return False
+    except Exception:
+        return False
+    answer = input(
+        f"Approve {action_class} actions (first: {action_name})? [y/N] "
+    ).strip().lower()
+    return answer in ("y", "yes")
+
+
+def _execute_import(args: List[str]) -> int:
+    """Import HAR/raw traffic files and print/write the redacted surface."""
+    import json as json_mod
+    ip = ReconArgumentParser(prog="WebRipperRecon import",
+                             description="Import HAR or raw HTTP traffic as scan surface")
+    ip.add_argument("files", nargs="+", help="HAR (.har/.json) or raw HTTP request files")
+    ip.add_argument("-o", "--output", default="", help="Write imported surface JSON here")
+    ip.add_argument("--json", dest="as_json", action="store_true", help="Print JSON")
+    opts = ip.parse_args(args)
+    from .traffic_import import import_traffic_files
+    surface = import_traffic_files(opts.files)
+    data = surface.to_dict()
+    if opts.output:
+        os.makedirs(os.path.dirname(os.path.abspath(opts.output)), exist_ok=True)
+        with open(opts.output, "w", encoding="utf-8") as fh:
+            json_mod.dump(data, fh, indent=2, default=str)
+    if opts.as_json:
+        print(json_mod.dumps(data, indent=2, default=str))
+    else:
+        summary = data["summary"]
+        print(_bold(_cyan("=== Imported Traffic Surface ===")))
+        print(f"  Exchanges: {summary['exchanges']}  Endpoints: {summary['endpoints']}  "
+              f"Forms: {summary['forms']}  Auth-bearing: {summary['auth_bearing_exchanges']}")
+        print(f"  Hosts: {', '.join(summary['hosts']) or '-'}")
+        for ep in data["endpoints"][:50]:
+            params = f" params={','.join(ep['params'])}" if ep["params"] else ""
+            print(f"    {ep['method']} {ep['url']}{params}")
+        for err in summary["errors"]:
+            print(_yellow(f"  Notice: {err}"), file=sys.stderr)
+        if opts.output:
+            print(f"  Surface: {_green(os.path.abspath(opts.output))}")
+    return 1 if summary_errors(data) and not data["exchanges"] else 0
+
+
+def summary_errors(data: dict) -> list:
+    return (data.get("summary") or {}).get("errors") or []
+
+
+def _execute_proxy(args: List[str]) -> int:
+    """Run the local recording proxy until Ctrl-C or --max-requests."""
+    import asyncio
+    import json as json_mod
+    pp = ReconArgumentParser(prog="WebRipperRecon proxy",
+                             description="Local recording HTTP proxy (redacted ledger)")
+    pp.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    pp.add_argument("--port", type=int, default=8899, help="Bind port (default: 8899)")
+    pp.add_argument("-o", "--output", default="", help="Write recorded surface+ledger JSON here on exit")
+    pp.add_argument("--max-requests", dest="max_requests", type=int, default=0,
+                    help="Stop after N recorded requests (0 = until Ctrl-C)")
+    pp.add_argument("--allow-non-loopback", dest="allow_non_loopback",
+                    action="store_true",
+                    help="Allow binding a non-loopback interface (open proxy risk)")
+    pp.add_argument("-q", "--quiet", action="store_true", help="Minimal output")
+    opts = pp.parse_args(args)
+    from .recording_proxy import RecordingProxy
+    try:
+        proxy = RecordingProxy(
+            host=opts.host, port=opts.port,
+            allow_non_loopback=opts.allow_non_loopback,
+            max_requests=opts.max_requests)
+    except ValueError as exc:
+        print(_red(f"Proxy error: {exc}"), file=sys.stderr)
+        return 1
+    if not opts.quiet:
+        print(_cyan(f"Recording proxy on http://{opts.host}:{opts.port} "
+                    "(credentials redacted; Ctrl-C to stop)"))
+    try:
+        asyncio.run(proxy.serve_until_done())
+    except KeyboardInterrupt:
+        pass
+    data = proxy.to_dict()
+    if opts.output:
+        os.makedirs(os.path.dirname(os.path.abspath(opts.output)), exist_ok=True)
+        with open(opts.output, "w", encoding="utf-8") as fh:
+            json_mod.dump(data, fh, indent=2, default=str)
+    if not opts.quiet:
+        summary = data["surface"]["summary"]
+        print(f"Recorded {summary['exchanges']} exchange(s), "
+              f"{summary['endpoints']} endpoint(s).")
+        if opts.output:
+            print(f"  Output: {_green(os.path.abspath(opts.output))}")
+    return 0
+
+
+
 def run_cli(args: Optional[List[str]] = None) -> int:
     """
     Run CLI scan. Returns semantic exit code:
@@ -603,6 +707,12 @@ def run_cli(args: Optional[List[str]] = None) -> int:
 
     if raw_args and raw_args[0] == "skills":
         return _handle_skills_subcommand(raw_args[1:])
+
+    if raw_args and raw_args[0] == "import":
+        return _execute_import(raw_args[1:])
+
+    if raw_args and raw_args[0] == "proxy":
+        return _execute_proxy(raw_args[1:])
 
     parser = build_parser()
     opts = parser.parse_args(args)
@@ -1156,6 +1266,12 @@ def _execute_whitebox_only(opts) -> int:
         candidate_fail_on_incomplete=bool(
             getattr(opts, "candidate_fail_on_incomplete", True)),
         authorized=bool(getattr(opts, "authorized", False)),
+        noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
+        ua_rotation=bool(getattr(opts, "ua_rotation", False)),
+        approval_policy=getattr(opts, "approval_policy", "") or "",
+        approval_decider=getattr(opts, "approval_decider", "operator") or "operator",
+        import_files=list(getattr(opts, "import_files", []) or []),
+        scan_client_discovery=bool(getattr(opts, "scan_client_discovery", True)),
     )
     result = WhiteBoxScanner(RipReport(url=""), settings).scan()
     report = ReconReport(
@@ -1351,6 +1467,12 @@ def _scan_target(
         whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
         candidate_fail_on_incomplete=bool(getattr(opts, "candidate_fail_on_incomplete", True)),
         authorized=bool(getattr(opts, "authorized", False)),
+        noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
+        ua_rotation=bool(getattr(opts, "ua_rotation", False)),
+        approval_policy=getattr(opts, "approval_policy", "") or "",
+        approval_decider=getattr(opts, "approval_decider", "operator") or "operator",
+        import_files=list(getattr(opts, "import_files", []) or []),
+        scan_client_discovery=bool(getattr(opts, "scan_client_discovery", True)),
         enable_dedup=not getattr(opts, "no_dedup", False),
         feedback_profile=getattr(opts, "feedback_profile", "") or "",
         custom_headers=_parse_headers(opts.header),
@@ -1424,11 +1546,17 @@ def _scan_target(
         except Exception:
             pass
 
-        worker = (
-            RipperWorker(settings, auth_manager=auth_manager)
-            if auth_manager is not None
-            else RipperWorker(settings)
-        )
+        worker_kwargs: Dict[str, Any] = {}
+        if auth_manager is not None:
+            worker_kwargs["auth_manager"] = auth_manager
+        if "ask" in (getattr(settings, "approval_policy", "") or ""):
+            worker_kwargs["approval_prompt"] = _approval_prompt
+        try:
+            worker = RipperWorker(settings, **worker_kwargs)
+        except TypeError:
+            # Older/mocked worker signatures without approval_prompt.
+            worker_kwargs.pop("approval_prompt", None)
+            worker = RipperWorker(settings, **worker_kwargs)
 
         # Track WAF and rate limit indicators
         rate_limited = False
@@ -1698,6 +1826,9 @@ def _scan_target(
             data["candidate_queue"] = getattr(report, "candidate_queue", {}) or {}
             data["whitebox"] = getattr(report, "whitebox", {}) or {}
             data["hypothesis_ledger"] = getattr(report, "hypothesis_ledger", {}) or {}
+            data["noise_profile"] = getattr(report, "noise_profile", {}) or {}
+            data["approval_gates"] = getattr(report, "approval_gates", {}) or {}
+            data["imported_surface"] = getattr(report, "imported_surface", {}) or {}
             with open(out_json, "w", encoding="utf-8") as f:
                 json_mod.dump(data, f, indent=2, default=str)
             if not opts.quiet:

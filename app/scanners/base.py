@@ -95,6 +95,7 @@ class BaseScanner(ABC):
         self._findings: List[Finding] = []
         self._anomalies: List[Anomaly] = []
         self._anomaly_keys: set = set()
+        self._ua_index = 0
 
     @property
     @abstractmethod
@@ -210,7 +211,18 @@ class BaseScanner(ABC):
                     headers.pop(existing, None)
                 headers[k] = v
 
-        headers["User-Agent"] = custom_ua if custom_ua else self._settings.user_agent
+        if custom_ua:
+            headers["User-Agent"] = custom_ua
+        elif getattr(self._settings, "ua_rotation", False):
+            from ..noise import resolve_noise_profile
+            profile = resolve_noise_profile(
+                getattr(self._settings, "noise_profile", "normal") or "normal",
+                ua_rotation=True)
+            headers["User-Agent"] = profile.user_agent_for(
+                self._ua_index, self._settings.user_agent)
+            self._ua_index += 1
+        else:
+            headers["User-Agent"] = self._settings.user_agent
 
         # Inject authentication
         def _clean_cookie_val(raw: str) -> str:
@@ -247,6 +259,15 @@ class BaseScanner(ABC):
             if raw_tok:
                 headers["Authorization"] = f"Bearer {raw_tok}"
         return headers
+
+    def _paced_delay(self) -> float:
+        """Profile delay with bounded jitter (never under operator floor)."""
+        from ..noise import resolve_noise_profile
+        profile = resolve_noise_profile(
+            getattr(self._settings, "noise_profile", "normal") or "normal",
+            ua_rotation=bool(getattr(self._settings, "ua_rotation", False)))
+        return profile.paced_delay(
+            getattr(self._settings, "delay", 0.0) or 0.0)
 
     def _get_proxy(self) -> str | None:
         """Return proxy URL if configured, else None."""

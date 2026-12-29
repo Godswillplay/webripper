@@ -90,6 +90,7 @@ class RipperWorker(threading.Thread):
         *,
         auth_manager: Optional[Any] = None,
         session_store: Optional[Any] = None,
+        approval_prompt: Optional[Callable[[str, str], bool]] = None,
     ):
         super().__init__(daemon=True)
         self.progress = CallbackSignal()
@@ -109,6 +110,9 @@ class RipperWorker(threading.Thread):
         self._session_id: str = ""
         self._completed_families: set = set()
         self._completed_scanners: set = set()
+        self._approval_prompt = approval_prompt
+        self._approval_gate = None
+        self._imported_surface = None
 
     def pause(self):
         """Pause worker thread execution."""
@@ -182,6 +186,35 @@ class RipperWorker(threading.Thread):
                     ))
             except Exception:
                 pass
+
+            # Approval gate + imported traffic surface (HAR / raw requests)
+            from .approvals import ApprovalGate
+            self._approval_gate = ApprovalGate(
+                getattr(self.settings, "approval_policy", "") or None,
+                prompt_fn=self._approval_prompt,
+                decider=getattr(self.settings, "approval_decider", "operator"),
+            )
+            import_files = list(getattr(self.settings, "import_files", []) or [])
+            if import_files:
+                try:
+                    from .traffic_import import import_traffic_files
+                    self._imported_surface = import_traffic_files(import_files)
+                    summary = self._imported_surface.summary()
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=(
+                            f"Imported traffic: {summary['exchanges']} exchange(s), "
+                            f"{summary['endpoints']} endpoint(s) from "
+                            f"{len(import_files)} file(s)"),
+                    ))
+                    for err in summary["errors"]:
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message=f"Import notice: {err}"))
+                except Exception as exc:
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=f"Traffic import notice: {exc}"))
 
             # Initialize optional auth context manager and resumable session store
             self._init_auth_manager()
@@ -327,8 +360,15 @@ class RipperWorker(threading.Thread):
                                 self._emit_cancelled()
                                 return
 
-                        with ledger_context(self._traffic_ledger, "crawler"):
-                            rip_report = loop.run_until_complete(self._ripper.run())
+                        if self._approval_gate is not None and not self._approval_gate.check("crawler"):
+                            self._on_progress(ProgressEvent(
+                                event_type=EventType.LOG,
+                                message="Approval gate denied crawler (active-probe); "
+                                        "continuing with imported surface only."))
+                            rip_report = RipReport(url=target_url)
+                        else:
+                            with ledger_context(self._traffic_ledger, "crawler"):
+                                rip_report = loop.run_until_complete(self._ripper.run())
                         if self._session_store is not None and self._session_id and rip_report:
                             try:
                                 self._session_store.save_surface(self._session_id, rip_report)
@@ -350,6 +390,22 @@ class RipperWorker(threading.Thread):
                         return
 
                     self._pause_event.wait()
+
+                    # Imported traffic feeds discovery regardless of crawl outcome
+                    if self._imported_surface is not None and rip_report is not None:
+                        try:
+                            added = self._imported_surface.merge_into_rip_report(rip_report)
+                            if not getattr(self, "_import_recorded", False):
+                                self._imported_surface.record_into_ledger(self._traffic_ledger)
+                                self._import_recorded = True
+                            if added:
+                                self._on_progress(ProgressEvent(
+                                    event_type=EventType.LOG,
+                                    message=f"Imported surface merged: {added} captured request(s)"))
+                        except Exception as exc:
+                            self._on_progress(ProgressEvent(
+                                event_type=EventType.LOG,
+                                message=f"Imported surface merge notice: {exc}"))
 
                     # Check if root fetch succeeded, received an HTTP 403/429 block, or target is unreachable
                     has_http_block = bool(
@@ -379,6 +435,12 @@ class RipperWorker(threading.Thread):
                         recon.rip_report.total_failed += rip_report.total_failed
                         recon.rip_report.total_size += rip_report.total_size
 
+                    if target_unreachable and self._imported_surface is not None \
+                            and self._imported_surface.exchanges:
+                        target_unreachable = False
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message="Target crawl unreachable; scanning imported surface only."))
                     if target_unreachable:
                         if rip_report:
                             rip_report.unreachable = True
@@ -507,6 +569,8 @@ class RipperWorker(threading.Thread):
                 phase="Validating",
             ))
             try:
+                if self._approval_gate is not None and not self._approval_gate.check("validator"):
+                    raise PermissionError("approval gate denied validator (active-probe)")
                 from .validation import ValidationEngine
                 val_engine = ValidationEngine(
                     settings=self.settings,
@@ -573,7 +637,8 @@ class RipperWorker(threading.Thread):
             try:
                 from .correlator import correlate
                 chains = correlate(recon)
-                if chains and not getattr(recon, "unreachable", False):
+                if chains and not getattr(recon, "unreachable", False) and \
+                        (self._approval_gate is None or self._approval_gate.check("chains")):
                     try:
                         from .chains import verify_attack_chains
                         chain_headers = dict(self.settings.custom_headers or {})
@@ -831,6 +896,23 @@ class RipperWorker(threading.Thread):
             recon.candidate_queue = build_candidate_queue(recon)
         except Exception as exc:
             _notice("candidate queue", exc)
+        try:
+            from .noise import noise_summary
+            recon.noise_profile = noise_summary(self.settings)
+        except Exception as exc:
+            _notice("noise profile", exc)
+        try:
+            gate = getattr(self, "_approval_gate", None)
+            if gate is not None:
+                recon.approval_gates = gate.to_dict()
+        except Exception as exc:
+            _notice("approval gates", exc)
+        try:
+            imported = getattr(self, "_imported_surface", None)
+            if imported is not None:
+                recon.imported_surface = imported.to_dict()
+        except Exception as exc:
+            _notice("imported surface", exc)
 
     def _on_progress(self, event: ProgressEvent):
         """Forward progress events from the ripper to callback signals."""
@@ -1094,6 +1176,13 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        if getattr(cfg, "scan_client_discovery", True):
+            try:
+                from .scanners.client_discovery import ClientDiscoveryScanner
+                scanners.append(ClientDiscoveryScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         if cfg.scan_forms:
             try:
                 from .scanners.forms import FormScanner
@@ -1280,6 +1369,8 @@ class RipperWorker(threading.Thread):
                 "logic": "business_logic",
                 "white-box": "whitebox",
                 "source": "whitebox",
+                "client": "client_discovery",
+                "client-discovery": "client_discovery",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [
@@ -1400,6 +1491,16 @@ class RipperWorker(threading.Thread):
                     continue
                 planner.mark_testing(scanner.name.lower())
 
+            # Approval gate: deny blocks the whole action class
+            if getattr(self, "_approval_gate", None) is not None and \
+                    not self._approval_gate.check(scanner.name):
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Approval gate denied {scanner.name}; skipping."))
+                if planner.enabled:
+                    planner.skip_scanner(scanner.name.lower(), "approval denied")
+                continue
+
             # Mid-scan session validity probe + auto re-auth hook
             self._ensure_auth_valid(cfg)
             scanner._settings = cfg
@@ -1477,6 +1578,12 @@ class RipperWorker(threading.Thread):
                     collect_stored_probes_from_results,
                 )
                 stored_probes = collect_stored_probes_from_results(recon.scan_results)
+                if stored_probes and getattr(self, "_approval_gate", None) is not None \
+                        and not self._approval_gate.check("stored_xss"):
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message="Approval gate denied stored-XSS rescan (state-changing)."))
+                    stored_probes = []
                 if stored_probes:
                     self._on_progress(ProgressEvent(
                         event_type=EventType.PHASE_CHANGE,
@@ -1539,6 +1646,12 @@ class RipperWorker(threading.Thread):
         if self._is_cancelled:
             return
 
+        if getattr(self, "_approval_gate", None) is not None and \
+                not self._approval_gate.check("external_tools"):
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message="Approval gate denied external tools (active-probe)."))
+            return
         self._on_progress(ProgressEvent(
             event_type=EventType.PHASE_CHANGE,
             message="Detecting external security tools",

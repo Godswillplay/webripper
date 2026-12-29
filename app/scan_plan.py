@@ -28,6 +28,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "headers": "passive",
     "tech": "passive",
     "javascript": "passive",
+    "client_discovery": "passive",
     "forms": "passive",
     "cookies": "passive",
     "emails": "passive",
@@ -155,7 +156,7 @@ def _estimate_scanner_requests(
     name = (scanner_name or "").strip().lower()
     prof = (profile or "standard").strip().lower()
 
-    if name in ("secrets", "headers", "tech", "javascript", "forms", "cookies", "emails", "cves"):
+    if name in ("secrets", "headers", "tech", "javascript", "client_discovery", "forms", "cookies", "emails", "cves"):
         return 0
 
     if name == "paths":
@@ -252,7 +253,7 @@ def _estimate_time_seconds(
     workers = max(1, int(getattr(settings, "workers", 3) or 3))
 
     if estimated_requests <= 0:
-        if name in ("secrets", "javascript", "forms", "endpoints", "emails", "tech", "cves"):
+        if name in ("secrets", "javascript", "client_discovery", "forms", "endpoints", "emails", "tech", "cves"):
             return round(max(0.05, surface["files_downloaded"] * _PASSIVE_CPU_PER_FILE), 2)
         return 0.05
 

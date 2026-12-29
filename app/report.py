@@ -537,6 +537,54 @@ def _render_scan_plan_html(scan_plan: Dict[str, Any]) -> str:
     )
 
 
+def _render_controls_html(report: ReconReport) -> str:
+    """Noise profile, approval decisions, imported-surface summary."""
+    noise = getattr(report, "noise_profile", None) or {}
+    gates = getattr(report, "approval_gates", None) or {}
+    imported = getattr(report, "imported_surface", None) or {}
+    if not noise and not gates and not imported:
+        return ""
+    out = '<section id="controls">\n<h2>Run Controls</h2>\n'
+    if noise:
+        out += (
+            f"<p>Noise profile: <strong>{_esc(noise.get('name', ''))}</strong> "
+            f"(effective delay {noise.get('effective_delay_seconds', 0)}s, "
+            f"workers {noise.get('effective_workers', 0)}, "
+            f"jitter ±{int(float(noise.get('jitter_fraction', 0)) * 100)}%, "
+            f"UA rotation {'on' if noise.get('ua_rotation') else 'off'}).</p>\n")
+    if gates:
+        policy = gates.get("policy") or {}
+        summary = gates.get("summary") or {}
+        out += (
+            "<p>Approval policy: "
+            + _esc(", ".join(f"{k}={v}" for k, v in policy.items()))
+            + f" — {summary.get('approved', 0)} approved, "
+              f"{summary.get('denied', 0)} denied.</p>\n")
+        decisions = gates.get("decisions") or []
+        if decisions:
+            out += ('<table class="wide-table"><thead><tr><th>Action</th>'
+                    '<th>Class</th><th>Policy</th><th>Decision</th>'
+                    '<th>Decider</th><th>At</th></tr></thead><tbody>\n')
+            for d in decisions[:100]:
+                out += (
+                    f"<tr><td class='mono'>{_esc(d.get('action', ''))}</td>"
+                    f"<td>{_esc(d.get('action_class', ''))}</td>"
+                    f"<td>{_esc(d.get('policy', ''))}</td>"
+                    f"<td>{_esc(d.get('decision', ''))}</td>"
+                    f"<td>{_esc(d.get('decider', ''))}</td>"
+                    f"<td class='mono'>{_esc(d.get('at', ''))}</td></tr>\n")
+            out += "</tbody></table>\n"
+    if imported:
+        summary = imported.get("summary") or {}
+        out += (
+            f"<p>Imported traffic: {summary.get('exchanges', 0)} exchange(s), "
+            f"{summary.get('endpoints', 0)} endpoint(s), "
+            f"{summary.get('forms', 0)} form(s) "
+            f"(credentials redacted, names only).</p>\n")
+    out += "</section>\n"
+    return out
+
+
 # ---------------------------------------------------------------------------
 # HTML report
 # ---------------------------------------------------------------------------
@@ -673,6 +721,7 @@ def generate_html_report(report: ReconReport) -> str:
     html += _render_findings_summary_html(findings_summary)
     html += _render_hypothesis_section_html(report)
     html += _render_candidate_queue_html(report)
+    html += _render_controls_html(report)
     html += _render_ledger_sections_html(report)
 
     # Scan Plan (Estimated vs Actual) when recorded
@@ -1131,6 +1180,9 @@ def generate_json_report(report: ReconReport) -> str:
         "hypothesis_ledger": raw.get("hypothesis_ledger", {}),
         "candidate_queue": raw.get("candidate_queue", {}),
         "whitebox": raw.get("whitebox", {}),
+        "noise_profile": raw.get("noise_profile", {}),
+        "approval_gates": raw.get("approval_gates", {}),
+        "imported_surface": raw.get("imported_surface", {}),
     }
     if raw.get("unreachable"):
         data["unreachable"] = True

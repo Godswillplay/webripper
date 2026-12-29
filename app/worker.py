@@ -814,12 +814,12 @@ class RipperWorker(threading.Thread):
             or getattr(cfg, "auth_cookie", "")
             or getattr(cfg, "auth_token", "")
         )
-        if (getattr(cfg, "scan_bola", False) or "bola" in active_set) and not has_identities:
-            self._on_progress(ProgressEvent(
-                event_type=EventType.LOG,
-                message="BOLA scanner enabled/requested without authentication credentials or identities; skipping BOLA.",
-            ))
-        if (getattr(cfg, "scan_bola", False) or "bola" in active_set) and has_identities:
+        if getattr(cfg, "scan_bola", False) or "bola" in active_set:
+            if not has_identities:
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message="BOLA scanner enabled/requested without authentication credentials or identities; running adjacent-ID check only (identity-based checks skipped).",
+                ))
             try:
                 from .scanners.bola import BOLAScanner
                 scanners.append(BOLAScanner(rip_report, cfg, self._on_progress))

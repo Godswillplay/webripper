@@ -480,6 +480,69 @@ def _get_remediation(path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Directory listing (autoindex) detection
+# ---------------------------------------------------------------------------
+
+_RE_DIR_LISTING_HEADING = re.compile(
+    r"<(?:title|h[12])[^>]*>\s*(?:Index of|Directory listing for)\s+/[^<]*</(?:title|h[12])>",
+    re.IGNORECASE,
+)
+_RE_PARENT_DIR_LINK = re.compile(
+    r"<a\s+[^>]*href\s*=\s*[\"'][^\"']*[\"'][^>]*>\s*(?:\[To\s+)?Parent Directory\]?\s*</a>",
+    re.IGNORECASE,
+)
+_RE_INDEX_OF_PLAIN = re.compile(
+    r"\bIndex of\s+/[^\r\n<\"']{0,200}",
+    re.IGNORECASE,
+)
+_RE_PARENT_DIR_PLAIN = re.compile(
+    r"(?:\bParent Directory\b|href\s*=\s*[\"']\.\./?[\"']|\bLast modified\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_proof_snippet(text: str, match: re.Match, max_len: int = 240) -> str:
+    """Extract a compact single-line proof snippet starting near a regex match."""
+    start = max(0, match.start() - 20)
+    end = min(len(text), start + max_len)
+    snippet = re.sub(r"\s+", " ", text[start:end]).strip()
+    if len(snippet) > max_len:
+        snippet = snippet[:max_len].rstrip()
+    return snippet
+
+
+def detect_directory_listing(body: bytes | str) -> Optional[str]:
+    """Detect web server directory listing / autoindex signatures in a response body.
+
+    Returns a compact proof snippet string when detected, or None otherwise.
+    """
+    if not body:
+        return None
+    if isinstance(body, bytes):
+        text = body[:32768].decode("utf-8", errors="ignore")
+    else:
+        text = body[:32768]
+
+    stripped = text.lstrip()
+    if not stripped or stripped.startswith(("{", "[")):
+        return None
+
+    m = _RE_DIR_LISTING_HEADING.search(text)
+    if m:
+        return _extract_proof_snippet(text, m)
+
+    m = _RE_PARENT_DIR_LINK.search(text)
+    if m:
+        return _extract_proof_snippet(text, m)
+
+    idx_match = _RE_INDEX_OF_PLAIN.search(text)
+    if idx_match and _RE_PARENT_DIR_PLAIN.search(text):
+        return _extract_proof_snippet(text, idx_match)
+
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Scanner
 # ---------------------------------------------------------------------------
 
@@ -521,16 +584,106 @@ class PathScanner(BaseScanner):
         base_url = f"{parsed.scheme}://{parsed.netloc}{subpath}"
 
         # Run async probing
-        try:
-            found = self._run_coro_sync(self._probe_all(base_url, wordlist))
-        except Exception as exc:
-            self._log(f"Path probing error: {exc}")
-            found = []
+        found: List[Dict] = []
+        if wordlist:
+            try:
+                found = self._run_coro_sync(self._probe_all(base_url, wordlist))
+            except Exception as exc:
+                self._log(f"Path probing error: {exc}")
+                found = []
+
+        # Also inspect already-downloaded crawled HTML pages for directory listings (zero extra requests)
+        seen_dir_urls = {
+            (item.get("url") or "").rstrip("/").lower()
+            for item in found
+            if item.get("directory_listing") and item.get("url")
+        }
+        html_exts = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp", ".shtml", ".xhtml")
+        for fr in self._get_downloaded_files():
+            fr_url = getattr(fr, "url", "") or ""
+            if not fr_url:
+                continue
+            norm_url = fr_url.rstrip("/").lower()
+            if norm_url in seen_dir_urls:
+                continue
+            fr_ct = (getattr(fr, "content_type", "") or "").lower()
+            fr_lp = (getattr(fr, "local_path", "") or "").lower()
+            fr_path = urlparse(fr_url).path or "/"
+            last_seg = fr_path.rsplit("/", 1)[-1]
+            looks_html = (
+                "html" in fr_ct
+                or fr_lp.endswith(html_exts)
+                or fr_path.endswith("/")
+                or "." not in last_seg
+            )
+            if not looks_html:
+                continue
+            try:
+                with open(fr.local_path, "rb") as fh:
+                    raw_bytes = fh.read(32768)
+            except OSError:
+                continue
+            dir_snippet = detect_directory_listing(raw_bytes)
+            if dir_snippet:
+                seen_dir_urls.add(norm_url)
+                found.append({
+                    "path": fr_path,
+                    "url": fr_url,
+                    "status": getattr(fr, "status", 0) or 200,
+                    "content_type": getattr(fr, "content_type", "") or "text/html",
+                    "content_length": getattr(fr, "size", 0) or len(raw_bytes),
+                    "verified": True,
+                    "directory_listing": True,
+                    "proof_snippet": dir_snippet,
+                })
 
         # Create findings
         for item in found:
             status_code = item["status"]
             is_verified = item.get("verified", False)
+            is_dir_listing = bool(item.get("directory_listing"))
+
+            if is_dir_listing:
+                dir_snippet = item.get("proof_snippet", "")
+                ct = item.get("content_type", "text/html") or "text/html"
+                cl = item.get("content_length", 0)
+                severity = Severity.MEDIUM
+                evidence = (
+                    f"HTTP {status_code} — {ct} ({cl} bytes) [DIRECTORY LISTING]\n"
+                    f"Proof snippet: {dir_snippet}"
+                )
+                self._add_finding(Finding(
+                    severity=severity,
+                    category="paths",
+                    title=f"Directory Listing Enabled: {item['path']}",
+                    description="Directory listing (autoindex) is enabled — exposes directory contents and files",
+                    evidence=evidence,
+                    url=item["url"],
+                    confidence="LIKELY",
+                    remediation=(
+                        "Disable directory listing (autoindex) in the web server configuration "
+                        "(e.g., 'Options -Indexes' in Apache or 'autoindex off;' in Nginx)."
+                    ),
+                    metadata={
+                        "status_code": status_code,
+                        "verified": is_verified,
+                        "content_type": item.get("content_type", ""),
+                        "content_length": cl,
+                        "response_url": item.get("response_url", ""),
+                        "directory_listing": True,
+                        "proof_snippet": dir_snippet,
+                        "exploit": (
+                            f"Browse or curl TARGET/{item['path'].lstrip('/')} to enumerate all files "
+                            "and subdirectories exposed by autoindex. Download backups, configs, "
+                            "source archives, or sensitive artifacts listed in the index."
+                        ),
+                        "impact": "Directory structure and file enumeration leading to sensitive file exposure",
+                        "cwe": "CWE-548",
+                        "owasp": "A05:2021",
+                        "time_to_exploit": "< 2 minutes",
+                    },
+                ))
+                continue
 
             # Determine severity based on verification
             if status_code == 403:
@@ -671,6 +824,7 @@ class PathScanner(BaseScanner):
                     "text/html" in ct_b
                     or body.lstrip()[:256].lower().startswith((b"<!doctype", b"<html"))
                 )
+                baseline["dir_snippet"] = detect_directory_listing(body)
                 if resp.status in (301, 302, 307, 308):
                     baseline["redirect_to"] = resp.headers.get("Location", "")
         except Exception:
@@ -692,11 +846,13 @@ class PathScanner(BaseScanner):
                     "text/html" in ct_h
                     or body.lstrip()[:256].lower().startswith((b"<!doctype", b"<html"))
                 )
+                baseline["home_dir_snippet"] = detect_directory_listing(body)
         except Exception:
             baseline["home_length"] = 0
             baseline["home_hash"] = ""
             baseline["home_content_type"] = ""
             baseline["home_is_html"] = False
+            baseline["home_dir_snippet"] = None
 
         return baseline
 
@@ -776,13 +932,21 @@ class PathScanner(BaseScanner):
                             and bool(body_stripped)
                         )
 
+                        dir_snippet = detect_directory_listing(body)
+                        distinct_dir_from_baseline = bool(
+                            dir_snippet and dir_snippet != baseline.get("dir_snippet")
+                        )
+                        distinct_dir_from_home = bool(
+                            dir_snippet and dir_snippet != baseline.get("home_dir_snippet")
+                        )
+
                         # Only filter against /random baseline when baseline itself is 200 (true soft-404)
                         if baseline.get("status") == 200:
                             if body_hash == baseline.get("body_hash"):
                                 return None
                             bl = baseline.get("content_length", 0)
                             if bl > 0 and abs(body_len - bl) < bl * 0.05:
-                                if not (baseline.get("is_html") and valid_non_html_resp):
+                                if not ((baseline.get("is_html") and valid_non_html_resp) or distinct_dir_from_baseline):
                                     return None
 
                         # Filter: same page as homepage (catch-all route)
@@ -792,7 +956,7 @@ class PathScanner(BaseScanner):
                         # Filter: similar size to homepage (within 5%)
                         hl = baseline.get("home_length", 0)
                         if hl > 200 and abs(body_len - hl) < hl * 0.05:
-                            if not (baseline.get("home_is_html") and valid_non_html_resp):
+                            if not ((baseline.get("home_is_html") and valid_non_html_resp) or distinct_dir_from_home):
                                 return None
 
                         # Filter: Reject HTML responses for binary/config/data/key paths (SPA catch-all 200 OK)
@@ -809,6 +973,19 @@ class PathScanner(BaseScanner):
                                 b"ref: refs/" in body or b"[core]" in body or b"DIRC" in body
                             ):
                                 return None
+
+                        # Flag directory listings before admin-page check so autoindex on /admin/ etc. is preserved
+                        if dir_snippet:
+                            return {
+                                "path": path,
+                                "url": url,
+                                "status": status,
+                                "content_type": ct,
+                                "content_length": body_len,
+                                "verified": True,
+                                "directory_listing": True,
+                                "proof_snippet": dir_snippet,
+                            }
 
                         # Extra validation for admin/sensitive paths:
                         # make sure the page actually IS an admin page

@@ -268,6 +268,12 @@ class ExposedFilesValidator(BaseValidator):
                 return True, "Admin / Management Endpoint", "Administrative interface signatures confirmed"
             return False, "Admin Endpoint", "Generic 404 or missing administrative signatures"
 
+        # 6.5 Directory Listing (Autoindex)
+        from ..scanners.paths import detect_directory_listing
+        dir_snippet = detect_directory_listing(body)
+        if dir_snippet:
+            return True, "Directory Listing (Autoindex)", dir_snippet
+
         # 7. Generic Sensitive File
         if not is_html and len(body_stripped) > 20:
             return True, "Non-HTML Plain Content", f"Size: {len(body_stripped)} bytes"

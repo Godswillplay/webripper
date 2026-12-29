@@ -278,6 +278,7 @@ class RipperSettings:
     template_calibration: bool = True  # Random-path host baseline vs soft-404s
     whitebox_source_dir: str = ""  # Opt-in local source tree for white-box lane
     mobile_artifact: str = ""      # Opt-in Android/iOS app package, dir, or config file
+    container_k8s_dir: str = ""    # Opt-in local dir/file: Dockerfile/compose/K8s/image-config audit
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -449,6 +450,7 @@ class RipperSettings:
             "template_calibration": self.template_calibration,
             "whitebox_source_dir": self.whitebox_source_dir,
             "mobile_artifact": self.mobile_artifact,
+            "container_k8s_dir": self.container_k8s_dir,
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,
@@ -982,6 +984,7 @@ class ReconReport:
     candidate_queue: dict = field(default_factory=dict)
     whitebox: dict = field(default_factory=dict)
     supply_chain: dict = field(default_factory=dict)
+    container_k8s: dict = field(default_factory=dict)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1076,6 +1079,7 @@ class ReconReport:
             "candidate_queue": self.candidate_queue,
             "whitebox": self.whitebox,
             "supply_chain": self.supply_chain,
+            "container_k8s": self.container_k8s,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

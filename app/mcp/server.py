@@ -91,6 +91,16 @@ TOOLS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "Enable BOLA/IDOR and BFLA authorization scanner (adjacent-ID checks run even without identities)"
                 },
+                "scan_access": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Enable forwarding-header trust and SSRF canary checks (default on; skipped in quick profile unless 'access' is in scanners)"
+                },
+                "scan_business_logic": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in, requires authorized)"
+                },
                 "scan_graphql": {
                     "type": "boolean",
                     "default": False,
@@ -318,6 +328,8 @@ def _handle_scan(args: Dict[str, Any]) -> str:
 
     authorized = bool(args.get("authorized", False) or args.get("explicit_authorization", False))
     scan_bola = bool(args.get("scan_bola", False))
+    scan_access = bool(args.get("scan_access", True))
+    scan_business_logic = bool(args.get("scan_business_logic", False))
     scan_graphql = bool(args.get("scan_graphql", False))
     scan_llmapp = bool(args.get("scan_llmapp", False))
     scan_mcptarget = bool(args.get("scan_mcptarget", False))
@@ -327,16 +339,19 @@ def _handle_scan(args: Dict[str, Any]) -> str:
     active_scanners = [s.strip() for s in scanners_arg.split(",") if s.strip()] if scanners_arg else []
 
     active_requested = (
-        any(s in active_scanners for s in ("vulns", "bola", "mcptarget", "graphql", "llmapp"))
+        any(s in active_scanners for s in ("vulns", "bola", "mcptarget", "graphql", "llmapp",
+                                           "access", "business_logic", "business", "logic"))
         or profile in ("standard", "aggressive")
         or scan_bola
+        or scan_business_logic
         or scan_graphql
         or scan_llmapp
         or scan_mcptarget
     )
     if active_requested and not authorized:
         return (
-            "Refused: Active verification modules (vulns, bola, mcptarget, graphql, llmapp) "
+            "Refused: Active verification modules (vulns, bola, mcptarget, graphql, llmapp, "
+            "access, business_logic) "
             "require explicit authorization on the target. Pass 'authorized': true in tool arguments "
             "if this target is within your authorized scope."
         )
@@ -360,6 +375,8 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             auth_cookie=auth_cookie,
             auth_token=auth_token,
             scan_bola=scan_bola,
+            scan_access=scan_access,
+            scan_business_logic=scan_business_logic,
             scan_graphql=scan_graphql,
             scan_llmapp=scan_llmapp,
             scan_mcptarget=scan_mcptarget,

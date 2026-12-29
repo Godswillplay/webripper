@@ -101,6 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--identity-a-tenant-marker", dest="identity_a_tenant_marker", default="", help="Tenant marker for Identity A in BOLA/BFLA checks")
     p.add_argument("--identity-b-tenant-marker", dest="identity_b_tenant_marker", default="", help="Tenant marker for Identity B in BOLA/BFLA checks")
     p.add_argument("--bola", action="store_true", help="Enable BOLA/IDOR and BFLA authorization scanner (adjacent-ID checks run even without identities)")
+    p.add_argument("--access", dest="scan_access", action="store_true", default=True, help="Enable forwarding-header trust and SSRF canary checks (default: on, skipped in quick profile)")
+    p.add_argument("--no-access", dest="scan_access", action="store_false", help="Disable forwarding-header trust and SSRF canary checks")
+    p.add_argument("--business-logic", dest="scan_business_logic", action="store_true", help="Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in)")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
     p.add_argument("--llm", "--llmapp", dest="llmapp", action="store_true", help="Enable AI/LLM prompt injection canary scanner")
     p.add_argument("--mcp-target", dest="mcptarget", action="store_true", help="Enable MCP target auditor")
@@ -835,6 +838,8 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
             or getattr(opts, "identity_b_cookie", "")
             or getattr(opts, "identity_b_token", "")
         ),
+        scan_access=bool(getattr(opts, "scan_access", True)),
+        scan_business_logic=bool(getattr(opts, "scan_business_logic", False)),
         scan_graphql=bool(getattr(opts, "graphql", False)),
         scan_llmapp=bool(getattr(opts, "llmapp", False)),
         scan_mcptarget=bool(getattr(opts, "mcptarget", False)),

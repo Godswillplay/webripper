@@ -131,6 +131,17 @@ class RipperSettings:
     depth: int = 1              # 1 = single page, 2+ = follow links
     workers: int = 3            # concurrent download workers
     respect_robots: bool = False
+    max_pages_per_pattern: int = 0       # 0 = unlimited; >0 caps pages per normalized path pattern
+    suppress_duplicate_content: bool = False  # suppress crawled pages with duplicate body hashes
+
+    # Resumable sessions
+    session_db: str = ""        # SQLite path for resumable scan state
+    session_id: str = ""        # Explicit session identifier (optional)
+    resume_session: bool = False  # Resume interrupted scan from session_db
+
+    # Skill packs
+    skill_packs_dir: str = ""   # Directory containing markdown skill packs
+    auto_skills: bool = False   # Automatically enable scanners suggested by matched packs
 
     # Network
     proxy: str = ""             # e.g. http://127.0.0.1:8080 for Burp
@@ -141,6 +152,10 @@ class RipperSettings:
     # Authentication
     auth_cookie: str = ""       # Cookie header value for authenticated scanning
     auth_token: str = ""        # Bearer token for authenticated scanning
+    auth_context_name: str = "" # Named auth context tag applied to findings
+    auth_contexts_file: str = ""  # Optional YAML/JSON file with named auth contexts
+    auth_probe_url: str = ""    # Optional session-validity probe URL
+    auth_probe_marker: str = "" # Optional expected substring in probe response
 
     # Dual-identity differential scanning (BOLA/IDOR & BFLA)
     identity_a_cookie: str = ""
@@ -232,6 +247,17 @@ class RipperSettings:
             "depth": self.depth,
             "workers": self.workers,
             "respect_robots": self.respect_robots,
+            "max_pages_per_pattern": self.max_pages_per_pattern,
+            "suppress_duplicate_content": self.suppress_duplicate_content,
+            "session_db": self.session_db,
+            "session_id": self.session_id,
+            "resume_session": self.resume_session,
+            "skill_packs_dir": self.skill_packs_dir,
+            "auto_skills": self.auto_skills,
+            "auth_context_name": self.auth_context_name,
+            "auth_contexts_file": self.auth_contexts_file,
+            "auth_probe_url": self.auth_probe_url,
+            "auth_probe_marker": self.auth_probe_marker,
             "proxy": self.proxy,
             "custom_headers": self.custom_headers,
             "user_agent": self.user_agent,

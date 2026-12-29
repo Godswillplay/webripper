@@ -1,0 +1,63 @@
+# Example WebRipper Automation Plan (local fixture target)
+# Validate: py -m app.main plan validate app/plans/example-plan.yaml
+# Run:      py -m app.main --plan app/plans/example-plan.yaml
+
+name: local-fixture-audit
+description: Authorized local fixture audit with resumable session, crawl budgets, auth context, and skill packs.
+target: http://127.0.0.1:8080/
+profile: quick
+
+scanners:
+  - headers
+  - cookies
+  - endpoints
+  - cors
+  - javascript
+  - forms
+
+budgets:
+  max_depth: 2
+  max_files: 100
+  max_pages_per_pattern: 5
+  suppress_duplicates: true
+  template_budget: 25
+  workers: 2
+  delay: 0.0
+  timeout: 15
+
+auth_context: viewer
+auth_contexts:
+  viewer:
+    type: cookie
+    cookies: "session=example-local-token"
+    probe:
+      url: http://127.0.0.1:8080/health
+      marker: "ok"
+      expected_status: 200
+  api_client:
+    type: header
+    headers:
+      X-API-Key: "example-local-key"
+    probe:
+      url: http://127.0.0.1:8080/api/status
+      marker: "authenticated"
+      expected_status: 200
+
+outputs:
+  formats:
+    - html
+    - json
+    - sarif
+  out_dir: ./webripper_output
+  sarif_all: false
+
+session_db: ./webripper_output/session.db
+session_id: local-fixture-session
+resume: false
+
+skill_packs_dir: ../skill_packs
+auto_skills: true
+
+no_tools: true
+no_zap: true
+no_dynamic: true

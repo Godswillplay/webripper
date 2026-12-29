@@ -79,6 +79,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--delay", type=float, default=0.0, help="Polite delay between requests in seconds (default: 0.0)")
     p.add_argument("--workers", type=int, default=3, help="Concurrent crawl workers (default: 3)")
     p.add_argument("--max-files", dest="max_files", type=int, default=1000, help="Maximum files/pages to crawl (default: 1000)")
+    p.add_argument("--max-pages-per-pattern", dest="max_pages_per_pattern", type=int, default=0, help="Anti-loop budget: max pages per normalized URL pattern (0 = unlimited)")
+    p.add_argument("--suppress-duplicates", dest="suppress_duplicates", action="store_true", help="Anti-loop budget: suppress crawled pages with duplicate content hashes")
+    p.add_argument("--session-db", dest="session_db", default="", help="Local SQLite file path for resumable scan state")
+    p.add_argument("--session-id", dest="session_id", default="", help="Explicit scan session identifier for persistence/resume")
+    p.add_argument("--resume", action="store_true", help="Resume an interrupted scan without redoing completed scanner families")
+    p.add_argument("--plan", dest="plan_file", default="", help="Path to YAML/JSON automation plan file")
+    p.add_argument("--skills-dir", dest="skills_dir", default="", help="Directory containing markdown skill packs")
+    p.add_argument("--auto-skills", dest="auto_skills", action="store_true", help="Suggest and enable scanners from matched skill packs")
+    p.add_argument("--list-skills", dest="list_skills", action="store_true", help="List available markdown skill packs and exit")
+    p.add_argument("--auth-context", dest="auth_context", default="", help="Named auth context to use and tag findings with")
+    p.add_argument("--auth-contexts-file", dest="auth_contexts_file", default="", help="YAML/JSON file defining named auth contexts")
+    p.add_argument("--auth-probe-url", dest="auth_probe_url", default="", help="Session-validity probe URL for active auth context")
+    p.add_argument("--auth-probe-marker", dest="auth_probe_marker", default="", help="Expected response marker confirming auth session validity")
     p.add_argument("--robots", "--respect-robots", dest="respect_robots", action="store_true", help="Respect robots.txt disallow rules")
     p.add_argument("--no-dynamic", dest="no_dynamic", action="store_true", help="Disable Playwright dynamic browser capture")
     p.add_argument("--include-external", dest="include_external", action="store_true", help="Include external origin assets in crawl")
@@ -579,8 +592,25 @@ def run_cli(args: Optional[List[str]] = None) -> int:
         r_opts = rp.parse_args(raw_args[1:])
         return _execute_retest(r_opts.report, r_opts)
 
+    if raw_args and raw_args[0] == "plan":
+        return _handle_plan_subcommand(raw_args[1:])
+
+    if raw_args and raw_args[0] == "skills":
+        return _handle_skills_subcommand(raw_args[1:])
+
     parser = build_parser()
     opts = parser.parse_args(args)
+
+    # 0.02 --list-skills flag
+    if getattr(opts, "list_skills", False):
+        skills_args = ["list"]
+        if getattr(opts, "skills_dir", ""):
+            skills_args.extend(["--dir", opts.skills_dir])
+        return _handle_skills_subcommand(skills_args)
+
+    # 0.03 --plan flag on root parser
+    if getattr(opts, "plan_file", ""):
+        return _execute_plan_file(opts.plan_file, overrides=opts)
 
     # 0.05 --retest flag on root parser
     if getattr(opts, "retest_report", ""):
@@ -925,7 +955,185 @@ def _handle_diff(
     return diff_result
 
 
-def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) -> int:
+def _handle_plan_subcommand(subargs: List[str]) -> int:
+    """Handle `plan validate <path>` and `plan run <path>` subcommands."""
+    if not subargs:
+        print(_red("Error: Expected plan subcommand: validate or run"), file=sys.stderr)
+        return 1
+    subcmd = subargs[0].lower()
+    if subcmd == "validate":
+        vp = ReconArgumentParser(prog="WebRipperRecon plan validate", description="Validate a YAML/JSON automation plan")
+        vp.add_argument("plan_file", help="Path to YAML/JSON automation plan file")
+        v_opts = vp.parse_args(subargs[1:])
+        from .automation_plan import PlanValidationError, load_plan
+        try:
+            plan = load_plan(v_opts.plan_file)
+        except (FileNotFoundError, PlanValidationError) as exc:
+            print(_red(str(exc)), file=sys.stderr)
+            return 1
+        print(_green(f"[*] Plan valid: {plan.name or os.path.basename(v_opts.plan_file)}"))
+        print(f"    Target:   {plan.target}")
+        print(f"    Profile:  {plan.profile}")
+        if plan.scanners:
+            print(f"    Scanners: {', '.join(plan.scanners)}")
+        if plan.auth_context:
+            print(f"    Auth:     {plan.auth_context}")
+        if plan.outputs.formats:
+            print(f"    Formats:  {', '.join(plan.outputs.formats)}")
+        return 0
+    if subcmd == "run":
+        rp = ReconArgumentParser(prog="WebRipperRecon plan run", description="Run a YAML/JSON automation plan")
+        rp.add_argument("plan_file", help="Path to YAML/JSON automation plan file")
+        rp.add_argument("--resume", action="store_true", help="Resume an interrupted session")
+        rp.add_argument("-q", "--quiet", action="store_true", help="Minimal output")
+        rp.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
+        r_opts = rp.parse_args(subargs[1:])
+        return _execute_plan_file(r_opts.plan_file, overrides=r_opts)
+
+    print(_red(f"Error: Unknown plan subcommand '{subcmd}'. Expected: validate, run"), file=sys.stderr)
+    return 1
+
+
+def _execute_plan_file(plan_path: str, overrides: Optional[Any] = None) -> int:
+    """Load, validate, and execute an automation plan file."""
+    from .automation_plan import PlanValidationError, build_auth_manager, load_plan, plan_to_cli_args
+    try:
+        plan = load_plan(plan_path)
+    except (FileNotFoundError, PlanValidationError) as exc:
+        print(_red(str(exc)), file=sys.stderr)
+        return 1
+
+    if overrides is not None:
+        if getattr(overrides, "resume", False):
+            plan.resume = True
+        if getattr(overrides, "session_db", ""):
+            plan.session_db = overrides.session_db
+        if getattr(overrides, "session_id", ""):
+            plan.session_id = overrides.session_id
+        if getattr(overrides, "out_dir", ""):
+            plan.outputs.out_dir = overrides.out_dir
+        if getattr(overrides, "auth_context", ""):
+            if overrides.auth_context not in plan.auth_contexts:
+                print(
+                    _red(f"Error: --auth-context '{overrides.auth_context}' not defined in plan"),
+                    file=sys.stderr,
+                )
+                return 1
+            plan.auth_context = overrides.auth_context
+
+    cli_args = plan_to_cli_args(plan)
+    if overrides is not None:
+        if getattr(overrides, "quiet", False):
+            cli_args.append("--quiet")
+        if getattr(overrides, "verbose", False):
+            cli_args.append("--verbose")
+
+    parser = build_parser()
+    plan_opts = parser.parse_args(cli_args)
+    if plan_opts.json_stream:
+        plan_opts.quiet = True
+
+    auth_mgr = build_auth_manager(plan)
+    targets = [plan.target] + [t for t in plan.targets if t != plan.target]
+    worst_exit_code = 0
+    _EXIT_CODE_PRIORITY = {2: 50, 3: 40, 5: 30, 4: 20, 1: 10, 0: 0}
+    for i, url in enumerate(targets, 1):
+        rc = _scan_target(url, plan_opts, target_index=i, total_targets=len(targets), auth_manager=auth_mgr)
+        if _EXIT_CODE_PRIORITY.get(rc, 0) > _EXIT_CODE_PRIORITY.get(worst_exit_code, 0):
+            worst_exit_code = rc
+    return worst_exit_code
+
+
+def _handle_skills_subcommand(subargs: List[str]) -> int:
+    """Handle `skills list [--dir PATH]` and `skills match [--dir PATH] --report PATH`."""
+    import json as json_mod
+    from .skill_packs import (
+        SkillPackError,
+        get_default_skill_packs_dir,
+        load_skill_packs,
+        match_skill_packs,
+    )
+    from .models import FileResult, RipReport
+
+    subcmd = subargs[0].lower() if subargs else "list"
+    if subcmd == "list":
+        sp = ReconArgumentParser(prog="WebRipperRecon skills list", description="List markdown skill packs")
+        sp.add_argument("--dir", dest="skills_dir", default="", help="Skill packs directory")
+        sp.add_argument("--json", dest="as_json", action="store_true", help="Output as JSON")
+        s_opts = sp.parse_args(subargs[1:])
+        packs_dir = s_opts.skills_dir or get_default_skill_packs_dir()
+        try:
+            packs = load_skill_packs(packs_dir)
+        except (FileNotFoundError, SkillPackError) as exc:
+            print(_red(f"Skill packs error: {exc}"), file=sys.stderr)
+            return 1
+        if s_opts.as_json:
+            print(json_mod.dumps([p.to_dict() for p in packs], indent=2))
+            return 0
+        print(_cyan(f"\n[*] Skill Packs ({len(packs)}) from {packs_dir}:\n"))
+        for p in packs:
+            sc_note = f" | enables: {', '.join(p.enable_scanners)}" if p.enable_scanners else ""
+            print(f"  {_bold(p.name)} v{p.version} ({len(p.checks)} checks, {len(p.proof_requirements)} proof reqs{sc_note})")
+            if p.description:
+                print(f"      {_dim(p.description)}")
+        return 0
+
+    if subcmd == "match":
+        mp = ReconArgumentParser(prog="WebRipperRecon skills match", description="Match skill packs to a saved report")
+        mp.add_argument("--dir", dest="skills_dir", default="", help="Skill packs directory")
+        mp.add_argument("--report", required=True, help="Path to recon/crawl JSON report")
+        mp.add_argument("--json", dest="as_json", action="store_true", help="Output as JSON")
+        m_opts = mp.parse_args(subargs[1:])
+        packs_dir = m_opts.skills_dir or get_default_skill_packs_dir()
+        try:
+            packs = load_skill_packs(packs_dir)
+            with open(m_opts.report, "r", encoding="utf-8") as fh:
+                raw = json_mod.load(fh)
+        except (FileNotFoundError, SkillPackError, OSError, json_mod.JSONDecodeError) as exc:
+            print(_red(f"Skill match error: {exc}"), file=sys.stderr)
+            return 1
+        crawl = raw.get("crawl") if isinstance(raw, dict) and isinstance(raw.get("crawl"), dict) else raw
+        files = [
+            FileResult(
+                url=str(f.get("url") or ""),
+                status=int(f.get("status") or 0),
+                size=int(f.get("size") or 0),
+                content_type=str(f.get("content_type") or ""),
+                local_path=str(f.get("local_path") or ""),
+                error=str(f.get("error") or ""),
+                response_headers=dict(f.get("response_headers") or {}),
+            )
+            for f in (crawl.get("files") or [])
+            if isinstance(f, dict)
+        ]
+        rip = RipReport(
+            url=str(crawl.get("url") or raw.get("target") or ""),
+            pages=list(crawl.get("pages") or []),
+            files=files,
+            captured_requests=list(crawl.get("captured_requests") or []),
+        )
+        matches = match_skill_packs(packs, rip)
+        if m_opts.as_json:
+            print(json_mod.dumps([m.to_dict() for m in matches], indent=2))
+            return 0
+        print(_cyan(f"\n[*] Matched Skill Packs ({len(matches)}):"))
+        for m in matches:
+            print(f"  {_bold(m.pack.name)} (score={m.score}) — {', '.join(m.reasons)}")
+            if m.suggested_scanners:
+                print(f"      suggested scanners: {', '.join(m.suggested_scanners)}")
+        return 0
+
+    print(_red(f"Error: Unknown skills subcommand '{subcmd}'. Expected: list, match"), file=sys.stderr)
+    return 1
+
+
+def _scan_target(
+    url: str,
+    opts,
+    target_index: int = 1,
+    total_targets: int = 1,
+    auth_manager: Optional[Any] = None,
+) -> int:
     """Scan a single target. Returns semantic exit code."""
     # Ensure scheme
     if "://" in url:
@@ -995,6 +1203,17 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         delay=opts.delay,
         workers=max(1, getattr(opts, "workers", 3)),
         max_files=max(1, getattr(opts, "max_files", 1000)),
+        max_pages_per_pattern=max(0, int(getattr(opts, "max_pages_per_pattern", 0) or 0)),
+        suppress_duplicate_content=bool(getattr(opts, "suppress_duplicates", False)),
+        session_db=getattr(opts, "session_db", "") or "",
+        session_id=getattr(opts, "session_id", "") or "",
+        resume_session=bool(getattr(opts, "resume", False)),
+        skill_packs_dir=getattr(opts, "skills_dir", "") or "",
+        auto_skills=bool(getattr(opts, "auto_skills", False)),
+        auth_context_name=getattr(opts, "auth_context", "") or "",
+        auth_contexts_file=getattr(opts, "auth_contexts_file", "") or "",
+        auth_probe_url=getattr(opts, "auth_probe_url", "") or "",
+        auth_probe_marker=getattr(opts, "auth_probe_marker", "") or "",
         respect_robots=bool(getattr(opts, "respect_robots", False)),
         dynamic_capture=not getattr(opts, "no_dynamic", False),
         include_external=include_ext,
@@ -1117,7 +1336,11 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         except Exception:
             pass
 
-        worker = RipperWorker(settings)
+        worker = (
+            RipperWorker(settings, auth_manager=auth_manager)
+            if auth_manager is not None
+            else RipperWorker(settings)
+        )
 
         # Track WAF and rate limit indicators
         rate_limited = False

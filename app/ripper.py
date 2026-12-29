@@ -317,6 +317,12 @@ class WebRipper:
         self._pages: List[str] = []
         self._robot_disallowed: Set[str] = set()
         self._robot_parser: Optional[urllib.robotparser.RobotFileParser] = None
+        # Anti-loop budget ledgers
+        self._pattern_counts: Dict[str, int] = {}
+        self._content_hashes: Set[str] = set()
+        self._skipped_pattern_budget = 0
+        self._skipped_duplicate_content = 0
+        self._skipped_depth_budget = 0
 
         # Concurrency & domain pacing state
         self._domain_locks: Dict[str, asyncio.Lock] = collections.defaultdict(asyncio.Lock)
@@ -599,6 +605,8 @@ class WebRipper:
                 self._visited_pages.add(self._base_url)
                 self._downloaded_urls.add(self._base_url)
                 self._downloaded_urls.add(orig_base_url)
+                self._register_page_pattern(self._base_url)
+                self._register_content_hash(self._root_html)
                 self._emit_log(f"Fetched root page ({_format_size(root_size)})")
                 return True
         except Exception as exc:
@@ -978,14 +986,52 @@ class WebRipper:
     # Phase 2b: Recursive crawling
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _normalize_url_pattern(url: str) -> str:
+        """Normalize a URL into its structural path+query pattern for anti-loop budgets."""
+        from .dedup.simhash import extract_endpoint_shape
+        return extract_endpoint_shape(url)
+
+    @staticmethod
+    def _compute_content_hash(html: str) -> str:
+        """Compute a deterministic SHA-256 hash of whitespace-normalized HTML content."""
+        normalized = re.sub(r"\s+", " ", (html or "").strip()).lower()
+        return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()
+
+    def _register_page_pattern(self, url: str) -> None:
+        pat = self._normalize_url_pattern(url)
+        self._pattern_counts[pat] = self._pattern_counts.get(pat, 0) + 1
+
+    def _register_content_hash(self, html: str) -> bool:
+        """Record content hash; return True if new, False if duplicate."""
+        h = self._compute_content_hash(html)
+        if h in self._content_hashes:
+            return False
+        self._content_hashes.add(h)
+        return True
+
+    def get_crawl_ledger(self) -> Dict[str, Any]:
+        """Return crawler anti-loop budget counters and visited URLs for persistence."""
+        return {
+            "pages_crawled": self._pages_crawled,
+            "visited_urls": sorted(self._visited_pages),
+            "pattern_counts": dict(self._pattern_counts),
+            "content_hashes_count": len(self._content_hashes),
+            "skipped_pattern_budget": self._skipped_pattern_budget,
+            "skipped_duplicate_content": self._skipped_duplicate_content,
+            "skipped_depth_budget": self._skipped_depth_budget,
+        }
+
     async def _recursive_crawl(self, session: aiohttp.ClientSession) -> None:
-        """Follow <a href> links up to settings.depth levels with concurrency and AutoThrottle."""
+        """Follow <a href> links up to settings.depth levels with concurrency, AutoThrottle, and anti-loop budgets."""
         proxy = self._settings.proxy or None
         current_urls = self._extract_page_links(self._root_html, self._base_url)
         sem = asyncio.Semaphore(max(1, self._settings.workers))
         if self._crawl_lock is None:
             self._crawl_lock = asyncio.Lock()
         active_reserved = 0
+        max_per_pattern = int(getattr(self._settings, "max_pages_per_pattern", 0) or 0)
+        suppress_dups = bool(getattr(self._settings, "suppress_duplicate_content", False))
 
         for depth in range(2, self._settings.depth + 1):
             if self._is_cancelled():
@@ -1003,16 +1049,24 @@ class WebRipper:
                 if not self._is_page_in_scope(page_url):
                     return
 
+                pat = self._normalize_url_pattern(page_url)
                 async with self._crawl_lock:
                     if page_url in self._visited_pages:
                         return
                     if self._pages_crawled + active_reserved >= self._settings.max_files:
                         return
+                    if max_per_pattern > 0 and self._pattern_counts.get(pat, 0) >= max_per_pattern:
+                        self._visited_pages.add(page_url)
+                        self._skipped_pattern_budget += 1
+                        self._emit_log(f"Anti-loop budget: skipping {page_url} (pattern '{pat}' reached limit {max_per_pattern})")
+                        return
                     self._visited_pages.add(page_url)
+                    self._pattern_counts[pat] = self._pattern_counts.get(pat, 0) + 1
                     active_reserved += 1
 
                 page_domain = urlparse(page_url).netloc.lower()
                 slot_counted = False
+                is_duplicate = False
                 try:
                     async with sem:
                         if self._is_cancelled():
@@ -1053,11 +1107,19 @@ class WebRipper:
 
                     async with self._crawl_lock:
                         self._visited_pages.add(final_url)
-                        if self._pages_crawled >= self._settings.max_files:
-                            return
-                        self._pages_crawled += 1
-                        self._pages.append(final_url)
-                        slot_counted = True
+                        if suppress_dups:
+                            if not self._register_content_hash(page_html):
+                                self._skipped_duplicate_content += 1
+                                is_duplicate = True
+                                self._emit_log(f"Anti-loop budget: suppressing duplicate content at {final_url}")
+                        else:
+                            self._register_content_hash(page_html)
+                        if not is_duplicate:
+                            if self._pages_crawled >= self._settings.max_files:
+                                return
+                            self._pages_crawled += 1
+                            self._pages.append(final_url)
+                            slot_counted = True
                 finally:
                     async with self._crawl_lock:
                         active_reserved = max(0, active_reserved - 1)
@@ -1086,7 +1148,12 @@ class WebRipper:
                 # Parse for assets and deeper links
                 self._parse_html_content(page_html, final_url)
                 extracted = self._extract_page_links(page_html, final_url)
-                next_urls.update(extracted)
+                if depth < self._settings.depth:
+                    next_urls.update(extracted)
+                else:
+                    unseen_deeper = extracted - self._visited_pages
+                    if unseen_deeper:
+                        self._skipped_depth_budget += len(unseen_deeper)
                 self._emit_log(f"Crawled: {final_url}")
 
             tasks = [crawl_page(u) for u in current_urls if u not in self._visited_pages]

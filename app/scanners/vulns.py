@@ -364,29 +364,50 @@ class VulnScanner(BaseScanner):
                     for param_name, orig_val in body_dict.items():
                         _add_target(base, param_name, orig_val, body_dict, "network_capture", method="POST", content_type=ctype)
 
-        # From recon findings (e.g. EndpointScanner)
+        # From recon findings (EndpointScanner and PathScanner)
         if self._recon and hasattr(self._recon, 'scan_results'):
             for sr in self._recon.scan_results:
                 for f in sr.findings:
-                    if f.category == "endpoints":
-                        meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
-                        cand = f.url or meta.get("full_url", "") or (f.title if f.title.startswith(("http://", "https://", "/")) else "")
-                        if not cand or "${" in cand:
-                            continue
-                        if cand.startswith("/") and _is_valid_http_url(self._settings.url):
-                            cand = urljoin(self._settings.url, cand)
-                        if not _is_valid_http_url(cand):
-                            continue
-                        parsed = urlparse(cand)
-                        if "{" in parsed.path or "}" in parsed.path:
-                            continue
-                        if not parsed.query:
-                            continue
+                    if f.category not in ("endpoints", "paths"):
+                        continue
+                    meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
+                    if meta.get("type") == "graphql_operation":
+                        continue
+                    cand = f.url or meta.get("full_url", "") or (f.title if f.title.startswith(("http://", "https://", "/")) else "")
+                    if not cand or "${" in cand:
+                        continue
+                    if cand.startswith("/") and _is_valid_http_url(self._settings.url):
+                        cand = urljoin(self._settings.url, cand)
+                    if not _is_valid_http_url(cand):
+                        continue
+                    parsed = urlparse(cand)
+                    if "{" in parsed.path or "}" in parsed.path:
+                        continue
+                    full_base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+                    source_tag = "endpoints_scanner" if f.category == "endpoints" else "paths_scanner"
+                    if parsed.query:
                         params = parse_qs(parsed.query, keep_blank_values=True)
-                        full_base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
                         all_p = {k: v[0] if v else "" for k, v in params.items()}
                         for param_name in params:
-                            _add_target(full_base, param_name, all_p[param_name], all_p, "endpoints_scanner")
+                            _add_target(full_base, param_name, all_p[param_name], all_p, source_tag)
+                    elif f.category == "endpoints":
+                        meta_params = meta.get("params") or []
+                        if isinstance(meta_params, list) and meta_params:
+                            raw_method = str(meta.get("method", "GET") or "GET").upper()
+                            req_method = "POST" if raw_method == "POST" else "GET"
+                            req_ctype = "form" if req_method == "POST" else "query"
+                            clean_names = [p for p in meta_params if isinstance(p, str) and p.strip()]
+                            all_p = {p: "test" for p in clean_names}
+                            for param_name in clean_names:
+                                _add_target(
+                                    full_base,
+                                    param_name,
+                                    "test",
+                                    all_p,
+                                    source_tag,
+                                    method=req_method,
+                                    content_type=req_ctype,
+                                )
 
         return targets[:100]  # Cap to prevent excessive testing
 

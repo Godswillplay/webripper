@@ -22,7 +22,41 @@ _logger = logging.getLogger(__name__)
 # Curated built-in wordlist (~150 most impactful paths)
 # ---------------------------------------------------------------------------
 
+# Bounded common-endpoint probe list for route discovery (used by PathScanner
+# and EndpointScanner's optional active probe helper).
+COMMON_ENDPOINT_PATHS: List[str] = [
+    "/api",
+    "/api/data",
+    "/api/users",
+    "/fetch",
+    "/checkout",
+    "/profile",
+    "/account",
+    "/admin",
+    "/backup",
+    "/upload",
+    "/search",
+    "/login",
+    "/register",
+    "/settings",
+    "/dashboard",
+]
+
 BUILTIN_PATHS: List[str] = [
+    # Common application & API endpoints
+    "/api",
+    "/api/data",
+    "/api/users",
+    "/fetch",
+    "/checkout",
+    "/profile",
+    "/account",
+    "/backup",
+    "/upload",
+    "/search",
+    "/register",
+    "/settings",
+
     # Version control exposure
     "/.git/HEAD",
     "/.git/config",

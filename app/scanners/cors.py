@@ -37,11 +37,14 @@ _STATIC_EXTS = (
 )
 _API_HINTS = (
     "/api", "/v1", "/v2", "/v3", "/graphql", "/rest",
-    "/oauth", "/auth", "/user", "/data", ".json",
+    "/oauth", "/auth", "/user", "/data", "/fetch",
+    "/checkout", "/profile", "/account", "/admin",
+    "/settings", "/dashboard", "/backup", "/upload", "/search",
+    ".json",
 )
 _TEMPLATE_PARAM_RE = re.compile(r"/:[a-zA-Z_][a-zA-Z0-9_]*")
 _SCANNABLE_SOURCE_EXTS = (".js", ".mjs", ".cjs", ".html", ".htm")
-_MAX_CORS_URLS = 20
+_MAX_CORS_URLS = 30
 _MAX_JS_READ_BYTES = 1_000_000
 
 
@@ -102,51 +105,25 @@ class CORSScanner(BaseScanner):
         return False
 
     def _extract_paths_from_files(self) -> List[str]:
-        """Extract candidate API/route paths from downloaded JS and HTML files."""
-        extracted: List[str] = []
-        files = getattr(self._report, "files", None) or getattr(self._report, "downloaded_files", None) or []
-        for f in files:
-            if getattr(f, "error", ""):
-                continue
-            local_path = getattr(f, "local_path", "") or ""
-            if not local_path or not os.path.isfile(local_path):
-                continue
-            lower_path = local_path.lower()
-            ct = (getattr(f, "content_type", "") or "").lower()
-            if not (
-                lower_path.endswith(_SCANNABLE_SOURCE_EXTS)
-                or "javascript" in ct
-                or "ecmascript" in ct
-                or "text/html" in ct
-            ):
-                continue
-            try:
-                with open(local_path, "r", encoding="utf-8", errors="ignore") as fh:
-                    content = fh.read(_MAX_JS_READ_BYTES)
-            except OSError:
-                continue
+        """Extract candidate API/route paths from downloaded JS, HTML forms, and OpenAPI docs."""
+        from .endpoints import EndpointScanner
 
-            for m in _RE_API_PATH.finditer(content):
-                p = m.group(1).strip()
-                if len(p) >= 3 and not p.startswith("//"):
-                    extracted.append(p)
-            for m in _RE_AXIOS_METHOD.finditer(content):
-                p = m.group(2).strip()
-                if p:
-                    extracted.append(p)
-            for m in _RE_SINGLE_ARG_CALL.finditer(content):
-                p = m.group(1).strip()
-                if p and p.startswith(("/", "http://", "https://")) and not p.startswith("//"):
-                    extracted.append(p)
-            for m in _RE_FULL_API_URL.finditer(content):
-                p = m.group(1).strip()
-                if p:
-                    extracted.append(p)
-            for pattern in (_RE_ROUTE_PATH, _RE_ROUTE_COMPONENT):
-                for m in pattern.finditer(content):
-                    p = m.group(1).strip()
-                    if p and not p.startswith("//"):
-                        extracted.append(p)
+        extracted: List[str] = []
+        try:
+            ep_res = EndpointScanner(self._report, self._settings).scan()
+            for f in ep_res.findings:
+                meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
+                if meta.get("type") == "graphql_operation":
+                    continue
+                cand = (
+                    getattr(f, "url", "")
+                    or meta.get("full_url", "")
+                    or (f.title if isinstance(f.title, str) and f.title.startswith(("http://", "https://", "/")) else "")
+                )
+                if cand:
+                    extracted.append(cand)
+        except Exception:
+            pass
         return extracted
 
     def _collect_urls_to_test(self, base_url: str, target_url: str) -> List[str]:
@@ -207,20 +184,27 @@ class CORSScanner(BaseScanner):
             if isinstance(req, dict):
                 _consider_candidate(req.get("url"), force_priority=True)
 
-        # 2. Discovered endpoints from EndpointScanner / recon results
+        # 2. Discovered endpoints and live probed paths from EndpointScanner / PathScanner
         if self._recon and hasattr(self._recon, "scan_results"):
             for sr in self._recon.scan_results:
                 for f in getattr(sr, "findings", []) or []:
-                    if getattr(f, "category", "") != "endpoints":
+                    cat = getattr(f, "category", "")
+                    if cat not in ("endpoints", "paths"):
                         continue
                     meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
+                    if meta.get("type") == "graphql_operation":
+                        continue
                     title = getattr(f, "title", "")
                     cand_u = (
                         getattr(f, "url", "")
                         or meta.get("full_url", "")
                         or (title if isinstance(title, str) and title.startswith(("http://", "https://", "/")) else "")
                     )
-                    _consider_candidate(cand_u, force_priority=True)
+                    _consider_candidate(
+                        cand_u,
+                        content_type=str(meta.get("content_type", "") or ""),
+                        force_priority=(cat == "endpoints"),
+                    )
 
         # 3. Direct JS/HTML route extraction (works even without EndpointScanner)
         for js_path in self._extract_paths_from_files():

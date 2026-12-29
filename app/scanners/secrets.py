@@ -103,8 +103,10 @@ def _build_patterns() -> List[Tuple[str, re.Pattern, Severity, str]]:
         ("Authorization Header", re.compile(r"""['"]?[Aa]uthorization['"]?\s*[:=]\s*['"](?:Bearer|Basic|Token)\s"""), Severity.HIGH, _remove),
         ("Private Key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"), Severity.CRITICAL, "Private keys must never be in client-side code. Revoke and regenerate immediately."),
 
-        # --- Passwords & Secrets (HIGH) — filtered for false positives ---
-        ("Hardcoded Password", re.compile(r"""(?:password|passwd|pwd|pass|secret|api_key|apikey|api-key|access_key|auth_token)\s*[:=]\s*(?P<q>['"])(?P<val>(?:(?!(?P=q)).){4,})(?P=q)""", re.IGNORECASE), Severity.HIGH, _remove),
+        # --- Passwords, API Keys, Tokens & Secrets (HIGH) — filtered for false positives ---
+        ("Hardcoded API Key", re.compile(r"""(?<![a-zA-Z])(?:api_key|apikey|api-key|x-api-key|access_key|client_key)\s*['"]?\s*[:=]\s*(?P<q>['"])(?P<val>(?:(?!(?P=q)).){4,})(?P=q)""", re.IGNORECASE), Severity.HIGH, _rotate),
+        ("Hardcoded Auth Token", re.compile(r"""(?<![a-zA-Z])(?:auth_token|access_token|refresh_token|bearer_token)\s*['"]?\s*[:=]\s*(?P<q>['"])(?P<val>(?:(?!(?P=q)).){4,})(?P=q)""", re.IGNORECASE), Severity.HIGH, _rotate),
+        ("Hardcoded Password", re.compile(r"""(?<![a-zA-Z])(?:password|passwd|pwd|pass|secret)\s*['"]?\s*[:=]\s*(?P<q>['"])(?P<val>(?:(?!(?P=q)).){4,})(?P=q)""", re.IGNORECASE), Severity.HIGH, _remove),
         ("Database Connection String", re.compile(r"(?:mysql|postgres|postgresql|mongodb|mongodb\+srv|redis|amqp|mssql)://[^\s'\"]+", re.IGNORECASE), Severity.CRITICAL, _remove),
         ("Database URL Variable", re.compile(r"""(?:DATABASE_URL|DB_URL|REDIS_URL|MONGO_URI|MONGODB_URI)\s*[:=]\s*['"][^'"]+""", re.IGNORECASE), Severity.HIGH, _remove),
 
@@ -146,6 +148,8 @@ _EXPLOIT_INFO = {
     "Basic Auth": {"exploit": "Attacker base64-decodes the credentials: echo 'ENCODED' | base64 -d — reveals username:password in plaintext. Then logs in directly.", "impact": "Direct credential exposure — immediate account access", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~30 seconds"},
     "Authorization Header": {"exploit": "Attacker extracts and replays the authorization header to access authenticated APIs.", "impact": "API authentication bypass", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~1 minute"},
     "Private Key": {"exploit": "Attacker uses the private key to: decrypt TLS traffic (if it's the server key), SSH into servers, sign code/commits, or impersonate the key owner in mutual TLS.", "impact": "Server impersonation, SSH access, code signing forgery, TLS decryption", "cwe": "CWE-321", "owasp": "A02:2021 Cryptographic Failures", "time_to_exploit": "~2 minutes"},
+    "Hardcoded API Key": {"exploit": "Attacker extracts the hardcoded API key from client-side code and replays it against the target or third-party API to read/modify data or incur unauthorized usage.", "impact": "Unauthorized API access, potential data exposure or billing abuse", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~1 minute"},
+    "Hardcoded Auth Token": {"exploit": "Attacker replays the hardcoded token in API requests to authenticate as the associated user or service account.", "impact": "Unauthorized authenticated API access", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~1 minute"},
     "Hardcoded Password": {"exploit": "Attacker uses the credential to log in directly to the application, database, or service. Credentials are often reused across environments.", "impact": "Direct access to authenticated systems", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~1 minute"},
     "Database Connection String": {"exploit": "Attacker connects directly to the database using the full connection string (host, port, user, password). Dumps all tables: mysqldump -h HOST -u USER -pPASS dbname > dump.sql", "impact": "Complete database access — read/modify/delete all data", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~2 minutes"},
     "Database URL Variable": {"exploit": "Contains database credentials in URL format. Attacker parses the URL and connects with native client.", "impact": "Database compromise", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~2 minutes"},
@@ -380,8 +384,13 @@ class SecretScanner(BaseScanner):
                     if not _is_valid_basic_auth(match.group(1)):
                         continue
 
-                # Avoid emitting generic Hardcoded Password on top of specific credentials (e.g. AWS Secret Key)
-                if pattern_name == "Hardcoded Password":
+                _generic_cred_patterns = frozenset({
+                    "Hardcoded Password",
+                    "Hardcoded API Key",
+                    "Hardcoded Auth Token",
+                })
+                # Avoid emitting generic credential findings on top of specific credentials (e.g. AWS Secret Key)
+                if pattern_name in _generic_cred_patterns:
                     if any(not (m_end <= cs or m_start >= ce) for cs, ce in claimed_spans):
                         continue
 
@@ -403,8 +412,8 @@ class SecretScanner(BaseScanner):
                     ))
                     continue
 
-                # Apply false-positive filtering for password patterns
-                if pattern_name == "Hardcoded Password":
+                # Apply false-positive filtering for generic password/key/token assignment patterns
+                if pattern_name in _generic_cred_patterns:
                     captured_val = match.group("val")
                     if _is_password_false_positive(
                         evidence,
@@ -450,7 +459,7 @@ class SecretScanner(BaseScanner):
                     secret_val = ""
                     if pattern_name in ("AWS Secret Key", "Basic Auth"):
                         secret_val = (match.group(1) or "").strip()
-                    elif pattern_name == "Hardcoded Password":
+                    elif pattern_name in _generic_cred_patterns:
                         secret_val = (match.group("val") or "").strip()
                     elif pattern_name == "Bearer Token":
                         parts = evidence.split(None, 1)

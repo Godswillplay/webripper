@@ -148,12 +148,108 @@ class FormScanner(BaseScanner):
             if self._scan_schema_file(f.local_path, f.url):
                 schemas_scanned += 1
 
+        # Also inspect captured requests and discovered endpoint/path parameters
+        # so business-logic field checks see every discovered route source.
+        self._scan_discovered_endpoint_fields()
+
         self._log(f"Form scan complete: {len(self._findings)} findings")
         return self._build_result(
             start,
             files_scanned=len(html_files),
             schemas_scanned=schemas_scanned,
         )
+
+    def _scan_discovered_endpoint_fields(self) -> None:
+        """Passively flag sensitive client-supplied field names seen in captured requests and recon endpoints."""
+        from urllib.parse import parse_qs
+
+        seen: Set[Tuple[str, str]] = set()
+        for existing in self._findings:
+            meta = existing.metadata if isinstance(getattr(existing, "metadata", None), dict) else {}
+            fname = str(meta.get("field_name", "") or "").lower()
+            loc = str(meta.get("location") or meta.get("form_action") or existing.url or "").lower()
+            if fname:
+                seen.add((loc, fname))
+
+        def _emit(field_name: str, endpoint_url: str, method: str, source_kind: str) -> None:
+            key = (endpoint_url.lower(), field_name.lower())
+            if key in seen:
+                return
+            seen.add(key)
+            self._add_finding(Finding(
+                severity=Severity.MEDIUM,
+                category="forms",
+                title=f"Client-supplied sensitive API field: {field_name}",
+                description=(
+                    f"Parameter '{field_name}' on {method} {endpoint_url} may allow client-side "
+                    f"tampering if pricing, totals, or roles are not enforced server-side."
+                ),
+                evidence=f"{method} {endpoint_url} param={field_name}",
+                url=endpoint_url,
+                confidence=Confidence.POSSIBLE.value,
+                remediation=(
+                    "Do not trust client-supplied pricing, total, or authorization/role fields. "
+                    "Compute totals and enforce roles strictly server-side."
+                ),
+                metadata={
+                    "field_name": field_name,
+                    "field_source": source_kind,
+                    "location": f"{method} {endpoint_url}",
+                    "method": method,
+                    "cwe": "CWE-472",
+                    "owasp": "A04:2021 Insecure Design",
+                },
+            ))
+
+        # 1. Captured runtime requests (query strings + POST JSON/form bodies)
+        for req in (getattr(self._report, "captured_requests", None) or []):
+            if not isinstance(req, dict):
+                continue
+            u = str(req.get("url", "") or "").strip()
+            if not u:
+                continue
+            method = str(req.get("method", "GET") or "GET").upper()
+            parsed = urlparse(u)
+            base_u = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.netloc else u
+            for qname in parse_qs(parsed.query, keep_blank_values=True).keys():
+                if _is_sensitive_field(qname):
+                    _emit(qname, base_u, method, "captured_request_query")
+            raw_body = req.get("post_data") or req.get("body")
+            body_keys: List[str] = []
+            if isinstance(raw_body, dict):
+                body_keys = [str(k) for k in raw_body.keys()]
+            elif isinstance(raw_body, str):
+                s = raw_body.strip()
+                if s.startswith("{"):
+                    try:
+                        parsed_body = json.loads(s)
+                        if isinstance(parsed_body, dict):
+                            body_keys = [str(k) for k in parsed_body.keys()]
+                    except Exception:
+                        pass
+                elif "=" in s:
+                    body_keys = list(parse_qs(s, keep_blank_values=True).keys())
+            for bname in body_keys:
+                if _is_sensitive_field(bname):
+                    _emit(bname, base_u, method, "captured_request_body")
+
+        # 2. Recon findings (EndpointScanner & PathScanner)
+        if self._recon and hasattr(self._recon, "scan_results"):
+            for sr in self._recon.scan_results:
+                for f in getattr(sr, "findings", []) or []:
+                    cat = getattr(f, "category", "")
+                    if cat not in ("endpoints", "paths"):
+                        continue
+                    meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
+                    if meta.get("type") == "graphql_operation":
+                        continue
+                    ep_url = f.url or meta.get("full_url", "") or f.title
+                    if not ep_url:
+                        continue
+                    method = str(meta.get("method", "GET") or "GET").upper()
+                    for pname in (meta.get("params") or []):
+                        if isinstance(pname, str) and _is_sensitive_field(pname):
+                            _emit(pname, ep_url, method, f"{cat}_metadata_param")
 
     def _scan_file(self, filepath: str, url: str) -> None:
         try:

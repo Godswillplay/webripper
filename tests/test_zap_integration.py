@@ -544,8 +544,8 @@ class TestZAPIntegration:
 
             # Notification emitted
             captured = capsys.readouterr()
-            assert "Active Burp Suite proxy detected on 127.0.0.1:8080" in captured.out
-            assert "chaining ZAP upstream -> Burp" in captured.out
+            assert "Active Burp Suite proxy detected on 127.0.0.1:8080" in captured.err
+            assert "chaining ZAP upstream -> Burp" in captured.err
 
             # Upstream proxy endpoints called on mock ZAP
             proxy_endpoints = [

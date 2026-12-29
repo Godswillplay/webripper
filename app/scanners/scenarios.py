@@ -271,7 +271,10 @@ class ScenarioScanner(BaseScanner):
                 ][:2]
             if tl == "wordpress":
                 rows = engine.search_cisa_kev("wordpress", limit=10)
-                return [r for r in rows if r.get("vendor", "").lower() == "wordpress"][:2]
+                return [
+                    r for r in rows
+                    if r.get("vendor", "").lower() == "wordpress" and "wordpress" in r.get("product", "").lower()
+                ][:2]
             if tl == "php":
                 rows = engine.search_cisa_kev("php", limit=10)
                 return [r for r in rows if r.get("product", "").lower() == "php"][:2]

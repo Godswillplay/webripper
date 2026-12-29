@@ -606,8 +606,9 @@ class ScenarioEngine:
     def search_cisa_kev(self, query: str, limit: int = 10, include_description: bool = False) -> List[Dict[str, Any]]:
         """Search CISA Known Exploited Vulnerabilities catalog.
 
-        For component/technology matching, matches against vendor and product using
-        word-boundary/token semantics. Only searches short_description if include_description=True.
+        For component/technology matching, requires a word-boundary/token match against
+        the product name (never vendor-only). Only searches vuln_name/short_description
+        if include_description=True.
         """
         conn = self._get_connection()
         cur = conn.cursor()
@@ -620,18 +621,18 @@ class ScenarioEngine:
                 cur.execute("""
                     SELECT cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added
                     FROM cisa_kev
-                    WHERE cve_id LIKE ? OR vendor LIKE ? OR product LIKE ? OR vuln_name LIKE ? OR short_description LIKE ?
+                    WHERE cve_id LIKE ? OR product LIKE ? OR vuln_name LIKE ? OR short_description LIKE ?
                     ORDER BY date_added DESC, cve_id DESC
                     LIMIT ?
-                """, (f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", limit * 4))
+                """, (f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", limit * 4))
             else:
                 cur.execute("""
                     SELECT cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added
                     FROM cisa_kev
-                    WHERE cve_id LIKE ? OR vendor LIKE ? OR product LIKE ?
+                    WHERE cve_id LIKE ? OR product LIKE ?
                     ORDER BY date_added DESC, cve_id DESC
                     LIMIT ?
-                """, (f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", limit * 4))
+                """, (f"%{clean_query}%", f"%{clean_query}%", limit * 4))
 
             rows = cur.fetchall()
             token_pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(clean_query)}(?![A-Za-z0-9_])", re.IGNORECASE)
@@ -644,8 +645,6 @@ class ScenarioEngine:
 
                 if token_pattern.search(product):
                     matched_comp = product
-                elif token_pattern.search(vendor):
-                    matched_comp = vendor
                 elif token_pattern.search(cve_id) or clean_query.lower() in cve_id.lower():
                     matched_comp = cve_id
                     match_type = "cve"

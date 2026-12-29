@@ -26,13 +26,21 @@ _KNOWN_SQL_ERRORS = [
     "you have an error in your sql syntax",
     "warning: mysql_",
     "check the manual that corresponds to your mysql server version",
+    "unknown column",
+    "operand should contain",
     "pg_query(): query failed",
     "syntax error at or near",
     "valid postgresql result",
+    "invalid input syntax for type",
+    "operator does not exist",
     "unterminated quoted string",
     "sqlite3.operationalerror",
     "sqlite3.warning",
+    "sqlite_error",
+    "sqlite3::",
     "unrecognized token",
+    "no such column",
+    "incomplete input",
     "ora-00933",
     "ora-01756",
     "ora-00942",
@@ -40,9 +48,28 @@ _KNOWN_SQL_ERRORS = [
     "microsoft ole db provider for odbc drivers",
     "syntax error",
     "sqlstate[42000]",
+    "sqlstate[22p02]",
+    "sqlstate[42883]",
     "org.hibernate.exception",
     "system.data.sqlclient.sqlexception",
 ]
+
+# Error signatures that alone are insufficient to confirm SQLi without a boolean differential
+_REQUIRE_BOOLEAN_DIFF_ERRORS = frozenset({
+    "sqlite3.operationalerror",
+    "sqlite3.warning",
+    "unrecognized token",
+    "incomplete input",
+    "no such column",
+    "sqlite_error",
+    "sqlite3::",
+    "invalid input syntax for type",
+    "operator does not exist",
+    "unknown column",
+    "operand should contain",
+    "sqlstate[22p02]",
+    "sqlstate[42883]",
+})
 
 
 class SQLiValidator(BaseValidator):
@@ -173,58 +200,18 @@ class SQLiValidator(BaseValidator):
             return finding
 
         # -------------------------------------------------------------------
-        # 2. Error-Based Differential Probe
+        # 2. Boolean & Arithmetic Differential Probe (TRUE vs FALSE condition)
         # -------------------------------------------------------------------
-        error_probes = [
-            f"{orig_val}'",
-            f'{orig_val}"',
-            f"{orig_val}'\"",
-            f"{orig_val}'))",
+        bool_pairs: List[Tuple[str, str]] = [
+            (f"{orig_val} AND 1=1", f"{orig_val} AND 1=2"),
+            (f"{orig_val}' AND '1'='1", f"{orig_val}' AND '1'='2"),
+            (f'{orig_val}" AND "1"="1', f'{orig_val}" AND "1"="2'),
         ]
-        for ep in error_probes:
-            probe_url, probe_resp = _send_probe(ep)
+        if re.fullmatch(r"\d+", orig_val):
+            num_val = int(orig_val)
+            bool_pairs.append((f"{num_val + 1}-1", f"{num_val + 1}-2"))
 
-            delta = self.compare_responses(baseline, probe_resp, signatures=_KNOWN_SQL_ERRORS)
-            if delta.signatures_found:
-                matched_sig = delta.signatures_found[0]
-                self.package_proof(
-                    finding=finding,
-                    request_info={
-                        "method": req_method,
-                        "url": probe_url,
-                        "parameter": param,
-                        "payload": ep,
-                        "verification_type": "differential_error_signature",
-                    },
-                    response_info={
-                        "status": probe_resp.status,
-                        "body_hash": probe_resp.body_hash,
-                        "elapsed_ms": probe_resp.elapsed_ms,
-                        "matched_error": matched_sig,
-                    },
-                    observed_delta=(
-                        f"SQL syntax error signature detected in probe response ('{matched_sig}') "
-                        f"which was absent in baseline response."
-                    ),
-                    extra={"delta": delta.to_dict()},
-                )
-                return finding
-
-        # -------------------------------------------------------------------
-        # 3. Boolean Differential Probe (TRUE vs FALSE condition)
-        # -------------------------------------------------------------------
-        true_probes = [
-            f"{orig_val} AND 1=1",
-            f"{orig_val}' AND '1'='1",
-            f'{orig_val}" AND "1"="1',
-        ]
-        false_probes = [
-            f"{orig_val} AND 1=2",
-            f"{orig_val}' AND '1'='2",
-            f'{orig_val}" AND "1"="2',
-        ]
-
-        for tp, fp in zip(true_probes, false_probes):
+        for tp, fp in bool_pairs:
             true_url, true_resp = _send_probe(tp)
             false_url, false_resp = _send_probe(fp)
 
@@ -275,6 +262,58 @@ class SQLiValidator(BaseValidator):
                 return finding
 
         # -------------------------------------------------------------------
+        # 3. Error-Based Differential Probe (strong syntax errors only;
+        #    numeric/ambiguous errors require boolean differential above)
+        # -------------------------------------------------------------------
+        vuln_type_lower = str(meta.get("vuln_type", "") or "").lower()
+        requires_boolean_only = any(
+            kw in vuln_type_lower for kw in ("boolean", "numeric", "blind")
+        )
+        observed_weak_error: Optional[str] = None
+        if not requires_boolean_only:
+            error_probes = [
+                f"{orig_val}'",
+                f'{orig_val}"',
+                f"{orig_val}'\"",
+                f"{orig_val}'))",
+            ]
+            for ep in error_probes:
+                probe_url, probe_resp = _send_probe(ep)
+
+                delta = self.compare_responses(baseline, probe_resp, signatures=_KNOWN_SQL_ERRORS)
+                if delta.signatures_found:
+                    weak_matches = [
+                        sig for sig in delta.signatures_found
+                        if sig.lower() in _REQUIRE_BOOLEAN_DIFF_ERRORS
+                    ]
+                    if weak_matches:
+                        observed_weak_error = observed_weak_error or weak_matches[0]
+                        continue
+                    matched_sig = delta.signatures_found[0]
+                    self.package_proof(
+                        finding=finding,
+                        request_info={
+                            "method": req_method,
+                            "url": probe_url,
+                            "parameter": param,
+                            "payload": ep,
+                            "verification_type": "differential_error_signature",
+                        },
+                        response_info={
+                            "status": probe_resp.status,
+                            "body_hash": probe_resp.body_hash,
+                            "elapsed_ms": probe_resp.elapsed_ms,
+                            "matched_error": matched_sig,
+                        },
+                        observed_delta=(
+                            f"SQL syntax error signature detected in probe response ('{matched_sig}') "
+                            f"which was absent in baseline response."
+                        ),
+                        extra={"delta": delta.to_dict()},
+                    )
+                    return finding
+
+        # -------------------------------------------------------------------
         # 4. Timing Differential Probe (Blind SQLi)
         # -------------------------------------------------------------------
         if baseline.elapsed_ms < 1000.0:  # Only test timing if baseline is fast
@@ -312,7 +351,14 @@ class SQLiValidator(BaseValidator):
 
         # If none of the differential probes confirmed a meaningful delta:
         finding.confidence = "POSSIBLE"
-        finding.metadata["validation_note"] = (
-            "Differential probes (error, boolean, timing) observed no confirmed database execution delta."
-        )
+        if observed_weak_error:
+            finding.metadata["observed_sql_error"] = observed_weak_error
+            finding.metadata["validation_note"] = (
+                f"Observed error signature ('{observed_weak_error}') without boolean differential confirmation; "
+                f"retained as POSSIBLE."
+            )
+        else:
+            finding.metadata["validation_note"] = (
+                "Differential probes (boolean, error, timing) observed no confirmed database execution delta."
+            )
         return finding

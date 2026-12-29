@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import urllib.parse
-from typing import Any, Dict, List, Optional
+from html.parser import HTMLParser
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from ..models import Finding
@@ -36,6 +38,96 @@ _CANARY_PAYLOADS = [
     f"<svg onload=\"window.{_DOM_CANARY_VAR}={_DOM_CANARY_VALUE}\">",
     f'"><svg onload="window.{_DOM_CANARY_VAR}={_DOM_CANARY_VALUE}">',
 ]
+
+
+_NON_EXEC_HTML_TAGS = frozenset({
+    "textarea", "title", "style", "noscript", "xmp", "noembed", "noframes",
+})
+
+_JS_URI_ATTRS = frozenset({
+    "href", "src", "action", "formaction", "data", "xlink:href",
+})
+
+
+class _ExecutableXSSContextParser(HTMLParser):
+    """Minimal HTML parser (convert_charrefs=False) detecting unencoded canary execution contexts."""
+
+    def __init__(self, canary: str, expect_context: str = "") -> None:
+        super().__init__(convert_charrefs=False)
+        self.canary = canary
+        self.expect_context = expect_context
+        self._in_script = False
+        self._non_exec_depth = 0
+        self.matched_context: Optional[str] = None
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if self.matched_context:
+            return
+        tag_l = tag.lower()
+        if self._non_exec_depth > 0:
+            if tag_l in _NON_EXEC_HTML_TAGS:
+                self._non_exec_depth += 1
+            return
+        if tag_l in _NON_EXEC_HTML_TAGS:
+            self._non_exec_depth = 1
+            return
+        if tag_l == "script":
+            self._in_script = True
+            return
+
+        if not self._in_script:
+            for attr_name, attr_val in attrs:
+                if not attr_name or not attr_val:
+                    continue
+                an = attr_name.lower()
+                if self.canary not in attr_val:
+                    continue
+                # Event-handler attribute (e.g. onerror, onload, onmouseover)
+                if re.fullmatch(r"on[a-z]+", an) and self.expect_context in ("", "event_handler"):
+                    self.matched_context = "event_handler"
+                    return
+                # javascript: URI attribute (e.g. href="javascript:canary")
+                if an in _JS_URI_ATTRS and self.expect_context in ("", "javascript_uri"):
+                    cleaned = attr_val.lstrip(" \t\r\n").lower()
+                    if cleaned.startswith("javascript:") and self.canary.lower() in cleaned:
+                        self.matched_context = "javascript_uri"
+                        return
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l == "script":
+            self._in_script = False
+        elif tag_l in _NON_EXEC_HTML_TAGS and self._non_exec_depth > 0:
+            self._non_exec_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self.matched_context or self._non_exec_depth > 0:
+            return
+        if self._in_script and self.canary in data and self.expect_context in ("", "script"):
+            self.matched_context = "script"
+
+
+def _find_executable_xss_context(body: str, canary: str, payload: str, expect_context: str = "") -> Optional[str]:
+    """
+    Return the executable context name ('script', 'event_handler', 'javascript_uri')
+    if the unique canary appears unencoded in an executable HTML context, else None.
+    """
+    if not body or not canary or canary not in body:
+        return None
+
+    # For <script> injection payloads, require raw unencoded <script>{canary}</script>
+    # so HTML-encoded (&lt;script&gt;) or tag-stripped reflections inside an existing <script> don't FP.
+    if expect_context == "script" and "<script>" in payload.lower():
+        if f"<script>{canary}</script>".lower() not in body.lower():
+            return None
+
+    parser = _ExecutableXSSContextParser(canary=canary, expect_context=expect_context)
+    try:
+        parser.feed(body)
+        parser.close()
+    except Exception:
+        return None
+    return parser.matched_context
 
 
 class XSSValidator(BaseValidator):
@@ -107,6 +199,122 @@ class XSSValidator(BaseValidator):
                 return p.chromium.launch(**opts)
             except Exception:
                 continue
+        return None
+
+    def _verify_differential_canary_reflection(
+        self,
+        target_url: str,
+        parsed: urllib.parse.ParseResult,
+        params: Dict[str, List[str]],
+        param: str,
+        is_post: bool,
+        content_type: str,
+        meta: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Confirm reflected XSS via differential HTTP requests using a unique canary:
+        1. Sends a baseline request without the canary.
+        2. Sends probes containing the unique canary in script, event-handler, and javascript: URI contexts.
+        3. Confirms ONLY when the canary is absent from baseline and reflects unencoded in an executable context.
+        """
+        target_param = param or "xss"
+        canary = f"wrxss{secrets.token_hex(6)}"
+
+        base_post_params: Dict[str, str] = {}
+        if is_post:
+            all_p = meta.get("all_params")
+            if isinstance(all_p, dict):
+                base_post_params = {str(k): str(v) for k, v in all_p.items()}
+            else:
+                base_post_params = {k: (v[0] if v else "") for k, v in params.items()}
+
+        meta_orig = meta.get("original")
+        raw_val = params.get(target_param, [""])[0] if not is_post else base_post_params.get(target_param, "")
+
+        def _has_xss_syntax(val: str) -> bool:
+            if not val:
+                return False
+            vl = val.lower()
+            return any(tok in vl for tok in ("<", ">", "javascript:", "onerror=", "onload=", "onmouseover="))
+
+        if meta_orig is not None and str(meta_orig) != "" and not _has_xss_syntax(str(meta_orig)):
+            baseline_val = str(meta_orig)
+        elif raw_val and not _has_xss_syntax(raw_val):
+            baseline_val = raw_val
+        else:
+            baseline_val = "wrbaseline"
+
+        def _dispatch(val: str) -> Tuple[str, HTTPResponse, str]:
+            if is_post:
+                post_params = dict(base_post_params)
+                post_params[target_param] = val
+                if content_type == "json":
+                    encoded = json.dumps(post_params)
+                    resp = self.send_request(
+                        target_url,
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                        data=encoded,
+                        allow_redirects=False,
+                    )
+                else:
+                    encoded = urlencode(post_params)
+                    resp = self.send_request(
+                        target_url,
+                        method="POST",
+                        data=post_params,
+                        allow_redirects=False,
+                    )
+                return target_url, resp, encoded
+            probe_params = dict(params)
+            probe_params[target_param] = [val]
+            probe_url = urllib.parse.urlunparse(parsed._replace(query=urlencode(probe_params, doseq=True)))
+            return probe_url, self.send_request(probe_url, method="GET", allow_redirects=False), ""
+
+        baseline_url, baseline_resp, _ = _dispatch(baseline_val)
+        if baseline_resp.error or baseline_resp.status == 0:
+            return None
+        if canary in baseline_resp.body:
+            return None
+
+        probes: List[Tuple[str, str]] = [
+            (f"<script>{canary}</script>", "script"),
+            (f'"><script>{canary}</script>', "script"),
+            (f"'><script>{canary}</script>", "script"),
+            (f"<img src=x onerror={canary}>", "event_handler"),
+            (f'"><img src=x onerror={canary}>', "event_handler"),
+            (f"'><svg onload={canary}>", "event_handler"),
+            (f"javascript:{canary}", "javascript_uri"),
+        ]
+
+        for payload, expect_ctx in probes:
+            probe_url, probe_resp, encoded_body = _dispatch(payload)
+            if probe_resp.error or probe_resp.status == 0 or (300 <= probe_resp.status < 400):
+                continue
+            ct = probe_resp.header("content-type").lower()
+            if ct and not any(t in ct for t in ("html", "xhtml", "xml", "svg")):
+                continue
+            if canary not in probe_resp.body or canary in baseline_resp.body:
+                continue
+
+            matched_ctx = _find_executable_xss_context(probe_resp.body, canary, payload, expect_context=expect_ctx)
+            if matched_ctx:
+                details: Dict[str, Any] = {
+                    "verification_method": "differential_canary_reflection",
+                    "method": "POST" if is_post else "GET",
+                    "baseline_url": baseline_url,
+                    "baseline_status": baseline_resp.status,
+                    "baseline_body_hash": baseline_resp.body_hash,
+                    "probe_url": probe_url,
+                    "probe_status": probe_resp.status,
+                    "probe_body_hash": probe_resp.body_hash,
+                    "payload": payload,
+                    "canary": canary,
+                    "context": matched_ctx,
+                }
+                if is_post:
+                    details["post_data"] = encoded_body
+                return details
         return None
 
     def validate(self, finding: Finding) -> Finding:
@@ -283,15 +491,57 @@ class XSSValidator(BaseValidator):
             )
             return finding
 
+        # Fallback: differential unique canary reflection in an executable context
+        diff_details = self._verify_differential_canary_reflection(
+            target_url=target_url,
+            parsed=parsed,
+            params=params,
+            param=param,
+            is_post=is_post,
+            content_type=content_type,
+            meta=meta,
+        )
+        if diff_details:
+            req_info = {
+                "method": diff_details["method"],
+                "url": diff_details["probe_url"],
+                "baseline_url": diff_details["baseline_url"],
+                "parameter": param,
+                "payload": diff_details["payload"],
+                "verification_method": "differential_canary_reflection",
+            }
+            if is_post and diff_details.get("post_data"):
+                req_info["post_data"] = diff_details["post_data"]
+            self.package_proof(
+                finding=finding,
+                request_info=req_info,
+                response_info={
+                    "status": diff_details["probe_status"],
+                    "body_hash": diff_details["probe_body_hash"],
+                    "baseline_status": diff_details["baseline_status"],
+                    "baseline_body_hash": diff_details["baseline_body_hash"],
+                    "context": diff_details["context"],
+                    "canary": diff_details["canary"],
+                    "unencoded_reflection": True,
+                },
+                observed_delta=(
+                    f"Unique canary '{diff_details['canary']}' reflected unencoded in executable "
+                    f"'{diff_details['context']}' context and was absent in baseline request without canary."
+                ),
+                extra=diff_details,
+            )
+            return finding
+
         # Graceful degradation policy
         finding.confidence = "POSSIBLE"
         if not browser_available:
             finding.metadata["validation_note"] = (
-                "Playwright browser engine not available or executable missing; "
-                "gracefully degraded candidate to POSSIBLE per defensive policy."
+                "Playwright browser engine not available and differential canary reflection did not "
+                "confirm an unencoded executable context; retained as POSSIBLE."
             )
         else:
             finding.metadata["validation_note"] = (
-                "Browser executed without DOM canary trigger; retained as POSSIBLE."
+                "Browser executed without DOM canary trigger and differential canary reflection did not "
+                "confirm an unencoded executable context; retained as POSSIBLE."
             )
         return finding

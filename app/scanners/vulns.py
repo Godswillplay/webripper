@@ -11,6 +11,7 @@ Reports initial candidate findings (LIKELY / POSSIBLE); verification with proof 
 from __future__ import annotations
 
 import asyncio
+import difflib
 import html as html_module
 import json
 import re
@@ -42,6 +43,7 @@ _XSS_PAYLOADS = [
 # SQLi: payloads that trigger detectable errors or boolean/numeric deltas
 _SQLI_ERROR_PAYLOADS = [
     ("'", "Single quote injection"),
+    ("1'", "Numeric trailing quote injection"),
     ('"', "Double quote injection"),
     ("' OR '1'='1", "Boolean OR injection"),
     ('" OR "1"="1', "Double-quote boolean OR injection"),
@@ -51,15 +53,20 @@ _SQLI_ERROR_PAYLOADS = [
     ("1; SELECT 1--", "Stacked query probe"),
 ]
 
-# SQL error signatures in responses
+# SQL error signatures in responses (SQLite, MySQL, PostgreSQL, MSSQL, Oracle)
 _SQLI_ERROR_PATTERNS = re.compile(
-    r"(?:SQL syntax.*MySQL|mysql_fetch|Warning.*\Wmysqli?_"
-    r"|valid MySQL result|MySqlClient\.|PostgreSQL.*ERROR"
-    r"|pg_query|pg_exec|syntax error at or near"
-    r"|unterminated quoted string|Npgsql\."
+    r"(?:SQL syntax.*MySQL|You have an error in your SQL syntax"
+    r"|check the manual that corresponds to your MySQL|mysql_fetch|Warning.*\Wmysqli?_"
+    r"|valid MySQL result|MySqlClient\.|Unknown column\s+'|Operand should contain \d+ column"
+    r"|PostgreSQL.*ERROR|pg_query|pg_exec|syntax error at or near"
+    r"|invalid input syntax for (?:type )?(?:integer|numeric|bigint|smallint|double|real|uuid|boolean)"
+    r"|operator does not exist:|unterminated quoted string|Npgsql\."
     r"|Microsoft.*ODBC.*Driver|ODBC.*SQL Server"
     r"|ORA-\d{5}|Oracle.*Driver|PLS-\d{4}"
-    r"|SQLite3?::|\[SQLITE_ERROR\]"
+    r"|SQLite3?::|\[SQLITE_ERROR\]|unrecognized token"
+    r"|sqlite3?\.(?:OperationalError|Warning|DatabaseError|ProgrammingError)"
+    r"|near\s+[\"'].*?[\"']:\s*syntax error|no such column|incomplete input"
+    r"|SQLSTATE\[\d{2}[A-Z0-9]{3}\]"
     r"|SQL Server.*\bError|unclosed quotation mark"
     r"|quoted string not properly terminated"
     r"|com\.mysql\.jdbc|org\.postgresql\.util\.PSQLException)",
@@ -576,12 +583,16 @@ class VulnScanner(BaseScanner):
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     continue
 
-            # Test boolean-blind SQLi: compare true vs false conditions (string, double-quote, numeric)
+            # Test boolean-blind & numeric-context SQLi: compare true vs false conditions
             bool_pairs = [
                 (f"{orig_val}' OR '1'='1", f"{orig_val}' AND '1'='2"),
                 (f'{orig_val}" OR "1"="1', f'{orig_val}" AND "1"="2'),
+                (f"{orig_val} AND 1=1", f"{orig_val} AND 1=2"),
                 (f"{orig_val} OR 1=1", f"{orig_val} AND 1=2"),
             ]
+            if re.fullmatch(r"\d+", orig_val):
+                num_val = int(orig_val)
+                bool_pairs.append((f"{num_val + 1}-1", f"{num_val + 1}-2"))
             for true_payload, false_payload in bool_pairs:
                 try:
                     true_status, _, true_body, true_url = await self._dispatch_target_probe(
@@ -594,13 +605,20 @@ class VulnScanner(BaseScanner):
                     )
                     false_len = len(false_body)
 
+                    true_sim = difflib.SequenceMatcher(None, baseline_body[:2000], true_body[:2000]).ratio()
+                    false_sim = difflib.SequenceMatcher(None, baseline_body[:2000], false_body[:2000]).ratio()
+
                     true_matches = (
                         true_status == baseline_status
-                        and abs(true_len - baseline_len) <= max(20, int(baseline_len * 0.1))
+                        and (
+                            abs(true_len - baseline_len) <= max(20, int(baseline_len * 0.1))
+                            and true_sim >= 0.80
+                        )
                     )
                     false_diverges = (
                         false_status != baseline_status
                         or abs(false_len - baseline_len) > max(20, int(baseline_len * 0.2))
+                        or false_sim < 0.75
                     )
 
                     if true_matches and false_diverges:
@@ -612,7 +630,7 @@ class VulnScanner(BaseScanner):
                                         f"TRUE condition returns {true_len} bytes (HTTP {true_status}, similar to baseline {baseline_len}), "
                                         f"FALSE condition returns {false_len} bytes (HTTP {false_status}). "
                                         f"This suggests the parameter is used in a SQL WHERE clause.",
-                            evidence=f"Baseline: {baseline_len}b ({baseline_status}), TRUE: {true_len}b ({true_status}), FALSE: {false_len}b ({false_status})",
+                            evidence=f"Baseline: {baseline_len}b ({baseline_status}), TRUE ({true_payload}): {true_len}b ({true_status}), FALSE ({false_payload}): {false_len}b ({false_status})",
                             url=true_url[:2000],
                             confidence="LIKELY",
                             remediation="Use parameterized queries. Verify manually with sqlmap.",
@@ -620,6 +638,8 @@ class VulnScanner(BaseScanner):
                                 "vuln_type": "SQL Injection (boolean-blind)",
                                 "parameter": target["param"],
                                 "payload": true_payload,
+                                "payload_true": true_payload,
+                                "payload_false": false_payload,
                                 "original": target.get("original", ""),
                                 "method": target.get("method", "GET"),
                                 "baseline_size": baseline_len,

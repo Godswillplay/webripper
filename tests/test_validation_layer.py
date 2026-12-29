@@ -336,9 +336,11 @@ def test_planted_secrets_verifies():
 
 
 def test_xss_degrades_gracefully_when_browser_absent(fixture_server):
-    """XSS candidate gracefully degrades to POSSIBLE when real browser execution is unavailable."""
+    """XSS verifies via differential unencoded canary in executable context; degrades to POSSIBLE otherwise."""
     validator = XSSValidator(RipperSettings(url=fixture_server))
-    finding = Finding(
+
+    # Unencoded reflection inside <script> context confirms via differential canary even without browser
+    finding_exec = Finding(
         severity=Severity.HIGH,
         confidence="LIKELY",
         category="vulns",
@@ -351,13 +353,28 @@ def test_xss_degrades_gracefully_when_browser_absent(fixture_server):
             "payload": "<script>alert(1)</script>",
         },
     )
+    assert validator.can_validate(finding_exec)
+    validated_exec = validator.validate(finding_exec)
+    assert validated_exec.confidence == "VERIFIED"
+    assert validated_exec.metadata["proof"]["request"]["verification_method"] == "differential_canary_reflection"
 
-    assert validator.can_validate(finding)
-    validated = validator.validate(finding)
-    # Since Playwright browser binary is not pre-installed in the offline environment,
-    # the validator must degrade gracefully to POSSIBLE rather than falsely claiming VERIFIED.
-    assert validated.confidence in ("POSSIBLE", "LIKELY")
-    assert validated.confidence != "VERIFIED"
+    # Non-reflecting clean page without browser degrades gracefully to POSSIBLE
+    finding_clean = Finding(
+        severity=Severity.HIGH,
+        confidence="LIKELY",
+        category="vulns",
+        title="XSS on q parameter",
+        description="Reflected XSS candidate",
+        url=f"{fixture_server}/clean?q=canary_payload",
+        metadata={
+            "vuln_type": "Reflected XSS",
+            "parameter": "q",
+            "payload": "<script>alert(1)</script>",
+        },
+    )
+    validated_clean = validator.validate(finding_clean)
+    assert validated_clean.confidence == "POSSIBLE"
+    assert validated_clean.confidence != "VERIFIED"
 
 
 # ---------------------------------------------------------------------------

@@ -55,6 +55,34 @@ _ID_PATH_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+_RE_ADJACENT_ID_PATH = re.compile(
+    r"^(.*?/(?!v\d+(?:/|$))[A-Za-z][A-Za-z0-9_\-]*/)(\d+)(/.*)?$"
+)
+
+_NON_RECORD_JSON_KEYS = frozenset({
+    "error", "err", "message", "msg", "detail", "details",
+    "status", "code", "ok", "success", "status_code", "statuscode",
+})
+
+_RECORD_FIELD_KEYS = frozenset({
+    "id", "user_id", "userid", "account_id", "accountid",
+    "order_id", "invoice_id", "doc_id", "document_id",
+    "member_id", "record_id", "customer_id", "profile_id",
+    "email", "username", "name", "full_name", "first_name", "last_name",
+    "owner", "owner_id", "title", "phone", "address", "role",
+    "tenant", "tenant_id", "sub", "data",
+})
+
+_SOFT_NOT_FOUND_MARKERS = (
+    "not found",
+    "does not exist",
+    "no such ",
+    "cannot find",
+    "unknown user",
+    "unknown record",
+    "record missing",
+)
+
 _ID_QUERY_KEYS = frozenset({
     "id", "user_id", "userid", "account_id", "accountid", "order_id",
     "invoice_id", "doc_id", "document_id", "tenant_id", "profile_id",
@@ -227,6 +255,191 @@ def extract_object_id_candidates(captured_requests_or_urls: List[Any]) -> List[D
                 })
 
     return candidates
+
+
+def extract_adjacent_id_candidates(captured_requests_or_urls: List[Any]) -> List[Dict[str, Any]]:
+    """
+    Identify safe requests shaped <resource>/<numeric id> (e.g. /api/users/42)
+    suitable for adjacent-ID (id-1 / id+1) IDOR testing.
+    Deduplicates by method + host + path shape so each resource template is probed once.
+    """
+    candidates: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+
+    for item in captured_requests_or_urls:
+        if isinstance(item, str):
+            req = {"url": item, "method": "GET"}
+        elif isinstance(item, dict):
+            req = item
+        elif hasattr(item, "url"):
+            req = {"url": item.url, "method": getattr(item, "method", "GET")}
+        else:
+            continue
+
+        url = req.get("url", "")
+        if not url or not (url.startswith("http://") or url.startswith("https://")):
+            continue
+
+        method = (req.get("method") or "GET").upper()
+        if method in ("UNKNOWN", "ROUTE"):
+            method = "GET"
+        if not is_safe_method_or_dry_run(method, req):
+            continue
+
+        parsed = urlparse(url)
+        match = _RE_ADJACENT_ID_PATH.match(parsed.path)
+        if not match:
+            continue
+
+        prefix, num_str, suffix = match.group(1), match.group(2), match.group(3) or ""
+        try:
+            orig_id = int(num_str)
+        except ValueError:
+            continue
+        if orig_id < 0:
+            continue
+
+        shape_key = f"{method}:{parsed.netloc.lower()}{prefix}{{id}}{suffix}"
+        if shape_key in seen:
+            continue
+        seen.add(shape_key)
+
+        def _build_url(target_id: int) -> str:
+            new_path = f"{prefix}{target_id}{suffix}"
+            return urllib.parse.urlunparse(parsed._replace(path=new_path))
+
+        adjacent_probes: List[Tuple[int, str]] = []
+        if orig_id - 1 >= 0:
+            adjacent_probes.append((orig_id - 1, _build_url(orig_id - 1)))
+        adjacent_probes.append((orig_id + 1, _build_url(orig_id + 1)))
+
+        not_found_id = orig_id + 999999999
+        candidates.append({
+            "url": url,
+            "method": method,
+            "object_id": orig_id,
+            "prefix": prefix,
+            "suffix": suffix,
+            "adjacent_probes": adjacent_probes,
+            "not_found_url": _build_url(not_found_id),
+            "headers": req.get("headers", {}),
+            "original_status": req.get("status", 200),
+        })
+
+    return candidates
+
+
+def _contains_another_record(
+    orig_resp: ReplayResponse,
+    adj_resp: ReplayResponse,
+    not_found_resp: ReplayResponse,
+    orig_id: int,
+    adj_id: int,
+) -> Tuple[bool, List[str]]:
+    """
+    Determine whether an adjacent-ID response differs from the not-found baseline
+    and contains another record's fields (avoiding static/echo/soft-404 false positives).
+    """
+    if adj_resp.error or adj_resp.status < 200 or adj_resp.status >= 300:
+        return False, []
+    adj_body = (adj_resp.body or "").strip()
+    if not adj_body:
+        return False, []
+
+    # 1. Must differ from not-found baseline
+    if adj_resp.status == not_found_resp.status:
+        if adj_resp.body_hash == not_found_resp.body_hash:
+            return False, []
+        if compute_body_similarity(adj_resp.body, not_found_resp.body) >= 0.70:
+            return False, []
+
+    adj_lower = adj_body.lower()
+    if any(marker in adj_lower for marker in _SOFT_NOT_FOUND_MARKERS) and len(adj_body) < 200:
+        return False, []
+
+    # Reject HTML login bounces / generic error templates
+    ct_ref = orig_resp.header("content-type") if orig_resp.status == 200 else ""
+    if is_login_or_error_response(adj_resp, ct_ref):
+        return False, []
+
+    # 2. JSON record inspection
+    adj_json: Any = None
+    try:
+        adj_json = json.loads(adj_body)
+    except Exception:
+        adj_json = None
+
+    orig_json: Any = None
+    if orig_resp.status == 200 and orig_resp.body:
+        try:
+            orig_json = json.loads(orig_resp.body)
+        except Exception:
+            orig_json = None
+
+    if isinstance(adj_json, dict):
+        meaningful_keys = [
+            k for k, v in adj_json.items()
+            if k.lower() not in _NON_RECORD_JSON_KEYS and v is not None and v != ""
+        ]
+        if not meaningful_keys:
+            return False, []
+
+        if isinstance(orig_json, dict):
+            differing_fields: List[str] = []
+            for k in meaningful_keys:
+                if k in orig_json and adj_json[k] != orig_json[k]:
+                    differing_fields.append(k)
+            if differing_fields:
+                return True, differing_fields
+            return False, []
+
+        # Original response wasn't available (e.g., unauthenticated baseline for orig_id returned 403/404)
+        # Require at least 2 meaningful record fields, or an ID matching adj_id plus another field
+        id_matches = any(
+            k.lower() in _IDENTITY_JSON_KEYS and str(adj_json[k]) == str(adj_id)
+            for k in meaningful_keys
+        )
+        known_record_keys = [k for k in meaningful_keys if k.lower() in _RECORD_FIELD_KEYS]
+        if id_matches and len(meaningful_keys) >= 2:
+            return True, meaningful_keys
+        if len(known_record_keys) >= 2:
+            return True, known_record_keys
+        return False, []
+
+    if isinstance(adj_json, list) and adj_json and isinstance(adj_json[0], dict):
+        first = adj_json[0]
+        meaningful_keys = [
+            k for k, v in first.items()
+            if k.lower() not in _NON_RECORD_JSON_KEYS and v is not None and v != ""
+        ]
+        if not meaningful_keys:
+            return False, []
+        if orig_resp.body and adj_resp.body == orig_resp.body:
+            return False, []
+        if len(meaningful_keys) >= 2:
+            return True, meaningful_keys
+        return False, []
+
+    # 3. Non-JSON (e.g., HTML) record inspection: must differ from original and show record indicators
+    if orig_resp.status == 200 and orig_resp.body:
+        if adj_resp.body_hash == orig_resp.body_hash:
+            return False, []
+        if compute_body_similarity(adj_resp.body, orig_resp.body) >= 0.99:
+            return False, []
+
+    record_signals: List[str] = []
+    if re.search(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", adj_body):
+        record_signals.append("email")
+    if re.search(rf"\b(?:id|user|account|order|invoice|member|record)\s*[:=#]\s*[\"']?{adj_id}\b", adj_body, re.IGNORECASE):
+        record_signals.append("record_id")
+    if re.search(r"\b(?:username|full[_\s]?name|first[_\s]?name|last[_\s]?name|owner|phone|address)\s*[:=]", adj_body, re.IGNORECASE):
+        record_signals.append("record_field")
+
+    if len(record_signals) >= 1 and (
+        not orig_resp.body or adj_resp.body != orig_resp.body
+    ):
+        return True, record_signals
+    return False, []
 
 
 def extract_admin_route_candidates(captured_requests_or_urls: List[Any]) -> List[Dict[str, Any]]:
@@ -589,6 +802,39 @@ class BOLAScanner(BaseScanner):
         custom_headers = getattr(self._settings, "custom_headers", None) or {}
         if isinstance(custom_headers, dict):
             return any(_is_auth_header_name(k) and v for k, v in custom_headers.items())
+        return False
+
+    def _is_url_in_scope(self, url: str) -> bool:
+        """Respect existing same_origin_only / include_external scope guards."""
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if getattr(self._settings, "include_external", False):
+            return True
+        allowed_urls: List[str] = []
+        target_url = self._get_target_url()
+        if target_url:
+            allowed_urls.append(target_url)
+        for mt in getattr(self._settings, "multi_targets", []) or []:
+            if mt:
+                allowed_urls.append(mt)
+        if not allowed_urls:
+            return True
+
+        same_origin = bool(getattr(self._settings, "same_origin_only", True))
+        req_netloc = parsed.netloc.lower()
+        req_host = (parsed.hostname or "").lower()
+        for base in allowed_urls:
+            bp = urlparse(base)
+            if not bp.netloc:
+                continue
+            if same_origin:
+                if req_netloc == bp.netloc.lower():
+                    return True
+            else:
+                base_host = (bp.hostname or "").lower()
+                if req_host == base_host or req_host.endswith("." + base_host):
+                    return True
         return False
 
     def _has_distinct_identity_b(self, cfg: Dict[str, str]) -> bool:
@@ -1091,12 +1337,153 @@ class BOLAScanner(BaseScanner):
             },
         )
 
+    def _test_adjacent_id_idor(
+        self,
+        candidate: Dict[str, Any],
+        cfg: Dict[str, str],
+    ) -> Optional[Finding]:
+        """
+        Test adjacent numeric IDs (id-1, id+1) unauthenticated and with current session (if any).
+        Flags only when the response differs from a not-found baseline and contains another record's fields.
+        """
+        url = candidate["url"]
+        method = candidate.get("method", "GET").upper()
+        req_headers = candidate.get("headers", {})
+        orig_id: int = candidate["object_id"]
+        not_found_url: str = candidate["not_found_url"]
+        adjacent_probes: List[Tuple[int, str]] = candidate["adjacent_probes"]
+
+        if not self._is_url_in_scope(url) or not self._is_url_in_scope(not_found_url):
+            return None
+
+        contexts: List[Tuple[str, Dict[str, str]]] = [
+            ("ANON", self._build_identity_headers("ANON", req_headers)),
+        ]
+        if self._has_identity_a(cfg):
+            contexts.append(("A", self._build_identity_headers("A", req_headers)))
+
+        for ctx_label, ctx_headers in contexts:
+            not_found_resp = self._send_replay_request(not_found_url, method=method, headers=ctx_headers)
+            if not_found_resp.error:
+                continue
+            orig_resp = self._send_replay_request(url, method=method, headers=ctx_headers)
+
+            for adj_id, adj_url in adjacent_probes:
+                if not self._is_url_in_scope(adj_url):
+                    continue
+                adj_resp = self._send_replay_request(adj_url, method=method, headers=ctx_headers)
+                is_other_record, diff_fields = _contains_another_record(
+                    orig_resp=orig_resp,
+                    adj_resp=adj_resp,
+                    not_found_resp=not_found_resp,
+                    orig_id=orig_id,
+                    adj_id=adj_id,
+                )
+                if not is_other_record:
+                    continue
+
+                is_unauth = (ctx_label == "ANON")
+                classification = (
+                    "ADJACENT_ID_IDOR_UNAUTHENTICATED"
+                    if is_unauth
+                    else "ADJACENT_ID_IDOR_AUTHENTICATED"
+                )
+                severity = Severity.CRITICAL if is_unauth else Severity.HIGH
+
+                poc_headers: Dict[str, str] = {}
+                if not is_unauth:
+                    if ctx_headers.get("Cookie"):
+                        poc_headers["Cookie"] = ctx_headers["Cookie"]
+                    if ctx_headers.get("Authorization"):
+                        poc_headers["Authorization"] = ctx_headers["Authorization"]
+                poc_curl = generate_poc_curl(adj_url, method=method, headers=poc_headers)
+
+                proof: Dict[str, Any] = {
+                    "scanner": "bola",
+                    "validator": "bola",
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "vulnerability_type": "IDOR_ADJACENT_ID",
+                    "classification": classification,
+                    "identity": "Anonymous" if is_unauth else "Current Session",
+                    "target_url": url,
+                    "adjacent_url": adj_url,
+                    "original_id": orig_id,
+                    "adjacent_id": adj_id,
+                    "differing_fields": diff_fields,
+                    "not_found_baseline": {
+                        "url": not_found_url,
+                        "status": not_found_resp.status,
+                        "body_hash": not_found_resp.body_hash,
+                        "length": len(not_found_resp.body),
+                    },
+                    "original_response": {
+                        "url": url,
+                        "status": orig_resp.status,
+                        "body_hash": orig_resp.body_hash,
+                        "body_snippet": orig_resp.body[:500] if orig_resp.body else "",
+                        "length": len(orig_resp.body),
+                    },
+                    "adjacent_request": {
+                        "url": adj_url,
+                        "method": method,
+                        "headers": self._sanitize_headers_for_proof(ctx_headers),
+                    },
+                    "adjacent_response": {
+                        "status": adj_resp.status,
+                        "body_hash": adj_resp.body_hash,
+                        "body_snippet": adj_resp.body[:500] if adj_resp.body else "",
+                        "length": len(adj_resp.body),
+                    },
+                    "poc_curl": poc_curl,
+                }
+
+                parsed_path = urlparse(adj_url).path
+                ctx_desc = "unauthenticated" if is_unauth else "with current session"
+                return Finding(
+                    severity=severity,
+                    category="bola",
+                    title=f"Adjacent-ID IDOR ({'Unauthenticated' if is_unauth else 'Session'}): {parsed_path}",
+                    description=(
+                        f"Adjacent numeric ID enumeration {ctx_desc} on {url} returned another record "
+                        f"at {adj_url} (id={adj_id}, original id={orig_id}). Response differed from "
+                        f"not-found baseline ({not_found_resp.status}) and exposed fields: {', '.join(diff_fields[:10])}."
+                    ),
+                    evidence=(
+                        f"Context:            {ctx_label}\n"
+                        f"Not-Found Baseline: {not_found_url} -> HTTP {not_found_resp.status} ({len(not_found_resp.body)}b)\n"
+                        f"Original Request:   {url} -> HTTP {orig_resp.status} ({len(orig_resp.body)}b)\n"
+                        f"Adjacent Request:   {adj_url} -> HTTP {adj_resp.status} ({len(adj_resp.body)}b)\n"
+                        f"Record Fields:      {', '.join(diff_fields[:10])}"
+                    ),
+                    url=adj_url,
+                    confidence=Confidence.VERIFIED.value,
+                    remediation=(
+                        "Enforce server-side object-level authorization verifying the caller owns or is "
+                        "authorized to access the requested record ID. Avoid predictable sequential IDs "
+                        "for sensitive resources where possible."
+                    ),
+                    metadata={
+                        "proof": proof,
+                        "proof_attached": True,
+                        "poc_curl": poc_curl,
+                        "cwe": "CWE-639",
+                        "owasp": "API1:2023 - Broken Object Level Authorization",
+                        "method": method,
+                        "original_id": orig_id,
+                        "adjacent_id": adj_id,
+                        "differing_fields": diff_fields,
+                        "classification": classification,
+                    },
+                )
+
+        return None
+
     # -----------------------------------------------------------------------
     # Scan Orchestration
     # -----------------------------------------------------------------------
 
     def scan(self) -> ScanResult:
-        """Execute the dual-identity differential scan across candidate endpoints."""
+        """Execute the dual-identity differential scan and adjacent-ID IDOR checks."""
         start_time = time.time()
         authorized = bool(getattr(self._settings, "authorized", False))
         if not authorized:
@@ -1106,16 +1493,6 @@ class BOLAScanner(BaseScanner):
         cfg = self._get_identity_configs()
         has_id_a = self._has_identity_a(cfg)
         has_id_b = self._has_distinct_identity_b(cfg)
-
-        if not has_id_a:
-            self._log("Identity A credentials not configured; skipping dual-identity replay to avoid false positives.")
-            return self._build_result(
-                start_time,
-                bola_candidates_count=0,
-                bfla_candidates_count=0,
-                dual_identity_configured=False,
-                authorized=authorized,
-            )
 
         # Gather all target candidates from report requests, files, pages, recon endpoints, and settings
         captured = getattr(self._report, "captured_requests", None) or []
@@ -1152,29 +1529,44 @@ class BOLAScanner(BaseScanner):
                             cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
                             all_items.append({"url": cand_u, "method": cand_method})
 
-        # Extract candidates
-        bola_candidates = extract_object_id_candidates(all_items)
-        bfla_candidates = extract_admin_route_candidates(all_items)
+        bola_candidates: List[Dict[str, Any]] = []
+        bfla_candidates: List[Dict[str, Any]] = []
+        if has_id_a:
+            bola_candidates = extract_object_id_candidates(all_items)
+            bfla_candidates = extract_admin_route_candidates(all_items)
 
-        self._log(f"Extracted {len(bola_candidates)} BOLA candidates and {len(bfla_candidates)} BFLA candidates")
+            self._log(f"Extracted {len(bola_candidates)} BOLA candidates and {len(bfla_candidates)} BFLA candidates")
 
-        # Test BOLA candidates
-        for cand in bola_candidates:
+            # Test BOLA candidates
+            for cand in bola_candidates:
+                try:
+                    finding = self._test_candidate_bola(cand, cfg)
+                    if finding:
+                        self._add_finding(finding)
+                except Exception as e:
+                    self._log(f"Error testing BOLA on {cand.get('url', '')}: {e}")
+
+            # Test BFLA candidates
+            for cand in bfla_candidates:
+                try:
+                    finding = self._test_candidate_bfla(cand, cfg)
+                    if finding:
+                        self._add_finding(finding)
+                except Exception as e:
+                    self._log(f"Error testing BFLA on {cand.get('url', '')}: {e}")
+        else:
+            self._log("Identity A credentials not configured; skipping dual-identity replay to avoid false positives.")
+
+        # Adjacent-ID IDOR check (unauthenticated and current session if configured)
+        adjacent_candidates = extract_adjacent_id_candidates(all_items)[:25]
+        self._log(f"Extracted {len(adjacent_candidates)} adjacent-ID IDOR candidates")
+        for cand in adjacent_candidates:
             try:
-                finding = self._test_candidate_bola(cand, cfg)
+                finding = self._test_adjacent_id_idor(cand, cfg)
                 if finding:
                     self._add_finding(finding)
             except Exception as e:
-                self._log(f"Error testing BOLA on {cand.get('url', '')}: {e}")
-
-        # Test BFLA candidates
-        for cand in bfla_candidates:
-            try:
-                finding = self._test_candidate_bfla(cand, cfg)
-                if finding:
-                    self._add_finding(finding)
-            except Exception as e:
-                self._log(f"Error testing BFLA on {cand.get('url', '')}: {e}")
+                self._log(f"Error testing adjacent-ID IDOR on {cand.get('url', '')}: {e}")
 
         verified_count = sum(1 for f in self._findings if f.confidence == "VERIFIED")
         self._log(f"Dual-identity scan complete: {len(self._findings)} findings ({verified_count} VERIFIED)")
@@ -1183,6 +1575,7 @@ class BOLAScanner(BaseScanner):
             start_time,
             bola_candidates_count=len(bola_candidates),
             bfla_candidates_count=len(bfla_candidates),
+            adjacent_id_candidates_count=len(adjacent_candidates),
             dual_identity_configured=has_id_b,
             authorized=authorized,
         )

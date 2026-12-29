@@ -232,7 +232,7 @@ _VALID_SCANNERS = frozenset({
     "stored_xss", "subdomains", "supply_chain", "tech", "templates", "tls", "vulns", "waf",
     "whitebox", "mobile", "container_k8s", "forensics", "iot_ot", "wireless",
     "osint_defense",
-    "physical",
+    "physical", "email_security",
     # family-level names accepted in plan files
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
@@ -246,6 +246,7 @@ _VALID_SCANNERS = frozenset({
     "wifi", "wi-fi", "bluetooth", "ble", "rf",
     "osint-defense", "phishing-defense", "impersonation",
     "hardware", "badge", "access-control", "bios", "usb",
+    "email-security", "messaging-security", "messaging", "bec", "mail",
 })
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -643,6 +644,9 @@ def _validate_root_opts(opts: Any) -> List[str]:
     for ppath in getattr(opts, "physical_paths", []) or []:
         if not os.path.exists(str(ppath)):
             errors.append(f"--physical path does not exist: {ppath}")
+    for epath in getattr(opts, "email_security_paths", []) or []:
+        if not os.path.exists(str(epath)):
+            errors.append(f"--email-security path does not exist: {epath}")
     _check_input_file(errors, "--registry-catalog", getattr(opts, "supply_chain_registry_catalog", ""))
     _check_input_file(errors, "--advisory-feed", getattr(opts, "supply_chain_advisory_feed", ""))
     _check_output_file(errors, "--sbom-out", getattr(opts, "supply_chain_sbom_out", ""))
@@ -794,6 +798,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--osint-defense", dest="osint_defense_paths", action="append", default=[], metavar="PATH", help="Opt-in provided artifact file or directory for offline social-engineering/OSINT defense analysis: phishing-kit indicators, domain lookalikes, email-auth depth, exposure (repeatable; target optional; defensive only)")
     p.add_argument("--owned-domain", dest="osint_owned_domains", action="append", default=[], metavar="DOMAIN", help="Owned domain for --osint-defense lookalike/impersonation scoring (repeatable, comma-separated allowed)")
     p.add_argument("--physical", dest="physical_paths", action="append", default=[], metavar="PATH", help="Opt-in provided physical/hardware export file or directory for offline analysis (badge/access-control, USB policy, BIOS/UEFI, disk encryption, endpoint; repeatable; target optional)")
+    p.add_argument("--email-security", "--messaging-security", dest="email_security_paths", action="append", default=[], metavar="PATH", help="Opt-in provided mail-server config, DNS records, raw headers/messages (.eml), or chat-platform config file or directory for offline email/messaging security analysis (repeatable; target optional; nothing sent)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -1670,6 +1675,9 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     # 3.8 Physical-only mode: provided hardware exports need no target URL.
     if getattr(opts, "physical_paths", []) and not primary_url and not opts.urls:
         return _execute_physical_only(opts)
+    # 3.8 Email/messaging-only mode: provided mail/chat data needs no target.
+    if getattr(opts, "email_security_paths", []) and not primary_url and not opts.urls:
+        return _execute_email_security_only(opts)
 
     # 3.7 Container/K8s-only mode: local container/Kubernetes configs need no target.
     if getattr(opts, "container_k8s_dir", "") and not primary_url and not opts.urls:
@@ -2710,6 +2718,66 @@ def _execute_physical_only(opts) -> int:
                      for f in result.findings)
     return 2 if has_severe else 0
 
+def _execute_email_security_only(opts) -> int:
+    """Run only the opt-in offline email/messaging security lane."""
+    paths = [str(p) for p in (getattr(opts, "email_security_paths", []) or [])]
+    owned = [str(d) for d in (getattr(opts, "osint_owned_domains", []) or [])]
+    missing = [p for p in paths if not os.path.exists(p)]
+    if not paths or missing:
+        print(_red(f"Error: Email security path not found: {missing or paths}"),
+              file=sys.stderr)
+        return 1
+    from .email_security import analyze_email_security_paths
+    from .models import ReconReport, RipReport, Severity
+    from .report import generate_html_report, generate_json_report
+
+    settings = RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        email_security_paths=paths,
+        osint_owned_domains=owned,
+    )
+    analysis = analyze_email_security_paths(paths, owned_domains=owned)
+    result = analysis.to_scan_result()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    report = ReconReport(
+        url="", start_time=now_iso, end_time=now_iso,
+        settings=settings.to_dict(), rip_report=RipReport(url=""),
+        scan_results=[result],
+    )
+    report.email_security = {
+        "summary": analysis.summary, "mail_auth": analysis.mail_auth,
+        "sources": analysis.sources, "errors": analysis.errors,
+    }
+    out_html = opts.output if opts.output and opts.output.lower().endswith((".html", ".htm")) else None
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json") else None)
+    if getattr(opts, "out_dir", ""):
+        os.makedirs(opts.out_dir, exist_ok=True)
+        out_html = out_html or os.path.join(opts.out_dir, "recon_report.html")
+        out_json = out_json or os.path.join(opts.out_dir, "recon_report.json")
+    if out_html:
+        os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
+        with open(out_html, "w", encoding="utf-8") as fh:
+            fh.write(generate_html_report(report))
+    if out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(generate_json_report(report))
+    if not getattr(opts, "quiet", False):
+        s = analysis.summary
+        print(f"Email security lane: areas={','.join(s.get('areas_present', []))} "
+              f"messages={s.get('messages_examined', 0)} "
+              f"findings={len(result.findings)}")
+        if out_html:
+            print(f"  Report: {_green(os.path.abspath(out_html))}")
+        if out_json:
+            print(f"  JSON:   {_green(os.path.abspath(out_json))}")
+    has_severe = any(f.severity in (Severity.CRITICAL, Severity.HIGH)
+                     for f in result.findings)
+    return 2 if has_severe else 0
+
 def _execute_mobile_only(opts) -> int:
     """Run only the opt-in offline mobile package analyzer."""
     artifact = (getattr(opts, "mobile_artifact", "") or "").strip()
@@ -2933,6 +3001,7 @@ def _scan_target(
         osint_defense_paths=list(getattr(opts, "osint_defense_paths", []) or []),
         osint_owned_domains=list(getattr(opts, "osint_owned_domains", []) or []),
         physical_paths=list(getattr(opts, "physical_paths", []) or []),
+        email_security_paths=list(getattr(opts, "email_security_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
         supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",
@@ -3340,6 +3409,7 @@ def _scan_target(
             data["forensics"] = getattr(report, "forensics", {}) or {}
             data["wireless"] = getattr(report, "wireless", {}) or {}
             data["physical"] = getattr(report, "physical", {}) or {}
+            data["email_security"] = getattr(report, "email_security", {}) or {}
             data["forensics"] = getattr(report, "forensics", {}) or {}
             data["hypothesis_ledger"] = getattr(report, "hypothesis_ledger", {}) or {}
             data["noise_profile"] = getattr(report, "noise_profile", {}) or {}

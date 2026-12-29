@@ -938,6 +938,15 @@ def run_universal_lanes(settings: Any,
             from .physical import analyze_physical
             return analyze_physical(data.get("physical") or {}).to_scan_result()
         _run("physical", _physical_lane)
+    if data.get("email_security") or data.get("messaging_security"):
+        # Provided-path analysis runs as the worker/CLI email_security
+        # scanner; the universal lane handles the inline bundle only.
+        def _email_security_lane() -> ScanResult:
+            from .email_security import analyze_email_security
+            bundle = data.get("email_security") or \
+                data.get("messaging_security") or {}
+            return analyze_email_security(bundle).to_scan_result()
+        _run("email_security", _email_security_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

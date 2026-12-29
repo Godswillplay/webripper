@@ -285,6 +285,7 @@ class RipperSettings:
     osint_defense_paths: List[str] = field(default_factory=list)  # Provided artifacts for OSINT/social-eng defense lane
     osint_owned_domains: List[str] = field(default_factory=list)  # Owned domains for lookalike/impersonation scoring
     physical_paths: List[str] = field(default_factory=list)  # Provided physical/hardware exports (badge/USB/BIOS/disk/endpoint)
+    email_security_paths: List[str] = field(default_factory=list)  # Provided mail/chat config, DNS records, headers/messages for email/messaging lane
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -463,6 +464,7 @@ class RipperSettings:
             "osint_defense_paths": list(self.osint_defense_paths),
             "osint_owned_domains": list(self.osint_owned_domains),
             "physical_paths": list(self.physical_paths),
+            "email_security_paths": list(self.email_security_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,
@@ -1002,6 +1004,7 @@ class ReconReport:
     wireless: dict = field(default_factory=dict)       # provided-data wireless/RF analysis (observed)
     osint_defense: dict = field(default_factory=dict)  # provided-artifact OSINT defense analysis (observed)
     physical: dict = field(default_factory=dict)       # provided physical/hardware export analysis (observed)
+    email_security: dict = field(default_factory=dict)  # provided mail/messaging analysis (observed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1102,6 +1105,7 @@ class ReconReport:
             "wireless": self.wireless,
             "osint_defense": self.osint_defense,
             "physical": self.physical,
+            "email_security": self.email_security,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

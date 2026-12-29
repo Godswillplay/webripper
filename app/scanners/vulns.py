@@ -154,7 +154,7 @@ class VulnScanner(BaseScanner):
 
     @property
     def description(self) -> str:
-        return "Active vulnerability testing (XSS, SQLi, SSRF, LFI, Open Redirect)"
+        return "Active vulnerability testing (XSS, SQLi, SSRF, LFI, Open Redirect, SSTI, CRLF)"
 
     def scan(self) -> ScanResult:
         start = time.time()
@@ -605,6 +605,8 @@ class VulnScanner(BaseScanner):
                     await self._test_lfi(session, None, target, proxy, baseline_cache=baseline_cache)
                     await self._test_ssrf(session, None, target, proxy, baseline_cache=baseline_cache)
                     await self._test_redirect(session, None, target, proxy)
+                    await self._test_ssti(session, None, target, proxy, baseline_cache=baseline_cache)
+                    await self._test_crlf(session, None, target, proxy, baseline_cache=baseline_cache)
 
             if delay > 0 or len(targets) <= 1:
                 for i, target in enumerate(targets):
@@ -1198,6 +1200,147 @@ class VulnScanner(BaseScanner):
                             return
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     continue
+
+        if sem is not None:
+            async with sem:
+                await _body()
+        else:
+            await _body()
+
+    # ------------------------------------------------------------------
+    # SSTI (Server-Side Template Injection) Testing
+    # ------------------------------------------------------------------
+
+    async def _test_ssti(self, session, sem, target, proxy, baseline_cache=None) -> None:
+        """Test for SSTI via randomized arithmetic canaries (candidate only; validator proves VERIFIED)."""
+        async def _body() -> None:
+            try:
+                _, _, baseline_body, _ = await self._get_baseline(
+                    session, target, proxy, baseline_cache=baseline_cache,
+                )
+            except Exception:
+                baseline_body = ""
+
+            syntaxes = (
+                ("{{", "}}", "Jinja2/Twig/Nunjucks"),
+                ("${", "}", "Freemarker/EL/Mako"),
+                ("#{", "}", "Ruby/Spring-EL"),
+                ("<%=", "%>", "ERB/EJS"),
+            )
+            for pre, suf, engine_hint in syntaxes:
+                a1 = secrets.randbelow(700) + 300
+                b1 = secrets.randbelow(700) + 300
+                tok1 = secrets.token_hex(3)
+                payload1 = f"wrst{tok1}{pre}{a1}*{b1}{suf}end{tok1}"
+                expected1 = f"wrst{tok1}{a1 * b1}end{tok1}"
+                try:
+                    status1, _, body1, url1 = await self._dispatch_target_probe(
+                        session, target, payload1, proxy, allow_redirects=True,
+                    )
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    continue
+                if status1 == 0 or expected1 in baseline_body:
+                    continue
+                if expected1 not in body1.replace(payload1, ""):
+                    continue
+
+                self._add_finding(Finding(
+                    severity=Severity.CRITICAL,
+                    category="vulns",
+                    title=f"SSTI ({engine_hint}): {target['param']} @ {urlparse(target['base_url']).path}",
+                    description=(
+                        f"Server-Side Template Injection candidate in parameter '{target['param']}'. "
+                        f"A randomized {engine_hint} arithmetic expression evaluated server-side "
+                        "to its wrapped product; proof-based validation confirms with a second round."
+                    ),
+                    evidence=f"Payload: {payload1} -> {expected1}",
+                    url=url1[:2000],
+                    confidence="LIKELY",
+                    remediation=(
+                        "Never concatenate untrusted input into template strings. Pass user input "
+                        "strictly as template context variables and enable auto-escaping/sandboxing."
+                    ),
+                    metadata={
+                        "vuln_type": f"Server-Side Template Injection ({engine_hint})",
+                        "parameter": target["param"],
+                        "payload": payload1,
+                        "original": target.get("original", ""),
+                        "all_params": dict(target.get("all_params") or {}),
+                        "content_type": target.get("content_type", "query"),
+                        "method": target.get("method", "GET"),
+                        "ssti_prefix": pre,
+                        "ssti_suffix": suf,
+                        "engine_hint": engine_hint,
+                        "cwe": "CWE-1336",
+                        "owasp": "A03:2021 Injection",
+                    },
+                ))
+                return
+
+        if sem is not None:
+            async with sem:
+                await _body()
+        else:
+            await _body()
+
+    # ------------------------------------------------------------------
+    # CRLF / HTTP Response Splitting Testing
+    # ------------------------------------------------------------------
+
+    async def _test_crlf(self, session, sem, target, proxy, baseline_cache=None) -> None:
+        """Test for CRLF header injection via a unique canary header (candidate only; validator proves VERIFIED)."""
+        if target.get("content_type", "query") == "json":
+            return
+
+        async def _body() -> None:
+            try:
+                _, baseline_headers, _, _ = await self._get_baseline(
+                    session, target, proxy, baseline_cache=baseline_cache,
+                )
+            except Exception:
+                baseline_headers = {}
+
+            if "x-wr-crlf" in baseline_headers:
+                return
+
+            tok = secrets.token_hex(6)
+            payload = f"wr\r\nX-WR-CRLF: {tok}"
+            try:
+                status, resp_headers, _body_text, url = await self._dispatch_target_probe(
+                    session, target, payload, proxy, allow_redirects=False,
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                return
+
+            injected = str(resp_headers.get("x-wr-crlf", "") or "").strip()
+            if status != 0 and tok in injected:
+                self._add_finding(Finding(
+                    severity=Severity.HIGH,
+                    category="vulns",
+                    title=f"CRLF Header Injection: {target['param']} @ {urlparse(target['base_url']).path}",
+                    description=(
+                        f"CRLF injection candidate in parameter '{target['param']}'. "
+                        "Supplying CR/LF sequences injected response header X-WR-CRLF "
+                        "that was absent from the baseline response."
+                    ),
+                    evidence=f"X-WR-CRLF: {injected}",
+                    url=url[:2000],
+                    confidence="LIKELY",
+                    remediation=(
+                        "Strip or reject CR (\\r) and LF (\\n) characters in all values placed into "
+                        "HTTP response headers, cookies, or redirect Location headers."
+                    ),
+                    metadata={
+                        "vuln_type": "CRLF / HTTP Response Splitting",
+                        "parameter": target["param"],
+                        "payload": payload,
+                        "original": target.get("original", ""),
+                        "all_params": dict(target.get("all_params") or {}),
+                        "method": target.get("method", "GET"),
+                        "cwe": "CWE-93",
+                        "owasp": "A03:2021 Injection",
+                    },
+                ))
 
         if sem is not None:
             async with sem:

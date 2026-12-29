@@ -14,11 +14,13 @@ from ..models import EventType, Finding, ProgressEvent, ReconReport, RipperSetti
 from .base import BaseValidator
 from .canaries import CanaryValidator
 from .cors import CORSValidator
+from .crlf import CRLFValidator
 from .exposed_files import ExposedFilesValidator
 from .receipt import enforce_receipt_gate
 from .redirect import OpenRedirectValidator
 from .secrets import SecretsValidator
 from .sqli import SQLiValidator
+from .ssti import SSTIValidator
 from .xss import XSSValidator
 
 logger = logging.getLogger("webripper.validation")
@@ -43,6 +45,8 @@ class ValidationEngine:
         self.validators: List[BaseValidator] = [
             XSSValidator(self.settings),
             SQLiValidator(self.settings),
+            SSTIValidator(self.settings),
+            CRLFValidator(self.settings),
             CORSValidator(self.settings),
             OpenRedirectValidator(self.settings),
             ExposedFilesValidator(self.settings),

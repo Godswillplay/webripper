@@ -186,6 +186,24 @@ class OAuthScanner(BaseScanner):
             finding(Severity.MEDIUM, "OAuth Implicit Flow In Use",
                     f"response_type={response_type} returns tokens via the browser fragment; authorization code + PKCE is the modern replacement.",
                     "LIKELY", '"response_type"')
+        if "id_token" in response_type.split() and not params.get("nonce"):
+            finding(Severity.MEDIUM, "OAuth/OIDC id_token Request Missing nonce",
+                    "Authorization request requests an id_token without a nonce parameter, exposing the flow to ID token replay.",
+                    "LIKELY", '"response_type"', {"cwe": "CWE-345"})
+        if params.get("response_mode", "").lower() == "query" and any(
+            t in response_type.split() for t in ("token", "id_token")
+        ):
+            finding(Severity.HIGH, "OAuth Uses response_mode=query With Token Response Type",
+                    "Delivering access or ID tokens in query parameters leaks credentials via logs, Referer headers, and browser history.",
+                    "LIKELY", '"response_mode": "query"', {"cwe": "CWE-598"})
+        state_val = (params.get("state") or "").strip()
+        if state_val and (
+            len(state_val) < 8
+            or state_val.lower() in ("state", "csrf", "test", "abc", "xyz", "1234", "123456", "0000")
+        ):
+            finding(Severity.LOW, "OAuth Authorization Request Uses Weak/Short state",
+                    f"state parameter is only {len(state_val)} character(s) or a trivial literal, weakening CSRF protection.",
+                    "LIKELY", '"state"', {"cwe": "CWE-352"})
         if redirect_uri:
             rp = urlparse(redirect_uri)
             if rp.scheme == "http" and rp.hostname not in ("localhost", "127.0.0.1", "::1"):
@@ -286,15 +304,25 @@ class OAuthScanner(BaseScanner):
             finding(Severity.LOW, "OIDC Provider Only Advertises PKCE plain",
                     "Only the plain PKCE method is advertised; S256 should be supported and required.",
                     '"plain"' if '"plain"' in body else "plain")
+        for ep_key in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"):
+            ep_val = doc.get(ep_key)
+            if isinstance(ep_val, str) and ep_val.lower().startswith("http://"):
+                ep_host = (urlparse(ep_val).hostname or "").lower()
+                if ep_host and ep_host not in ("localhost", "127.0.0.1", "::1"):
+                    finding(
+                        Severity.MEDIUM,
+                        "OIDC Discovery Document Uses Plain HTTP Endpoints",
+                        f"Discovery field '{ep_key}' advertises an unencrypted http:// URL ({ep_val}), exposing OAuth tokens and keys to interception.",
+                        ep_val if ep_val in body else ep_key,
+                    )
+                    break
 
     async def _probe_redirect_uri(self, session, authorize_url: str, delay: float) -> None:
         p = urlparse(authorize_url)
         params = dict(parse_qsl(p.query))
-        if not params.get("redirect_uri"):
+        orig_redirect = params.get("redirect_uri") or ""
+        if not orig_redirect:
             return
-        probe_params = dict(params)
-        probe_params["redirect_uri"] = _PROBE_CALLBACK
-        probe_url = urlunparse(p._replace(query=urlencode(probe_params)))
 
         async def fetch(url: str) -> Tuple[int, str, str]:
             try:
@@ -307,56 +335,70 @@ class OAuthScanner(BaseScanner):
             except Exception:
                 return 0, "", ""
 
-        # Negative control: an obviously unregistered path on the probe host
-        # shape must not be needed — control is the original request, whose
-        # redirect (if any) must not point at the probe callback.
-        base_status, base_location, _ = await fetch(authorize_url)
-        status, location, body = await fetch(probe_url)
+        def _is_probe_host(host: Optional[str]) -> bool:
+            h = (host or "").lower()
+            return h == "webripper-probe.invalid" or h.endswith(".webripper-probe.invalid")
+
+        candidates: List[Tuple[str, str]] = [("direct", _PROBE_CALLBACK)]
         try:
-            loc = urlparse(location)
-            loc_host = loc.hostname
+            orig_host = (urlparse(orig_redirect).hostname or "").lower()
         except ValueError:
-            loc = None
-            loc_host = None
+            orig_host = ""
+        if orig_host and orig_host not in ("webripper-probe.invalid",):
+            candidates.append(("suffix_confusion", f"https://{orig_host}.webripper-probe.invalid/callback"))
+            candidates.append(("userinfo_confusion", f"https://{orig_host}@webripper-probe.invalid/callback"))
+
+        base_status, base_location, _ = await fetch(authorize_url)
         try:
             base_loc_host = urlparse(base_location).hostname
         except ValueError:
             base_loc_host = None
-        accepted = (
-            status in (301, 302, 303, 307, 308)
-            and loc_host == "webripper-probe.invalid"
-        )
-        # Some providers render a consent/login page that embeds the
-        # unvalidated redirect_uri for later use; that alone is POSSIBLE.
-        embedded = _PROBE_CALLBACK in body and status == 200
-        if accepted and base_loc_host != "webripper-probe.invalid":
-            quote = location[:200]
-            self._add_finding(Finding(
-                severity=Severity.HIGH, category="oauth",
-                title="OAuth redirect_uri Not Validated",
-                description=(
-                    "Substituting an attacker-controlled redirect_uri on a reserved "
-                    ".invalid host produced a redirect to that host, so authorization "
-                    "codes/tokens can be delivered to an attacker callback."
-                ),
-                evidence=quote, url=authorize_url.split("?")[0],
-                confidence="VERIFIED",
-                remediation="Validate redirect_uri by exact string match against pre-registered URIs; reject unknown hosts/paths.",
-                metadata={
-                    "proof": _proof(
-                        {"method": "GET", "url": probe_url.split("?")[0],
-                         "params": _redact_params(probe_params)},
-                        {"status": status, "headers": {"Location": location},
-                         "body": body[:1000]},
-                        f"baseline_status={base_status} probe_redirect_host={loc_host}",
-                        quote=quote, captured=f"Location: {location}\n{body}",
+
+        embedded_hit: Optional[Tuple[str, Dict[str, str], int, str]] = None
+        for variant, callback_url in candidates:
+            probe_params = dict(params)
+            probe_params["redirect_uri"] = callback_url
+            probe_url = urlunparse(p._replace(query=urlencode(probe_params)))
+            status, location, body = await fetch(probe_url)
+            try:
+                loc_host = urlparse(location).hostname
+            except ValueError:
+                loc_host = None
+            accepted = status in (301, 302, 303, 307, 308) and _is_probe_host(loc_host)
+            if accepted and not _is_probe_host(base_loc_host):
+                quote = location[:200]
+                self._add_finding(Finding(
+                    severity=Severity.HIGH, category="oauth",
+                    title="OAuth redirect_uri Not Validated",
+                    description=(
+                        "Substituting an attacker-controlled redirect_uri on a reserved "
+                        f".invalid host (variant: {variant}) produced a redirect to that host, "
+                        "so authorization codes/tokens can be delivered to an attacker callback."
                     ),
-                    "proof_attached": True, "evidence_quote": quote,
-                    "negative_control": {"baseline_status": base_status,
-                                         "baseline_location_host": base_loc_host},
-                },
-            ))
-        elif embedded:
+                    evidence=quote, url=authorize_url.split("?")[0],
+                    confidence="VERIFIED",
+                    remediation="Validate redirect_uri by exact string match against pre-registered URIs; reject unknown hosts/paths.",
+                    metadata={
+                        "probe_variant": variant,
+                        "proof": _proof(
+                            {"method": "GET", "url": probe_url.split("?")[0],
+                             "params": _redact_params(probe_params)},
+                            {"status": status, "headers": {"Location": location},
+                             "body": body[:1000]},
+                            f"variant={variant} baseline_status={base_status} probe_redirect_host={loc_host}",
+                            quote=quote, captured=f"Location: {location}\n{body}",
+                        ),
+                        "proof_attached": True, "evidence_quote": quote,
+                        "negative_control": {"baseline_status": base_status,
+                                             "baseline_location_host": base_loc_host},
+                    },
+                ))
+                return
+            if embedded_hit is None and callback_url in body and status == 200:
+                embedded_hit = (callback_url, probe_params, status, body)
+
+        if embedded_hit is not None:
+            callback_url, probe_params, status, body = embedded_hit
             self._add_finding(Finding(
                 severity=Severity.MEDIUM, category="oauth",
                 title="OAuth redirect_uri Reflected Without Validation Signal",
@@ -364,17 +406,17 @@ class OAuthScanner(BaseScanner):
                     "Authorize page embedded the substituted .invalid redirect_uri; "
                     "manual confirmation is needed to see whether codes are delivered there after login."
                 ),
-                evidence=_PROBE_CALLBACK, url=authorize_url.split("?")[0],
+                evidence=callback_url, url=authorize_url.split("?")[0],
                 confidence="POSSIBLE",
                 remediation="Validate redirect_uri by exact string match against pre-registered URIs.",
                 metadata={
                     "proof": _proof(
-                        {"method": "GET", "url": probe_url.split("?")[0],
+                        {"method": "GET", "url": authorize_url.split("?")[0],
                          "params": _redact_params(probe_params)},
                         {"status": status, "body": body[:2000]},
                         "probe callback embedded in authorize page",
-                        quote=_PROBE_CALLBACK, captured=body,
+                        quote=callback_url, captured=body,
                     ),
-                    "proof_attached": True, "evidence_quote": _PROBE_CALLBACK,
+                    "proof_attached": True, "evidence_quote": callback_url,
                 },
             ))

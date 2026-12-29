@@ -26,6 +26,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
+from yarl import URL
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
@@ -275,7 +276,8 @@ class AccessScanner(BaseScanner):
             max_line_size=131072,
             max_field_size=131072,
         ) as session:
-            await self._check_forwarding_headers(session, candidates)
+            denied_baselines = await self._check_forwarding_headers(session, candidates)
+            await self._check_path_normalization(session, denied_baselines)
             await self._check_ssrf_params(session, candidates)
 
     async def _fetch(
@@ -306,13 +308,14 @@ class AccessScanner(BaseScanner):
 
     async def _check_forwarding_headers(
         self, session: aiohttp.ClientSession, candidates: List[str]
-    ) -> None:
+    ) -> List[Tuple[str, int, str]]:
         # One baseline per unique (netloc, path); query strings kept from first sighting.
         by_path: Dict[Tuple[str, str], str] = {}
         for u in candidates:
             pu = urlparse(u)
             by_path.setdefault((pu.netloc.lower(), pu.path or "/"), u)
         endpoints = list(by_path.values())[:_MAX_HEADER_ENDPOINTS]
+        denied_baselines: List[Tuple[str, int, str]] = []
 
         for url in endpoints:
             baseline = await self._fetch(session, url)
@@ -321,6 +324,7 @@ class AccessScanner(BaseScanner):
             base_status, base_body = baseline
             if base_status not in (401, 403):
                 continue
+            denied_baselines.append((url, base_status, base_body))
             path = urlparse(url).path or "/"
             for header_name, header_value in _forwarding_headers(path):
                 retry = await self._fetch(session, url, {header_name: header_value})
@@ -379,6 +383,139 @@ class AccessScanner(BaseScanner):
                     },
                 ))
                 break  # one verified header per endpoint is proof enough
+        return denied_baselines
+
+    # -- 1b. path-normalization ACL bypass ----------------------------------
+
+    @staticmethod
+    def _path_normalization_variants(path: str) -> List[str]:
+        """Generate bounded read-only path normalization variants for a denied path."""
+        if not path or path == "/":
+            return []
+        variants: List[str] = []
+        if path.endswith("/"):
+            variants.append(path.rstrip("/") or "/")
+        else:
+            variants.append(path + "/")
+        trimmed = path.lstrip("/")
+        if trimmed:
+            variants.append(f"/%2e/{trimmed}")
+            if not path.endswith("/"):
+                variants.append(f"{path};.js")
+            segs = trimmed.split("/")
+            last = segs[-1]
+            if last and last[0].isalpha():
+                flipped = last[0].swapcase() + last[1:]
+                if flipped != last:
+                    variants.append("/" + "/".join(segs[:-1] + [flipped]))
+        return variants
+
+    async def _check_path_normalization(
+        self,
+        session: aiohttp.ClientSession,
+        denied_baselines: List[Tuple[str, int, str]],
+    ) -> None:
+        """Probe denied (401/403) endpoints with read-only path normalization variants.
+
+        Reuses baselines from forwarding-header check (zero duplicate baseline GETs)
+        and compares against a per-origin random-path negative control to reject SPA fallbacks.
+        """
+        if not denied_baselines:
+            return
+        random_controls: Dict[str, Tuple[int, str]] = {}
+
+        for url, base_status, base_body in denied_baselines:
+            parsed = urlparse(url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            path = parsed.path or "/"
+            variants = self._path_normalization_variants(path)
+            if not variants:
+                continue
+
+            for variant_path in variants:
+                variant_url = f"{origin}{variant_path}"
+                if parsed.query:
+                    variant_url = f"{variant_url}?{parsed.query}"
+                delay = self._effective_delay()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                try:
+                    async with session.get(
+                        URL(variant_url, encoded=True),
+                        proxy=self._get_proxy(),
+                        allow_redirects=False,
+                    ) as resp:
+                        body = (await resp.content.read(_MAX_BODY_BYTES)).decode("utf-8", "ignore")
+                        status = resp.status
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    continue
+
+                if status != 200 or not _body_clearly_differs(base_body, body):
+                    continue
+
+                if origin not in random_controls:
+                    ctrl_url = f"{origin}/wr-acl-ctrl-{_secrets.token_hex(6)}"
+                    ctrl = await self._fetch(session, ctrl_url)
+                    random_controls[origin] = ctrl if ctrl is not None else (0, "")
+                ctrl_status, ctrl_body = random_controls[origin]
+                if ctrl_status == 200:
+                    sim = difflib.SequenceMatcher(
+                        None, ctrl_body[:4000].lower(), body[:4000].lower()
+                    ).ratio()
+                    if sim >= 0.80:
+                        continue
+
+                quote = body.strip().splitlines()[0][:200] if body.strip() else ""
+                self._add_finding(Finding(
+                    severity=Severity.HIGH,
+                    confidence="VERIFIED",
+                    category="access",
+                    title=f"Path-normalization ACL bypass on {path} via {variant_path}",
+                    description=(
+                        f"Endpoint {path} returned {base_status}, but the normalized variant "
+                        f"{variant_path} returned 200 with content distinct from both the denial "
+                        "page and a random-path negative control."
+                    ),
+                    evidence=quote,
+                    url=variant_url,
+                    remediation=(
+                        "Normalize and canonicalize request paths consistently across reverse proxies, "
+                        "routers, and authorization middleware before evaluating access-control rules."
+                    ),
+                    metadata={
+                        "cwe": "CWE-288",
+                        "owasp": "A01:2021 Broken Access Control",
+                        "baseline_status": base_status,
+                        "variant_path": variant_path,
+                        "proof_attached": True,
+                        "evidence_quote": quote,
+                        "proof": {
+                            "validator": "access_path_normalization",
+                            "verified_at": datetime.now(timezone.utc).isoformat(),
+                            "request": {
+                                "method": "GET",
+                                "url": variant_url,
+                                "verification_type": "differential_path_normalization",
+                            },
+                            "response": {
+                                "status": status,
+                                "baseline_status": base_status,
+                                "body_snippet": body[:500],
+                            },
+                            "captured_response": {"body": body[:2000]},
+                            "evidence_quote": quote,
+                            "observed_delta": (
+                                f"{path} returned {base_status}; {variant_path} returned 200 "
+                                f"(random control status={ctrl_status})"
+                            ),
+                            "negative_control": {
+                                "baseline_status": base_status,
+                                "random_path_status": ctrl_status,
+                            },
+                        },
+                    },
+                ))
+                break
 
     # -- 2. SSRF URL-parameter canary ----------------------------------------
 

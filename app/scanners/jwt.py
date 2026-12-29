@@ -306,6 +306,54 @@ class JWTScanner(BaseScanner):
                     "Token appears in a URL query string, where it leaks via logs, history, and referrers.",
                     "LIKELY", alg)
 
+        # Embedded JWK header parameter (CVE-2018-0114 class)
+        if isinstance(header.get("jwk"), dict):
+            finding(Severity.HIGH, "JWT Header Contains Embedded jwk Key",
+                    "Token header embeds a JSON Web Key (jwk). Servers that verify tokens "
+                    "using the embedded key allow arbitrary token forgery.",
+                    "LIKELY", '"jwk"', {"cwe": "CWE-347"})
+
+        # Untrusted remote key URL headers (jku / x5u)
+        target_host = (urlparse(self._settings.url or "").hostname or "").lower()
+        for url_hdr in ("jku", "x5u"):
+            raw_hdr_url = header.get(url_hdr)
+            if isinstance(raw_hdr_url, str) and raw_hdr_url.strip():
+                up = urlparse(raw_hdr_url.strip())
+                hdr_host = (up.hostname or "").lower()
+                insecure_scheme = up.scheme.lower() == "http" and hdr_host not in ("localhost", "127.0.0.1", "::1")
+                external_host = bool(target_host and hdr_host and hdr_host != target_host)
+                if insecure_scheme or external_host or up.scheme.lower() not in ("http", "https"):
+                    reason = "plain HTTP" if insecure_scheme else (
+                        f"external host '{hdr_host}'" if external_host else f"unexpected scheme '{up.scheme}'"
+                    )
+                    finding(
+                        Severity.HIGH,
+                        f"JWT Header Uses Untrusted {url_hdr} URL",
+                        f"Token header declares {url_hdr} pointing to {reason}, enabling key spoofing or SSRF if fetched unvalidated.",
+                        "LIKELY", f'"{url_hdr}"',
+                        {"cwe": "CWE-347", "header_url_host": hdr_host},
+                    )
+
+        # Suspicious kid header parameter (path traversal / SQLi)
+        kid_val = header.get("kid")
+        if isinstance(kid_val, str) and kid_val:
+            if re.search(r"(?:\.\.[/\\]|^/dev/null|^/etc/|\x00)", kid_val, re.IGNORECASE):
+                finding(
+                    Severity.HIGH,
+                    "JWT Header kid Contains Path Traversal Pattern",
+                    "Token kid header contains path traversal or sensitive system path characters; "
+                    "if used in filesystem key lookup, attackers can force verification against a known file.",
+                    "LIKELY", '"kid"', {"cwe": "CWE-22"},
+                )
+            elif re.search(r"(?:['\"`;]|--|/\*|\b(?:union|select)\b)", kid_val, re.IGNORECASE):
+                finding(
+                    Severity.HIGH,
+                    "JWT Header kid Contains SQL Injection Pattern",
+                    "Token kid header contains SQL metacharacters; if concatenated into a key-lookup query, "
+                    "attackers may supply an arbitrary signing key.",
+                    "LIKELY", '"kid"', {"cwe": "CWE-89"},
+                )
+
     # -- active alg=none replay ------------------------------------------
     def _candidate_endpoints(self) -> List[str]:
         target = self._settings.url or ""
@@ -339,12 +387,20 @@ class JWTScanner(BaseScanner):
         decoded = decode_jwt(token)
         if not decoded:
             return
-        _header, payload, _sig = decoded
+        header, payload, _sig = decoded
+        orig_alg = str(header.get("alg") or "")
         forged = (
             _b64url_encode(json.dumps({"alg": "none", "typ": "JWT"},
                                       separators=(",", ":")).encode())
             + "." + _b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
             + "."
+        )
+        # Keep original alg with empty signature segment (CVE-2020-28042 class)
+        tok_parts = token.strip().split(".")
+        stripped = (
+            f"{tok_parts[0]}.{tok_parts[1]}."
+            if len(tok_parts) == 3 and orig_alg.lower() != "none"
+            else None
         )
         # Negative control: well-formed HS256 token with a bogus signature.
         # (An alg=none token with junk appended would also be accepted by a
@@ -359,6 +415,11 @@ class JWTScanner(BaseScanner):
         timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
         base_headers = {k: v for k, v in self._build_headers().items()
                         if k.lower() not in ("authorization", "cookie")}
+        probes: List[Tuple[str, Optional[str]]] = [
+            ("baseline", None), ("garbage", garbage), ("forged", forged),
+        ]
+        if stripped is not None:
+            probes.append(("stripped", stripped))
         async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
             connector=aiohttp.TCPConnector(ssl=False),
@@ -366,8 +427,7 @@ class JWTScanner(BaseScanner):
         ) as session:
             for endpoint in self._candidate_endpoints():
                 results: Dict[str, Tuple[int, str]] = {}
-                for label, auth in (("baseline", None), ("garbage", garbage),
-                                    ("forged", forged)):
+                for label, auth in probes:
                     headers = dict(base_headers)
                     if auth:
                         headers["Authorization"] = f"Bearer {auth}"
@@ -417,3 +477,36 @@ class JWTScanner(BaseScanner):
                         },
                     ))
                     return
+                if stripped is not None:
+                    stripped_status, stripped_body = results["stripped"]
+                    if (base_status in (401, 403) and garb_status in (401, 403)
+                            and stripped_status == 200 and stripped_body.strip()):
+                        quote = stripped_body.strip().splitlines()[0][:200]
+                        self._add_finding(Finding(
+                            severity=Severity.CRITICAL, category="jwt",
+                            title="JWT Empty Signature Accepted (Signature Stripped)",
+                            description=(
+                                f"{endpoint} rejected unauthenticated and garbage-signature "
+                                f"requests but accepted a token keeping alg={orig_alg} with "
+                                "its signature segment removed."
+                            ),
+                            evidence=quote, url=endpoint, confidence="VERIFIED",
+                            remediation="Verify that every JWT carries a non-empty, cryptographically valid signature before trusting claims.",
+                            metadata={
+                                "cwe": "CWE-347",
+                                "proof": _proof(
+                                    {"method": "GET", "url": endpoint,
+                                     "authorization": f"Bearer <alg={orig_alg} empty-sig token, redacted>"},
+                                    {"status": stripped_status, "body": stripped_body[:2000]},
+                                    f"baseline={base_status} garbage={garb_status} stripped=200",
+                                    quote=quote, captured=stripped_body,
+                                ),
+                                "proof_attached": True,
+                                "evidence_quote": quote,
+                                "negative_controls": {
+                                    "no_token_status": base_status,
+                                    "garbage_token_status": garb_status,
+                                },
+                            },
+                        ))
+                        return

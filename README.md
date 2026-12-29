@@ -309,6 +309,9 @@ python -m app.mcp
 | `--graphql` | Flag | `False` | Enables GraphQL schema & authorization auditor (`graphql.py`). |
 | `--llm`, `--llmapp` | Flag | `False` | Enables AI/LLM prompt injection canary scanner (`llmapp.py`). |
 | `--mcp-target` | Flag | `False` | Enables Model Context Protocol target auditor (`mcptarget.py`). |
+| `--source-dir` | Directory | None | Opt-in white-box lane: extract routes, visible auth guards and dangerous sinks from local source. Static candidates are capped at POSSIBLE and feed dynamic hypotheses when a target is also given; target may be omitted for source-only analysis. |
+| `--template-dir` | Directory | None | Run declarative YAML HTTP templates. Identical safe requests are clustered/deduplicated and a random-path host calibration suppresses soft-404/catch-all matches (`--no-template-clustering`, `--no-template-calibration` opt out). |
+| `--allow-incomplete-candidates` | Flag | `False` | Do not exit `6` when static/template/scanner/hypothesis candidates remain unresolved. |
 | `--no-scenarios` | Flag | `False` | Disables Scanner #21 (vulnerability scenario canary probes). |
 | `--no-tools` | Flag | `False` | Disables external tool execution (Nmap, Nuclei, SQLmap). |
 | `--no-dedup` | Flag | `False` | Disables SimHash clustering and cross-scanner header/cookie deduplication. |
@@ -338,6 +341,7 @@ WebRipper Recon adheres to deterministic exit codes for programmatic automation 
 | **`3`** | `TARGET_UNREACHABLE` | Target host could not be reached (connection refused, host down, DNS error). |
 | **`4`** | `RATE_LIMITED` | Target enforced HTTP 429 Too Many Requests. Increase `--delay` and retry. |
 | **`5`** | `WAF_BLOCKED` | Request traffic was intercepted by a WAF or Security Gateway (HTTP 403). |
+| **`6`** | `CANDIDATES_INCOMPLETE` | Candidate reconciliation queue has queued/testing/blocked leads. This is not a clean result. |
 
 ---
 
@@ -545,8 +549,9 @@ WebRipper returns deterministic semantic exit codes for automated CI/CD gating:
 | **`3`** | `TARGET_UNREACHABLE`| Target host could not be reached, DNS failed, or connection refused. |
 | **`4`** | `RATE_LIMITED` | HTTP 429 Too Many Requests encountered during crawl or audit. |
 | **`5`** | `WAF_BLOCKED` | WAF/CDN challenge or blocking page encountered (Cloudflare, Akamai, etc.). |
+| **`6`** | `CANDIDATES_INCOMPLETE` | Candidate queue incomplete; unresolved leads remain, so the run is not clean. |
 
-> **Exit Code Priority Hierarchy**: $2 > 3 > 5 > 4 > 1 > 0$. If both a rate limit and a critical vulnerability occur, code `2` is returned.
+> **Exit Code Priority Hierarchy**: $2 > 3 > 5 > 4 > 6 > 1 > 0$. If both a rate limit and a critical vulnerability occur, code `2` is returned.
 
 ---
 

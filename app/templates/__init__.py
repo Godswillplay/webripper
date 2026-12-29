@@ -22,6 +22,14 @@ from .parser import (
     load_templates_from_dir,
     parse_template_text,
 )
+from .clustering import (
+    HostCalibration,
+    body_similarity,
+    calibration_url,
+    cluster_key,
+    cluster_template_requests,
+    path_shape,
+)
 from .runner import (
     TemplateRunner,
     TemplateScanner,
@@ -46,6 +54,12 @@ __all__ = [
     "TemplateRunner",
     "TemplateScanner",
     "TemplateSkipRecord",
+    "HostCalibration",
+    "body_similarity",
+    "calibration_url",
+    "cluster_key",
+    "cluster_template_requests",
+    "path_shape",
     "UNSUPPORTED_SECTIONS",
     "YamlParseError",
     "extract_template_cves",

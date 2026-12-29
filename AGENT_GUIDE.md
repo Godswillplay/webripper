@@ -350,3 +350,20 @@ To ensure unhindered communication with upstream AI APIs (Claude, OpenAI, Gemini
 
 ---
 *WebRipper Recon 5.0 — Autonomous Security Agent Operational Specification.*
+
+
+## White-box lane and candidate queue
+
+- `--source-dir <dir>` is opt-in and local-only. It extracts routes/handlers,
+  visible auth guards and SQL/shell/deserialization/SSRF/file-path sinks with
+  `file:line`. Static candidates are never VERIFIED; with a target URL they
+  become priced hypotheses for dynamic checks, and without one they remain
+  blocked in the candidate queue.
+- Reports include `whitebox` and `candidate_queue`. Queue states are
+  `queued`, `testing`, `exploited-or-confirmed`, `blocked` and `discarded`.
+  An incomplete queue exits `6` (not clean) unless
+  `--allow-incomplete-candidates` is supplied.
+- Template runs cluster by method/path shape, deduplicate identical safe
+  requests, and calibrate each host with a random-path baseline to suppress
+  soft-404/catch-all template matches. Suppressed matches are recorded and
+  reconciled as discarded candidates.

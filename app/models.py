@@ -204,6 +204,10 @@ class RipperSettings:
     template_severity: str = ""   # Comma-separated template severity filter
     template_kev_only: bool = False  # Filter templates to local CISA KEV CVE IDs
     template_budget: int = 100    # Maximum HTTP requests for template checks
+    template_clustering: bool = True   # Dedupe identical safe template requests
+    template_calibration: bool = True  # Random-path host baseline vs soft-404s
+    whitebox_source_dir: str = ""  # Opt-in local source tree for white-box lane
+    candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     enable_dedup: bool = True     # SimHash clustering and submission quality guard
     feedback_profile: str = ""    # Local feedback profile name (suppression & downranking)
@@ -298,6 +302,10 @@ class RipperSettings:
             "template_severity": self.template_severity,
             "template_kev_only": self.template_kev_only,
             "template_budget": self.template_budget,
+            "template_clustering": self.template_clustering,
+            "template_calibration": self.template_calibration,
+            "whitebox_source_dir": self.whitebox_source_dir,
+            "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "enable_dedup": self.enable_dedup,
             "feedback_profile": self.feedback_profile,
@@ -764,6 +772,8 @@ class ReconReport:
     exchange_ledger: dict = field(default_factory=dict)
     coverage_ledger: dict = field(default_factory=dict)
     hypothesis_ledger: dict = field(default_factory=dict)
+    candidate_queue: dict = field(default_factory=dict)
+    whitebox: dict = field(default_factory=dict)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
 
     @property
@@ -847,6 +857,8 @@ class ReconReport:
             "exchange_ledger": self.exchange_ledger,
             "coverage_ledger": self.coverage_ledger,
             "hypothesis_ledger": self.hypothesis_ledger,
+            "candidate_queue": self.candidate_queue,
+            "whitebox": self.whitebox,
             "engagement": self.engagement,
         }
         if getattr(self, "unreachable", False):

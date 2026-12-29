@@ -4,7 +4,8 @@ CLI / Headless engine & Interactive Wizard for WebRipper Recon 5.0.
 Provides dual-mode operational flexibility:
   1. Interactive Terminal Wizard for human operators (prompt-driven)
   2. Deterministic Headless Mode for AI agents (Claude Code, Antigravity, Cursor) & CI/CD
-     with semantic exit codes (0=clean, 1=error, 2=critical/high, 3=target unreachable, 4=rate limited, 5=WAF blocked).
+     with semantic exit codes (0=clean, 1=error, 2=critical/high, 3=target unreachable,
+     4=rate limited, 5=WAF blocked, 6=candidate queue incomplete).
 """
 
 from __future__ import annotations
@@ -105,6 +106,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--template-severity", dest="template_severity", default="", help="Comma-separated template severities to select (e.g. high,critical)")
     p.add_argument("--template-kev-only", dest="template_kev_only", action="store_true", help="Run only templates whose CVE IDs appear in local CISA KEV intel")
     p.add_argument("--template-budget", dest="template_budget", type=int, default=100, help="Maximum HTTP requests for template checks (default: 100)")
+    p.add_argument("--no-template-clustering", dest="template_clustering", action="store_false", default=True, help="Disable deduplication of identical safe template requests")
+    p.add_argument("--no-template-calibration", dest="template_calibration", action="store_false", default=True, help="Disable random-path host calibration for template soft-404 suppression")
+    p.add_argument("--source-dir", "--whitebox-source-dir", dest="whitebox_source_dir", default="", help="Opt-in local source tree for white-box route/guard/sink candidates (target optional)")
+    p.add_argument("--allow-incomplete-candidates", dest="candidate_fail_on_incomplete", action="store_false", default=True, help="Do not exit 6 when the candidate reconciliation queue is incomplete")
     p.add_argument("--no-tools", action="store_true", help="Skip external tool orchestration (nmap, nuclei, etc.)")
     p.add_argument("--no-zap", dest="no_zap", action="store_true", help="Disable OWASP ZAP passive proxy inspection")
     p.add_argument("--tool-timeout", dest="tool_timeout", type=int, default=120, help="Timeout for external tools in seconds (default: 120)")
@@ -574,6 +579,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
       3 = Target unreachable (connection refused, host down, DNS error)
       4 = Rate-limited by target (429 Too Many Requests)
       5 = Target blocked audit via WAF / Security Gateway (403 Cloudflare/Akamai)
+      6 = Candidate reconciliation queue incomplete (not a clean result)
     """
     # 0. Subcommand dispatch BEFORE root parser.parse_args()
     raw_args = list(args) if args is not None else list(sys.argv[1:])
@@ -691,8 +697,12 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     if opts.json_stream:
         opts.quiet = True
 
-    # 4. Target resolution
+    # 3.5 White-box-only mode: a local source tree needs no target URL.
     primary_url = opts.target or opts.url or opts.target_flag or ""
+    if getattr(opts, "whitebox_source_dir", "") and not primary_url and not opts.urls:
+        return _execute_whitebox_only(opts)
+
+    # 4. Target resolution
     if not primary_url and not opts.urls:
         # If no arguments provided in CLI invocation, guide user to wizard
         if not args:
@@ -732,7 +742,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
         return 1
 
     worst_exit_code = 0
-    _EXIT_CODE_PRIORITY = {2: 50, 3: 40, 5: 30, 4: 20, 1: 10, 0: 0}
+    _EXIT_CODE_PRIORITY = {2: 60, 3: 50, 5: 40, 4: 30, 6: 20, 1: 10, 0: 0}
 
     for i, url in enumerate(targets, 1):
         if len(targets) > 1 and not opts.quiet:
@@ -1036,7 +1046,7 @@ def _execute_plan_file(plan_path: str, overrides: Optional[Any] = None) -> int:
     auth_mgr = build_auth_manager(plan)
     targets = [plan.target] + [t for t in plan.targets if t != plan.target]
     worst_exit_code = 0
-    _EXIT_CODE_PRIORITY = {2: 50, 3: 40, 5: 30, 4: 20, 1: 10, 0: 0}
+    _EXIT_CODE_PRIORITY = {2: 60, 3: 50, 5: 40, 4: 30, 6: 20, 1: 10, 0: 0}
     for i, url in enumerate(targets, 1):
         rc = _scan_target(url, plan_opts, target_index=i, total_targets=len(targets), auth_manager=auth_mgr)
         if _EXIT_CODE_PRIORITY.get(rc, 0) > _EXIT_CODE_PRIORITY.get(worst_exit_code, 0):
@@ -1125,6 +1135,80 @@ def _handle_skills_subcommand(subargs: List[str]) -> int:
 
     print(_red(f"Error: Unknown skills subcommand '{subcmd}'. Expected: list, match"), file=sys.stderr)
     return 1
+
+
+def _execute_whitebox_only(opts) -> int:
+    """Run only the opt-in white-box lane against a local source tree."""
+    source_dir = (getattr(opts, "whitebox_source_dir", "") or "").strip()
+    if not source_dir or not os.path.isdir(source_dir):
+        print(_red(f"Error: Source directory not found: {source_dir}"), file=sys.stderr)
+        return 1
+    from .candidates import build_candidate_queue, queue_is_incomplete
+    from .models import ReconReport, RipReport
+    from .report import generate_html_report, generate_json_report
+    from .whitebox import WhiteBoxScanner
+
+    settings = RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        whitebox_source_dir=source_dir,
+        candidate_fail_on_incomplete=bool(
+            getattr(opts, "candidate_fail_on_incomplete", True)),
+        authorized=bool(getattr(opts, "authorized", False)),
+    )
+    result = WhiteBoxScanner(RipReport(url=""), settings).scan()
+    report = ReconReport(
+        url="",
+        start_time=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        end_time=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        settings=settings.to_dict(),
+        rip_report=RipReport(url=""),
+        scan_results=[result],
+    )
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    report.whitebox = {
+        "source_dir": meta.get("source_dir", source_dir),
+        "files_scanned": meta.get("files_scanned", 0),
+        "bytes_scanned": meta.get("bytes_scanned", 0),
+        "skipped_files": meta.get("skipped_files", 0),
+        "truncated": meta.get("truncated", False),
+        "errors": meta.get("errors", []),
+        "routes": meta.get("routes", []),
+        "candidates": meta.get("candidates", []),
+        "summary": meta.get("summary", {}),
+    }
+    report.candidate_queue = build_candidate_queue(report)
+    summary = report.candidate_queue.get("summary") or {}
+
+    out_html = opts.output if opts.output and opts.output.lower().endswith((".html", ".htm")) else None
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json") else None)
+    if getattr(opts, "out_dir", ""):
+        os.makedirs(opts.out_dir, exist_ok=True)
+        out_html = out_html or os.path.join(opts.out_dir, "recon_report.html")
+        out_json = out_json or os.path.join(opts.out_dir, "recon_report.json")
+    if out_html:
+        os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
+        with open(out_html, "w", encoding="utf-8") as fh:
+            fh.write(generate_html_report(report))
+    if out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(generate_json_report(report))
+    if not getattr(opts, "quiet", False):
+        wb = report.whitebox.get("summary") or {}
+        print(f"White-box lane: {report.whitebox.get('files_scanned', 0)} file(s), "
+              f"{wb.get('routes', 0)} route(s), {wb.get('candidates', 0)} candidate(s)")
+        print(f"Candidate queue: {summary.get('counts', {})} "
+              f"complete={summary.get('complete')} clean={summary.get('clean')}")
+        if out_html:
+            print(f"  Report: {_green(os.path.abspath(out_html))}")
+        if out_json:
+            print(f"  JSON:   {_green(os.path.abspath(out_json))}")
+    if settings.candidate_fail_on_incomplete and queue_is_incomplete(report.candidate_queue):
+        return 6
+    return 0
 
 
 def _scan_target(
@@ -1262,6 +1346,10 @@ def _scan_target(
         template_severity=getattr(opts, "template_severity", "") or "",
         template_kev_only=bool(getattr(opts, "template_kev_only", False)),
         template_budget=max(0, int(getattr(opts, "template_budget", 100))),
+        template_clustering=bool(getattr(opts, "template_clustering", True)),
+        template_calibration=bool(getattr(opts, "template_calibration", True)),
+        whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
+        candidate_fail_on_incomplete=bool(getattr(opts, "candidate_fail_on_incomplete", True)),
         authorized=bool(getattr(opts, "authorized", False)),
         enable_dedup=not getattr(opts, "no_dedup", False),
         feedback_profile=getattr(opts, "feedback_profile", "") or "",
@@ -1607,6 +1695,9 @@ def _scan_target(
             }
             if getattr(report, "scan_plan", None):
                 data["scan_plan"] = report.scan_plan
+            data["candidate_queue"] = getattr(report, "candidate_queue", {}) or {}
+            data["whitebox"] = getattr(report, "whitebox", {}) or {}
+            data["hypothesis_ledger"] = getattr(report, "hypothesis_ledger", {}) or {}
             with open(out_json, "w", encoding="utf-8") as f:
                 json_mod.dump(data, f, indent=2, default=str)
             if not opts.quiet:
@@ -1634,6 +1725,7 @@ def _scan_target(
         # 3 = Target unreachable (connection refused, DNS failure, timeout)
         # 4 = Rate limited (429)
         # 5 = WAF blocked (403)
+        # 6 = Candidate queue incomplete (unresolved leads; not clean)
         # 0 = Clean scan
         if crit > 0 or high > 0:
             return 2
@@ -1641,6 +1733,22 @@ def _scan_target(
             return 5
         if rate_limited:
             return 4
+        if getattr(settings, "candidate_fail_on_incomplete", True):
+            try:
+                from .candidates import build_candidate_queue, queue_is_incomplete
+                queue = getattr(report, "candidate_queue", None) or {}
+                if not queue:
+                    queue = build_candidate_queue(report)
+                    report.candidate_queue = queue
+                if queue_is_incomplete(queue):
+                    if not opts.quiet:
+                        summary = queue.get("summary") or {}
+                        print(_yellow(
+                            f"  Candidate queue incomplete: {summary.get('incomplete', 0)} "
+                            "unresolved candidate(s); result is not clean (exit 6)."))
+                    return 6
+            except Exception:
+                pass
         return 0
 
     except Exception as e:

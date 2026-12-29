@@ -49,6 +49,8 @@ FAMILIES: Dict[str, Tuple[str, float, int]] = {
     "known-cve": ("cves", 68.0, 1),
     "exposed-path": ("paths", 64.0, 3),
     "secrets": ("secrets", 82.0, 1),
+    "command-injection": ("vulns", 92.0, 6),
+    "deserialization": ("vulns", 90.0, 6),
 }
 
 # Keywords that let a finding confirm a hypothesis of each family.
@@ -70,6 +72,8 @@ _FAMILY_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "known-cve": ("cve", "vulnerable", "outdated"),
     "exposed-path": ("exposed", "directory listing", "backup", "sensitive"),
     "secrets": ("secret", "api key", "token", "credential", "password"),
+    "command-injection": ("command", "shell", "exec", "rce"),
+    "deserialization": ("deserial", "pickle", "unserialize", "objectinput"),
 }
 
 _ID_PARAMS = frozenset({
@@ -101,8 +105,8 @@ _FILE_PARAMS = frozenset({
 })
 
 # Scanners pinned early: they produce the surface other scanners consume.
-_DISCOVERY_TIER = {"endpoints": 0, "paths": 0, "tech": 0, "forms": 1,
-                   "javascript": 1}
+_DISCOVERY_TIER = {"whitebox": 0, "endpoints": 0, "paths": 0, "tech": 0,
+                   "forms": 1, "javascript": 1}
 # Scanners that consume other scanners' results: run late.
 _LATE_TIER = {"scenarios": 3, "cves": 2}
 # Active families the planner may skip when a budget is exhausted.
@@ -491,6 +495,33 @@ def generate_hypotheses(recon: Any, rip_report: Any = None,
             hyps.append(_make(root, "known-cve",
                               [f"detected technology {tech!r}"],
                               param=str(tech)[:60], boost=4, delay=delay))
+
+    # White-box candidates become priced dynamic hypotheses.  Static
+    # evidence raises priority but can never confirm anything by itself.
+    for result in getattr(recon, "scan_results", []) or []:
+        if str(getattr(result, "scanner_name", "")).lower() != "whitebox":
+            continue
+        for finding in getattr(result, "findings", []) or []:
+            meta = finding.metadata if isinstance(
+                getattr(finding, "metadata", None), dict) else {}
+            family = str(meta.get("check_family", "") or "").strip().lower()
+            endpoint = str(getattr(finding, "url", "") or "")
+            if family not in FAMILIES or not endpoint.startswith(("http://", "https://")):
+                continue
+            surf = _Surface(
+                url=endpoint,
+                method=str(meta.get("method", "GET") or "GET").upper(),
+                origin="whitebox",
+            )
+            signals = [
+                f"white-box candidate {meta.get('candidate_kind', 'static')}",
+                f"source {getattr(finding, 'file_path', '')}:{getattr(finding, 'line_number', 0)}",
+            ]
+            signals.extend(str(x) for x in (meta.get("signals") or []))
+            hyp = _make(surf, family, signals, boost=14.0, delay=delay)
+            hyp.source = "whitebox"
+            hyp.title = f"{family} dynamic check for white-box candidate on {_path_of(endpoint)}"
+            hyps.append(hyp)
 
     # Findings so far raise related hypotheses on the same endpoint.
     for result in getattr(recon, "scan_results", []) or []:

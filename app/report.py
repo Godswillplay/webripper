@@ -403,6 +403,62 @@ def _render_hypothesis_section_html(report: ReconReport) -> str:
     out += "</tbody></table>\n</section>\n"
     return out
 
+def _render_candidate_queue_html(report: ReconReport) -> str:
+    """Render candidate reconciliation queue and white-box summary."""
+    queue = getattr(report, "candidate_queue", None) or {}
+    summary = queue.get("summary") or {}
+    candidates = queue.get("candidates") or []
+    whitebox = getattr(report, "whitebox", None) or {}
+    if not summary and not whitebox:
+        return ""
+    out = '<section id="candidate-queue">\n<h2>Candidate Reconciliation Queue</h2>\n'
+    if whitebox:
+        wb = whitebox.get("summary") or {}
+        out += (
+            f"<p>White-box lane: {whitebox.get('files_scanned', 0)} source file(s), "
+            f"{wb.get('routes', 0)} route(s) "
+            f"({wb.get('guarded_routes', 0)} guarded, {wb.get('unguarded_routes', 0)} "
+            f"without a visible guard), {wb.get('candidates', 0)} static candidate(s). "
+            "Static evidence is capped at POSSIBLE until dynamically confirmed.</p>\n"
+        )
+    if summary:
+        counts = summary.get("counts") or {}
+        pills = "".join(
+            f'<span class="badge" style="background:#334155">{_esc(state)}: {counts.get(state, 0)}</span>'
+            for state in ("queued", "testing", "exploited-or-confirmed", "blocked", "discarded"))
+        status = "complete" if summary.get("complete") else "INCOMPLETE — not a clean result"
+        out += (
+            '<p class="section-note">Static, template, scanner and hypothesis leads '
+            'reconciled into one queue. Incomplete candidates are not clean.</p>\n'
+            f'<div class="severity-badges">{pills}</div>\n'
+            f"<p>Queue status: <strong>{_esc(status)}</strong> "
+            f"({summary.get('incomplete', 0)} incomplete of {summary.get('total', 0)}; "
+            f"CI exit code {summary.get('ci_exit_code', 0)} when incomplete).</p>\n"
+        )
+        if candidates:
+            out += (
+                '<table class="wide-table"><thead><tr><th>ID</th><th>Priority</th>'
+                '<th>Family</th><th>Candidate</th><th>Location</th><th>Sources</th>'
+                '<th>State</th><th>Reason</th></tr></thead><tbody>\n'
+            )
+            for item in candidates[:100]:
+                location = item.get("endpoint") or (
+                    f"{item.get('file_path', '')}:{item.get('line_number', 0)}"
+                    if item.get("file_path") else "")
+                out += (
+                    f"<tr><td class='mono'>{_esc(item.get('id', ''))}</td>"
+                    f"<td>{float(item.get('priority', 0)):.0f}</td>"
+                    f"<td>{_esc(item.get('family', ''))}</td>"
+                    f"<td><strong>{_esc(item.get('title', ''))}</strong></td>"
+                    f"<td class='mono'>{_esc(location)}</td>"
+                    f"<td>{_esc(', '.join(item.get('sources') or []))}</td>"
+                    f"<td>{_esc(item.get('state', ''))}</td>"
+                    f"<td>{_esc(item.get('reason', ''))}</td></tr>\n")
+            out += "</tbody></table>\n"
+    out += "</section>\n"
+    return out
+
+
 def _render_anomalies_section_html(anomaly_summary: Dict[str, Any]) -> str:
     """Render operational anomalies section (separate from vulnerabilities)."""
     total = int(anomaly_summary.get("total", 0) or 0)
@@ -616,6 +672,7 @@ def generate_html_report(report: ReconReport) -> str:
     # Findings Summary grouped by confidence (VERIFIED first) with proof attached indicator
     html += _render_findings_summary_html(findings_summary)
     html += _render_hypothesis_section_html(report)
+    html += _render_candidate_queue_html(report)
     html += _render_ledger_sections_html(report)
 
     # Scan Plan (Estimated vs Actual) when recorded
@@ -1072,6 +1129,8 @@ def generate_json_report(report: ReconReport) -> str:
         "exchange_ledger": raw.get("exchange_ledger", {}),
         "coverage_ledger": raw.get("coverage_ledger", {}),
         "hypothesis_ledger": raw.get("hypothesis_ledger", {}),
+        "candidate_queue": raw.get("candidate_queue", {}),
+        "whitebox": raw.get("whitebox", {}),
     }
     if raw.get("unreachable"):
         data["unreachable"] = True

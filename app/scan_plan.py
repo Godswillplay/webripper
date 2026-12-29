@@ -32,6 +32,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "cookies": "passive",
     "emails": "passive",
     "cves": "passive",
+    "whitebox": "passive",
     # Surface discovery
     "endpoints": "discovery",
     "paths": "discovery",

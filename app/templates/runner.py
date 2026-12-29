@@ -34,6 +34,15 @@ from .models import (
     TemplateRunReport,
     TemplateSkipRecord,
 )
+from .clustering import (
+    HostCalibration,
+    body_similarity,
+    calibration_url,
+    cluster_key,
+    cluster_template_requests,
+    is_dedupable,
+    request_signature,
+)
 from .parser import load_templates_from_dir
 from .selection import filter_templates
 
@@ -385,6 +394,8 @@ class TemplateRunner:
         delay: Optional[float] = None,
         timeout: Optional[float] = None,
         progress_callback: Optional[Callable[[ProgressEvent], None]] = None,
+        clustering: Optional[bool] = None,
+        calibration: Optional[bool] = None,
     ) -> None:
         self.settings = settings or RipperSettings()
         if max_requests is not None:
@@ -405,6 +416,19 @@ class TemplateRunner:
             self.timeout = 15.0
 
         self._callback = progress_callback
+        self.clustering = (
+            bool(getattr(self.settings, "template_clustering", True))
+            if clustering is None else bool(clustering)
+        )
+        self.calibration = (
+            bool(getattr(self.settings, "template_calibration", True))
+            if calibration is None else bool(calibration)
+        )
+        self._response_cache: Dict[Tuple[Any, ...], _HTTPResult] = {}
+        self._calibrations: Dict[Tuple[str, str], HostCalibration] = {}
+        self._deduped_requests = 0
+        self._calibration_requests = 0
+        self._cluster_runtime: Dict[str, Dict[str, Any]] = {}
         self._last_request_ts: Optional[float] = None
         self._ssl_ctx = ssl.create_default_context()
         self._ssl_ctx.check_hostname = False
@@ -555,12 +579,27 @@ class TemplateRunner:
                 })
                 return None
 
+            signature = request_signature(
+                current_method, current_url, headers, current_body,
+                follow_redirects=follow_redirects,
+            )
+            if self.clustering and is_dedupable(current_method) \
+                    and signature in self._response_cache:
+                self._deduped_requests += 1
+                self._record_cluster(current_method, current_url, deduped=True)
+                return self._response_cache[signature]
+
             if report.requests_sent >= self.max_requests:
                 report.budget_exhausted = True
                 return None
 
             report.requests_sent += 1
+            self._record_cluster(current_method, current_url, deduped=False)
             resp = self._send_single_http(current_url, current_method, headers, current_body)
+            if self.clustering and is_dedupable(current_method) and not resp.error \
+                    and not (follow_redirects and resp.status in (301, 302, 303, 307, 308)
+                             and resp.location):
+                self._response_cache[signature] = resp
 
             if not follow_redirects or resp.status not in (301, 302, 303, 307, 308) or not resp.location:
                 return resp
@@ -572,6 +611,77 @@ class TemplateRunner:
                 current_body = ""
 
         return resp
+
+    def _record_cluster(self, method: str, url: str, *, deduped: bool) -> None:
+        key = cluster_key(method, url)
+        entry = self._cluster_runtime.setdefault(key, {
+            "key": key, "sent": 0, "deduped": 0,
+        })
+        entry["deduped" if deduped else "sent"] += 1
+
+    def _calibration_for(
+        self,
+        target: str,
+        template_id: str,
+        report: TemplateRunReport,
+        headers: Dict[str, str],
+    ) -> Optional[HostCalibration]:
+        """Fetch (once per origin+auth context) a random-path baseline."""
+        origin = _origin_of(target)
+        auth_material = "|".join(
+            f"{k.lower()}={v}" for k, v in sorted(headers.items())
+            if k.lower() in ("authorization", "cookie")
+        )
+        auth_hash = hashlib.sha256(auth_material.encode("utf-8")).hexdigest()
+        cache_key = (origin, auth_hash)
+        if cache_key in self._calibrations:
+            return self._calibrations[cache_key]
+        url = calibration_url(target)
+        before = report.requests_sent
+        resp = self._dispatch(
+            url, "GET", headers, "", target, template_id, report,
+            follow_redirects=False,
+        )
+        if report.requests_sent > before:
+            self._calibration_requests += 1
+        if resp is None:
+            calibration = HostCalibration(
+                origin=origin, url=url,
+                error="calibration skipped by scope or request budget",
+            )
+        else:
+            calibration = HostCalibration(
+                origin=origin, url=url, status=resp.status,
+                body_hash=resp.body_hash, body_size=resp.body_size,
+                error=resp.error, response=resp,
+            )
+        self._calibrations[cache_key] = calibration
+        report.calibrations.append(calibration.to_dict())
+        return calibration
+
+    @staticmethod
+    def _calibration_suppresses(
+        req: TemplateRequest,
+        resp: _HTTPResult,
+        calibration: Optional[HostCalibration],
+    ) -> bool:
+        if calibration is None or not calibration.ok or calibration.response is None:
+            return False
+        baseline = calibration.response
+        baseline_matched, _ = _evaluate_matchers(
+            req.matchers, req.matchers_condition, baseline)
+        if not baseline_matched:
+            return False
+        # Negative matchers (e.g. a missing security header) can match a
+        # baseline legitimately; suppress those only when the whole
+        # response is effectively the catch-all page.
+        if any(matcher.negative for matcher in req.matchers):
+            return (
+                baseline.status == resp.status
+                and (baseline.body_hash == resp.body_hash
+                     or body_similarity(baseline.body, resp.body) >= 0.92)
+            )
+        return True
 
     def run(
         self,
@@ -591,6 +701,12 @@ class TemplateRunner:
             return report
 
         base_vars = build_target_variables(target)
+        self._response_cache = {}
+        self._calibrations = {}
+        self._deduped_requests = 0
+        self._calibration_requests = 0
+        self._cluster_runtime = {}
+        report.clusters = cluster_template_requests(templates)
 
         for tmpl in templates:
             if tmpl.skipped or not tmpl.requests:
@@ -675,6 +791,24 @@ class TemplateRunner:
                     if not matched:
                         continue
 
+                    calibration = None
+                    if self.calibration and req.negative_control is None:
+                        calibration = self._calibration_for(
+                            target, tmpl.id, report, final_headers)
+                        if self._calibration_suppresses(req, resp, calibration):
+                            report.suppressed_matches.append({
+                                "template_id": tmpl.id,
+                                "url": resolved_url,
+                                "method": req.method,
+                                "severity": tmpl.info.severity,
+                                "reason": (
+                                    "host calibration baseline also matched "
+                                    "(soft-404/catch-all response)"
+                                ),
+                                "calibration": calibration.to_dict() if calibration else {},
+                            })
+                            continue
+
                     extracted, var_updates = _run_extractors(req.extractors, resp)
                     tmpl_vars.update(var_updates)
 
@@ -692,6 +826,7 @@ class TemplateRunner:
                         tmpl_vars=tmpl_vars,
                         target=target,
                         report=report,
+                        calibration=calibration,
                     )
                     report.findings.append(finding)
                     req_matched = True
@@ -706,6 +841,17 @@ class TemplateRunner:
             if tmpl_matched:
                 report.matched_templates += 1
 
+        report.cluster_stats = {
+            "planned_clusters": len(report.clusters),
+            "planned_requests": sum(c.get("requests", 0) for c in report.clusters),
+            "runtime_clusters": sorted(
+                self._cluster_runtime.values(), key=lambda c: c["key"]),
+            "deduped_requests": self._deduped_requests,
+            "calibration_requests": self._calibration_requests,
+            "suppressed_matches": len(report.suppressed_matches),
+            "clustering_enabled": self.clustering,
+            "calibration_enabled": self.calibration,
+        }
         return report
 
     def _build_finding(
@@ -724,6 +870,7 @@ class TemplateRunner:
         tmpl_vars: Dict[str, str],
         target: str,
         report: TemplateRunReport,
+        calibration: Optional[HostCalibration] = None,
     ) -> Finding:
         sev = _SEVERITY_MAP.get((tmpl.info.severity or "info").lower(), Severity.INFO)
         confidence = "POSSIBLE"
@@ -749,6 +896,10 @@ class TemplateRunner:
             meta["skipped_unsupported_features"] = list(tmpl.unsupported_features)
         if extracted:
             meta["extracted"] = extracted
+        if calibration is not None:
+            meta["calibration"] = calibration.to_dict()
+            meta["calibration_status"] = (
+                "baseline_distinct" if calibration.ok else "unavailable")
         if evidence_quote:
             meta["evidence_quote"] = evidence_quote
 
@@ -920,4 +1071,9 @@ class TemplateScanner(BaseScanner):
             budget_limit=run_report.budget_limit,
             budget_exhausted=run_report.budget_exhausted,
             scope_refusals=run_report.scope_refusals,
+            clusters=run_report.clusters,
+            cluster_stats=run_report.cluster_stats,
+            calibrations=run_report.calibrations,
+            suppressed_matches=run_report.suppressed_matches,
+            errors=run_report.errors,
         )

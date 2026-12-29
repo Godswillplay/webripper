@@ -796,6 +796,41 @@ class RipperWorker(threading.Thread):
             recon.coverage_ledger = matrix.to_dict()
         except Exception as exc:
             _notice("coverage ledger", exc)
+        # White-box lane may not have run when every target was unreachable;
+        # static candidates must still enter the reconciliation queue.
+        try:
+            source_dir = (getattr(self.settings, "whitebox_source_dir", "") or "").strip()
+            has_whitebox = any(
+                str(getattr(sr, "scanner_name", "")).lower() == "whitebox"
+                for sr in recon.scan_results)
+            if source_dir and not has_whitebox:
+                from .whitebox import WhiteBoxScanner
+                scanner = WhiteBoxScanner(
+                    getattr(recon, "rip_report", None) or RipReport(url=recon.url),
+                    self.settings, self._on_progress)
+                recon.scan_results.append(scanner.scan())
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "whitebox":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    recon.whitebox = {
+                        "source_dir": meta.get("source_dir", source_dir),
+                        "files_scanned": meta.get("files_scanned", 0),
+                        "bytes_scanned": meta.get("bytes_scanned", 0),
+                        "skipped_files": meta.get("skipped_files", 0),
+                        "truncated": meta.get("truncated", False),
+                        "errors": meta.get("errors", []),
+                        "routes": meta.get("routes", []),
+                        "candidates": meta.get("candidates", []),
+                        "summary": meta.get("summary", {}),
+                    }
+                    break
+        except Exception as exc:
+            _notice("white-box lane", exc)
+        try:
+            from .candidates import build_candidate_queue
+            recon.candidate_queue = build_candidate_queue(recon)
+        except Exception as exc:
+            _notice("candidate queue", exc)
 
     def _on_progress(self, event: ProgressEvent):
         """Forward progress events from the ripper to callback signals."""
@@ -1224,6 +1259,15 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in white-box lane: local source candidates feed the planner.
+        if (getattr(cfg, "whitebox_source_dir", "") or "").strip() or \
+                active_set & {"whitebox", "white-box", "source"}:
+            try:
+                from .whitebox import WhiteBoxScanner
+                scanners.append(WhiteBoxScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -1234,6 +1278,8 @@ class RipperWorker(threading.Thread):
                 "business": "business_logic",
                 "oidc": "oauth",
                 "logic": "business_logic",
+                "white-box": "whitebox",
+                "source": "whitebox",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

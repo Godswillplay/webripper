@@ -130,17 +130,6 @@ _REDIRECT_PAYLOADS = [
 # Parameter extraction from crawled data
 # ---------------------------------------------------------------------------
 
-def _extract_params_from_url(url: str) -> List[Tuple[str, str, str]]:
-    """Extract (base_url, param_name, original_value) from URL query string."""
-    parsed = urlparse(url)
-    params = parse_qs(parsed.query, keep_blank_values=True)
-    base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-    results = []
-    for name, values in params.items():
-        results.append((base, name, values[0] if values else ""))
-    return results
-
-
 def _inject_param(base_url: str, all_params: Dict[str, str],
                   target_param: str, payload: str) -> str:
     """Build a URL with one parameter replaced by payload, others preserved (safe against existing '?')."""

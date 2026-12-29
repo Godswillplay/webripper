@@ -264,6 +264,7 @@ class RipperSettings:
     scan_llmapp: bool = False     # AI/LLM prompt injection canary scanner (active module)
     scan_mcptarget: bool = False  # Model Context Protocol target auditor (requires opt-in)
     scan_graphql: bool = False    # GraphQL schema & authorization auditor (active module)
+    scan_api_security: bool = False  # API excessive-data/rate-limit checks (opt-in; burst needs authorized)
     scan_jwt: bool = True         # JWT decode/weak-secret offline; alg=none replay needs authorized
     scan_oauth: bool = True       # OAuth/OIDC config checks; redirect probe needs authorized
     engagement_memory: bool = True  # per-target SQLite run memory + diff (CLI)
@@ -445,6 +446,7 @@ class RipperSettings:
             "scan_llmapp": self.scan_llmapp,
             "scan_mcptarget": self.scan_mcptarget,
             "scan_graphql": self.scan_graphql,
+            "scan_api_security": self.scan_api_security,
             "scan_jwt": self.scan_jwt,
             "scan_oauth": self.scan_oauth,
             "scan_auth_session": self.scan_auth_session,
@@ -647,6 +649,18 @@ class RipReport:
 # Security findings
 # ---------------------------------------------------------------------------
 
+def normalize_confidence(value: Any) -> str:
+    """Canonical confidence: VERIFIED / LIKELY / POSSIBLE / INFO.
+
+    Case-insensitive; unknown/empty/None values become POSSIBLE so a
+    lowercase or free-form confidence can never slip past the exact
+    ``== "VERIFIED"`` proof checks elsewhere in the codebase.
+    """
+    text = str(getattr(value, "value", value) or "").strip().upper()
+    return text if text in ("VERIFIED", "LIKELY", "POSSIBLE", "INFO") \
+        else "POSSIBLE"
+
+
 def _normalize_tier(value: Any, confidence: str = "") -> str:
     tier = str(getattr(value, "value", value) or "").strip().lower().replace("_", "-")
     aliases = {"proof": "proof-gated", "verified": "proof-gated",
@@ -679,12 +693,11 @@ class Finding:
         self.tier = _normalize_tier(self.tier or meta_tier, str(self.confidence or ""))
         if isinstance(self.metadata, dict):
             self.metadata.setdefault("tier", self.tier)
-        if self.confidence is None:
-            self.confidence = "POSSIBLE"
-        elif hasattr(self.confidence, "value"):
-            self.confidence = str(self.confidence.value)
-        elif not isinstance(self.confidence, str):
-            self.confidence = str(self.confidence)
+        # object.__setattr__: normalizing must not trigger the
+        # VERIFIED->proof-gated tier upgrade in __setattr__ when an
+        # explicit non-proof tier was given at construction.
+        object.__setattr__(self, "confidence",
+                           normalize_confidence(self.confidence))
         if isinstance(self.severity, str):
             try:
                 self.severity = Severity[self.severity.upper()]
@@ -693,12 +706,7 @@ class Finding:
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "confidence":
-            if value is None:
-                value = "POSSIBLE"
-            elif hasattr(value, "value"):
-                value = str(value.value)
-            elif not isinstance(value, str):
-                value = str(value)
+            value = normalize_confidence(value)
             # A finding upgraded to VERIFIED by a validator makes a
             # proof-gated claim unless a non-proof tier was set explicitly
             # at construction (simulated/operator-confirmed stay as-is).
@@ -884,17 +892,11 @@ class AttackChainStep:
     confidence: str = "POSSIBLE"
 
     def __post_init__(self) -> None:
-        if hasattr(self.confidence, "value"):
-            self.confidence = str(self.confidence.value)
-        elif not isinstance(self.confidence, str):
-            self.confidence = str(self.confidence)
+        self.confidence = normalize_confidence(self.confidence)
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "confidence":
-            if hasattr(value, "value"):
-                value = str(value.value)
-            elif value is not None and not isinstance(value, str):
-                value = str(value)
+            value = normalize_confidence(value)
         super().__setattr__(name, value)
 
     def to_dict(self) -> dict:
@@ -921,12 +923,7 @@ class AttackChain:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.confidence is None:
-            self.confidence = "POSSIBLE"
-        elif hasattr(self.confidence, "value"):
-            self.confidence = str(self.confidence.value)
-        elif not isinstance(self.confidence, str):
-            self.confidence = str(self.confidence)
+        self.confidence = normalize_confidence(self.confidence)
         if isinstance(self.severity, str):
             try:
                 self.severity = Severity[self.severity.upper()]
@@ -935,12 +932,7 @@ class AttackChain:
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "confidence":
-            if value is None:
-                value = "POSSIBLE"
-            elif hasattr(value, "value"):
-                value = str(value.value)
-            elif not isinstance(value, str):
-                value = str(value)
+            value = normalize_confidence(value)
         elif name == "severity":
             if isinstance(value, str):
                 try:

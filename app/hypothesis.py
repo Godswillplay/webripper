@@ -113,6 +113,7 @@ _LATE_TIER = {"scenarios": 3, "cves": 2}
 ACTIVE_SCANNERS = frozenset({
     "vulns", "access", "business_logic", "bola", "cors", "scenarios",
     "graphql", "llmapp", "mcptarget", "portscan", "subdomains", "jwt", "oauth",
+    "api_security", "auth_session",
     "github_dork", "screenshots",
 })
 

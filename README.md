@@ -442,6 +442,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--no-access` | `on` | Disable forwarding-header trust and SSRF canary checks |
 | `--business-logic` | — | Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in) |
 | `--graphql` | — | Enable GraphQL schema and authorization auditor |
+| `--api-security` | — | Enable API security scanner (excessive data exposure / BOPLA and rate-limit absence; rate-limit burst requires `--authorized`; also `--scanners api_security`) |
 | `--jwt` | `on` | Enable JWT checks (default: on; alg=none replay needs --authorized) |
 | `--no-jwt` | `on` | Disable JWT checks |
 | `--oauth` | `on` | Enable OAuth/OIDC checks (default: on; redirect probe needs --authorized) |

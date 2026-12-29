@@ -295,18 +295,6 @@ def _match_brace(src: str, open_idx: int) -> int:
     return len(src) - 1
 
 
-def _match_paren(src: str, open_idx: int) -> int:
-    depth = 0
-    for i in range(open_idx, len(src)):
-        if src[i] == "(":
-            depth += 1
-        elif src[i] == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-    return len(src) - 1
-
-
 @dataclass
 class _Fn:
     name: str

@@ -227,7 +227,7 @@ def _validate_proxy_url(raw: Any) -> str:
 # Actual scanner names (app/scanners/*, templates, whitebox) plus the
 # family names plan files may use and the aliases the worker resolves.
 _VALID_SCANNERS = frozenset({
-    "access", "auth_session", "bola", "business_logic", "client_discovery", "cookies",
+    "access", "api_security", "auth_session", "bola", "business_logic", "client_discovery", "cookies",
     "cors", "cves", "dns", "emails", "endpoints", "forms", "github_dork",
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
@@ -238,7 +238,7 @@ _VALID_SCANNERS = frozenset({
     # family-level names accepted in plan files
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
-    "llm", "mcp", "mcp-target", "ports", "business", "oidc", "logic",
+    "llm", "mcp", "mcp-target", "ports", "business", "oidc", "logic", "api",
     "white-box", "source", "client", "client-discovery", "auth-session",
     "apk", "ipa",
     "supply-chain", "sbom", "deps",
@@ -878,6 +878,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lease-db", dest="lease_db_path", default="", help="Persist leased objective queue to this SQLite path (resumable)")
     p.add_argument("--lease-seconds", dest="lease_seconds", type=_float_range(0.0, 86400.0, "--lease-seconds", lo_exclusive=True), default=300.0, help="Objective lease duration in seconds (default: 300)")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
+    p.add_argument("--api-security", dest="scan_api_security", action="store_true", help="Enable API security scanner (excessive data exposure / BOPLA and rate-limit absence; rate-limit burst requires --authorized)")
     p.add_argument("--jwt", dest="scan_jwt", action="store_true", default=True, help="Enable JWT checks (default: on; alg=none replay needs --authorized)")
     p.add_argument("--no-jwt", dest="scan_jwt", action="store_false", help="Disable JWT checks")
     p.add_argument("--oauth", dest="scan_oauth", action="store_true", default=True, help="Enable OAuth/OIDC checks (default: on; redirect probe needs --authorized)")
@@ -3483,6 +3484,7 @@ def _scan_target(
         lease_db_path=getattr(opts, "lease_db_path", "") or "",
         lease_seconds=max(1.0, float(getattr(opts, "lease_seconds", 300.0) or 300.0)),
         scan_graphql=bool(getattr(opts, "graphql", False)),
+        scan_api_security=bool(getattr(opts, "scan_api_security", False)),
         scan_jwt=bool(getattr(opts, "scan_jwt", True)),
         scan_oauth=bool(getattr(opts, "scan_oauth", True)),
         scan_auth_session=bool(getattr(opts, "scan_auth_session", False)),

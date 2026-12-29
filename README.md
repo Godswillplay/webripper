@@ -406,6 +406,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--no-template-clustering` | `on` | Disable deduplication of identical safe template requests |
 | `--no-template-calibration` | `on` | Disable random-path host calibration for template soft-404 suppression |
 | `--source-dir`, `--whitebox-source-dir` | — | Opt-in local source tree for white-box route/guard/sink candidates (target optional) |
+| `--mobile-artifact`, `--mobile` | — | Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional) |
 | `--allow-incomplete-candidates` | `on` | Do not exit 6 when the candidate reconciliation queue is incomplete |
 | `--no-tools` | — | Skip external tool orchestration (nmap, nuclei, etc.) |
 | `--no-zap` | — | Disable OWASP ZAP passive proxy inspection |

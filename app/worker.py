@@ -1520,6 +1520,15 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in mobile artifact lane: offline Android/iOS package analysis.
+        if (getattr(cfg, "mobile_artifact", "") or "").strip() or \
+                active_set & {"mobile", "apk", "ipa"}:
+            try:
+                from .mobile import MobileScanner
+                scanners.append(MobileScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -1532,6 +1541,8 @@ class RipperWorker(threading.Thread):
                 "logic": "business_logic",
                 "white-box": "whitebox",
                 "source": "whitebox",
+                "apk": "mobile",
+                "ipa": "mobile",
                 "client": "client_discovery",
                 "client-discovery": "client_discovery",
             }

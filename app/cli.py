@@ -230,12 +230,13 @@ _VALID_SCANNERS = frozenset({
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
     "stored_xss", "subdomains", "tech", "templates", "tls", "vulns", "waf",
-    "whitebox",
+    "whitebox", "mobile",
     # family-level names accepted in plan files
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
     "llm", "mcp", "mcp-target", "ports", "business", "oidc", "logic",
     "white-box", "source", "client", "client-discovery", "auth-session",
+    "apk", "ipa",
 })
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -597,6 +598,10 @@ def _validate_root_opts(opts: Any) -> List[str]:
     _check_input_dir(errors, "--template-dir", opts.template_dir)
     _check_input_dir(errors, "--skills-dir", opts.skills_dir)
     _check_input_dir(errors, "--source-dir", opts.whitebox_source_dir)
+    if getattr(opts, "mobile_artifact", ""):
+        mpath = str(opts.mobile_artifact)
+        if not os.path.exists(mpath):
+            errors.append(f"--mobile-artifact path does not exist: {mpath}")
     _check_input_dir(errors, "--snapshot-dir", opts.snapshot_dir)
     _check_output_dir(errors, "--out-dir", opts.out_dir)
     _check_output_dir(errors, "--renderers-dir", opts.renderer_dir)
@@ -737,6 +742,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-template-clustering", dest="template_clustering", action="store_false", default=True, help="Disable deduplication of identical safe template requests")
     p.add_argument("--no-template-calibration", dest="template_calibration", action="store_false", default=True, help="Disable random-path host calibration for template soft-404 suppression")
     p.add_argument("--source-dir", "--whitebox-source-dir", dest="whitebox_source_dir", default="", help="Opt-in local source tree for white-box route/guard/sink candidates (target optional)")
+    p.add_argument("--mobile-artifact", "--mobile", dest="mobile_artifact", default="", help="Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional)")
     p.add_argument("--allow-incomplete-candidates", dest="candidate_fail_on_incomplete", action="store_false", default=True, help="Do not exit 6 when the candidate reconciliation queue is incomplete")
     p.add_argument("--no-tools", action="store_true", help="Skip external tool orchestration (nmap, nuclei, etc.)")
     p.add_argument("--no-zap", dest="no_zap", action="store_true", help="Disable OWASP ZAP passive proxy inspection")
@@ -1588,6 +1594,10 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     if getattr(opts, "whitebox_source_dir", "") and not primary_url and not opts.urls:
         return _execute_whitebox_only(opts)
 
+    # 3.6 Mobile-only mode: an offline Android/iOS artifact needs no target URL.
+    if getattr(opts, "mobile_artifact", "") and not primary_url and not opts.urls:
+        return _execute_mobile_only(opts)
+
     # 4. Target resolution: validate and normalise every target before
     # scanning any of them (a bad line in --urls fails the whole run).
     if not primary_url and not opts.urls:
@@ -2176,6 +2186,63 @@ def _execute_whitebox_only(opts) -> int:
     return 0
 
 
+def _execute_mobile_only(opts) -> int:
+    """Run only the opt-in offline mobile package analyzer."""
+    artifact = (getattr(opts, "mobile_artifact", "") or "").strip()
+    if not artifact or not os.path.exists(artifact):
+        print(_red(f"Error: Mobile artifact not found: {artifact}"), file=sys.stderr)
+        return 1
+    from .mobile import MobileScanner
+    from .models import ReconReport, RipReport, Severity
+    from .report import generate_html_report, generate_json_report
+
+    settings = RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        mobile_artifact=artifact,
+    )
+    result = MobileScanner(RipReport(url=""), settings).scan()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    report = ReconReport(
+        url="",
+        start_time=now_iso,
+        end_time=now_iso,
+        settings=settings.to_dict(),
+        rip_report=RipReport(url=""),
+        scan_results=[result],
+    )
+    out_html = opts.output if opts.output and opts.output.lower().endswith((".html", ".htm")) else None
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json") else None)
+    if getattr(opts, "out_dir", ""):
+        os.makedirs(opts.out_dir, exist_ok=True)
+        out_html = out_html or os.path.join(opts.out_dir, "recon_report.html")
+        out_json = out_json or os.path.join(opts.out_dir, "recon_report.json")
+    if out_html:
+        os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
+        with open(out_html, "w", encoding="utf-8") as fh:
+            fh.write(generate_html_report(report))
+    if out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(generate_json_report(report))
+    if not getattr(opts, "quiet", False):
+        meta = result.metadata if isinstance(result.metadata, dict) else {}
+        print(f"Mobile lane: platform={meta.get('platform', 'unknown')} "
+              f"package={meta.get('package_id', '') or '(unknown)'} "
+              f"files={meta.get('files_examined', 0)} "
+              f"findings={len(result.findings)}")
+        if out_html:
+            print(f"  Report: {_green(os.path.abspath(out_html))}")
+        if out_json:
+            print(f"  JSON:   {_green(os.path.abspath(out_json))}")
+    has_severe = any(
+        f.severity in (Severity.CRITICAL, Severity.HIGH) for f in result.findings
+    )
+    return 2 if has_severe else 0
+
+
 def _scan_target(
     url: str,
     opts,
@@ -2334,6 +2401,7 @@ def _scan_target(
         template_clustering=bool(getattr(opts, "template_clustering", True)),
         template_calibration=bool(getattr(opts, "template_calibration", True)),
         whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
+        mobile_artifact=getattr(opts, "mobile_artifact", "") or "",
         candidate_fail_on_incomplete=bool(getattr(opts, "candidate_fail_on_incomplete", True)),
         authorized=bool(getattr(opts, "authorized", False)),
         mode=getattr(opts, "mode", "scanner") or "scanner",

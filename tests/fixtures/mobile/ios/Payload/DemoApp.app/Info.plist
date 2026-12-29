@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.acme.demoios</string>
+    <key>CFBundleDisplayName</key>
+    <string>Acme Demo iOS</string>
+    <key>CFBundleShortVersionString</key>
+    <string>3.1.2</string>
+    <key>CFBundleVersion</key>
+    <string>312</string>
+    <key>MinimumOSVersion</key>
+    <string>12.0</string>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.acme.demoios.deeplink</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>acmedemo</string>
+            </array>
+        </dict>
+    </array>
+    <key>LSApplicationQueriesSchemes</key>
+    <array>
+        <string>fb</string>
+        <string>twitter</string>
+        <string>instagram</string>
+        <string>whatsapp</string>
+        <string>telegram</string>
+        <string>slack</string>
+        <string>zoom</string>
+        <string>uber</string>
+        <string>lyft</string>
+        <string>venmo</string>
+        <string>paypal</string>
+        <string>cashapp</string>
+        <string>googlemaps</string>
+        <string>waze</string>
+        <string>spotify</string>
+        <string>youtube</string>
+    </array>
+    <key>NSCameraUsageDescription</key>
+    <string>Scan documents</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>Track deliveries</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <true/>
+        <key>NSAllowsArbitraryLoadsForMedia</key>
+        <true/>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+        <key>NSExceptionDomains</key>
+        <dict>
+            <key>legacy.acme.example</key>
+            <dict>
+                <key>NSIncludesSubdomains</key>
+                <true/>
+                <key>NSExceptionAllowsInsecureHTTPLoads</key>
+                <true/>
+                <key>NSExceptionMinimumTLSVersion</key>
+                <string>TLSv1.0</string>
+                <key>NSExceptionRequiresForwardSecrecy</key>
+                <false/>
+                <key>NSRequiresCertificateTransparency</key>
+                <false/>
+            </dict>
+        </dict>
+        <key>NSPinnedDomains</key>
+        <dict>
+            <key>api.acme.example</key>
+            <dict>
+                <key>NSIncludesSubdomains</key>
+                <true/>
+                <key>NSPinnedLeafIdentities</key>
+                <array>
+                    <dict>
+                        <key>SPKI-SHA256-BASE64</key>
+                        <string>47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=</string>
+                    </dict>
+                </array>
+            </dict>
+        </dict>
+    </dict>
+</dict>
+</plist>

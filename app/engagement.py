@@ -141,6 +141,22 @@ def _hypothesis_key(h: Dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:24]
 
 
+_SEVERITY_WEIGHTS = {"CRITICAL": 40, "HIGH": 20, "MEDIUM": 10,
+                     "LOW": 3, "INFO": 0}
+
+
+def _severity_of(detail: Dict[str, Any]) -> str:
+    sev = str(detail.get("severity") or "INFO").upper()
+    return sev if sev in _SEVERITY_WEIGHTS else "INFO"
+
+
+def _by_severity(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Most severe first (hash order told the reader nothing)."""
+    return sorted(rows, key=lambda r: (
+        -_SEVERITY_WEIGHTS[_severity_of(r)],
+        str(r.get("title") or "").lower(), str(r.get("url") or "")))
+
+
 class EngagementStore:
     """SQLite-backed per-target run memory with diffing."""
 
@@ -265,6 +281,7 @@ class EngagementStore:
             "recorded_at": recorded_at, "previous_run_id": prev_id,
             "finding_count": len(findings), "surface_count": len(surface),
             "hypothesis_count": len(hypotheses), "diff": diff,
+            "trend": self.trend(target),
         }
 
     # -- diffing ----------------------------------------------------------
@@ -299,10 +316,31 @@ class EngagementStore:
                     "from": old_h[key].get("state"),
                     "to": new_h[key].get("state"),
                 })
+        transitions = []
+        for key in sorted(set(old_f) & set(new_f)):
+            frm, to = _severity_of(old_f[key]), _severity_of(new_f[key])
+            conf_from = str(old_f[key].get("confidence") or "")
+            conf_to = str(new_f[key].get("confidence") or "")
+            if frm != to or conf_from != conf_to:
+                transitions.append({
+                    "title": new_f[key].get("title"),
+                    "category": new_f[key].get("category"),
+                    "url": new_f[key].get("url"),
+                    "from": frm, "to": to,
+                    "confidence_from": conf_from,
+                    "confidence_to": conf_to,
+                })
+        transitions.sort(key=lambda t: (
+            -abs(_SEVERITY_WEIGHTS[t["to"]] - _SEVERITY_WEIGHTS[t["from"]]),
+            str(t.get("title") or "").lower()))
         diff = {
-            "new_findings": [new_f[k] for k in sorted(set(new_f) - set(old_f))],
-            "fixed_findings": [old_f[k] for k in sorted(set(old_f) - set(new_f))],
-            "persisting_findings": [new_f[k] for k in sorted(set(new_f) & set(old_f))],
+            "new_findings": _by_severity(
+                [new_f[k] for k in set(new_f) - set(old_f)]),
+            "fixed_findings": _by_severity(
+                [old_f[k] for k in set(old_f) - set(new_f)]),
+            "persisting_findings": _by_severity(
+                [new_f[k] for k in set(new_f) & set(old_f)]),
+            "severity_transitions": transitions,
             "new_surface": sorted(new_s - old_s),
             "removed_surface": sorted(old_s - new_s),
             "hypothesis_outcome_changes": outcome_changes,
@@ -315,6 +353,12 @@ class EngagementStore:
             "new_surface": len(diff["new_surface"]),
             "removed_surface": len(diff["removed_surface"]),
             "hypothesis_outcome_changes": len(outcome_changes),
+            "escalated": sum(
+                1 for t in transitions
+                if _SEVERITY_WEIGHTS[t["to"]] > _SEVERITY_WEIGHTS[t["from"]]),
+            "deescalated": sum(
+                1 for t in transitions
+                if _SEVERITY_WEIGHTS[t["to"]] < _SEVERITY_WEIGHTS[t["from"]]),
             "first_run": prev_id is None,
         }
         return diff
@@ -331,6 +375,54 @@ class EngagementStore:
             prev_id = int(rows[1]["id"]) if len(rows) > 1 else None
             return {"run_id": run_id, "previous_run_id": prev_id,
                     "diff": self._diff_locked(conn, prev_id, run_id)}
+
+    # -- trend ------------------------------------------------------------
+    def trend(self, target_url: str, limit: int = 20) -> Dict[str, Any]:
+        """Multi-run trend: per-run severity mix and risk weight.
+
+        Risk weight is the sum of severity weights, so a run that trades
+        three lows for one critical trends worse even though its finding
+        count fell. Direction compares the latest run with the one
+        before it (count and weight together).
+        """
+        key = target_key(target_url)
+        with _lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, recorded_at, finding_count, surface_count"
+                " FROM runs WHERE target_key = ? ORDER BY id DESC LIMIT ?",
+                (key, max(1, limit))).fetchall()
+            runs = []
+            for row in reversed(rows):
+                counts = {sev: 0 for sev in _SEVERITY_WEIGHTS}
+                for detail_row in conn.execute(
+                        "SELECT detail_json FROM run_findings"
+                        " WHERE run_id = ?", (row["id"],)):
+                    detail = json.loads(detail_row["detail_json"] or "{}")
+                    counts[_severity_of(detail)] += 1
+                runs.append({
+                    "run_id": int(row["id"]),
+                    "recorded_at": row["recorded_at"],
+                    "finding_count": int(row["finding_count"]),
+                    "surface_count": int(row["surface_count"]),
+                    "severity_counts": counts,
+                    "risk_weight": sum(
+                        _SEVERITY_WEIGHTS[sev] * n
+                        for sev, n in counts.items()),
+                })
+        if not runs:
+            return {"available": False, "direction": "unknown", "runs": []}
+        if len(runs) == 1:
+            direction = "first-run"
+        else:
+            prev, latest = runs[-2], runs[-1]
+            worse = (latest["risk_weight"] > prev["risk_weight"]
+                     or latest["finding_count"] > prev["finding_count"])
+            better = (latest["risk_weight"] < prev["risk_weight"]
+                      or latest["finding_count"] < prev["finding_count"])
+            direction = ("mixed" if worse and better else
+                         "worsening" if worse else
+                         "improving" if better else "stable")
+        return {"available": True, "direction": direction, "runs": runs}
 
     # -- history ----------------------------------------------------------
     def history(self, target_url: str = "", limit: int = 20) -> List[Dict[str, Any]]:

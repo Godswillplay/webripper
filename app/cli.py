@@ -1391,9 +1391,10 @@ def _execute_history(args: List[str]) -> int:
     store = EngagementStore(opts.engagement_db_path or None)
     runs = store.history(opts.target, limit=opts.limit)
     latest = store.diff_latest(opts.target) if opts.target else None
+    trend = store.trend(opts.target, limit=opts.limit) if opts.target else None
     if opts.json_output:
-        print(json_mod.dumps({"runs": runs, "latest_diff": latest},
-                             indent=2, default=str))
+        print(json_mod.dumps({"runs": runs, "latest_diff": latest,
+                              "trend": trend}, indent=2, default=str))
         return 0
     if not runs:
         print("No engagement-memory runs recorded"
@@ -1409,7 +1410,13 @@ def _execute_history(args: List[str]) -> int:
         d = latest["diff"]["summary"]
         print(f"  Latest diff: {d['new']} new, {d['fixed']} fixed, "
               f"{d['persisting']} persisting, {d['new_surface']} new surface, "
+              f"{d.get('escalated', 0)} escalated, "
               f"{d['hypothesis_outcome_changes']} hypothesis outcome change(s)")
+        if trend and trend.get("available"):
+            weights = " -> ".join(str(r["risk_weight"])
+                                   for r in trend["runs"])
+            print(f"  Trend: {trend['direction']} "
+                  f"(risk weight {weights})")
         for f in latest["diff"]["new_findings"]:
             print(f"    {_red('[NEW]')} {f.get('title')} ({f.get('url')})")
         for f in latest["diff"]["fixed_findings"]:

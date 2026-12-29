@@ -273,6 +273,7 @@ def render_hackerone_draft(finding: Finding, target: str = "") -> str:
         f"- **Asset:** `{asset}`" if asset else "- **Asset:** _to be confirmed_",
         f"- **Severity:** {_SEVERITY_RATING.get(sev, 'None')} ({sev})",
         f"- **Confidence:** VERIFIED (proof + verbatim evidence gate passed)",
+        f"- **{_priority_line(finding)}**",
     ]
     try:
         cwe = meta.get("cwe") or getattr(finding, "cwe", "")
@@ -322,6 +323,7 @@ def render_issue_markdown(finding: Finding, target: str = "", tracker: str = "gi
         f"- **Severity:** {sev}",
         f"- **Confidence:** {conf}",
         f"- **Category:** {_single_line(getattr(finding, 'category', ''))}",
+        f"- **{_priority_line(finding)}**",
         "", "## Description", "",
         _md_prose(getattr(finding, "description", "")) or "_No description._",
         "", "## Steps to reproduce", "",
@@ -336,6 +338,7 @@ def render_issue_markdown(finding: Finding, target: str = "", tracker: str = "gi
 CSV_FIELDS = [
     "severity", "confidence", "category", "title", "url", "cwe",
     "description", "evidence", "remediation", "proof_attached",
+    "priority_score", "priority_band", "priority_sla_days", "cvss",
 ]
 
 
@@ -353,9 +356,32 @@ def _csv_safe(value: Any) -> str:
     return text
 
 
+def _priority_csv_cells(finding: Finding, scorer) -> Dict[str, str]:
+    scored = scorer(finding)
+    return {
+        "priority_score": f"{scored['score']:.1f}",
+        "priority_band": scored["band"],
+        "priority_sla_days": ("" if scored["sla_days"] is None
+                              else str(scored["sla_days"])),
+        "cvss": f"{scored['cvss']:.1f}",
+    }
+
+
+def _priority_line(finding: Finding) -> str:
+    from .report import score_finding_priority
+    scored = score_finding_priority(finding)
+    sla = (f"remediate within {scored['sla_days']} day(s)"
+           if scored["sla_days"] else "review next cycle")
+    factors = ", ".join(f["name"] for f in scored["factors"])
+    return (f"Priority: {scored['band']} ({scored['score']:.0f}/100, "
+            f"CVSS {scored['cvss']:.1f}; {sla})"
+            + (f" — factors: {factors}" if factors else ""))
+
+
 def render_csv(findings: Iterable[Finding]) -> str:
     """CSV export of findings with effective (post-gate) confidence."""
-    from .report import _confidence_cache, _effective_confidence
+    from .report import (
+        _confidence_cache, _effective_confidence, score_finding_priority)
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=CSV_FIELDS)
     writer.writeheader()
@@ -379,6 +405,7 @@ def render_csv(findings: Iterable[Finding]) -> str:
                     _clean(getattr(f, "evidence", ""))[:2024]), 1000)),
                 "remediation": _csv_safe(redact_text(getattr(f, "remediation", ""))),
                 "proof_attached": str(bool(proof_attached)).lower(),
+                **_priority_csv_cells(f, score_finding_priority),
             })
     return buf.getvalue()
 

@@ -199,6 +199,21 @@ class RipperSettings:
     renderer_dir: str = ""      # Write disclosure/issue/CSV renderer drafts here
     renderer_formats: str = ""  # Comma list: hackerone,csv,github,jira (default all)
 
+    # Auth/session depth scanner (opt-in; active probes require authorized=True)
+    scan_auth_session: bool = False
+    auth_login_url: str = ""
+    auth_logout_url: str = ""
+    auth_reset_url: str = ""
+    auth_reset_confirm_url: str = ""
+    auth_mfa_url: str = ""
+    auth_timing_url: str = ""
+    auth_test_username: str = ""
+    auth_test_password: str = ""        # never serialized in to_dict
+    auth_mfa_pending_cookie: str = ""   # never serialized in to_dict
+    auth_mfa_pending_token: str = ""    # never serialized in to_dict
+    auth_timing_samples: int = 8
+    auth_timing_min_delta_ms: float = 40.0
+
     # Dual-identity differential scanning (BOLA/IDOR & BFLA)
     identity_a_cookie: str = ""
     identity_a_token: str = ""
@@ -400,6 +415,16 @@ class RipperSettings:
             "scan_graphql": self.scan_graphql,
             "scan_jwt": self.scan_jwt,
             "scan_oauth": self.scan_oauth,
+            "scan_auth_session": self.scan_auth_session,
+            "auth_login_url": _redact_urlish(self.auth_login_url),
+            "auth_logout_url": _redact_urlish(self.auth_logout_url),
+            "auth_reset_url": _redact_urlish(self.auth_reset_url),
+            "auth_reset_confirm_url": _redact_urlish(self.auth_reset_confirm_url),
+            "auth_mfa_url": _redact_urlish(self.auth_mfa_url),
+            "auth_timing_url": _redact_urlish(self.auth_timing_url),
+            "auth_test_username": self.auth_test_username,
+            "auth_timing_samples": self.auth_timing_samples,
+            "auth_timing_min_delta_ms": self.auth_timing_min_delta_ms,
             "engagement_memory": self.engagement_memory,
             "template_dir": self.template_dir,
             "template_corpus": self.template_corpus,

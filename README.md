@@ -11,7 +11,7 @@
  [>] AGENT-NATIVE AUTOMATED RECONNAISSANCE ENGINE // PURE-CLI CYBER DEFENSE PLATFORM // PYTHON 3.11+
 ========================================================================================================
  ┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │  CORE: Pure Python 3.11+       AUDIT: 31 Scanner Modules       INTELLIGENCE: 30,296 FTS5 Recs   │
+ │  CORE: Pure Python 3.11+       AUDIT: 32 Scanner Modules       INTELLIGENCE: 30,296 FTS5 Recs   │
  │  RUNTIME: Headless / Zero-GUI  CHAINS: 17 Attack Path Correlators PROTOCOL: MCP JSON-RPC 2.0 Stdio│
  └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -109,9 +109,9 @@ flowchart TD
 
 ---
 
-## 3. The Scanner Matrix (31 modules)
+## 3. The Scanner Matrix (32 modules)
 
-`app/scanners/` contains 31 scanner modules (plus `base.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`); external CLI tool orchestration runs on top unless `--no-tools`:
+`app/scanners/` contains 32 scanner modules (plus `base.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`); external CLI tool orchestration runs on top unless `--no-tools`:
 
 | | Module | Category | Capabilities & Detection Logic |
 | :--- | :--- | :--- | :--- |
@@ -145,6 +145,7 @@ flowchart TD
 | — | `discovery.py` | Shared Helper | Consumes endpoint/path discovery metadata (params, forms, link params) for interaction scanners; not dispatched standalone. |
 | — | `jwt.py` | Auth Tokens | JWT checks (`--jwt`/`--no-jwt`; on by default, `alg=none` replay needs `--authorized`). |
 | — | `oauth.py` | Auth Flows | OAuth/OIDC checks (`--oauth`/`--no-oauth`; on by default, redirect probe needs `--authorized`). |
+| — | `auth_session.py` | Auth / Session | Proof-gated session fixation, logout invalidation, password reset flow, MFA bypass surface, and account enumeration timing checks (`--auth-session`; opt-in, active probes need `--authorized`). |
 | — | `stored_xss.py` | Client-Side | Stored-XSS rescan of previously submitted canaries. |
 | **Ext** | `app/tools/*` | CLI Tools | Coordinates external binaries (Nmap, Nikto, Nuclei, SQLmap, Gobuster, SSLScan, HTTPX, Subfinder, OWASP ZAP). |
 
@@ -417,6 +418,19 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--no-jwt` | `on` | Disable JWT checks |
 | `--oauth` | `on` | Enable OAuth/OIDC checks (default: on; redirect probe needs --authorized) |
 | `--no-oauth` | `on` | Disable OAuth/OIDC checks |
+| `--auth-session` | — | Enable auth/session depth scanner (fixation, logout, reset, MFA, timing; active probes require `--authorized`) |
+| `--auth-login-url` | — | Login endpoint URL for auth/session depth checks |
+| `--auth-logout-url` | — | Logout endpoint URL for logout-invalidation check |
+| `--auth-reset-url` | — | Password reset initiation endpoint URL |
+| `--auth-reset-confirm-url` | — | Password reset confirmation endpoint URL |
+| `--auth-mfa-url` | — | MFA/OTP verification endpoint URL |
+| `--auth-timing-url` | — | Endpoint URL for account enumeration timing check |
+| `--auth-test-user` | — | Test account username/email for auth/session checks |
+| `--auth-test-password` | — | Test account password for auth/session checks (never serialized) |
+| `--auth-mfa-pending-cookie` | — | Pre-MFA session cookie for step-skip check (never serialized) |
+| `--auth-mfa-pending-token` | — | Pre-MFA bearer token for step-skip check (never serialized) |
+| `--auth-timing-samples` | `8` | Paired samples per group for timing enumeration (4–20) |
+| `--auth-timing-min-delta-ms` | `40.0` | Minimum median delta (ms) for timing enumeration |
 | `--llm`, `--llmapp` | — | Enable AI/LLM prompt injection canary scanner |
 | `--mcp-target` | — | Enable MCP target auditor |
 | `--no-client-discovery` | `on` | Disable client-side JS/source-map discovery |

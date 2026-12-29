@@ -33,6 +33,7 @@ SCANNER_ALIASES = {
     "mcp": "mcptarget",
     "mcp-target": "mcptarget",
     "ports": "portscan",
+    "auth-session": "auth_session",
 }
 VALID_SCANNERS = frozenset(SCANNER_FAMILIES.keys()) | frozenset(SCANNER_ALIASES.keys())
 KNOWN_TOP_KEYS = frozenset({

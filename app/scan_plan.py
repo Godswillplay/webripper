@@ -50,6 +50,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "mcptarget": "active_vulns",
     # Authorization differential testing
     "bola": "authz",
+    "auth_session": "authz",
     # Network & infrastructure
     "tls": "network",
     "portscan": "network",

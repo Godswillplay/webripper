@@ -28,6 +28,8 @@ from urllib.error import HTTPError, URLError
 from ..ledger import record_exchange
 from ..models import Finding, RipperSettings
 
+_MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5MB safety cap for validator HTTP probes
+
 
 # ---------------------------------------------------------------------------
 # HTTP Response & Differential Delta Models
@@ -268,7 +270,7 @@ class BaseValidator:
 
             with opener.open(req, timeout=timeout_sec) as resp:
                 status_code = resp.status
-                raw_bytes = resp.read()
+                raw_bytes = resp.read(_MAX_RESPONSE_BYTES)
                 body = raw_bytes.decode("utf-8", errors="ignore")
                 for k, v in resp.headers.items():
                     raw_headers[k] = v
@@ -276,7 +278,7 @@ class BaseValidator:
         except HTTPError as e:
             status_code = e.code
             try:
-                raw_bytes = e.read()
+                raw_bytes = e.read(_MAX_RESPONSE_BYTES)
                 body = raw_bytes.decode("utf-8", errors="ignore")
             except Exception:
                 body = ""

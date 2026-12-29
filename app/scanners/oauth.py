@@ -241,9 +241,9 @@ class OAuthScanner(BaseScanner):
                 await asyncio.sleep(delay)
             async with session.get(url, proxy=self._get_proxy(),
                                    allow_redirects=False) as resp:
-                body = (await resp.text())[:20000]
                 if resp.status != 200:
                     return
+                body = (await resp.content.read(20000)).decode("utf-8", errors="replace")
                 doc = json.loads(body)
         except Exception:
             return
@@ -299,7 +299,8 @@ class OAuthScanner(BaseScanner):
                     await asyncio.sleep(delay)
                 async with session.get(url, proxy=self._get_proxy(),
                                        allow_redirects=False) as resp:
-                    return resp.status, resp.headers.get("Location", ""), (await resp.text())[:4000]
+                    raw = await resp.content.read(4000)
+                    return resp.status, resp.headers.get("Location", ""), raw.decode("utf-8", errors="replace")
             except Exception:
                 return 0, "", ""
 
@@ -308,15 +309,24 @@ class OAuthScanner(BaseScanner):
         # redirect (if any) must not point at the probe callback.
         base_status, base_location, _ = await fetch(authorize_url)
         status, location, body = await fetch(probe_url)
-        loc = urlparse(location)
+        try:
+            loc = urlparse(location)
+            loc_host = loc.hostname
+        except ValueError:
+            loc = None
+            loc_host = None
+        try:
+            base_loc_host = urlparse(base_location).hostname
+        except ValueError:
+            base_loc_host = None
         accepted = (
             status in (301, 302, 303, 307, 308)
-            and loc.hostname == "webripper-probe.invalid"
+            and loc_host == "webripper-probe.invalid"
         )
         # Some providers render a consent/login page that embeds the
         # unvalidated redirect_uri for later use; that alone is POSSIBLE.
         embedded = _PROBE_CALLBACK in body and status == 200
-        if accepted and urlparse(base_location).hostname != "webripper-probe.invalid":
+        if accepted and base_loc_host != "webripper-probe.invalid":
             quote = location[:200]
             self._add_finding(Finding(
                 severity=Severity.HIGH, category="oauth",
@@ -335,12 +345,12 @@ class OAuthScanner(BaseScanner):
                          "params": _redact_params(probe_params)},
                         {"status": status, "headers": {"Location": location},
                          "body": body[:1000]},
-                        f"baseline_status={base_status} probe_redirect_host={loc.hostname}",
+                        f"baseline_status={base_status} probe_redirect_host={loc_host}",
                         quote=quote, captured=f"Location: {location}\n{body}",
                     ),
                     "proof_attached": True, "evidence_quote": quote,
                     "negative_control": {"baseline_status": base_status,
-                                         "baseline_location_host": urlparse(base_location).hostname},
+                                         "baseline_location_host": base_loc_host},
                 },
             ))
         elif embedded:

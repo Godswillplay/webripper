@@ -250,7 +250,12 @@ def _exchange_from_parts(*, method: str, url: str, status: int,
     form_fields = body_params if any(t in req_ct for t in _FORM_CONTENT_TYPES) else []
     if form_fields:
         body_params = []
-    query = [k for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+    try:
+        split_url = urlsplit(url)
+        _ = split_url.port
+    except ValueError:
+        return None
+    query = [k for k, _ in parse_qsl(split_url.query, keep_blank_values=True)]
     cookies = list(cookie_names or [])
     if not cookies:
         for k, v in request_headers.items():
@@ -323,12 +328,21 @@ def import_har(data: Any, *, source: str = "import:har") -> ImportedSurface:
                 resp_body = b""
         else:
             resp_body = str(resp_text).encode("utf-8", "ignore")
-        cookie_names = [str(c.get("name")) for c in (req.get("cookies") or [])
-                        if isinstance(c, dict) and c.get("name")]
+        raw_cookies = req.get("cookies")
+        cookie_names = (
+            [str(c.get("name")) for c in raw_cookies if isinstance(c, dict) and c.get("name")]
+            if isinstance(raw_cookies, list)
+            else []
+        )
+        raw_status = resp.get("status") if isinstance(resp, dict) else 0
+        try:
+            status_int = int(raw_status) if not isinstance(raw_status, bool) and raw_status not in (None, "") else 0
+        except (TypeError, ValueError):
+            status_int = 0
         ex = _exchange_from_parts(
             method=str(req.get("method") or "GET"),
             url=str(req.get("url") or ""),
-            status=int(resp.get("status") or 0) if isinstance(resp, dict) else 0,
+            status=status_int,
             request_headers=req_headers,
             response_headers=_header_dict(resp.get("headers"))
             if isinstance(resp, dict) else {},

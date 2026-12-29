@@ -131,9 +131,12 @@ class OpenRedirectValidator(BaseValidator):
 
             # Verification check: HTTP 3xx and Location strictly redirects to external attacker domain
             if probe.status in (301, 302, 303, 307, 308) and probe_loc:
-                loc_parsed = urlparse(probe_loc)
-                loc_netloc = loc_parsed.netloc.lower()
-                target_netloc = urlparse(payload).netloc.lower()
+                try:
+                    loc_parsed = urlparse(probe_loc)
+                    loc_netloc = loc_parsed.netloc.lower()
+                    target_netloc = urlparse(payload).netloc.lower()
+                except ValueError:
+                    continue
 
                 is_external_target = bool(loc_netloc) and (loc_netloc != origin_netloc) and (
                     (target_netloc and (loc_netloc == target_netloc or loc_netloc.endswith(f".{target_netloc}")))

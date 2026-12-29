@@ -21,6 +21,7 @@ anywhere). Expired cookies are dropped and reported by name only.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -67,7 +68,9 @@ def _slug_domain(domain: str) -> str:
 def _cookie_expiry(raw: Dict[str, Any]) -> Optional[float]:
     for key in ("expirationDate", "expires", "expiry", "expire"):
         val = raw.get(key)
-        if isinstance(val, (int, float)) and val > 0:
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, (int, float)) and math.isfinite(val) and val > 0:
             # Milliseconds since epoch show up in some exports.
             return val / 1000.0 if val > 10_000_000_000 else float(val)
     return None
@@ -102,9 +105,11 @@ def _iter_cookie_dicts(data: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]
                     continue
                 if not extras["origin"]:
                     extras["origin"] = str(origin.get("origin") or "")
-                for item in origin.get("localStorage") or []:
-                    if isinstance(item, dict) and item.get("name"):
-                        extras.setdefault("storage", {})[str(item["name"])] = item.get("value", "")
+                local_storage = origin.get("localStorage")
+                if isinstance(local_storage, list):
+                    for item in local_storage:
+                        if isinstance(item, dict) and item.get("name"):
+                            extras.setdefault("storage", {})[str(item["name"])] = item.get("value", "")
         if isinstance(cookies, list):
             return [c for c in cookies if isinstance(c, dict)], extras
         if isinstance(origins, list):
@@ -137,17 +142,18 @@ def import_browser_session(
 
     by_domain: Dict[str, List[Tuple[str, str]]] = {}
     for raw in cookie_dicts:
-        name = str(raw.get("name") or "").strip()
+        name = str(raw.get("name") or "").replace("\r", "").replace("\n", "").strip()
         value = raw.get("value")
         if not name or value is None:
             result.skipped.append(f"cookie without name/value: {name or '<unnamed>'}")
             continue
+        clean_value = str(value).replace("\r", "").replace("\n", "")
         expiry = _cookie_expiry(raw)
         if expiry is not None and expiry <= now:
             result.expired_names.append(name)
             continue
         domain = str(raw.get("domain") or "").strip().lower().lstrip(".")
-        by_domain.setdefault(domain, []).append((name, str(value)))
+        by_domain.setdefault(domain, []).append((name, clean_value))
         result.cookie_names.append(name)
 
     storage = extras.get("storage") or {}
@@ -212,7 +218,7 @@ def load_browser_session_file(path: str, **kwargs: Any) -> ImportedSession:
     """
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(f"Browser session file not found: {path}")
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
         raw = fh.read()
     try:
         data = json.loads(raw)

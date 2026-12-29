@@ -358,7 +358,7 @@ class ChainVerifier:
                 resp_obj.headers = {k.lower(): v for k, v in resp.headers.items()}
                 if hasattr(resp.headers, "get_all"):
                     resp_obj.set_cookies = resp.headers.get_all("Set-Cookie") or []
-                raw_body = resp.read()
+                raw_body = resp.read(5 * 1024 * 1024)
                 resp_obj.body = raw_body.decode("utf-8", errors="ignore")
         except urllib.error.HTTPError as he:
             resp_obj.status = he.code
@@ -367,7 +367,7 @@ class ChainVerifier:
                 resp_obj.headers = {k.lower(): v for k, v in he.headers.items()}
                 if hasattr(he.headers, "get_all"):
                     resp_obj.set_cookies = he.headers.get_all("Set-Cookie") or []
-                raw_body = he.read()
+                raw_body = he.read(5 * 1024 * 1024)
                 resp_obj.body = raw_body.decode("utf-8", errors="ignore")
             except Exception:
                 pass
@@ -380,26 +380,28 @@ class ChainVerifier:
         return resp_obj
 
     def check_port_open(self, host: str, port: int, timeout: float = 2.0) -> Tuple[bool, str]:
-        """Perform a non-blocking TCP socket handshake and safe banner read."""
+        """Perform a non-blocking TCP socket handshake and safe banner read (IPv4 & IPv6)."""
         if not host:
             return False, "Missing target host"
         if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
             return False, f"Invalid port: {port}"
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
+        clean_host = host.strip()
+        if clean_host.startswith("[") and clean_host.endswith("]"):
+            clean_host = clean_host[1:-1]
         try:
-            sock.connect((host, port))
+            sock = socket.create_connection((clean_host, port), timeout=timeout)
+        except (OSError, OverflowError, ValueError) as exc:
+            return False, str(exc)
+        try:
             banner = ""
-            sock.settimeout(0.5)
+            sock.settimeout(min(timeout, 0.5) if timeout and timeout > 0 else 0.5)
             try:
                 raw = sock.recv(1024)
                 banner = raw.decode("utf-8", errors="ignore").strip()
             except (socket.timeout, OSError):
                 pass
             return True, banner
-        except (socket.timeout, ConnectionRefusedError, OSError, OverflowError, ValueError) as e:
-            return False, str(e)
         finally:
             try:
                 sock.close()

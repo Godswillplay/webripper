@@ -256,20 +256,33 @@ class OllamaClient:
 
         try:
             with urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                raw_text = resp.read().decode("utf-8", errors="ignore")
         except HTTPError as exc:
             raise RuntimeError(f"LLM API error ({exc.code}): {self._extract_error_detail(exc)}") from exc
 
-        if isinstance(data, dict) and "error" in data:
+        try:
+            data = json.loads(raw_text)
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError(f"LLM API returned malformed JSON: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise RuntimeError(f"LLM API returned unexpected JSON type: {type(data).__name__}")
+
+        if "error" in data:
             err = data["error"]
             detail = str(err.get("message", err)) if isinstance(err, dict) else str(err)
             raise RuntimeError(f"LLM API error: {detail}")
 
         if self.is_ollama:
-            return (data.get("message") or {}).get("content", "")
-        choices = data.get("choices", [])
-        if choices:
-            return (choices[0].get("message") or {}).get("content", "")
+            msg = data.get("message")
+            return str(msg.get("content", "")) if isinstance(msg, dict) else ""
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices:
+            first = choices[0]
+            if not isinstance(first, dict):
+                raise RuntimeError("LLM API returned malformed choice entry")
+            msg = first.get("message")
+            return str(msg.get("content", "")) if isinstance(msg, dict) else ""
         return ""
 
     def generate(
@@ -294,13 +307,21 @@ class OllamaClient:
         req = Request(url, data=payload, headers=self._build_headers(include_json=True), method="POST")
         try:
             with urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                raw_text = resp.read().decode("utf-8", errors="ignore")
         except HTTPError as exc:
             raise RuntimeError(f"LLM API error ({exc.code}): {self._extract_error_detail(exc)}") from exc
 
-        if isinstance(data, dict) and "error" in data:
+        try:
+            data = json.loads(raw_text)
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError(f"LLM API returned malformed JSON: {exc}") from exc
+
+        if not isinstance(data, dict):
+            raise RuntimeError(f"LLM API returned unexpected JSON type: {type(data).__name__}")
+
+        if "error" in data:
             err = data["error"]
             detail = str(err.get("message", err)) if isinstance(err, dict) else str(err)
             raise RuntimeError(f"LLM API error: {detail}")
-        return data.get("response", "")
+        return str(data.get("response", "") or "")
 

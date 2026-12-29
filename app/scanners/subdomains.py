@@ -397,7 +397,8 @@ class SubdomainScanner(BaseScanner):
             url = f"{scheme}://{subdomain}/"
             try:
                 async with session.get(url, allow_redirects=True, ssl=False, proxy=proxy) as resp:
-                    body = await resp.text(errors="ignore")
+                    raw = await resp.content.read(512 * 1024)
+                    body = raw.decode("utf-8", errors="ignore")
                     if _fingerprint_matches(fingerprint, resp.status, body.lower()):
                         return True
             except Exception:
@@ -413,7 +414,11 @@ class SubdomainScanner(BaseScanner):
             self._takeover_entries = entries
 
         sem = asyncio.Semaphore(10)
-        timeout = aiohttp.ClientTimeout(total=min(int(self._settings.timeout or 10), 10))
+        try:
+            raw_timeout = float(self._settings.timeout or 10.0)
+        except (TypeError, ValueError):
+            raw_timeout = 10.0
+        timeout = aiohttp.ClientTimeout(total=max(0.1, min(raw_timeout, 10.0)))
         proxy = self._get_proxy()
         headers = {"User-Agent": self._settings.user_agent or "WebRipper-Recon/5.0"}
 

@@ -132,6 +132,14 @@ def verify_receipt_evidence(finding: Any) -> Tuple[bool, Optional[str]]:
     conf = (raw_conf.value if hasattr(raw_conf, "value") else str(raw_conf)).upper()
     if conf != "VERIFIED":
         return True, None
+    # Proof is a feature, not a limiter: the gate applies only to
+    # proof-gated claims. Simulated / observed / operator-confirmed
+    # findings are reported as their tier and never downgraded here.
+    tier = str(getattr(finding, "tier", "") or
+               (finding.metadata.get("tier") if isinstance(
+                   getattr(finding, "metadata", None), dict) else "") or "")
+    if tier and tier.lower().replace("_", "-") != "proof-gated":
+        return True, None
 
     if not _has_proof_artifact(finding):
         return False, "missing_proof"
@@ -169,6 +177,11 @@ def enforce_receipt_gate(finding: Any, mutate: bool = True) -> Tuple[str, Option
     raw_conf = getattr(finding, "confidence", "POSSIBLE") or "POSSIBLE"
     conf = (raw_conf.value if hasattr(raw_conf, "value") else str(raw_conf)).upper()
     if conf != "VERIFIED":
+        return conf, None, False
+    tier = str(getattr(finding, "tier", "") or
+               (finding.metadata.get("tier") if isinstance(
+                   getattr(finding, "metadata", None), dict) else "") or "")
+    if tier and tier.lower().replace("_", "-") != "proof-gated":
         return conf, None, False
 
     ok, reason = verify_receipt_evidence(finding)

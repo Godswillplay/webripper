@@ -935,6 +935,19 @@ class RipperWorker(threading.Thread):
             )
         except Exception as exc:
             _notice("scan plan reconciliation", exc)
+        # Universal toolkit lanes (redteam/audit/simulate): proof is a
+        # feature, not a limiter -- tiers reported as-is.
+        try:
+            from .universal import run_universal_lanes
+            recon.mode = str(getattr(self.settings, "mode", "scanner") or "scanner")
+            universal = {} if getattr(recon, "universal", None) else run_universal_lanes(
+                self.settings,
+                approval_gate=getattr(self, "_approval_gate", None))
+            if universal:
+                recon.scan_results.extend(universal.pop("scan_results", []))
+                recon.universal = universal
+        except Exception as exc:
+            _notice("universal lanes", exc)
         try:
             from .candidates import build_candidate_queue
             recon.candidate_queue = build_candidate_queue(

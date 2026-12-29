@@ -140,6 +140,8 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
         "title": finding.title,
         "description": finding.description,
         "confidence": eff_conf,
+        "tier": str(getattr(finding, "tier", "") or meta.get("tier") or
+                    ("proof-gated" if eff_conf == "VERIFIED" else "observed")),
         "proof_attached": proof_attached,
         "evidence": evidence_str,
         "url": getattr(finding, "url", "") or "",
@@ -178,6 +180,7 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
         entry: Dict[str, Any] = {
             "severity": norm["severity"],
             "confidence": norm["confidence"],
+            "tier": norm.get("tier", "observed"),
             "category": norm["category"],
             "title": norm["title"],
             "url": norm["url"],
@@ -196,8 +199,14 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
     for c in groups:
         groups[c].sort(key=lambda x: (-_sev_rank.get(x["severity"], 0), x["title"]))
 
+    tier_counts: Dict[str, int] = {}
+    for group in groups.values():
+        for entry in group:
+            tier_counts[entry.get("tier", "observed")] = \
+                tier_counts.get(entry.get("tier", "observed"), 0) + 1
     return {
         "total": len(findings),
+        "counts_by_tier": tier_counts,
         "confidence_order": list(_CONFIDENCE_ORDER),
         "counts_by_confidence": {c: len(groups[c]) for c in _CONFIDENCE_ORDER},
         "proof_attached_count": proof_attached_count,
@@ -660,6 +669,39 @@ def _render_controls_html(report: ReconReport) -> str:
     return out
 
 
+def _render_universal_html(report: ReconReport) -> str:
+    """Per-mode universal toolkit section: tiers, denials, audit log."""
+    universal = getattr(report, "universal", None) or {}
+    mode = getattr(report, "mode", "scanner") or "scanner"
+    if not universal and mode == "scanner":
+        return ""
+    tiers = universal.get("tiers") or {}
+    out = '<section id="universal">\n'
+    out += f"<h2>Universal Toolkit — mode: {_esc(mode)}</h2>\n"
+    out += ("<p>Proof is a feature, not a limiter: proof-gated findings "
+            "passed the receipt gate; observed / simulated / "
+            "operator-confirmed findings are reported as their tier.</p>\n")
+    if tiers:
+        out += "<p>" + _esc(", ".join(f"{k}: {v}" for k, v in tiers.items())) + "</p>\n"
+    for denied in universal.get("denied") or []:
+        out += f"<p>Denied: {_esc(denied)}</p>\n"
+    audit = (universal.get("audit_log") or {}).get("entries") or []
+    if audit:
+        out += ('<table class="wide-table"><thead><tr><th>At</th><th>Action</th>'
+                '<th>Mode</th><th>Decision</th><th>Decider</th><th>Detail</th>'
+                '</tr></thead><tbody>\n')
+        for e in audit[:200]:
+            out += (f"<tr><td class='mono'>{_esc(e.get('at', ''))}</td>"
+                    f"<td class='mono'>{_esc(e.get('action', ''))}</td>"
+                    f"<td>{_esc(e.get('mode', ''))}</td>"
+                    f"<td>{_esc(e.get('decision', ''))}</td>"
+                    f"<td>{_esc(e.get('decider', ''))}</td>"
+                    f"<td>{_esc(e.get('detail', ''))}</td></tr>\n")
+        out += "</tbody></table>\n"
+    out += "</section>\n"
+    return out
+
+
 # ---------------------------------------------------------------------------
 # HTML report
 # ---------------------------------------------------------------------------
@@ -797,6 +839,7 @@ def generate_html_report(report: ReconReport) -> str:
     html += _render_hypothesis_section_html(report)
     html += _render_orchestration_html(report)
     html += _render_candidate_queue_html(report)
+    html += _render_universal_html(report)
     html += _render_controls_html(report)
     html += _render_ledger_sections_html(report)
 
@@ -1262,6 +1305,8 @@ def generate_json_report(report: ReconReport) -> str:
         "specialist_orchestration": raw.get("specialist_orchestration", {}),
         "asset_graph": raw.get("asset_graph", {}),
         "task_leases": raw.get("task_leases", {}),
+        "universal": raw.get("universal", {}),
+        "mode": raw.get("mode", "scanner"),
     }
     if raw.get("unreachable"):
         data["unreachable"] = True

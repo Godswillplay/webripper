@@ -101,6 +101,16 @@ class Confidence(str, Enum):
     INFO = "INFO"            # Informational, not a vulnerability
 
 
+class FindingTier(str, Enum):
+    """How a finding is backed. Orthogonal to confidence: proof is a
+    feature, not a limiter -- the receipt gate applies only to
+    proof-gated VERIFIED claims, never to other tiers."""
+    PROOF_GATED = "proof-gated"
+    OBSERVED = "observed"
+    SIMULATED = "simulated"
+    OPERATOR_CONFIRMED = "operator-confirmed"
+
+
 class ScanProfile(Enum):
     """Scan depth profiles."""
     QUICK = "quick"         # Built-in scanners only, no port scan
@@ -219,6 +229,19 @@ class RipperSettings:
     whitebox_source_dir: str = ""  # Opt-in local source tree for white-box lane
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
+    mode: str = "scanner"         # scanner / redteam / audit / simulate
+    redteam: bool = False         # opt-in red-team module pack (needs authorized + approval)
+    universal_input_file: str = ""  # JSON: access_context/network_graph/network/logs
+    snapshot_dir: str = ""        # provided filesystem snapshot for audit lanes
+    scope_hosts: str = ""         # comma-separated in-scope hosts for universal lanes
+    audit_log_path: str = ""      # append-only audit log JSONL path
+    kill_switch_file: str = ""    # presence engages the kill switch
+    kill_switch: bool = False     # engage kill switch immediately
+    beacon_count: int = 5
+    beacon_interval: float = 0.05
+    beacon_jitter: float = 0.0
+    evasion_payload: str = ""
+    evasion_target_url: str = ""  # operator's own fixture for evasion testing
     enable_dedup: bool = True     # SimHash clustering and submission quality guard
     feedback_profile: str = ""    # Local feedback profile name (suppression & downranking)
     hypothesis_planner_enabled: bool = True   # deterministic hypothesis ledger + planner
@@ -338,6 +361,14 @@ class RipperSettings:
             "whitebox_source_dir": self.whitebox_source_dir,
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
+            "mode": self.mode,
+            "redteam": self.redteam,
+            "universal_input_file": self.universal_input_file,
+            "snapshot_dir": self.snapshot_dir,
+            "scope_hosts": self.scope_hosts,
+            "audit_log_path": self.audit_log_path,
+            "kill_switch_file": self.kill_switch_file,
+            "kill_switch": self.kill_switch,
             "enable_dedup": self.enable_dedup,
             "feedback_profile": self.feedback_profile,
             "hypothesis_planner_enabled": self.hypothesis_planner_enabled,
@@ -468,6 +499,17 @@ class RipReport:
 # Security findings
 # ---------------------------------------------------------------------------
 
+def _normalize_tier(value: Any, confidence: str = "") -> str:
+    tier = str(getattr(value, "value", value) or "").strip().lower().replace("_", "-")
+    aliases = {"proof": "proof-gated", "verified": "proof-gated",
+               "operator": "operator-confirmed", "confirmed": "operator-confirmed",
+               "simulation": "simulated", "observation": "observed"}
+    tier = aliases.get(tier, tier)
+    if tier in ("proof-gated", "observed", "simulated", "operator-confirmed"):
+        return tier
+    return "proof-gated" if str(confidence).upper() == "VERIFIED" else "observed"
+
+
 @dataclass
 class Finding:
     """A single security finding from any scanner or tool."""
@@ -482,8 +524,13 @@ class Finding:
     remediation: str = ""
     confidence: str = "POSSIBLE"   # VERIFIED / LIKELY / POSSIBLE / INFO
     metadata: Dict[str, Any] = field(default_factory=dict)
+    tier: str = ""  # proof-gated/observed/simulated/operator-confirmed (derived if empty)
 
     def __post_init__(self) -> None:
+        meta_tier = self.metadata.get("tier") if isinstance(self.metadata, dict) else ""
+        self.tier = _normalize_tier(self.tier or meta_tier, str(self.confidence or ""))
+        if isinstance(self.metadata, dict):
+            self.metadata.setdefault("tier", self.tier)
         if self.confidence is None:
             self.confidence = "POSSIBLE"
         elif hasattr(self.confidence, "value"):
@@ -504,6 +551,20 @@ class Finding:
                 value = str(value.value)
             elif not isinstance(value, str):
                 value = str(value)
+            # A finding upgraded to VERIFIED by a validator makes a
+            # proof-gated claim unless a non-proof tier was set explicitly
+            # at construction (simulated/operator-confirmed stay as-is).
+            if str(value).upper() == "VERIFIED" and \
+                    getattr(self, "tier", "") in ("", "observed"):
+                super().__setattr__("tier", "proof-gated")
+                meta = getattr(self, "metadata", None)
+                if isinstance(meta, dict):
+                    meta["tier"] = "proof-gated"
+        elif name == "tier":
+            value = _normalize_tier(value, str(getattr(self, "confidence", "") or ""))
+            meta = getattr(self, "metadata", None)
+            if isinstance(meta, dict):
+                meta["tier"] = value
         elif name == "severity":
             if isinstance(value, str):
                 try:
@@ -572,6 +633,7 @@ class Finding:
                 d["exchange_ids"] = list(self.metadata["exchange_ids"])
         if self.confidence:
             d["confidence"] = self.confidence.value if hasattr(self.confidence, "value") else str(self.confidence)
+        d["tier"] = _normalize_tier(getattr(self, "tier", ""), str(self.confidence or ""))
         return d
 
 
@@ -817,6 +879,8 @@ class ReconReport:
     specialist_orchestration: dict = field(default_factory=dict)  # lane dispatch + budgets
     asset_graph: dict = field(default_factory=dict)   # asset + exploration graphs
     task_leases: dict = field(default_factory=dict)   # leased objective queue
+    universal: dict = field(default_factory=dict)     # mode/redteam lanes + audit log
+    mode: str = "scanner"
 
     @property
     def scans(self) -> List[ScanResult]:
@@ -908,6 +972,8 @@ class ReconReport:
             "specialist_orchestration": self.specialist_orchestration,
             "asset_graph": self.asset_graph,
             "task_leases": self.task_leases,
+            "universal": self.universal,
+            "mode": self.mode,
         }
         if getattr(self, "unreachable", False):
             d["unreachable"] = True

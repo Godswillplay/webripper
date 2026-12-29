@@ -152,6 +152,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm", "--llmapp", dest="llmapp", action="store_true", help="Enable AI/LLM prompt injection canary scanner")
     p.add_argument("--mcp-target", dest="mcptarget", action="store_true", help="Enable MCP target auditor")
     p.add_argument("--authorized", action="store_true", help="Explicit target authorization scope for active modules")
+    p.add_argument("--mode", choices=["scanner", "redteam", "audit", "simulate"], default="scanner", help="Toolkit mode: scanner (default), redteam, audit, simulate")
+    p.add_argument("--redteam", action="store_true", help="Opt-in authorized red-team module pack (requires --authorized and state-changing approval)")
+    p.add_argument("--universal-input", dest="universal_input_file", default="", help="JSON input for universal lanes (access_context, network_graph, network, logs)")
+    p.add_argument("--snapshot-dir", dest="snapshot_dir", default="", help="Provided filesystem snapshot for audit/post-exploitation analysis")
+    p.add_argument("--scope-hosts", dest="scope_hosts", default="", help="Comma-separated in-scope hosts for universal lanes")
+    p.add_argument("--audit-log", dest="audit_log_path", default="", help="Append-only audit log JSONL path for universal lanes")
+    p.add_argument("--kill-switch-file", dest="kill_switch_file", default="", help="Presence of this file engages the kill switch")
+    p.add_argument("--kill-switch", dest="kill_switch", action="store_true", help="Engage kill switch immediately")
+    p.add_argument("--beacon-count", dest="beacon_count", type=int, default=5, help="Loopback beacon simulation count")
+    p.add_argument("--beacon-interval", dest="beacon_interval", type=float, default=0.05, help="Loopback beacon interval seconds")
+    p.add_argument("--beacon-jitter", dest="beacon_jitter", type=float, default=0.0, help="Loopback beacon jitter fraction")
+    p.add_argument("--evasion-payload", dest="evasion_payload", default="", help="Benign payload for filter evasion variant testing")
+    p.add_argument("--evasion-target", dest="evasion_target_url", default="", help="Operator's own fixture URL for evasion testing")
     p.add_argument("--noise", dest="noise_profile", choices=["quiet", "normal", "loud"], default="normal", help="Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay")
     p.add_argument("--ua-rotation", dest="ua_rotation", action="store_true", help="Rotate User-Agent between requests (default: off, stable identity)")
     p.add_argument("--approval-policy", dest="approval_policy", default="", help="Approval policy per action class, e.g. 'active-probe=ask,state-changing=deny' (classes: passive, active-probe, state-changing; policies: auto, ask, deny)")
@@ -1275,6 +1288,19 @@ def _execute_whitebox_only(opts) -> int:
         candidate_fail_on_incomplete=bool(
             getattr(opts, "candidate_fail_on_incomplete", True)),
         authorized=bool(getattr(opts, "authorized", False)),
+        mode=getattr(opts, "mode", "scanner") or "scanner",
+        redteam=bool(getattr(opts, "redteam", False)),
+        universal_input_file=getattr(opts, "universal_input_file", "") or "",
+        snapshot_dir=getattr(opts, "snapshot_dir", "") or "",
+        scope_hosts=getattr(opts, "scope_hosts", "") or "",
+        audit_log_path=getattr(opts, "audit_log_path", "") or "",
+        kill_switch_file=getattr(opts, "kill_switch_file", "") or "",
+        kill_switch=bool(getattr(opts, "kill_switch", False)),
+        beacon_count=max(1, int(getattr(opts, "beacon_count", 5) or 5)),
+        beacon_interval=max(0.0, float(getattr(opts, "beacon_interval", 0.05) or 0.0)),
+        beacon_jitter=float(getattr(opts, "beacon_jitter", 0.0) or 0.0),
+        evasion_payload=getattr(opts, "evasion_payload", "") or "",
+        evasion_target_url=getattr(opts, "evasion_target_url", "") or "",
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",
@@ -1485,6 +1511,19 @@ def _scan_target(
         whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
         candidate_fail_on_incomplete=bool(getattr(opts, "candidate_fail_on_incomplete", True)),
         authorized=bool(getattr(opts, "authorized", False)),
+        mode=getattr(opts, "mode", "scanner") or "scanner",
+        redteam=bool(getattr(opts, "redteam", False)),
+        universal_input_file=getattr(opts, "universal_input_file", "") or "",
+        snapshot_dir=getattr(opts, "snapshot_dir", "") or "",
+        scope_hosts=getattr(opts, "scope_hosts", "") or "",
+        audit_log_path=getattr(opts, "audit_log_path", "") or "",
+        kill_switch_file=getattr(opts, "kill_switch_file", "") or "",
+        kill_switch=bool(getattr(opts, "kill_switch", False)),
+        beacon_count=max(1, int(getattr(opts, "beacon_count", 5) or 5)),
+        beacon_interval=max(0.0, float(getattr(opts, "beacon_interval", 0.05) or 0.0)),
+        beacon_jitter=float(getattr(opts, "beacon_jitter", 0.0) or 0.0),
+        evasion_payload=getattr(opts, "evasion_payload", "") or "",
+        evasion_target_url=getattr(opts, "evasion_target_url", "") or "",
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",

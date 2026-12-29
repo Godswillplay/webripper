@@ -47,6 +47,14 @@ _SCANNER_CLASSES: Dict[str, str] = {
     # Intended or likely mutation of target state.
     "business_logic": "state-changing",
     "stored_xss": "state-changing",
+    "redteam": "state-changing",
+    "redteam_post_exploitation": "state-changing",
+    "post_exploitation_simulation": "state-changing",
+    "c2_simulation": "state-changing",
+    "c2_beacon_simulation": "state-changing",
+    "evasion_testing": "state-changing",
+    "network_posture": "passive",
+    "network_probe": "active-probe",
 }
 
 _ALIASES = {"business": "business_logic", "logic": "business_logic",

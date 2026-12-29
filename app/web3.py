@@ -89,7 +89,7 @@ def _fingerprint(value: str) -> str:
 
 def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     """Redact key material from a snippet and bound its length."""
-    text = str(value or "")
+    text = str(value or "")[:65536]
     text = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
                   "[redacted-private-key]", text, flags=re.S)
     text = _SECRET_KV_RE.sub(
@@ -149,22 +149,22 @@ _HINTS = {
 
 
 def _flatten_lines(data: Any, prefix: str, out: List[str],
-                   budget: List[int]) -> None:
-    if budget[0] <= 0:
+                   budget: List[int], _depth: int = 0) -> None:
+    if budget[0] <= 0 or _depth > 64 or len(out) > MAX_LINES:
         return
     budget[0] -= 1
     if isinstance(data, dict):
         for key, val in list(data.items())[:2000]:
             name = f"{prefix}.{key}" if prefix else str(key)
-            _flatten_lines(val, name, out, budget)
+            _flatten_lines(val, name[:512], out, budget, _depth + 1)
     elif isinstance(data, (list, tuple)):
-        if all(not isinstance(v, (dict, list)) for v in data):
-            out.append(f"{prefix} = {list(data)!r}")
+        if all(not isinstance(v, (dict, list)) for v in list(data)[:2000]):
+            out.append(f"{prefix} = {list(data)[:2000]!r}"[:8192])
         else:
             for idx, val in enumerate(list(data)[:2000]):
-                _flatten_lines(val, f"{prefix}[{idx}]", out, budget)
+                _flatten_lines(val, f"{prefix}[{idx}]"[:512], out, budget, _depth + 1)
     elif isinstance(data, str) and "\n" in data:
-        out.extend(data.splitlines())
+        out.extend(data[:MAX_TEXT_CHARS].splitlines()[:MAX_LINES])
     elif prefix:
         out.append(f"{prefix} = {data}")
 
@@ -187,7 +187,7 @@ def _collect(data: Any, source: str, hint: str, docs: List[_Doc],
         if stripped[:1] in ("{", "["):
             try:
                 parsed = json.loads(stripped)
-            except ValueError:
+            except (ValueError, RecursionError):
                 parsed = None
             if isinstance(parsed, (dict, list)):
                 _collect(parsed, source, hint, docs, errors, depth + 1)
@@ -344,32 +344,67 @@ _FN_RE = re.compile(
     r"\b(function\s+([A-Za-z_]\w*)|constructor|fallback|receive)\s*\(")
 
 
+def _match_maps(src: str):
+    """Matching-close index for every '(' and '{', plus sorted positions
+    of '{'/';' — all in one linear pass."""
+    paren: Dict[int, int] = {}
+    brace: Dict[int, int] = {}
+    p_stack: List[int] = []
+    b_stack: List[int] = []
+    stops: List[int] = []
+    for i, ch in enumerate(src):
+        if ch == "(":
+            p_stack.append(i)
+        elif ch == ")":
+            if p_stack:
+                paren[p_stack.pop()] = i
+        elif ch == "{":
+            b_stack.append(i)
+            stops.append(i)
+        elif ch == "}":
+            if b_stack:
+                brace[b_stack.pop()] = i
+        elif ch == ";":
+            stops.append(i)
+    return paren, brace, stops
+
+
 def _parse_functions(src: str) -> List[_Fn]:
+    import bisect
+    paren_map, brace_map, stops = _match_maps(src)
     fns: List[_Fn] = []
+    body_budget = 8_000_000
+    examined = 0
     for m in _FN_RE.finditer(src):
+        examined += 1
+        if examined > 4000:
+            break
         name = m.group(2) or m.group(1)
         paren = src.find("(", m.start())
-        close = _match_paren(src, paren)
-        params_raw = src[paren + 1:close]
+        close = paren_map.get(paren, len(src) - 1)
+        params_raw = src[paren + 1:min(close, paren + 2049)]
         params = []
-        for part in params_raw.split(","):
+        for part in params_raw.split(",")[:200]:
             idents = [w for w in re.findall(r"[A-Za-z_]\w*", part)
                       if w not in ("calldata", "memory", "storage",
                                    "payable", "indexed")]
             if len(idents) >= 2:
                 params.append(idents[-1])
         # Header runs to '{' (body) or ';' (interface declaration).
-        j = close + 1
-        while j < len(src) and src[j] not in "{;":
-            j += 1
+        pos = bisect.bisect_right(stops, close)
+        j = stops[pos] if pos < len(stops) else len(src)
         if j >= len(src) or src[j] == ";":
             continue
-        header = src[close + 1:j]
-        end = _match_brace(src, j)
+        header = src[close + 1:min(j, close + 8193)]
+        end = brace_map.get(j, len(src) - 1)
+        body = src[j + 1:end]
         fns.append(_Fn(name=name, header=header, params=params,
-                       body=src[j + 1:end], body_offset=j + 1,
+                       body=body, body_offset=j + 1,
                        offset=m.start()))
-        if len(fns) >= 2000:
+        # Overlapping/unclosed bodies each rescan to EOF in later passes;
+        # cap cumulative body size so total work stays linear-ish.
+        body_budget -= len(body)
+        if len(fns) >= 2000 or body_budget <= 0:
             break
     return fns
 
@@ -1305,7 +1340,7 @@ def analyze_web3_paths(paths: Sequence[str]) -> Web3Result:
     """
     files: List[Tuple[str, str]] = []  # (path, display source)
     errors: List[str] = []
-    for raw in paths or []:
+    for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
@@ -1316,8 +1351,12 @@ def analyze_web3_paths(paths: Sequence[str]) -> Web3Result:
                         break
                     full = os.path.join(root, name)
                     files.append((full, os.path.relpath(full, path)))
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
         elif os.path.isfile(path):
-            files.append((path, os.path.basename(path)))
+            if len(files) < MAX_FILES:
+                files.append((path, os.path.basename(path)))
         else:
             errors.append(f"{path}: not found")
     docs: List[_Doc] = []

@@ -102,7 +102,7 @@ _SECRET_KV_RE = re.compile(
 
 def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     """Redact messaging secrets/PII from a snippet and bound its length."""
-    text = str(value or "")
+    text = str(value or "")[:65536]
     text = _WEBHOOK_RE.sub("[redacted-webhook-url]", text)
     text = _INVITE_RE.sub("[redacted-invite-link]", text)
     text = _SLACK_TOKEN_RE.sub("[redacted-slack-token]", text)
@@ -114,12 +114,14 @@ def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     return _forensics_redact(text, max_chars)
 
 
-def _clean_meta(value: Any) -> Any:
+def _clean_meta(value: Any, _depth: int = 0) -> Any:
+    if _depth > 32:
+        return "[truncated]"
     if isinstance(value, dict):
-        return {str(k)[:80]: _clean_meta(v)
+        return {str(k)[:80]: _clean_meta(v, _depth + 1)
                 for k, v in list(value.items())[:50]}
     if isinstance(value, (list, tuple)):
-        return [_clean_meta(v) for v in list(value)[:50]]
+        return [_clean_meta(v, _depth + 1) for v in list(value)[:50]]
     if isinstance(value, str):
         return redact_text(value, 200)
     if isinstance(value, (int, float, bool)) or value is None:
@@ -154,20 +156,20 @@ Line = Tuple[str, int, str]
 
 
 def _flatten(data: Any, prefix: str, out: List[str],
-             budget: List[int]) -> None:
-    if budget[0] <= 0:
+             budget: List[int], _depth: int = 0) -> None:
+    if budget[0] <= 0 or _depth > 64 or len(out) > MAX_LINES:
         return
     budget[0] -= 1
     if isinstance(data, dict):
         for key, val in list(data.items())[:2000]:
             name = f"{prefix}.{key}" if prefix else str(key)
-            _flatten(val, name, out, budget)
+            _flatten(val, name[:512], out, budget, _depth + 1)
     elif isinstance(data, (list, tuple)):
         for idx, val in enumerate(list(data)[:2000]):
-            _flatten(val, f"{prefix}[{idx}]", out, budget)
+            _flatten(val, f"{prefix}[{idx}]"[:512], out, budget, _depth + 1)
     elif isinstance(data, str):
         if "\n" in data:
-            out.extend(data.splitlines())
+            out.extend(data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES])
         elif prefix:
             out.append(f"{prefix} = {data}")
         else:
@@ -185,18 +187,18 @@ def _flatten(data: Any, prefix: str, out: List[str],
 def _to_lines(data: Any, source: str) -> List[Line]:
     raw: List[str] = []
     if isinstance(data, str):
-        text = data.strip()
+        text = data[:MAX_FILE_BYTES].strip()
         if text[:1] in ("{", "["):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 doc = None
             if isinstance(doc, (dict, list)):
                 _flatten(doc, "", raw, [MAX_FLATTEN_NODES])
             else:
-                raw = data.splitlines()
+                raw = data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES]
         else:
-            raw = data.splitlines()
+            raw = data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES]
     elif isinstance(data, (dict, list, tuple)):
         _flatten(data, "", raw, [MAX_FLATTEN_NODES])
     lines: List[Line] = []
@@ -630,8 +632,8 @@ def _header_findings(msg: Dict[str, Any], owned_domains: Sequence[str],
                      executives: Sequence[str], source: str
                      ) -> List[Finding]:
     headers = msg["headers"]
-    owned = [normalize_domain(d) for d in owned_domains
-             if normalize_domain(d)]
+    owned = [n for n in (normalize_domain(d)
+             for d in list(owned_domains or [])[:100]) if n]
     area = "headers"
     findings: List[Finding] = []
 
@@ -836,7 +838,7 @@ def _header_findings(msg: Dict[str, Any], owned_domains: Sequence[str],
 
     # Date anomalies
     received_dates = []
-    for received in headers.get("received") or []:
+    for received in list(headers.get("received") or [])[:100]:
         if ";" in received:
             dt = _parse_date(received.rsplit(";", 1)[1].strip())
             if dt:
@@ -953,8 +955,8 @@ def _bec_findings(msg: Dict[str, Any], owned_domains: Sequence[str],
                   executives: Sequence[str], source: str
                   ) -> List[Finding]:
     headers = msg["headers"]
-    owned = [normalize_domain(d) for d in owned_domains
-             if normalize_domain(d)]
+    owned = [n for n in (normalize_domain(d)
+             for d in list(owned_domains or [])[:100]) if n]
     subject = _first(headers, "subject")
     body = msg["body"]
     text = f"{subject}\n{body}".lower()[:200_000]
@@ -989,7 +991,7 @@ def _bec_findings(msg: Dict[str, Any], owned_domains: Sequence[str],
     if exec_hit and (sender_external or from_domain in _FREE_MAIL):
         impersonation.append(f"executive claim ('{exec_hit}') from "
                              "non-owned sender")
-    for name in executives:
+    for name in list(executives or [])[:1000]:
         if str(name).strip() and str(name).strip().lower() in display_low \
                 and sender_external:
             impersonation.append("display name matches known executive "
@@ -1045,17 +1047,21 @@ _WEBHOOK_HOSTS = ("hooks.slack.com", "discord.com/api/webhooks",
 
 
 def _iter_dicts(data: Any, budget: List[int]) -> List[Dict[str, Any]]:
+    """All dicts in a nested structure (iterative, budgeted, depth-capped)."""
     out: List[Dict[str, Any]] = []
-    if budget[0] <= 0:
-        return out
-    budget[0] -= 1
-    if isinstance(data, dict):
-        out.append(data)
-        for value in list(data.values())[:2000]:
-            out.extend(_iter_dicts(value, budget))
-    elif isinstance(data, (list, tuple)):
-        for item in list(data)[:2000]:
-            out.extend(_iter_dicts(item, budget))
+    stack: List[Tuple[Any, int]] = [(data, 0)]
+    while stack and budget[0] > 0:
+        node, depth = stack.pop()
+        budget[0] -= 1
+        if depth > 64:
+            continue
+        if isinstance(node, dict):
+            out.append(node)
+            stack.extend((v, depth + 1)
+                         for v in reversed(list(node.values())[:2000]))
+        elif isinstance(node, (list, tuple)):
+            stack.extend((v, depth + 1)
+                         for v in reversed(list(node)[:2000]))
     return out
 
 
@@ -1335,7 +1341,7 @@ def analyze_email_security(data: Any, *,
     messages_examined = 0
 
     if isinstance(data, str):
-        text = data.strip()
+        text = data[:MAX_FILE_BYTES].strip()
         if text[:1] in ("{", "["):
             try:
                 parsed = json.loads(text)
@@ -1365,7 +1371,8 @@ def analyze_email_security(data: Any, *,
     if owned_domains and data.get("owned_domains"):
         owned = _str_list(list(owned_domains) +
                           _str_list(data.get("owned_domains"), 100), 100)
-    owned = [normalize_domain(d) for d in owned if normalize_domain(d)]
+    owned = [n for n in (normalize_domain(d)
+             for d in list(owned or [])[:100]) if n]
     executives = _str_list(data.get("executives") or
                            data.get("known_executives"), 100)
 
@@ -1490,7 +1497,7 @@ def analyze_email_security_paths(paths: Sequence[str], *,
     errors: List[str] = []
     bundle: Dict[str, Any] = {}
     files: List[Tuple[str, str]] = []
-    for raw in paths or []:
+    for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
@@ -1500,8 +1507,12 @@ def analyze_email_security_paths(paths: Sequence[str], *,
                         break
                     full = os.path.join(root, name)
                     files.append((full, os.path.relpath(full, path)))
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
         elif os.path.isfile(path):
-            files.append((path, os.path.basename(path)))
+            if len(files) < MAX_FILES:
+                files.append((path, os.path.basename(path)))
         else:
             errors.append(f"{path}: not found")
 
@@ -1520,7 +1531,7 @@ def analyze_email_security_paths(paths: Sequence[str], *,
         if lower.endswith(".json"):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 doc = None
             if isinstance(doc, dict):
                 _merge_bundle(bundle, doc)

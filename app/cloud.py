@@ -10,6 +10,7 @@ calls.  All findings use ``tier="observed"`` and redact sensitive material
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import re
 import time
@@ -24,6 +25,9 @@ from .templates.yaml_loader import YamlParseError, load_yaml
 # ---------------------------------------------------------------------------
 
 _CLOUD_FILE_EXTS = (".json", ".yaml", ".yml", ".tf", ".tfvars")
+_MAX_FILE_BYTES = 4 * 1024 * 1024
+_MAX_FINDINGS = 5000
+_MAX_LIST = 10000
 
 _SENSITIVE_QUERY_RE = re.compile(r"(?i)([?&](?:sig|signature|token|sas|key)=)([^&\s'\"]+)")
 _PEM_RE = re.compile(
@@ -54,9 +58,9 @@ def _as_list(value: Any) -> List[Any]:
     if value is None:
         return []
     if isinstance(value, list):
-        return value
+        return value[:_MAX_LIST]
     if isinstance(value, tuple):
-        return list(value)
+        return list(value)[:_MAX_LIST]
     return [value]
 
 
@@ -104,6 +108,8 @@ def _cloud_finding(
     }
     if extra:
         meta.update(extra)
+    if len(findings) >= _MAX_FINDINGS:
+        return
     findings.append(
         Finding(
             severity=severity,
@@ -139,6 +145,8 @@ def _audit(ctx: Any, detail: str, decision: str = "executed") -> None:
 
 
 def _load_structured(path: Path) -> Any:
+    if path.stat().st_size > _MAX_FILE_BYTES:
+        raise ValueError(f"cloud input exceeds {_MAX_FILE_BYTES} bytes")
     text = path.read_text(encoding="utf-8", errors="ignore")
     suffix = path.suffix.lower()
     if suffix == ".json":
@@ -1524,20 +1532,24 @@ def _iter_cloud_files(root: str, max_files: int = 2000) -> Iterable[Path]:
     if not base.is_dir():
         return
     count = 0
-    for path in sorted(base.rglob("*")):
-        if count >= max_files:
-            return
-        if not path.is_file() or path.is_symlink():
-            continue
-        if path.suffix.lower() not in _CLOUD_FILE_EXTS:
-            continue
-        count += 1
-        yield path
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            if count >= max_files:
+                dirnames[:] = []
+                return
+            path = Path(dirpath) / filename
+            if path.is_symlink():
+                continue
+            if path.suffix.lower() not in _CLOUD_FILE_EXTS:
+                continue
+            count += 1
+            yield path
 
 
 def _analyze_terraform(findings: List[Finding], text: str, file_path: str) -> None:
     # AWS S3 public access block
-    for m in re.finditer(r'resource\s+"aws_s3_bucket_public_access_block"\s+"([^"]+)"\s*\{([^}]*)\}', text, re.S):
+    for m in re.finditer(r'resource\s+"aws_s3_bucket_public_access_block"\s+"([^"]+)"\s*\{([^}]{0,8192}+)\}', text, re.S):
         res_name, body = m.group(1), m.group(2)
         disabled = [
             k for k in (
@@ -1564,7 +1576,7 @@ def _analyze_terraform(findings: List[Finding], text: str, file_path: str) -> No
             )
 
     # AWS EC2 / Launch Template metadata_options
-    for m in re.finditer(r"metadata_options\s*\{([^}]*)\}", text, re.S):
+    for m in re.finditer(r"metadata_options\s*\{([^}]{0,8192}+)\}", text, re.S):
         body = m.group(1)
         meta: Dict[str, Any] = {}
         tok = re.search(r'http_tokens\s*=\s*"([^"]+)"', body, re.I)
@@ -1580,7 +1592,7 @@ def _analyze_terraform(findings: List[Finding], text: str, file_path: str) -> No
             _analyze_aws_metadata_options(findings, meta, Path(file_path).name, file_path=file_path)
 
     # Azure storage account
-    for m in re.finditer(r'resource\s+"azurerm_storage_account"\s+"([^"]+)"\s*\{([^}]*)\}', text, re.S):
+    for m in re.finditer(r'resource\s+"azurerm_storage_account"\s+"([^"]+)"\s*\{([^}]{0,8192}+)\}', text, re.S):
         res_name, body = m.group(1), m.group(2)
         acct: Dict[str, Any] = {"name": res_name}
         if re.search(r"\b(?:https_traffic_only_enabled|enable_https_traffic_only)\s*=\s*false\b", body, re.I):
@@ -1593,7 +1605,7 @@ def _analyze_terraform(findings: List[Finding], text: str, file_path: str) -> No
         _analyze_azure_storage(findings, acct, file_path=file_path)
 
     # GCP GKE workload_metadata_config
-    for m in re.finditer(r"workload_metadata_config\s*\{([^}]*)\}", text, re.S):
+    for m in re.finditer(r"workload_metadata_config\s*\{([^}]{0,8192}+)\}", text, re.S):
         body = m.group(1)
         mode_m = re.search(r'mode\s*=\s*"([^"]+)"', body, re.I)
         mode = mode_m.group(1).upper() if mode_m else ""
@@ -1629,7 +1641,7 @@ def _analyze_terraform(findings: List[Finding], text: str, file_path: str) -> No
         )
 
     # GCP GCS IAM bindings granting public access
-    for m in re.finditer(r'resource\s+"google_storage_bucket_iam_(?:binding|member)"\s+"([^"]+)"\s*\{([^}]*)\}', text, re.S):
+    for m in re.finditer(r'resource\s+"google_storage_bucket_iam_(?:binding|member)"\s+"([^"]+)"\s*\{([^}]{0,8192}+)\}', text, re.S):
         res_name, body = m.group(1), m.group(2)
         if re.search(r'\b(?:allUsers|allAuthenticatedUsers)\b', body):
             bkt_m = re.search(r'bucket\s*=\s*"([^"]+)"', body)
@@ -1749,7 +1761,8 @@ def has_cloud_snapshot_files(snapshot_dir: str) -> bool:
         if suffix in (".tf", ".tfvars"):
             return True
         try:
-            text = path.read_text(encoding="utf-8", errors="ignore")[:8192]
+            with path.open(encoding="utf-8", errors="ignore") as fh:
+                text = fh.read(8192)
         except OSError:
             continue
         markers = (
@@ -1805,8 +1818,16 @@ def analyze_cloud_snapshot(ctx: Any, snapshot_dir: str) -> ScanResult:
     started = time.time()
     findings: List[Finding] = []
     files_examined = 0
+    skipped_files = 0
     for path in _iter_cloud_files(snapshot_dir):
         _check_kill_switch(ctx)
+        try:
+            if path.stat().st_size > _MAX_FILE_BYTES:
+                skipped_files += 1
+                continue
+        except OSError:
+            skipped_files += 1
+            continue
         files_examined += 1
         rel = str(path.name)
         try:
@@ -1820,7 +1841,8 @@ def analyze_cloud_snapshot(ctx: Any, snapshot_dir: str) -> ScanResult:
             else:
                 doc = _load_structured(path)
                 _analyze_structured_doc(findings, doc, rel)
-        except (OSError, json.JSONDecodeError, YamlParseError, ValueError):
+        except (OSError, json.JSONDecodeError, YamlParseError, ValueError,
+                RecursionError):
             continue
 
     _audit(ctx, f"{len(findings)} finding(s) from {files_examined} cloud snapshot file(s)")
@@ -1829,5 +1851,6 @@ def analyze_cloud_snapshot(ctx: Any, snapshot_dir: str) -> ScanResult:
         description="AWS/Azure/GCP snapshot & IaC posture analysis",
         scan_time=time.time() - started,
         findings=findings,
-        metadata={"tier": "observed", "files_examined": files_examined},
+        metadata={"tier": "observed", "files_examined": files_examined,
+                  "skipped_files": skipped_files},
     )

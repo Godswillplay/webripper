@@ -54,6 +54,39 @@ _COMPLETION_RE = re.compile(
 )
 _PROFILE_HINTS = ("profile", "account", "settings", "/me", "user")
 _PRIVILEGE_FIELDS = {"role": "admin", "is_admin": True, "verified": True}
+_PRIVILEGE_ROLE_KEYS = frozenset({"role", "roles", "account_type", "accounttype"})
+_PRIVILEGE_BOOL_KEYS = frozenset({
+    "is_admin", "isadmin", "admin",
+    "is_staff", "isstaff",
+    "is_superuser", "issuperuser",
+    "verified", "is_verified", "isverified",
+    "email_verified", "emailverified",
+})
+_PRIVILEGE_PLAN_KEYS = frozenset({"plan", "tier", "subscription_tier", "subscriptiontier"})
+_PRIVILEGE_LIST_KEYS = frozenset({"permissions", "scopes"})
+_PRIVILEGE_STATE_KEYS = (
+    _PRIVILEGE_ROLE_KEYS | _PRIVILEGE_BOOL_KEYS | _PRIVILEGE_PLAN_KEYS | _PRIVILEGE_LIST_KEYS
+)
+_ELEVATED_ROLES = frozenset({"admin", "administrator", "superuser", "staff", "owner"})
+_ELEVATED_PLANS = frozenset({"pro", "enterprise", "admin", "unlimited", "business", "premium"})
+_PRIVILEGE_VARIANTS: List[Tuple[str, Dict[str, Any], str]] = [
+    ("role", {"role": "admin"}, "any"),
+    ("is_admin", {"is_admin": True}, "any"),
+    ("isAdmin", {"isAdmin": True}, "any"),
+    ("verified", {"verified": True}, "any"),
+    ("is_verified", {"is_verified": True}, "any"),
+    ("email_verified", {"email_verified": True}, "any"),
+    ("is_staff", {"is_staff": True}, "any"),
+    ("is_superuser", {"is_superuser": True}, "any"),
+    ("admin", {"admin": True}, "any"),
+    ("plan", {"plan": "enterprise"}, "any"),
+    ("tier", {"tier": "enterprise"}, "any"),
+    ("permissions", {"permissions": ["admin"]}, "json"),
+    ("user.role (nested)", {"user": {"role": "admin"}}, "json"),
+    ("profile.is_admin (nested)", {"profile": {"is_admin": True}}, "json"),
+    ("user[role]", {"user[role]": "admin"}, "form"),
+    ("user.role", {"user.role": "admin"}, "form"),
+]
 _TOTAL_KEYS = (
     "grand_total", "total_due", "amount_due", "discounted_total",
     "total", "subtotal", "amount", "balance",
@@ -107,7 +140,7 @@ def _extract_total(body: str) -> Optional[float]:
 
 
 def _privilege_state(body: str) -> Dict[str, Any]:
-    """role/is_admin/verified values visible in a profile response."""
+    """Privilege/verification/plan values visible in a profile response."""
     state: Dict[str, Any] = {}
     try:
         data = json.loads(body)
@@ -120,9 +153,9 @@ def _privilege_state(body: str) -> Dict[str, Any]:
             if isinstance(cur, dict):
                 for k, v in cur.items():
                     lk = k.lower()
-                    if lk in _PRIVILEGE_FIELDS and lk not in state \
-                            and isinstance(v, (str, bool, int)):
-                        state[lk] = v
+                    if lk in _PRIVILEGE_STATE_KEYS and lk not in state:
+                        if isinstance(v, (str, bool, int, list)):
+                            state[lk] = v
                     elif isinstance(v, (dict, list)):
                         stack.append(v)
             elif isinstance(cur, list):
@@ -133,15 +166,61 @@ def _privilege_state(body: str) -> Dict[str, Any]:
         state["role"] = "admin"
     if re.search(r"is_admin[\"'\s:=]+true", low):
         state["is_admin"] = True
+    if re.search(r"isadmin[\"'\s:=]+true", low):
+        state["isadmin"] = True
+    if re.search(r"\bverified[\"'\s:=]+true", low):
+        state["verified"] = True
     return state
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    return val is True or val == 1 or str(val).strip().lower() in ("true", "1")
+
+
 def _is_privileged(state: Dict[str, Any]) -> bool:
-    return (
-        str(state.get("role", "")).lower() == "admin"
-        or state.get("is_admin") is True
-        or state.get("is_admin") == 1
-    )
+    for k in _PRIVILEGE_ROLE_KEYS:
+        val = state.get(k)
+        if isinstance(val, str) and val.strip().lower() in _ELEVATED_ROLES:
+            return True
+        if isinstance(val, list) and any(str(x).strip().lower() in _ELEVATED_ROLES for x in val):
+            return True
+    for k in ("is_admin", "isadmin", "admin", "is_staff", "isstaff", "is_superuser", "issuperuser"):
+        if k in state and _is_truthy_flag(state[k]):
+            return True
+    return False
+
+
+def _newly_elevated_fields(baseline: Dict[str, Any], after: Dict[str, Any]) -> List[str]:
+    """Return privilege/verification/plan fields that flipped to an elevated value."""
+    elevated: List[str] = []
+    for k in _PRIVILEGE_ROLE_KEYS:
+        if k not in after:
+            continue
+        val_after = after[k]
+        val_base = baseline.get(k)
+        if isinstance(val_after, str) and val_after.strip().lower() in _ELEVATED_ROLES:
+            if not (isinstance(val_base, str) and val_base.strip().lower() == val_after.strip().lower()):
+                elevated.append(f"{k}={val_after}")
+        elif isinstance(val_after, list) and any(str(x).strip().lower() in _ELEVATED_ROLES for x in val_after):
+            if val_after != val_base:
+                elevated.append(f"{k}={val_after}")
+    for k in _PRIVILEGE_BOOL_KEYS:
+        if k in after and _is_truthy_flag(after[k]) and not _is_truthy_flag(baseline.get(k)):
+            elevated.append(f"{k}=true")
+    for k in _PRIVILEGE_PLAN_KEYS:
+        if k not in after:
+            continue
+        va = str(after[k]).strip().lower()
+        vb = str(baseline.get(k, "")).strip().lower()
+        if va in _ELEVATED_PLANS and va != vb:
+            elevated.append(f"{k}={after[k]}")
+    for k in _PRIVILEGE_LIST_KEYS:
+        if k in after and isinstance(after[k], list):
+            base_items = {str(x).lower() for x in (baseline.get(k) or []) if isinstance(x, str)}
+            new_items = [str(x) for x in after[k] if str(x).lower() in _ELEVATED_ROLES and str(x).lower() not in base_items]
+            if new_items:
+                elevated.append(f"{k}={new_items}")
+    return elevated
 
 
 class BusinessLogicScanner(BaseScanner):
@@ -413,15 +492,30 @@ class BusinessLogicScanner(BaseScanner):
         self, session: aiohttp.ClientSession, cand: _Candidate,
         params: Dict[str, Any], method: Optional[str] = None,
         preserve_query: bool = False,
+        content_type_override: Optional[str] = None,
     ) -> Optional[Tuple[int, str]]:
+        resp = await self._send_ex(
+            session, cand, params, method=method,
+            preserve_query=preserve_query,
+            content_type_override=content_type_override,
+        )
+        return (resp[0], resp[1]) if resp is not None else None
+
+    async def _send_ex(
+        self, session: aiohttp.ClientSession, cand: _Candidate,
+        params: Dict[str, Any], method: Optional[str] = None,
+        preserve_query: bool = False,
+        content_type_override: Optional[str] = None,
+    ) -> Optional[Tuple[int, str, str]]:
         delay = self._effective_delay()
         if delay > 0:
             await asyncio.sleep(delay)
         verb = (method or cand.method or "GET").upper()
         if verb not in ("GET", "POST", "PUT", "PATCH"):
             verb = "POST"
+        ctype = content_type_override or cand.content_type
         url, kwargs = cand.url, {}
-        if verb == "GET" or cand.content_type == "query":
+        if verb == "GET" or ctype == "query":
             if params or (not preserve_query and cand.params):
                 parsed = urlparse(url)
                 url = urlunparse(parsed._replace(query=urlencode(
@@ -429,7 +523,7 @@ class BusinessLogicScanner(BaseScanner):
             verb = "GET" if verb == "GET" else verb
             if verb != "GET":
                 kwargs["data"] = {k: str(v) for k, v in params.items()}
-        elif cand.content_type == "json":
+        elif ctype == "json":
             kwargs["json"] = params
         else:
             kwargs["data"] = {k: str(v) for k, v in params.items()}
@@ -438,7 +532,7 @@ class BusinessLogicScanner(BaseScanner):
                 verb, url, proxy=self._get_proxy(), allow_redirects=False, **kwargs
             ) as resp:
                 body = (await resp.content.read(_MAX_BODY_BYTES)).decode("utf-8", "ignore")
-                return resp.status, body
+                return resp.status, body, (resp.headers.get("Content-Type", "") or "")
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return None
 
@@ -568,15 +662,33 @@ class BusinessLogicScanner(BaseScanner):
         self, session: aiohttp.ClientSession, cand: _Candidate
     ) -> None:
         path = urlparse(cand.url).path or "/"
-        baseline = await self._send(session, cand, {}, method="GET", preserve_query=True)
+        baseline = await self._send_ex(session, cand, {}, method="GET", preserve_query=True)
         if not baseline or baseline[0] != 200:
             return
-        if _is_privileged(_privilege_state(baseline[1])):
+        base_state = _privilege_state(baseline[1])
+        if _is_privileged(base_state):
             return  # test account already privileged; nothing to prove
-        params = dict(cand.params)
-        for k, v in _PRIVILEGE_FIELDS.items():
-            params[k] = v if cand.content_type == "json" else str(v).lower() \
-                if isinstance(v, bool) else v
+
+        # Start with the candidate's own content type (form for discovery-only
+        # candidates); if baseline is JSON we also fall back to JSON below so
+        # both form-parsing APIs and strict JSON APIs are covered.
+        base_ct = (baseline[2] or "").lower()
+        effective_ctype = cand.content_type
+        json_fallback_available = (effective_ctype != "json" and "json" in base_ct)
+
+        def _format_params(base_p: Dict[str, Any], patch_p: Dict[str, Any], ctype: str) -> Dict[str, Any]:
+            merged = dict(base_p)
+            for k, v in patch_p.items():
+                if ctype == "json":
+                    merged[k] = v
+                elif isinstance(v, bool):
+                    merged[k] = str(v).lower()
+                elif isinstance(v, (dict, list)):
+                    merged[k] = json.dumps(v)
+                else:
+                    merged[k] = v
+            return merged
+
         if cand.method in ("POST", "PUT", "PATCH"):
             verbs = [cand.method]
         elif cand.allowed_methods:
@@ -586,50 +698,152 @@ class BusinessLogicScanner(BaseScanner):
             # No verb evidence: try update verbs in order; many servers
             # implement POST/PUT but not PATCH (501).
             verbs = ["PATCH", "PUT", "POST"]
-        verb, update = verbs[0], None
-        for verb in verbs:
-            update = await self._send(session, cand, params, method=verb)
-            if update and 200 <= update[0] < 300:
-                break
-        if not update or not (200 <= update[0] < 300):
-            return
-        follow = await self._send(session, cand, {}, method="GET", preserve_query=True)
-        persisted = bool(follow and follow[0] == 200
-                         and _is_privileged(_privilege_state(follow[1])))
-        echoed = _is_privileged(_privilege_state(update[1]))
+
+        # Resolve working verb using the primary combined probe first
+        primary_params = _format_params(cand.params, _PRIVILEGE_FIELDS, effective_ctype)
+        active_verb = verbs[0]
+        update = None
+        for v in verbs:
+            resp = await self._send(session, cand, primary_params, method=v,
+                                    content_type_override=effective_ctype)
+            if resp and resp[0] not in (404, 405, 501):
+                active_verb = v
+                update = resp
+                if 200 <= resp[0] < 300:
+                    break
+            elif resp and update is None:
+                update = resp
+                active_verb = v
+
+        # Retry primary as JSON if server rejected form with 415
+        if update and update[0] == 415 and effective_ctype != "json":
+            effective_ctype = "json"
+            primary_params = _format_params(cand.params, _PRIVILEGE_FIELDS, "json")
+            update = await self._send(session, cand, primary_params, method=active_verb,
+                                      content_type_override="json")
+
+        persisted = False
+        echoed = False
+        matched_variant = "combined(role,is_admin,verified)"
+        elevated_fields: List[str] = []
+        follow: Optional[Tuple[int, str]] = None
+        final_update: Optional[Tuple[int, str]] = update
+
+        if update and 200 <= update[0] < 300:
+            follow = await self._send(session, cand, {}, method="GET", preserve_query=True)
+            if follow and follow[0] == 200:
+                p_fields = _newly_elevated_fields(base_state, _privilege_state(follow[1]))
+                if p_fields:
+                    persisted = True
+                    elevated_fields = p_fields
+            if not persisted:
+                e_fields = _newly_elevated_fields(base_state, _privilege_state(update[1]))
+                if e_fields:
+                    echoed = True
+                    elevated_fields = e_fields
+
+        # If the initial form probe did not persist on a JSON-responding endpoint,
+        # retry the combined probe as JSON before trying individual variants.
+        if not persisted and json_fallback_available:
+            effective_ctype = "json"
+            json_primary = _format_params(cand.params, _PRIVILEGE_FIELDS, "json")
+            j_update = await self._send(session, cand, json_primary, method=active_verb,
+                                        content_type_override="json")
+            if j_update and 200 <= j_update[0] < 300:
+                j_follow = await self._send(session, cand, {}, method="GET", preserve_query=True)
+                if j_follow and j_follow[0] == 200:
+                    p_fields = _newly_elevated_fields(base_state, _privilege_state(j_follow[1]))
+                    if p_fields:
+                        persisted = True
+                        elevated_fields = p_fields
+                        final_update = j_update
+                        follow = j_follow
+                if not persisted and not echoed:
+                    e_fields = _newly_elevated_fields(base_state, _privilege_state(j_update[1]))
+                    if e_fields:
+                        echoed = True
+                        elevated_fields = e_fields
+                        final_update = j_update
+                        follow = j_follow
+
+        # If combined probe failed (e.g., strict 400/422 validation) or did not persist,
+        # probe individual camelCase, nested JSON, and bracket/dot form variants.
+        if not persisted:
+            best_echo: Optional[Tuple[str, List[str], Tuple[int, str], Optional[Tuple[int, str]]]] = None
+            for label, variant_fields, target_ctype in _PRIVILEGE_VARIANTS:
+                send_ctype = effective_ctype if target_ctype == "any" else target_ctype
+                # Skip form-only bracket/dot variants if server requires JSON
+                if target_ctype == "form" and effective_ctype == "json":
+                    # Still skip unless candidate originated as form
+                    if cand.content_type != "form":
+                        continue
+                # Skip JSON-only nested/list variants if candidate is explicitly form without JSON baseline
+                if target_ctype == "json" and send_ctype != "json":
+                    continue
+                v_params = _format_params(cand.params, variant_fields, send_ctype)
+                v_resp = await self._send(session, cand, v_params, method=active_verb,
+                                          content_type_override=send_ctype)
+                if not v_resp or not (200 <= v_resp[0] < 300):
+                    continue
+                v_follow = await self._send(session, cand, {}, method="GET", preserve_query=True)
+                if v_follow and v_follow[0] == 200:
+                    p_fields = _newly_elevated_fields(base_state, _privilege_state(v_follow[1]))
+                    if p_fields:
+                        persisted = True
+                        matched_variant = label
+                        elevated_fields = p_fields
+                        final_update = v_resp
+                        follow = v_follow
+                        break
+                e_fields = _newly_elevated_fields(base_state, _privilege_state(v_resp[1]))
+                if e_fields and best_echo is None:
+                    best_echo = (label, e_fields, v_resp, v_follow)
+
+            if not persisted and not echoed and best_echo is not None:
+                echoed = True
+                matched_variant, elevated_fields, final_update, follow = best_echo
+
         if not persisted and not echoed:
             return
+        update_status = final_update[0] if final_update else 0
         self._add_finding(Finding(
             severity=Severity.CRITICAL if persisted else Severity.HIGH,
             confidence="VERIFIED" if persisted else "POSSIBLE",
             category="business_logic",
             title=f"Mass assignment of privilege fields: {path}",
             description=(
-                "Profile update accepted role/is_admin/verified fields"
-                + (" and a follow-up read shows the privileged value persisted "
-                   "on the test account." if persisted else
-                   " and echoed them in the response, but a follow-up read did "
-                   "not confirm persistence.")),
+                f"Profile update accepted privilege/status variant '{matched_variant}'"
+                + (f" ({', '.join(elevated_fields)}) and a follow-up read shows the "
+                   "elevated value persisted on the test account." if persisted else
+                   f" ({', '.join(elevated_fields)}) and echoed it in the response, "
+                   "but a follow-up read did not confirm persistence.")),
             evidence=(
-                f"{verb} {cand.url} with role=admin,is_admin=true,verified=true "
-                f"-> HTTP {update[0]}\n"
+                f"{active_verb} {cand.url} variant={matched_variant} "
+                f"-> HTTP {update_status}\n"
+                f"Elevated fields: {elevated_fields}\n"
                 f"Follow-up GET state: "
                 f"{_privilege_state(follow[1]) if follow else 'unavailable'}"),
             url=cand.url,
             remediation="Allowlist bindable profile fields server-side; never bind "
-                        "role/is_admin/verified from client input.",
+                        "role/admin/verification/plan fields from client input.",
             metadata={
-                "cwe": "CWE-915", "owasp": "A04:2021 Insecure Design",
+                "cwe": "CWE-915", "owasp": "API3:2023 - Broken Object Property Level Authorization",
                 "persisted": persisted,
+                "variant": matched_variant,
+                "elevated_fields": elevated_fields,
                 "proof": {
                     "validator": "business_mass_assignment",
                     "verified_at": datetime.now(timezone.utc).isoformat(),
-                    "request": {"method": verb, "url": cand.url,
+                    "request": {"method": active_verb, "url": cand.url,
+                                "variant": matched_variant,
                                 "verification_type": "mass_assignment_followup_read"},
-                    "response": {"update_status": update[0], "persisted": persisted},
-                    "observed_delta": "privilege fields persisted on follow-up read"
-                                      if persisted else
-                                      "privilege fields echoed, not confirmed persisted",
+                    "response": {"update_status": update_status, "persisted": persisted,
+                                 "elevated_fields": elevated_fields},
+                    "observed_delta": (
+                        f"{matched_variant} persisted ({', '.join(elevated_fields)}) on follow-up read"
+                        if persisted else
+                        f"{matched_variant} echoed ({', '.join(elevated_fields)}), not confirmed persisted"
+                    ),
                 },
             },
         ))

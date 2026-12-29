@@ -24,6 +24,9 @@ DEFAULT_GRAPHQL_PATHS = [
     "/graphql",
     "/api/graphql",
     "/v1/graphql",
+    "/api/v1/graphql",
+    "/v2/graphql",
+    "/_graphql",
     "/gql",
     "/query",
 ]
@@ -57,7 +60,26 @@ AUTH_ERROR_PATTERN = re.compile(
 PRIVATE_FIELD_KEYS = {
     "email", "role", "username", "token", "secret", "balance",
     "ssn", "password", "phone", "credit_card", "address",
+    "passwordhash", "apikey", "accesstoken", "refreshtoken",
+    "creditcard", "cardnumber", "bankaccount", "iban",
+    "routingnumber", "privatekey", "secretkey", "totpsecret",
+    "mfasecret", "taxid", "dob", "birthdate", "nationalid",
+    "sessiontoken", "resettoken", "verificationtoken",
+    "internalnotes", "salt", "cvv",
 }
+
+_SENSITIVE_SCHEMA_FIELD_KEYS = frozenset({
+    "password", "passwordhash", "passwd", "salt", "secret", "secretkey",
+    "privatekey", "apikey", "accesstoken", "refreshtoken", "sessiontoken",
+    "resettoken", "verificationtoken", "totpsecret", "mfasecret",
+    "ssn", "socialsecurity", "taxid", "nationalid", "creditcard",
+    "cardnumber", "cvv", "cvc", "iban", "bankaccount", "routingnumber",
+    "internalnotes",
+})
+
+
+def _norm_field_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
 
 def _is_auth_header(name: str) -> bool:
@@ -335,6 +357,9 @@ class GraphQLScanner(BaseScanner):
         # Audit 4b: Alias amplification (bounded) with single-alias control
         await self._audit_alias_amplification(session, endpoint, proxy)
 
+        # Audit 4c: HTTP GET query acceptance (CSRF / caching / log exposure surface)
+        await self._audit_get_method_support(session, endpoint, proxy)
+
         # Audit 5: Object-level authorization validation
         await self._audit_object_authorization(session, endpoint, proxy, types_info, discovered_fields)
 
@@ -386,15 +411,22 @@ class GraphQLScanner(BaseScanner):
 
                         all_fields: Set[str] = set()
                         query_fields: List[str] = []
+                        sensitive_schema_fields: List[str] = []
                         for t in raw_types:
                             if isinstance(t, dict):
-                                t_name = t.get("name")
+                                t_name = t.get("name") or ""
                                 fields = t.get("fields") or []
                                 for f in fields:
                                     if isinstance(f, dict) and f.get("name"):
-                                        all_fields.add(f["name"])
+                                        fname = f["name"]
+                                        all_fields.add(fname)
                                         if t_name == "Query":
-                                            query_fields.append(f["name"])
+                                            query_fields.append(fname)
+                                        if (
+                                            not t_name.startswith("__")
+                                            and _norm_field_key(fname) in _SENSITIVE_SCHEMA_FIELD_KEYS
+                                        ):
+                                            sensitive_schema_fields.append(f"{t_name}.{fname}")
 
                         finding = Finding(
                             severity=Severity.MEDIUM,
@@ -429,6 +461,37 @@ class GraphQLScanner(BaseScanner):
                             },
                         )
                         self._add_finding(finding)
+                        if sensitive_schema_fields:
+                            uniq_sens = sorted(set(sensitive_schema_fields))
+                            self._add_finding(Finding(
+                                severity=Severity.MEDIUM,
+                                category="graphql",
+                                title="GraphQL Schema Exposes Sensitive Fields",
+                                description=(
+                                    f"Schema introspection on {endpoint} exposes {len(uniq_sens)} "
+                                    "sensitive credential, secret, or regulated PII field(s) in the API "
+                                    "object model (BOPLA / excessive data exposure risk)."
+                                ),
+                                url=endpoint,
+                                confidence="VERIFIED",
+                                remediation=(
+                                    "Exclude credentials, secret tokens, and internal fields from GraphQL "
+                                    "output types and enforce field-level authorization."
+                                ),
+                                metadata={
+                                    "cwe": "CWE-213",
+                                    "owasp": "API3:2023 - Broken Object Property Level Authorization",
+                                    "sensitive_fields": uniq_sens,
+                                    "proof": _build_proof(
+                                        request_info={"method": "POST", "url": endpoint, "body": payload},
+                                        response_info={"status": resp.status, "sensitive_fields": uniq_sens[:20]},
+                                        observed_delta=(
+                                            f"Introspection schema exposed sensitive fields: {', '.join(uniq_sens[:10])}"
+                                        ),
+                                    ),
+                                    "proof_attached": True,
+                                },
+                            ))
                         return True, {
                             "types": type_names,
                             "custom_types": custom_types,
@@ -799,8 +862,93 @@ class GraphQLScanner(BaseScanner):
             self._add_finding(finding)
 
     # -----------------------------------------------------------------------
+    # Audit 4c: HTTP GET Query Acceptance
+    # -----------------------------------------------------------------------
+
+    async def _audit_get_method_support(
+        self, session: aiohttp.ClientSession, endpoint: str, proxy: Optional[str]
+    ) -> None:
+        """Check whether the GraphQL endpoint accepts operations over HTTP GET."""
+        try:
+            await self._pace()
+            async with session.get(
+                endpoint,
+                params={"query": "{ __typename }"},
+                proxy=proxy,
+            ) as resp:
+                if resp.status != 200:
+                    return
+                text = await resp.text()
+                try:
+                    data = json.loads(text)
+                except Exception:
+                    return
+                if (
+                    isinstance(data, dict)
+                    and isinstance(data.get("data"), dict)
+                    and "__typename" in data["data"]
+                ):
+                    self._add_finding(Finding(
+                        severity=Severity.LOW,
+                        category="graphql",
+                        title="GraphQL Accepts Queries Over HTTP GET",
+                        description=(
+                            f"The GraphQL endpoint at {endpoint} executed a query supplied via HTTP GET "
+                            "query string. Accepting GraphQL operations over GET increases exposure to "
+                            "CSRF (especially for mutations), URL logging of sensitive arguments, and "
+                            "intermediary caching."
+                        ),
+                        url=endpoint,
+                        confidence="VERIFIED",
+                        remediation=(
+                            "Restrict GraphQL mutations (and sensitive queries) to POST with "
+                            "application/json Content-Type and anti-CSRF protections."
+                        ),
+                        metadata={
+                            "cwe": "CWE-352",
+                            "owasp": "API8:2023 - Security Misconfiguration",
+                            "proof": _build_proof(
+                                request_info={"method": "GET", "url": f"{endpoint}?query={{__typename}}"},
+                                response_info={"status": resp.status, "body": text[:500]},
+                                observed_delta=(
+                                    f"HTTP GET query returned GraphQL data envelope with "
+                                    f"__typename='{data['data']['__typename']}'"
+                                ),
+                            ),
+                            "proof_attached": True,
+                        },
+                    ))
+        except Exception as exc:
+            self._log(f"GraphQL GET method probe error: {exc}")
+
+    # -----------------------------------------------------------------------
     # Audit 5: Object-Level Authorization Validation
     # -----------------------------------------------------------------------
+
+    def _resolve_dual_identities(self) -> Tuple[Dict[str, str], Dict[str, str], str]:
+        """Resolve Identity A and B header dicts and tenant marker from settings."""
+        s = self._settings
+
+        def _hdrs(cookie: str, token: str) -> Dict[str, str]:
+            h: Dict[str, str] = {"Content-Type": "application/json"}
+            if cookie:
+                h["Cookie"] = cookie
+            if token:
+                auth_val = token if token.lower().startswith(("bearer ", "basic ", "token ")) else f"Bearer {token}"
+                h["Authorization"] = auth_val
+            return h
+
+        a_cookie = getattr(s, "identity_a_cookie", "") or getattr(s, "auth_cookie", "") or ""
+        a_token = getattr(s, "identity_a_token", "") or getattr(s, "auth_token", "") or ""
+        b_cookie = getattr(s, "identity_b_cookie", "") or ""
+        b_token = getattr(s, "identity_b_token", "") or ""
+        marker_a = getattr(s, "identity_a_tenant_marker", "") or getattr(s, "identity_a_marker", "") or ""
+
+        has_a = bool(a_cookie or a_token)
+        has_distinct_b = bool(b_cookie or b_token) and (b_cookie != a_cookie or b_token != a_token)
+        if not (has_a and has_distinct_b):
+            return {}, {}, marker_a
+        return _hdrs(a_cookie, a_token), _hdrs(b_cookie, b_token), marker_a
 
     async def _audit_object_authorization(
         self,
@@ -914,22 +1062,137 @@ class GraphQLScanner(BaseScanner):
                 except Exception as exc:
                     self._log(f"Object-level authorization probe '{resource_name}' error: {exc}")
 
-    def _contains_private_records(self, data: Any) -> bool:
-        """Check if returned data contains private user records."""
-        if not data:
+        # Dual-identity cross-tenant GraphQL BOLA check (when distinct A and B credentials exist)
+        hdrs_a, hdrs_b, marker_a = self._resolve_dual_identities()
+        if hdrs_a and hdrs_b:
+            await self._audit_dual_identity_bola(
+                endpoint, proxy, candidate_queries, hdrs_a, hdrs_b, marker_a
+            )
+
+    async def _audit_dual_identity_bola(
+        self,
+        endpoint: str,
+        proxy: Optional[str],
+        candidate_queries: List[Tuple[str, str]],
+        hdrs_a: Dict[str, str],
+        hdrs_b: Dict[str, str],
+        marker_a: str,
+    ) -> None:
+        """Replay GraphQL object queries across Identity A and Identity B isolated sessions."""
+        iso_timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
+        async with (
+            aiohttp.ClientSession(
+                trace_configs=aiohttp_trace_configs(),
+                timeout=iso_timeout,
+                connector=aiohttp.TCPConnector(ssl=False),
+                headers=hdrs_a,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            ) as sess_a,
+            aiohttp.ClientSession(
+                trace_configs=aiohttp_trace_configs(),
+                timeout=iso_timeout,
+                connector=aiohttp.TCPConnector(ssl=False),
+                headers=hdrs_b,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            ) as sess_b,
+        ):
+            for resource_name, query_str in candidate_queries:
+                if resource_name in ("me", "viewer"):
+                    continue
+                payload = {"query": query_str}
+                try:
+                    await self._pace()
+                    async with sess_a.post(endpoint, json=payload, headers=hdrs_a, proxy=proxy) as ra:
+                        text_a = await ra.text()
+                        status_a = ra.status
+                    if status_a != 200:
+                        continue
+                    data_a = json.loads(text_a)
+                    res_a = (data_a.get("data") or {}).get(resource_name) if isinstance(data_a, dict) else None
+                    if not self._contains_private_records(res_a):
+                        continue
+
+                    await self._pace()
+                    async with sess_b.post(endpoint, json=payload, headers=hdrs_b, proxy=proxy) as rb:
+                        text_b = await rb.text()
+                        status_b = rb.status
+                    if status_b != 200:
+                        continue
+                    data_b = json.loads(text_b)
+                    if not isinstance(data_b, dict):
+                        continue
+                    errors_b = data_b.get("errors") or []
+                    if any(
+                        AUTH_ERROR_PATTERN.search(e.get("message", "") if isinstance(e, dict) else str(e))
+                        for e in errors_b
+                    ):
+                        continue
+                    res_b = (data_b.get("data") or {}).get(resource_name)
+                    if not self._contains_private_records(res_b):
+                        continue
+
+                    marker_leaked = bool(marker_a and marker_a.lower() in json.dumps(res_b).lower())
+                    same_record = (res_a == res_b)
+                    if not (marker_leaked or same_record):
+                        continue
+
+                    self._add_finding(Finding(
+                        severity=Severity.CRITICAL if marker_leaked else Severity.HIGH,
+                        category="graphql",
+                        title=f"GraphQL Cross-Tenant BOLA: {resource_name}",
+                        description=(
+                            f"Dual-identity replay on {endpoint} confirmed Identity B could read "
+                            f"Identity A's private record via GraphQL field '{resource_name}'."
+                        ),
+                        url=endpoint,
+                        confidence="VERIFIED",
+                        remediation=(
+                            f"Enforce object-level ownership checks in the '{resource_name}' resolver "
+                            "for authenticated callers."
+                        ),
+                        metadata={
+                            "cwe": "CWE-639",
+                            "owasp": "API1:2023 - Broken Object Level Authorization",
+                            "field": resource_name,
+                            "proof": _build_proof(
+                                request_info={"method": "POST", "url": endpoint, "body": payload, "identity": "Identity B"},
+                                response_info={"status": status_b, "identity_a_status": status_a, "marker_leaked": marker_leaked},
+                                observed_delta=(
+                                    f"Identity B received Identity A's record for '{resource_name}'"
+                                    + (f" including tenant marker '{marker_a}'" if marker_leaked else " (identical payload)")
+                                ),
+                            ),
+                            "proof_attached": True,
+                        },
+                    ))
+                    break
+                except Exception as exc:
+                    self._log(f"GraphQL dual-identity BOLA probe '{resource_name}' error: {exc}")
+
+    def _contains_private_records(self, data: Any, _depth: int = 0) -> bool:
+        """Check if returned data contains private user records (including Relay connections)."""
+        if not data or _depth > 6:
             return False
 
         if isinstance(data, list):
-            return any(self._contains_private_records(item) for item in data)
+            return any(self._contains_private_records(item, _depth + 1) for item in data)
 
         if isinstance(data, dict):
-            # If any sensitive key is present with a non-null, non-empty value
+            # Direct sensitive key with non-null, non-empty value (camelCase/snake_case normalized)
             has_sensitive_key = any(
-                k.lower() in PRIVATE_FIELD_KEYS and data[k] is not None and data[k] != ""
+                _norm_field_key(k) in PRIVATE_FIELD_KEYS and data[k] is not None and data[k] != ""
                 for k in data
             )
             # Or if id is present along with at least two other attributes
             has_id_and_attrs = "id" in data and len([k for k in data if data[k] is not None]) >= 3
-            return has_sensitive_key or has_id_and_attrs
+            if has_sensitive_key or has_id_and_attrs:
+                return True
+            # Recurse into Relay/Apollo/paginated wrapper objects (edges -> node, nodes, items, etc.)
+            for k, v in data.items():
+                if isinstance(v, (dict, list)) and k.lower() in (
+                    "edges", "node", "nodes", "items", "results", "records", "data",
+                ):
+                    if self._contains_private_records(v, _depth + 1):
+                        return True
 
         return False

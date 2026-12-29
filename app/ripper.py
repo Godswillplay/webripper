@@ -210,7 +210,14 @@ def _normalize_url(url: str, base: str) -> Optional[str]:
 def _sanitize_path(url: str, output_dir: str) -> str:
     """Convert a URL into a safe local filesystem path under *output_dir*."""
     parsed = urlparse(url)
-    host = parsed.netloc or "unknown_host"
+    # hostname/port only: netloc would embed URL userinfo (passwords)
+    # into on-disk directory names and report local_path fields.
+    host = parsed.hostname or "unknown_host"
+    try:
+        if parsed.port:
+            host = f"{host}_{parsed.port}"
+    except ValueError:
+        pass
 
     raw_path = unquote(parsed.path or "/").replace("\\", "/")
     segments = [s for s in raw_path.split("/") if s and s not in ("..", ".")]
@@ -1561,7 +1568,7 @@ class WebRipper:
             else:
                 safe_name = _WINDOWS_RESERVED.sub("_", src_path).replace("..", "_").lstrip("/\\")
                 parsed_map = urlparse(map_url)
-                host = _WINDOWS_RESERVED.sub("_", parsed_map.netloc or "unknown")
+                host = _WINDOWS_RESERVED.sub("_", parsed_map.hostname or "unknown")
                 base_out = Path(self._settings.output_dir, host, "_sourcemap").resolve()
                 target_path = (base_out / safe_name).resolve()
                 try:

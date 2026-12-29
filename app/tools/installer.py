@@ -23,6 +23,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.error import URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from .burp import BurpManager
@@ -30,6 +31,31 @@ try:
     from .zap import ZAPManager
 except ImportError:
     ZAPManager = None
+
+
+def _safe_asset_name(asset_name: str) -> str:
+    """Basename of a release asset name, stripped of any directory parts.
+
+    Asset names come from a remote API response and are joined onto the
+    tool directory; a name like ``../../evil_windows_amd64.zip`` still
+    matches the platform glob, so traversal must be removed explicitly
+    (both separators, regardless of host OS).
+    """
+    name = str(asset_name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return name.strip().strip(".")
+
+
+def _is_allowed_download_url(url: str) -> bool:
+    """True iff *url* is an https GitHub release-download URL.
+
+    The download URL also comes from the API response; without this check
+    a compromised/MITM'd response could point the installer at internal
+    metadata endpoints or arbitrary hosts and write the response to disk.
+    """
+    parsed = urlparse(str(url or ""))
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return parsed.scheme.lower() == "https" and (
+        host == "github.com" or host.endswith(".githubusercontent.com"))
 
 
 def _get_tools_dir() -> str:
@@ -449,6 +475,13 @@ class ToolInstaller:
 
             if not download_url:
                 self._progress(f"✗ No matching release asset found for {name}")
+                return False
+            if not _is_allowed_download_url(download_url):
+                self._progress(f"✗ Refusing non-GitHub download URL for {name}")
+                return False
+            asset_name = _safe_asset_name(asset_name)
+            if not asset_name:
+                self._progress(f"✗ Invalid release asset name for {name}")
                 return False
 
             tool_dir = os.path.join(self._tools_dir, name)

@@ -19,6 +19,8 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+from .ledger import redact_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -212,6 +214,7 @@ def save_scan(
 ) -> str:
     """Save scan findings and attack chains to history (both JSON and SQLite). Returns the saved JSON file path."""
     domain = urlparse(target_url).hostname or "unknown"
+    target_url = redact_url(target_url)
     safe_domain = _sanitize_domain_filename(domain)
     ts_file = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     filename = f"{safe_domain}_{ts_file}.json"

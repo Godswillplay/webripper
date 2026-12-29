@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from .anomalies import build_anomaly_summary
+from .ledger import redact_url
 from .models import Finding, ReconReport, ScanResult, Severity, _format_size
 from .cvss import score_finding, CVSSScore
 from .sarif import generate_sarif_report, save_sarif_report
@@ -755,7 +756,7 @@ def generate_html_report(report: ReconReport) -> str:
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>WebRipper Recon Report — {_esc(report.url)}</title>
+<title>WebRipper Recon Report — {_esc(redact_url(report.url))}</title>
 <style>
 {_CSS}
 </style>
@@ -813,7 +814,7 @@ def generate_html_report(report: ReconReport) -> str:
             R   E   C   O   N
 </pre>
 <div class="header-info">
-  <div class="target">Target: <span class="mono">{_esc(report.url)}</span></div>
+  <div class="target">Target: <span class="mono">{_esc(redact_url(report.url))}</span></div>
   <div class="timestamp">Scan: {_esc(report.start_time)} → {_esc(report.end_time)}</div>
   <div class="grade" style="background: {_GRADE_COLORS.get(report.risk_score, '#666')}">
     {_esc(report.risk_score)}

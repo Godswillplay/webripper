@@ -298,27 +298,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _validate_http_target(url: str) -> Optional[str]:
-    """Validate http/https URL and block cloud metadata SSRF targets. Returns error message or None."""
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-        return f"Error: Only http:// and https:// URLs are permitted (got '{url}')."
-    host = (parsed.hostname or "").strip().lower()
-    blocked_hosts = {
-        "169.254.169.254",
-        "metadata.google.internal",
-        "169.254.170.2",
-        "100.100.100.200",
-        "fd00:ec2::254",
-    }
-    if host in blocked_hosts:
-        return f"Error: Access to cloud metadata host '{host}' is blocked."
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        if ip_obj.is_link_local:
-            return f"Error: Access to link-local IP '{host}' is blocked."
-    except ValueError:
-        pass
-    return None
+    """Validate http/https URL and block cloud metadata SSRF targets."""
+    from ..ai.tools import validate_http_url
+    return validate_http_url(url)
 
 
 def _handle_scan(args: Dict[str, Any]) -> str:

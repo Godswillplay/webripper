@@ -338,6 +338,11 @@ class DNSScanner(BaseScanner):
 
     def _try_zone_transfer(self, domain: str, nameserver: str) -> None:
         """Attempt DNS zone transfer against a nameserver."""
+        # Nameserver comes from target-controlled NS records and is passed
+        # positionally to nslookup; reject anything flag-shaped.
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?|\[[0-9A-Fa-f:]+\]",
+                            (nameserver or "").strip()):
+            return
         self._apply_delay()
         timeout_val = max(self._get_timeout(15.0), 1.0)
         try:

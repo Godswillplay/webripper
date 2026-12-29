@@ -197,6 +197,20 @@ def render_issue_markdown(finding: Finding, target: str = "", tracker: str = "gi
     return "\n".join(lines)
 
 
+def _csv_safe(value: Any) -> str:
+    """Neutralize spreadsheet formula injection in a CSV cell.
+
+    Finding fields are target-controlled (page titles, evidence snippets);
+    a cell starting with =, +, -, @ (optionally after whitespace/control
+    chars, which Excel/Sheets strip) would execute as a formula on open.
+    Prefixing with a single quote forces text interpretation.
+    """
+    text = str(value or "")
+    if text.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@", "|", "%"):
+        return "'" + text
+    return text
+
+
 CSV_FIELDS = [
     "severity", "confidence", "category", "title", "url", "cwe",
     "description", "evidence", "remediation", "proof_attached",
@@ -212,7 +226,7 @@ def render_csv(findings: Iterable[Finding]) -> str:
         from .report import _effective_confidence
         conf, proof_attached, _ = _effective_confidence(f)
         meta = _meta(f)
-        writer.writerow({
+        writer.writerow({k: _csv_safe(v) for k, v in {
             "severity": _severity(f),
             "confidence": conf,
             "category": redact_text(getattr(f, "category", "")),
@@ -223,7 +237,7 @@ def render_csv(findings: Iterable[Finding]) -> str:
             "evidence": redact_text(getattr(f, "evidence", "") or "")[:1000],
             "remediation": redact_text(getattr(f, "remediation", "") or ""),
             "proof_attached": str(bool(proof_attached)).lower(),
-        })
+        }.items()})
     return buf.getvalue()
 
 

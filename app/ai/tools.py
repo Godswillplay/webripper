@@ -27,6 +27,111 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+_METADATA_HOSTS = {
+    "169.254.169.254", "metadata.google.internal", "169.254.170.2",
+    "100.100.100.200", "fd00:ec2::254",
+}
+_METADATA_IPS = {"169.254.169.254", "169.254.170.2", "100.100.100.200",
+                 "fd00:ec2::254"}
+
+
+def _loose_ipv4(host: str):
+    """Parse inet_aton-style IPv4 forms (decimal/hex/octal, 1-4 parts).
+
+    Browsers and libc resolvers accept ``2852039166``, ``0xa9fea9fe`` and
+    ``0251.0376.0251.0376`` for 169.254.169.254, so a dotted-quad-only
+    check is trivially bypassed. Returns an IPv4Address or None.
+    """
+    import socket as _socket
+    import struct as _struct
+    if not re.fullmatch(r"[0-9a-fx.]+", host) or not any(c.isdigit() for c in host):
+        return None
+    try:
+        packed = _socket.inet_aton(host)
+    except (OSError, UnicodeError):
+        return None
+    return ipaddress.IPv4Address(_struct.unpack(">I", packed)[0])
+
+
+def validate_http_url(url: str) -> Optional[str]:
+    """Validate http/https URL and block cloud-metadata SSRF destinations.
+
+    Returns an error string, or None if the URL may be fetched. Private /
+    loopback targets stay allowed (authorized internal testing); only
+    link-local and known metadata endpoints are refused.
+    """
+    parsed = urlparse(url or "")
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return f"Error: Only http:// and https:// URLs are permitted (got '{url}')."
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if host in _METADATA_HOSTS:
+        return f"Error: Access to cloud metadata host '{host}' is blocked."
+    ip_obj = None
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = _loose_ipv4(host)
+    if ip_obj is not None:
+        mapped = getattr(ip_obj, "ipv4_mapped", None)
+        candidates = [ip_obj] + ([mapped] if mapped else [])
+        for cand in candidates:
+            if str(cand) in _METADATA_IPS or cand.is_link_local:
+                return f"Error: Access to link-local/metadata IP '{host}' is blocked."
+    return None
+
+
+# Long flags (dash-stripped, lowercased) that give local file read/write or
+# local code execution in at least one allowlisted tool.
+_DANGEROUS_LONG_FLAGS = {
+    "os-shell", "os-pwn", "os-bof", "os-smbrelay", "os-cmd", "sql-shell",
+    "file-read", "file-write", "file-dest", "eval", "tamper",
+    "config", "config-file", "output", "output-dir", "xml", "log",
+    "datadir", "servicedb", "versiondb", "stylesheet", "resume",
+    "code", "headless", "store-resp", "store-response", "sresp",
+    "markdown-export", "sarif-export", "json-export", "report-db",
+    "provider-config", "secret-file", "session-file", "dump-file",
+}
+_DANGEROUS_LONG_PREFIXES = ("script", "os-", "file-")
+# Tools where -o / -output writes a local file (sqlmap's -o is a boolean
+# optimization toggle, nmap's -o* forms are handled separately).
+_OUTPUT_FLAG_TOOLS = {"nuclei", "httpx", "gobuster", "subfinder", "nikto",
+                      "wpscan", "katana"}
+# Per-tool short flags: local template/config/request-file loading.
+_DANGEROUS_SHORT_FLAGS = {
+    "nuclei": {"-t", "-templates", "-config"},
+    "sqlmap": {"-r", "-c"},
+    "nikto": {"-config"},
+}
+
+
+def _is_dangerous_tool_flag(tool: str, arg: str) -> bool:
+    """True iff *arg* is a local-file / local-code flag for *tool*.
+
+    Matches glued forms (-oX/tmp/x, -iLfile, -o/tmp/x), --flag=value and
+    single-dash long forms (-output) that Go-flag tools accept.
+    """
+    low = arg.lower()
+    if not low.startswith("-") or low == "-":
+        return False
+    name = low.lstrip("-").split("=", 1)[0]
+    if name in _DANGEROUS_LONG_FLAGS:
+        return True
+    if any(name.startswith(prefix) for prefix in _DANGEROUS_LONG_PREFIXES):
+        return True
+    if tool == "nmap" and re.match(r"^-(?:il|on|ox|og|oa)", low):
+        return True
+    if tool in _OUTPUT_FLAG_TOOLS and re.match(r"^-o(?:$|[^a-z]|utput(?:$|=))", low):
+        return True
+    short = low.split("=", 1)[0]
+    if short in _DANGEROUS_SHORT_FLAGS.get(tool, set()):
+        return True
+    # Glued short-flag values: nuclei -t/path, sqlmap -rfile
+    if tool == "nuclei" and re.match(r"^-t/", low):
+        return True
+    if tool == "sqlmap" and re.match(r"^-r/", low):
+        return True
+    return False
+
 
 class AgentToolbox:
     """Provides safe, sandboxed tools that the AI agent can execute."""
@@ -246,6 +351,9 @@ class AgentToolbox:
         """Inspect a web page using Playwright stealth."""
         if not url:
             return "Error: url is required."
+        url_err = validate_http_url(url)
+        if url_err:
+            return url_err
 
         try:
             from playwright.sync_api import sync_playwright
@@ -292,27 +400,8 @@ class AgentToolbox:
 
     @staticmethod
     def _validate_http_url(url: str) -> Optional[str]:
-        """Validate http/https URL and block cloud metadata SSRF destinations. Returns error string or None."""
-        parsed = urlparse(url)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-            return f"Error: Only http:// and https:// URLs are permitted (got '{url}')."
-        host = (parsed.hostname or "").strip().lower()
-        blocked_hosts = {
-            "169.254.169.254",
-            "metadata.google.internal",
-            "169.254.170.2",
-            "100.100.100.200",
-            "fd00:ec2::254",
-        }
-        if host in blocked_hosts:
-            return f"Error: Access to cloud metadata host '{host}' is blocked."
-        try:
-            ip_obj = ipaddress.ip_address(host)
-            if ip_obj.is_link_local:
-                return f"Error: Access to link-local IP '{host}' is blocked."
-        except ValueError:
-            pass
-        return None
+        """Validate http/https URL and block cloud metadata SSRF destinations."""
+        return validate_http_url(url)
 
     def _tool_http_probe(
         self,
@@ -350,29 +439,32 @@ class AgentToolbox:
                 else:
                     payload = str(data).encode("utf-8")
 
-            # Route through Burp Suite proxy if active
+            # Route through Burp Suite proxy if active. Redirects are
+            # re-validated hop by hop so an in-scope URL cannot bounce
+            # the probe into a metadata endpoint.
             ssl_ctx = ssl._create_unverified_context()
+            import urllib.request
+
+            class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    if validate_http_url(newurl):
+                        return None
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+            handlers = [_GuardedRedirectHandler(),
+                        urllib.request.HTTPSHandler(context=ssl_ctx)]
             if self.burp_proxy:
-                import urllib.request
-                proxy_handler = urllib.request.ProxyHandler({"http": self.burp_proxy, "https": self.burp_proxy})
-                https_handler = urllib.request.HTTPSHandler(context=ssl_ctx)
-                opener = urllib.request.build_opener(proxy_handler, https_handler)
-            else:
-                opener = None
+                handlers.append(urllib.request.ProxyHandler(
+                    {"http": self.burp_proxy, "https": self.burp_proxy}))
+            opener = urllib.request.build_opener(*handlers)
 
             req = Request(url, data=payload, headers=req_headers, method=method.upper())
 
             try:
-                if opener:
-                    with opener.open(req, timeout=15) as resp:
-                        status = resp.status
-                        resp_headers = dict(resp.headers)
-                        body = resp.read(2000).decode("utf-8", errors="ignore")
-                else:
-                    with urlopen(req, timeout=15, context=ssl_ctx) as resp:
-                        status = resp.status
-                        resp_headers = dict(resp.headers)
-                        body = resp.read(2000).decode("utf-8", errors="ignore")
+                with opener.open(req, timeout=15) as resp:
+                    status = resp.status
+                    resp_headers = dict(resp.headers)
+                    body = resp.read(2000).decode("utf-8", errors="ignore")
             except HTTPError as exc:
                 status = exc.code
                 resp_headers = dict(exc.headers)
@@ -399,6 +491,26 @@ class AgentToolbox:
         ALLOWED_TOOLS = {"nuclei", "httpx", "subfinder", "sqlmap", "gobuster", "nmap", "nikto", "wpscan", "katana", "sslscan"}
         if tool not in ALLOWED_TOOLS:
             return f"Error: Tool '{tool}' is not in the authorized tools whitelist ({', '.join(sorted(ALLOWED_TOOLS))})."
+
+        # Parse and validate arguments BEFORE locating/running any binary:
+        # the model may be steered by target-controlled content, so flags
+        # that read/write local files or execute local code are refused in
+        # every spelling (glued -oXfile, --flag=value, single-dash long).
+        if isinstance(args, list):
+            parsed_args = [str(a) for a in args if str(a).strip()]
+        elif isinstance(args, str) and args.strip():
+            try:
+                parsed_args = shlex.split(args, posix=True)
+            except ValueError as e:
+                return f"Error parsing tool arguments: {e}"
+        else:
+            parsed_args = []
+
+        for arg in parsed_args:
+            if _is_dangerous_tool_flag(tool, arg):
+                return f"Error: Dangerous flag '{arg}' is blocked in autonomous tool execution."
+            if any(tok in arg for tok in ("&&", "||", ";", "`", "$(")):
+                return f"Error: Shell metacharacters are not permitted in tool arguments ('{arg}')."
 
         tools_base = Path(os.environ.get("APPDATA", os.path.expanduser("~"))) / "WebRipper" / "tools"
 
@@ -435,28 +547,6 @@ class AgentToolbox:
 
         if not bin_path or not os.path.exists(bin_path):
             return f"Error: Tool '{tool}' is not installed or not found in PATH / WebRipper tools ({tools_base})."
-
-        if isinstance(args, list):
-            parsed_args = [str(a) for a in args if str(a).strip()]
-        elif isinstance(args, str) and args.strip():
-            try:
-                parsed_args = shlex.split(args, posix=True)
-            except ValueError as e:
-                return f"Error parsing tool arguments: {e}"
-        else:
-            parsed_args = []
-
-        dangerous_flags = {
-            "--os-shell", "--os-pwn", "--os-bof", "--os-smbrelay", "--sql-shell",
-            "--file-read", "--file-write", "--file-dest", "--script",
-            "-il", "-on", "-ox", "-og", "-oa",
-        }
-        for arg in parsed_args:
-            arg_low = arg.lower().split("=", 1)[0]
-            if arg_low in dangerous_flags:
-                return f"Error: Dangerous flag '{arg}' is blocked in autonomous tool execution."
-            if any(tok in arg for tok in ("&&", "||", ";", "`", "$(")):
-                return f"Error: Shell metacharacters are not permitted in tool arguments ('{arg}')."
 
         if tool == "sqlmap" and "--batch" not in parsed_args:
             parsed_args.append("--batch")

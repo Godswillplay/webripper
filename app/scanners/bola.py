@@ -52,7 +52,7 @@ _RE_HASH = re.compile(r"^[0-9a-f]{16,64}$", re.IGNORECASE)
 _RE_INT = re.compile(r"^\d+$")
 
 _ID_PATH_PATTERN = re.compile(
-    r"/(?:users|accounts|orders|invoices|orgs|organizations|documents|items|profiles|messages|files|projects|tenants|customers|records|data|reports|private|members|clients)/([a-zA-Z0-9_\-]+)",
+    r"/(?:users|accounts|orders|invoices|orgs|organizations|documents|items|profiles|messages|files|projects|tenants|customers|records|data|reports|private|members|clients|baskets|carts|payments|transactions|wallets|subscriptions|tickets|bookings|reservations|shipments|notes|comments|posts|keys|secrets|tokens|notifications|alerts|webhooks|devices|vehicles|addresses|cards|payouts|refunds)/([a-zA-Z0-9_\-]+)",
     re.IGNORECASE,
 )
 
@@ -91,7 +91,7 @@ _ID_QUERY_KEYS = frozenset({
 })
 
 _ADMIN_ROUTE_PATTERNS = re.compile(
-    r"/(?:admin|api/admin|management|internal|system|settings/users|roles|permissions|export|audit_log)(?:/|$)",
+    r"/(?:admin|api/admin|management|internal|system|settings/users|roles|permissions|export|audit[_-]?logs?|staff|operator|superuser|console|impersonate|debug|config|metrics|actuator|backoffice|moderator)(?:/|$)",
     re.IGNORECASE,
 )
 
@@ -731,6 +731,67 @@ def _has_auth_required_evidence(
 # Differential Evaluation Logic (BOLA & BFLA)
 # ---------------------------------------------------------------------------
 
+_BOPLA_PRIVATE_KEYS = frozenset({
+    "email", "phone", "address", "ssn", "socialsecurity", "taxid",
+    "password", "passwordhash", "passwd", "apikey", "accesstoken",
+    "refreshtoken", "secret", "secretkey", "privatekey", "totpsecret",
+    "mfasecret", "creditcard", "cardnumber", "iban", "bankaccount",
+    "routingnumber", "balance", "salary", "dob", "birthdate", "nationalid",
+    "billingaddress",
+})
+
+
+def _leaked_sensitive_fields(body_a: str, body_b: str) -> List[str]:
+    """Return sensitive field names whose exact non-empty values match across A and B."""
+    try:
+        data_a = json.loads(body_a)
+        data_b = json.loads(body_b)
+    except Exception:
+        return []
+    if not isinstance(data_a, dict) or not isinstance(data_b, dict):
+        return []
+    leaked: List[str] = []
+    for k, val_a in data_a.items():
+        if not isinstance(k, str) or k not in data_b:
+            continue
+        norm_k = re.sub(r"[^a-z0-9]", "", k.lower())
+        if norm_k not in _BOPLA_PRIVATE_KEYS:
+            continue
+        val_b = data_b[k]
+        if val_a in (None, "", [], {}) or val_b in (None, "", [], {}):
+            continue
+        if val_a == val_b:
+            leaked.append(k)
+    return leaked
+
+
+def _bfla_path_variants(url: str) -> List[Tuple[str, str]]:
+    """Build safe path-normalization variants for a protected admin URL."""
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    variants: List[Tuple[str, str]] = []
+    seen: Set[str] = {path}
+
+    def _add(label: str, new_path: str) -> None:
+        if new_path != path and new_path not in seen:
+            seen.add(new_path)
+            v_url = urllib.parse.urlunparse(parsed._replace(path=new_path))
+            variants.append((label, v_url))
+
+    if path.endswith("/") and len(path) > 1:
+        _add("strip_trailing_slash", path.rstrip("/"))
+    else:
+        _add("trailing_slash", path + "/")
+
+    for seg in ("admin", "internal", "management", "staff", "backoffice"):
+        if f"/{seg}" in path.lower():
+            upper_path = re.sub(rf"/{seg}(?=/|$)", f"/{seg.upper()}", path, count=1, flags=re.IGNORECASE)
+            _add("uppercase_segment", upper_path)
+            break
+
+    return variants
+
+
 def evaluate_differential_response(
     resp_a: ReplayResponse,
     resp_b: ReplayResponse,
@@ -783,6 +844,10 @@ def evaluate_differential_response(
             if sim_b >= 0.85:
                 # Near identical resource payload returned to Identity B
                 return True, "BOLA_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.HIGH
+            leaked_priv = _leaked_sensitive_fields(resp_a.body, resp_b.body)
+            if leaked_priv:
+                # Exact private/PII properties of Identity A leaked to Identity B (BOPLA)
+                return True, "BOPLA_SENSITIVE_FIELDS_LEAKED", Confidence.VERIFIED, Severity.HIGH
             elif sim_b >= 0.60:
                 return True, "BOLA_SUSPECTED", Confidence.LIKELY, Severity.MEDIUM
 
@@ -1381,6 +1446,75 @@ class BOLAScanner(BaseScanner):
         )
 
         if not is_vuln:
+            # Check safe path-normalization bypasses when Identity B was denied on canonical admin path
+            if has_id_b and resp_b.status in (401, 403):
+                for variant_label, variant_url in _bfla_path_variants(url):
+                    if not self._is_url_in_scope(variant_url):
+                        continue
+                    v_resp_b = self._send_replay_request(variant_url, method=method, headers=headers_b, data=req_body)
+                    if (
+                        not v_resp_b.error
+                        and v_resp_b.status == 200
+                        and not is_login_or_error_response(v_resp_b, resp_a.header("content-type"))
+                        and compute_body_similarity(resp_a.body, v_resp_b.body) >= 0.70
+                    ):
+                        poc_headers = {}
+                        if headers_b.get("Cookie"):
+                            poc_headers["Cookie"] = headers_b["Cookie"]
+                        if headers_b.get("Authorization"):
+                            poc_headers["Authorization"] = headers_b["Authorization"]
+                        poc_curl = generate_poc_curl(variant_url, method=method, headers=poc_headers, data=req_body)
+                        proof = self._package_proof(
+                            vuln_type="BFLA",
+                            classification="BFLA_PATH_NORMALIZATION_BYPASS",
+                            url=variant_url,
+                            method=method,
+                            headers_a=headers_a,
+                            headers_b=headers_b,
+                            resp_a=resp_a,
+                            resp_b=v_resp_b,
+                            resp_anon=resp_anon,
+                            marker_a="",
+                            poc_curl=poc_curl,
+                            replay_identity_label="Identity B",
+                        )
+                        proof["canonical_url"] = url
+                        proof["canonical_b_status"] = resp_b.status
+                        proof["bypass_variant"] = variant_label
+                        sim_pct = round(compute_body_similarity(resp_a.body, v_resp_b.body) * 100, 1)
+                        return Finding(
+                            severity=Severity.HIGH,
+                            category="bfla",
+                            title=f"BFLA Path Normalization Bypass ({variant_label}): {urlparse(url).path}",
+                            description=(
+                                f"Admin endpoint {url} rejected Identity B with HTTP {resp_b.status}, "
+                                f"but variant {variant_url} ({variant_label}) returned HTTP 200 "
+                                f"(similarity {sim_pct}% to Admin baseline)."
+                            ),
+                            evidence=(
+                                f"Canonical [Identity B]: {url} -> HTTP {resp_b.status}\n"
+                                f"Variant   [Identity B]: {variant_url} ({variant_label}) -> HTTP 200 ({sim_pct}% match)\n"
+                                f"Baseline  [Admin A]:    {url} -> HTTP {resp_a.status}"
+                            ),
+                            url=variant_url,
+                            confidence=Confidence.VERIFIED.value,
+                            remediation=(
+                                "Normalize request paths (trailing slashes, case, dot segments) BEFORE "
+                                "evaluating RBAC/authorization middleware, and enforce authorization at "
+                                "the handler/controller layer."
+                            ),
+                            metadata={
+                                "proof": proof,
+                                "proof_attached": True,
+                                "poc_curl": poc_curl,
+                                "cwe": "CWE-285",
+                                "owasp": "API5:2023 - Broken Function Level Authorization",
+                                "method": method,
+                                "classification": "BFLA_PATH_NORMALIZATION_BYPASS",
+                                "bypass_variant": variant_label,
+                                "canonical_url": url,
+                            },
+                        )
             return None
 
         is_unauth = (classification == "BFLA_UNAUTHENTICATED_ADMIN_ACCESS")

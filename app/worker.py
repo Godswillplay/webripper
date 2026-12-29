@@ -1440,6 +1440,14 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # API Security Depth Scanner (excessive data exposure / BOPLA + rate-limit absence)
+        if getattr(cfg, "scan_api_security", False) or active_set & {"api_security", "api"}:
+            try:
+                from .scanners.api_security import APISecurityScanner
+                scanners.append(APISecurityScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # JWT inspection (passive decode + offline weak-secret; alg=none
         # replay only when authorized)
         if getattr(cfg, "scan_jwt", True) or "jwt" in active_set:

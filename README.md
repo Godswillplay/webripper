@@ -30,7 +30,7 @@
 
 **WebRipper Recon 5.0** is an agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+, for use only on systems you own or are authorized to test. Default probes are designed to be non-destructive; state-changing checks are opt-in and gated (see §7). 
 
-Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 31-scanner-module vulnerability auditing, local bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
+Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 32-scanner-module vulnerability auditing, local bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
 
 ### Key Capabilities
 * **Pure CLI & Agent-Native Architecture**: Completely headless with zero desktop GUI dependencies. Run interactively with the terminal wizard (`--wizard`) or non-interactively in CI/CD pipelines and AI agent tool loops.
@@ -85,7 +85,7 @@ flowchart TD
         Recorder --> Mirror[Mirrored Asset Filesystem]
     end
 
-    subgraph AUDIT [03. 31-Module Scanner Audit Matrix]
+    subgraph AUDIT [03. 32-Module Scanner Audit Matrix]
         Mirror --> StaticAudit[Static: Secrets, Endpoints, DOM XSS, Forms, Cookies, CVEs, Emails]
         Mirror --> InfraAudit[Perimeter: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
         Mirror --> ActiveAudit[Active: Injections, BOLA, GraphQL, LLM, MCP Target, GitHub Dorks, Screenshots]
@@ -136,7 +136,8 @@ flowchart TD
 | — | `emails.py` | OSINT | Extracts corporate email addresses, author metadata, and contact directories. |
 | — | `screenshots.py`| Visual Recon | Captures high-resolution full-page PNG screenshots via Playwright. |
 | — | `bola.py` | AuthZ / IDOR | Dual-identity differential replay for BOLA/IDOR and BFLA (`--identity-a-*`/`--identity-b-*`), plus adjacent numeric ID (`id-1`/`id+1`) checking against a not-found baseline (runs when `--bola`/`scan_bola=True` even without configured identities; capped at 25 path shapes). |
-| — | `graphql.py` | API Security | GraphQL introspection, field-suggestion schema recovery, depth & batching checks. |
+| — | `graphql.py` | API Security | GraphQL introspection, sensitive schema fields, field-suggestion schema recovery, depth, batching, alias amplification, HTTP GET acceptance, and unauthenticated/dual-identity BOLA checks. |
+| — | `api_security.py` | API Security | Excessive data exposure / BOPLA (API3:2023) with redacted proof and bounded rate-limit absence checks (API4:2023, authorized only; opt-in via `--scanners api_security`). |
 | — | `llmapp.py` | AI Security | Prompt injection canary verification (`WR_CANARY_*`) on LLM/chat endpoints (`--llm`). |
 | — | `mcptarget.py` | Agent Sec | Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`). |
 | — | `access.py` | Access Control | Forwarding-header trust and SSRF canary checks (`--access`/`--no-access`; on by default, skipped in `quick`). |

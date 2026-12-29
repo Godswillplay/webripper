@@ -64,6 +64,84 @@ _RE_DATE_ONLY_PATH = re.compile(r"^/\d{4}/\d{1,2}(?:/\d{1,2})?$")
 _RE_HTML_EXTS = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp", ".xhtml")
 _RE_JS_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
 _RE_OPENAPI_EXTS = (".json", ".yaml", ".yml")
+_RE_PROTO_EXTS = (".proto",)
+
+# gRPC / gRPC-Web / Connect / Twirp surface patterns
+_RE_PROTO_PACKAGE = re.compile(r"^\s*package\s+([a-zA-Z_][a-zA-Z0-9_.]*)\s*;", re.MULTILINE)
+_RE_PROTO_SERVICE = re.compile(r"\bservice\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\{([^}]*)\}", re.DOTALL)
+_RE_PROTO_RPC = re.compile(
+    r"\brpc\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*(?:stream\s+)?([a-zA-Z_][a-zA-Z0-9_.]*)\s*\)\s*"
+    r"returns\s*\(\s*(?:stream\s+)?([a-zA-Z_][a-zA-Z0-9_.]*)\s*\)",
+)
+_RE_GRPC_PATH = re.compile(
+    r"""['"`](/(?:twirp/)?[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+/[A-Z][a-zA-Z0-9_]*)['"`]""",
+)
+_GRPC_CONTENT_TYPES = (
+    "application/grpc",
+    "application/grpc-web",
+    "application/connect+json",
+    "application/connect+proto",
+)
+_RE_GRPC_ROUTE_PATH = re.compile(
+    r"^/(?:twirp/)?([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)+)/([a-zA-Z_][a-zA-Z0-9_]*)$"
+)
+
+
+def _extract_grpc_from_proto(content: str) -> List[Tuple[str, str, str, str, str]]:
+    """Extract (path, full_service, rpc_name, req_type, resp_type) from a .proto file."""
+    if not content or "service " not in content or "rpc " not in content:
+        return []
+    pkg_match = _RE_PROTO_PACKAGE.search(content)
+    pkg = pkg_match.group(1).strip() if pkg_match else ""
+    results: List[Tuple[str, str, str, str, str]] = []
+    for svc_m in _RE_PROTO_SERVICE.finditer(content):
+        svc_name = svc_m.group(1).strip()
+        body = svc_m.group(2)
+        full_svc = f"{pkg}.{svc_name}" if pkg else svc_name
+        for rpc_m in _RE_PROTO_RPC.finditer(body):
+            rpc_name, req_type, resp_type = rpc_m.group(1), rpc_m.group(2), rpc_m.group(3)
+            results.append((f"/{full_svc}/{rpc_name}", full_svc, rpc_name, req_type, resp_type))
+    return results
+
+
+def _has_grpc_headers(headers: Optional[Dict[str, Any]]) -> bool:
+    """Return True if request/response headers indicate gRPC / gRPC-Web / Connect traffic."""
+    if not isinstance(headers, dict):
+        return False
+    for k, v in headers.items():
+        kl = str(k).lower()
+        vl = str(v).lower()
+        if kl in ("grpc-status", "grpc-message", "grpc-accept-encoding", "connect-protocol-version"):
+            return True
+        if kl == "content-type" and any(ct in vl for ct in _GRPC_CONTENT_TYPES):
+            return True
+    return False
+
+
+def _classify_endpoint_protocol(
+    path: str,
+    methods_set: Set[str],
+    extra_protocol: str = "",
+) -> str:
+    """Classify an endpoint as 'grpc', 'graphql', 'websocket', or 'rest'."""
+    if extra_protocol:
+        return extra_protocol
+    if "GRPC" in methods_set:
+        return "grpc"
+    if "WS" in methods_set or path.lower().startswith(("ws://", "wss://")):
+        return "websocket"
+    p_only = urlparse(path).path if "://" in path else path.split("?", 1)[0]
+    p_low = (p_only or "").lower()
+    if (
+        p_low.endswith(("/graphql", "/gql"))
+        or "/graphql/" in p_low
+        or p_low == "/graphql"
+        or p_low == "/gql"
+    ):
+        return "graphql"
+    if _RE_GRPC_ROUTE_PATH.match(p_only or "") or p_low.startswith("/twirp/"):
+        return "grpc"
+    return "rest"
 
 _THIRD_PARTY_DOMAINS = {
     "google-analytics.com", "googletagmanager.com", "sentry.io",
@@ -882,7 +960,7 @@ class EndpointScanner(BaseScanner):
         if not self._report:
             return []
         files = getattr(self._report, "files", None) or getattr(self._report, "downloaded_files", None) or []
-        valid_exts = _RE_JS_EXTS + _RE_HTML_EXTS + _RE_OPENAPI_EXTS
+        valid_exts = _RE_JS_EXTS + _RE_HTML_EXTS + _RE_OPENAPI_EXTS + _RE_PROTO_EXTS
         selected = []
         for f in files:
             if getattr(f, "error", "") or not getattr(f, "local_path", ""):
@@ -896,6 +974,8 @@ class EndpointScanner(BaseScanner):
                 or "ecmascript" in ct
                 or "json" in ct
                 or "yaml" in ct
+                or "protobuf" in ct
+                or "grpc" in ct
             ):
                 selected.append(f)
         return selected
@@ -923,6 +1003,8 @@ class EndpointScanner(BaseScanner):
             return "openapi_json"
         if lower.endswith((".yaml", ".yml")) or "yaml" in ct or url_path.endswith((".yaml", ".yml")):
             return "openapi_yaml"
+        if lower.endswith(_RE_PROTO_EXTS) or url_path.endswith(_RE_PROTO_EXTS) or "protobuf" in ct:
+            return "proto"
         return "other"
 
     def _extract_from_js_text(
@@ -1004,6 +1086,22 @@ class EndpointScanner(BaseScanner):
         # Extract GraphQL operations
         for m in _RE_GRAPHQL_OP.finditer(content):
             graphql_ops.add(m.group(1))
+
+        # Extract gRPC / gRPC-Web / Connect / Twirp RPC paths
+        for m in _RE_GRPC_PATH.finditer(content):
+            rpc_path = m.group(1).strip()
+            rm = _RE_GRPC_ROUTE_PATH.match(rpc_path)
+            if rm:
+                record_fn(
+                    rpc_path,
+                    source,
+                    method="GRPC",
+                    protocol="grpc",
+                    grpc_service=rm.group(1),
+                    grpc_method=rm.group(2),
+                )
+            else:
+                record_fn(rpc_path, source, method="GRPC", protocol="grpc")
 
         # Extract WebSocket URLs
         for m in _RE_WEBSOCKET.finditer(content):
@@ -1404,6 +1502,9 @@ class EndpointScanner(BaseScanner):
             link_params: Optional[List[Dict[str, Any]]] = None,
             json_keys: Optional[List[str]] = None,
             allowed_methods: Optional[List[str]] = None,
+            protocol: str = "",
+            grpc_service: str = "",
+            grpc_method: str = "",
         ) -> None:
             key = _sanitize_endpoint_path(key)
             if not key:
@@ -1425,10 +1526,19 @@ class EndpointScanner(BaseScanner):
                     "json_keys_seen": set(),
                     "allowed_methods": set(),
                     "full_url": full_url or self._resolve_full_url(key),
+                    "protocol": "",
+                    "grpc_service": "",
+                    "grpc_method": "",
                 }
             elif full_url and (not endpoints[key]["full_url"].startswith(("http://", "https://", "ws://", "wss://"))):
                 endpoints[key]["full_url"] = full_url
             entry = endpoints[key]
+            if protocol and not entry["protocol"]:
+                entry["protocol"] = protocol
+            if grpc_service and not entry["grpc_service"]:
+                entry["grpc_service"] = grpc_service
+            if grpc_method and not entry["grpc_method"]:
+                entry["grpc_method"] = grpc_method
             if method and method != "UNKNOWN":
                 entry["methods"].add(method)
             if source:
@@ -1528,6 +1638,18 @@ class EndpointScanner(BaseScanner):
                     )
                 continue
 
+            if kind == "proto":
+                for g_path, g_svc, g_rpc, _g_req, _g_resp in _extract_grpc_from_proto(content):
+                    _record_endpoint(
+                        g_path,
+                        source,
+                        method="GRPC",
+                        protocol="grpc",
+                        grpc_service=g_svc,
+                        grpc_method=g_rpc,
+                    )
+                continue
+
             if kind == "html":
                 self._extract_from_html_content(
                     content,
@@ -1586,16 +1708,34 @@ class EndpointScanner(BaseScanner):
 
             req_hdrs = req.get("response_headers") or req.get("headers")
             allow_verbs = extract_allowed_methods(req_hdrs) if isinstance(req_hdrs, dict) else []
-
-            _record_endpoint(
-                path_key,
-                src_tag,
-                method=req_method,
-                full_url=req_url,
-                params=cap_params or None,
-                param_source=cap_src if cap_params else "",
-                allowed_methods=allow_verbs or None,
+            is_grpc_req = (
+                _has_grpc_headers(req.get("headers"))
+                or _has_grpc_headers(req.get("response_headers"))
             )
+            grpc_match = _RE_GRPC_ROUTE_PATH.match(parsed_req.path or "")
+            if is_grpc_req or grpc_match:
+                _record_endpoint(
+                    path_key,
+                    src_tag,
+                    method=req_method,
+                    full_url=req_url,
+                    params=cap_params or None,
+                    param_source=cap_src if cap_params else "",
+                    allowed_methods=allow_verbs or None,
+                    protocol="grpc",
+                    grpc_service=grpc_match.group(1) if grpc_match else "",
+                    grpc_method=grpc_match.group(2) if grpc_match else "",
+                )
+            else:
+                _record_endpoint(
+                    path_key,
+                    src_tag,
+                    method=req_method,
+                    full_url=req_url,
+                    params=cap_params or None,
+                    param_source=cap_src if cap_params else "",
+                    allowed_methods=allow_verbs or None,
+                )
 
         # Optional bounded common-path probe (disabled by default so offline callers never hit the network)
         if self._probe_common_paths_enabled:
@@ -1741,9 +1881,12 @@ class EndpointScanner(BaseScanner):
 
         # Create findings (preserving distinct HTTP methods on the same path)
         by_method: Dict[str, List[str]] = {}
+        by_protocol: Dict[str, int] = {}
         for path, info in sorted(endpoints.items()):
             methods_set: Set[str] = info["methods"]
             allow_set: Set[str] = info.get("allowed_methods", set())
+            endpoint_protocol = _classify_endpoint_protocol(path, methods_set, info.get("protocol", ""))
+            by_protocol[endpoint_protocol] = by_protocol.get(endpoint_protocol, 0) + 1
             http_methods = sorted(
                 m for m in (methods_set | {v for v in allow_set if v not in ("OPTIONS", "HEAD")})
                 if m not in ("ROUTE", "WS", "UNKNOWN")
@@ -1815,6 +1958,7 @@ class EndpointScanner(BaseScanner):
 
                 ep_meta: Dict[str, Any] = {
                     "method": method,
+                    "protocol": endpoint_protocol,
                     "full_url": full_url,
                     "source_files": sources,
                     "params": params,
@@ -1824,6 +1968,10 @@ class EndpointScanner(BaseScanner):
                     "owasp": ei_owasp,
                     "time_to_exploit": ei_time,
                 }
+                if info.get("grpc_service"):
+                    ep_meta["grpc_service"] = info["grpc_service"]
+                if info.get("grpc_method"):
+                    ep_meta["grpc_method"] = info["grpc_method"]
                 if inferred_params:
                     ep_meta["inferred_params"] = inferred_params
                 if param_sources:
@@ -1871,6 +2019,7 @@ class EndpointScanner(BaseScanner):
             start,
             total_unique_endpoints=len(endpoints),
             endpoints_by_method={k: len(v) for k, v in by_method.items()},
+            endpoints_by_protocol=by_protocol,
             base_urls=sorted(base_urls),
             graphql_operations=sorted(graphql_ops),
         )

@@ -1,0 +1,360 @@
+"""Unified registry of WebRipper's specialist (provided-data) modules.
+
+Historically each specialist lane (cloud, mobile, supply chain, ...) was
+wired into the CLI, worker, scan plan and report by hand, and the wiring
+drifted: cloud/network_ad were reachable only through ``--universal-input``,
+crypto_tls had no CLI input at all, several lanes had no report field or
+scan-plan family, and giving two specialist inputs without a target silently
+ran only the first.
+
+This module is the single source of truth describing every lane.  It is
+deliberately dependency-free (no imports from the rest of ``app``) so
+``models``, ``cli``, ``worker``, ``scan_plan`` and ``report`` can all consume
+it without import cycles.  Entry points are named, not imported, here; the
+owning module implements them.
+
+Coverage accounting: :func:`build_specialist_coverage` classifies every lane
+for a finished (or partial) report as
+
+* ``ran``      -- a scan result (or populated report section) exists;
+* ``skipped``  -- input was provided or the lane was explicitly requested
+  (``--scanners``) but no result was produced;
+* ``no-input`` -- nothing was provided for the lane in this run.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+@dataclass(frozen=True)
+class SpecialistModule:
+    """Static description of one specialist lane."""
+
+    id: str
+    title: str
+    module: str                      # dotted module implementing the lane
+    entry_point: str                 # public callable / scanner class name
+    input_kind: str                  # what the operator provides
+    cli_flags: Tuple[str, ...]       # primary input flag(s), aliases incl.
+    settings_fields: Tuple[str, ...]  # RipperSettings fields carrying input
+    report_field: str                # ReconReport attribute / JSON key
+    scanner_names: Tuple[str, ...]   # ScanResult.scanner_name values
+    aliases: Tuple[str, ...] = ()    # --scanners aliases resolving to id
+    universal_keys: Tuple[str, ...] = ()  # --universal-input JSON keys
+    scan_plan_family: str = "passive"
+    embedded_in: Tuple[str, ...] = ()  # scanners that also exercise this lane
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "module": self.module,
+            "entry_point": self.entry_point,
+            "input_kind": self.input_kind,
+            "cli_flags": list(self.cli_flags),
+            "settings_fields": list(self.settings_fields),
+            "report_field": self.report_field,
+            "scanner_names": list(self.scanner_names),
+            "aliases": list(self.aliases),
+            "universal_keys": list(self.universal_keys),
+            "scan_plan_family": self.scan_plan_family,
+            "embedded_in": list(self.embedded_in),
+        }
+
+
+SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
+    SpecialistModule(
+        id="cloud", title="Cloud posture (AWS/Azure/GCP)",
+        module="app.cloud", entry_point="CloudScanner",
+        input_kind="posture JSON/YAML file or snapshot/IaC directory",
+        cli_flags=("--cloud", "--cloud-posture"),
+        settings_fields=("cloud_paths",),
+        report_field="cloud", scanner_names=("cloud_posture", "cloud"),
+        aliases=("cloud-posture", "aws", "azure", "gcp"),
+        universal_keys=("cloud",),
+    ),
+    SpecialistModule(
+        id="mobile", title="Mobile app static analysis",
+        module="app.mobile", entry_point="MobileScanner",
+        input_kind="Android/iOS package, directory, or config file",
+        cli_flags=("--mobile-artifact", "--mobile"),
+        settings_fields=("mobile_artifact",),
+        report_field="mobile", scanner_names=("mobile",),
+        aliases=("apk", "ipa"),
+    ),
+    SpecialistModule(
+        id="supply_chain", title="Supply chain / SBOM",
+        module="app.supply_chain", entry_point="analyse_supply_chain",
+        input_kind="manifest/lockfile directory (or mirrored crawl files)",
+        cli_flags=("--supply-chain", "--supply-chain-dir"),
+        settings_fields=("scan_supply_chain", "supply_chain_dir"),
+        report_field="supply_chain", scanner_names=("supply_chain",),
+        aliases=("supply-chain", "sbom", "deps"),
+    ),
+    SpecialistModule(
+        id="network_ad", title="Network / Active Directory posture",
+        module="app.network_ad", entry_point="NetworkAdScanner",
+        input_kind="SMB/LDAP/Kerberos/AD-graph/DNS JSON or YAML export",
+        cli_flags=("--network-ad", "--ad"),
+        settings_fields=("network_ad_paths",),
+        report_field="network_ad", scanner_names=("network_ad",),
+        aliases=("network-ad", "ad", "kerberos", "ldap", "smb"),
+        universal_keys=("network_ad", "ad_graph", "directory_graph", "dns"),
+    ),
+    SpecialistModule(
+        id="container_k8s", title="Container & Kubernetes audit",
+        module="app.container_k8s", entry_point="ContainerK8sScanner",
+        input_kind="Dockerfile/image-config/compose/K8s manifest file or directory",
+        cli_flags=("--container-k8s-dir", "--container-dir"),
+        settings_fields=("container_k8s_dir",),
+        report_field="container_k8s", scanner_names=("container_k8s",),
+        aliases=("container-k8s", "k8s", "kubernetes", "container"),
+    ),
+    SpecialistModule(
+        id="crypto_tls", title="Cryptography & TLS posture",
+        module="app.crypto_tls", entry_point="CryptoTlsScanner",
+        input_kind="certificate (PEM/DER), TLS posture JSON, config or source file/directory",
+        cli_flags=("--crypto-tls", "--crypto"),
+        settings_fields=("crypto_tls_paths",),
+        report_field="crypto_tls", scanner_names=("crypto_tls",),
+        aliases=("crypto-tls", "crypto", "tls-posture"),
+        universal_keys=("crypto_tls", "crypto"),
+        embedded_in=("tls", "whitebox"),
+    ),
+    SpecialistModule(
+        id="forensics", title="Forensics / incident response",
+        module="app.forensics", entry_point="ForensicsScanner",
+        input_kind="log/event/artifact-listing file or directory",
+        cli_flags=("--forensics",),
+        settings_fields=("forensics_paths",),
+        report_field="forensics", scanner_names=("forensics",),
+        aliases=("ir", "dfir"),
+        universal_keys=("forensics",),
+    ),
+    SpecialistModule(
+        id="iot_ot", title="IoT / embedded / OT",
+        module="app.iot_ot", entry_point="IoTOtScanner",
+        input_kind="firmware/rootfs/config/MQTT/Modbus/UPnP artifact file or directory",
+        cli_flags=("--iot-ot",),
+        settings_fields=("iot_ot_paths",),
+        report_field="iot_ot", scanner_names=("iot_ot",),
+        aliases=("iot", "ot", "embedded", "firmware"),
+        universal_keys=("iot_ot",),
+    ),
+    SpecialistModule(
+        id="wireless", title="Wireless / RF",
+        module="app.wireless", entry_point="WirelessScanner",
+        input_kind="Wi-Fi survey/config, Bluetooth/BLE or Zigbee/Z-Wave file or directory",
+        cli_flags=("--wireless",),
+        settings_fields=("wireless_paths",),
+        report_field="wireless", scanner_names=("wireless",),
+        aliases=("wifi", "wi-fi", "bluetooth", "ble", "rf"),
+        universal_keys=("wireless",),
+    ),
+    SpecialistModule(
+        id="osint_defense", title="OSINT / social-engineering defense",
+        module="app.osint_defense", entry_point="OsintDefenseScanner",
+        input_kind="artifact file or directory (defensive only)",
+        cli_flags=("--osint-defense",),
+        settings_fields=("osint_defense_paths",),
+        report_field="osint_defense", scanner_names=("osint_defense",),
+        aliases=("osint-defense", "phishing-defense", "impersonation"),
+    ),
+    SpecialistModule(
+        id="physical", title="Physical / hardware security",
+        module="app.physical", entry_point="PhysicalScanner",
+        input_kind="badge/USB/BIOS/disk-encryption/endpoint export file or directory",
+        cli_flags=("--physical",),
+        settings_fields=("physical_paths",),
+        report_field="physical", scanner_names=("physical",),
+        aliases=("hardware", "badge", "access-control", "bios", "usb"),
+        universal_keys=("physical",),
+    ),
+    SpecialistModule(
+        id="privacy", title="Privacy / compliance surface",
+        module="app.privacy", entry_point="PrivacyScanner",
+        input_kind="dataset/page/cookie/retention/policy file or directory",
+        cli_flags=("--privacy",),
+        settings_fields=("privacy_paths",),
+        report_field="privacy", scanner_names=("privacy",),
+        aliases=("gdpr", "ccpa", "consent", "pii"),
+        universal_keys=("privacy",),
+    ),
+    SpecialistModule(
+        id="web3", title="Blockchain / Web3",
+        module="app.web3", entry_point="Web3Scanner",
+        input_kind="smart-contract source, wallet/key or node RPC config file or directory",
+        cli_flags=("--web3", "--blockchain"),
+        settings_fields=("web3_paths",),
+        report_field="web3", scanner_names=("web3",),
+        aliases=("blockchain", "smart-contract", "smart_contract", "solidity"),
+        universal_keys=("web3", "blockchain"),
+    ),
+    SpecialistModule(
+        id="database", title="Database security",
+        module="app.database", entry_point="DatabaseScanner",
+        input_kind="DB config/scan/query-log/backup file or directory (never connects)",
+        cli_flags=("--database",),
+        settings_fields=("database_paths",),
+        report_field="database", scanner_names=("database",),
+        aliases=("db", "sql", "nosql"),
+        universal_keys=("database",),
+    ),
+    SpecialistModule(
+        id="email_security", title="Email / messaging security",
+        module="app.email_security", entry_point="EmailSecurityScanner",
+        input_kind="mail/chat config, DNS records, headers/messages file or directory",
+        cli_flags=("--email-security", "--messaging-security"),
+        settings_fields=("email_security_paths",),
+        report_field="email_security", scanner_names=("email_security",),
+        aliases=("email-security", "messaging-security", "messaging", "bec", "mail"),
+        universal_keys=("email_security", "messaging_security"),
+    ),
+)
+
+_BY_ID: Dict[str, SpecialistModule] = {m.id: m for m in SPECIALIST_MODULES}
+
+
+def get_specialist(module_id: str) -> Optional[SpecialistModule]:
+    return _BY_ID.get((module_id or "").strip().lower())
+
+
+def resolve_specialist_name(name: str) -> Optional[str]:
+    """Map a scanner name / alias to its specialist id, or None."""
+    key = (name or "").strip().lower()
+    if key in _BY_ID:
+        return key
+    for m in SPECIALIST_MODULES:
+        if key in m.scanner_names or key in m.aliases:
+            return m.id
+    return None
+
+
+def specialist_alias_map() -> Dict[str, str]:
+    """alias/scanner-name -> canonical id (for --scanners filtering)."""
+    out: Dict[str, str] = {}
+    for m in SPECIALIST_MODULES:
+        for name in (*m.scanner_names, *m.aliases):
+            if name != m.id:
+                out[name] = m.id
+    return out
+
+
+def valid_specialist_scanner_names() -> set:
+    """Every name --scanners may use for a specialist lane."""
+    names = set()
+    for m in SPECIALIST_MODULES:
+        names.add(m.id)
+        names.update(m.scanner_names)
+        names.update(m.aliases)
+    return names
+
+
+def report_fields() -> List[str]:
+    return [m.report_field for m in SPECIALIST_MODULES]
+
+
+def _value(source: Any, field_name: str) -> Any:
+    if source is None:
+        return None
+    if isinstance(source, dict):
+        return source.get(field_name)
+    return getattr(source, field_name, None)
+
+
+def _truthy_input(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple, set, dict)):
+        return bool(value)
+    return bool(value)
+
+
+def input_provided(module: SpecialistModule, settings: Any) -> bool:
+    """True when *settings* (object or dict) carries input for the lane."""
+    return any(_truthy_input(_value(settings, f))
+               for f in module.settings_fields)
+
+
+def provided_specialists(settings: Any) -> List[SpecialistModule]:
+    """Lanes with operator-provided input in *settings*, registry order."""
+    return [m for m in SPECIALIST_MODULES if input_provided(m, settings)]
+
+
+def _requested_ids(settings: Any,
+                   requested: Optional[Iterable[str]]) -> set:
+    names: List[str] = list(requested or [])
+    active = _value(settings, "active_scanners")
+    if isinstance(active, (list, tuple, set)):
+        names.extend(str(a) for a in active)
+    elif isinstance(active, str):
+        names.extend(p for p in active.split(",") if p.strip())
+    return {sid for sid in (resolve_specialist_name(n) for n in names) if sid}
+
+
+def build_specialist_coverage(report: Any = None,
+                              settings: Any = None,
+                              requested: Optional[Iterable[str]] = None,
+                              ) -> Dict[str, Any]:
+    """Coverage summary: which specialist modules ran / were skipped /
+    had no input, for *report* (ReconReport-like or None).
+
+    ``settings`` defaults to ``report.settings`` (dict or object).  A lane
+    counts as ``ran`` when a scan result carries one of its scanner names
+    (or an embedding scanner's name, e.g. the TLS scanner exercising
+    crypto_tls) or its report section is populated.
+    """
+    if settings is None and report is not None:
+        settings = _value(report, "settings")
+    requested_ids = _requested_ids(settings, requested)
+
+    results = list(_value(report, "scan_results") or []) if report else []
+    findings_by_name: Dict[str, int] = {}
+    for sr in results:
+        name = str(_value(sr, "scanner_name") or "").strip().lower()
+        if name:
+            findings_by_name[name] = findings_by_name.get(name, 0) + len(
+                _value(sr, "findings") or [])
+
+    rows: List[Dict[str, Any]] = []
+    counts = {"ran": 0, "skipped": 0, "no-input": 0}
+    for m in SPECIALIST_MODULES:
+        ran_names = [n for n in m.scanner_names if n in findings_by_name]
+        embedded = [n for n in m.embedded_in if n in findings_by_name]
+        section = _value(report, m.report_field) if report else None
+        provided = input_provided(m, settings)
+        if ran_names or embedded or _truthy_input(section):
+            status = "ran"
+            if ran_names:
+                reason = f"scan result: {', '.join(ran_names)}"
+            elif embedded:
+                reason = f"exercised via embedded scanner: {', '.join(embedded)}"
+            else:
+                reason = "report section populated"
+        elif provided or m.id in requested_ids:
+            status = "skipped"
+            reason = ("input provided but lane produced no result"
+                      if provided else
+                      "explicitly requested but lane produced no result")
+        else:
+            status = "no-input"
+            reason = f"no input provided ({m.cli_flags[0]})"
+        counts[status] += 1
+        rows.append({
+            "id": m.id,
+            "title": m.title,
+            "status": status,
+            "reason": reason,
+            "input_provided": provided,
+            "requested": m.id in requested_ids,
+            "findings": sum(findings_by_name.get(n, 0)
+                            for n in m.scanner_names),
+            "cli_flags": list(m.cli_flags),
+            "report_field": m.report_field,
+        })
+    return {
+        "modules": rows,
+        "summary": {**counts, "total": len(rows)},
+    }

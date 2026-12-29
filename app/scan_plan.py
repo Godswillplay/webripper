@@ -78,6 +78,16 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "imported": "discovery",
 }
 
+# Specialist lanes are accounted from the unified registry so a new lane
+# can never silently land in the "other" family (supply_chain, database,
+# email_security, network_ad and crypto_tls previously did).
+from .specialist_registry import SPECIALIST_MODULES as _SPECIALIST_MODULES
+
+for _m in _SPECIALIST_MODULES:
+    for _name in (_m.id, *_m.scanner_names):
+        SCANNER_FAMILIES.setdefault(_name, _m.scan_plan_family)
+del _m, _name
+
 _FAMILY_ORDER = ("passive", "discovery", "active_vulns", "authz", "network", "external", "other")
 
 # Conservative per-request baseline latency (seconds) when delay == 0

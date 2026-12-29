@@ -714,9 +714,37 @@ def _render_orchestration_html(report: ReconReport) -> str:
     orch = _as_dict(getattr(report, "specialist_orchestration", None))
     graph = _as_dict(getattr(report, "asset_graph", None))
     leases = _as_dict(getattr(report, "task_leases", None))
-    if not orch and not graph and not leases:
+    coverage = _as_dict(getattr(report, "specialist_coverage", None))
+    if not coverage:
+        try:
+            from .specialist_registry import build_specialist_coverage
+            coverage = build_specialist_coverage(report)
+        except Exception:
+            coverage = {}
+    cov_summary = _as_dict(coverage.get("summary"))
+    cov_relevant = bool(cov_summary.get("ran") or cov_summary.get("skipped"))
+    if not orch and not graph and not leases and not cov_relevant:
         return ""
     out = '<section id="orchestration">\n<h2>Specialist Orchestration &amp; Graphs</h2>\n'
+    if cov_relevant:
+        out += (
+            "<h3>Specialist Module Coverage</h3>"
+            f"<p>{_esc(cov_summary.get('ran', 0))} ran, "
+            f"{_esc(cov_summary.get('skipped', 0))} skipped, "
+            f"{_esc(cov_summary.get('no-input', 0))} no-input "
+            f"(of {_esc(cov_summary.get('total', 0))} specialist modules).</p>\n"
+            '<table class="wide-table"><thead><tr><th>Module</th>'
+            "<th>Status</th><th>Findings</th><th>Detail</th></tr></thead>"
+            "<tbody>\n")
+        for row in _as_list(coverage.get("modules")):
+            if not isinstance(row, dict):
+                continue
+            out += (
+                f"<tr><td><strong>{_esc(row.get('id', ''))}</strong></td>"
+                f"<td>{_esc(row.get('status', ''))}</td>"
+                f"<td>{_esc(row.get('findings', 0))}</td>"
+                f"<td>{_esc(row.get('reason', ''))}</td></tr>\n")
+        out += "</tbody></table>\n"
     summary = _as_dict(orch.get("summary"))
     lanes = _as_dict(summary.get("lanes"))
     if lanes:
@@ -1669,17 +1697,19 @@ def _generate_json_report(report: ReconReport) -> str:
         "asset_graph": raw.get("asset_graph", {}),
         "task_leases": raw.get("task_leases", {}),
         "universal": raw.get("universal", {}),
-        "forensics": raw.get("forensics", {}),
-        "iot_ot": raw.get("iot_ot", {}),
-        "wireless": raw.get("wireless", {}),
-        "osint_defense": raw.get("osint_defense", {}),
-        "physical": raw.get("physical", {}),
-        "privacy": raw.get("privacy", {}),
-        "web3": raw.get("web3", {}),
-        "database": raw.get("database", {}),
-        "email_security": raw.get("email_security", {}),
         "mode": raw.get("mode", "scanner"),
     }
+    # Specialist sections + coverage come from the unified registry so no
+    # lane (cloud/mobile/network_ad/crypto_tls/supply_chain/container_k8s
+    # were missing here) is dropped from JSON report data.
+    from .specialist_registry import SPECIALIST_MODULES, build_specialist_coverage
+    for _m in SPECIALIST_MODULES:
+        data[_m.report_field] = raw.get(
+            _m.report_field, getattr(report, _m.report_field, {}) or {})
+    data["specialist_coverage"] = (
+        raw.get("specialist_coverage")
+        or getattr(report, "specialist_coverage", None)
+        or build_specialist_coverage(report))
     if raw.get("unreachable"):
         data["unreachable"] = True
     if raw.get("scan_plan"):

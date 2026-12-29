@@ -27,7 +27,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .models import Finding, Severity
+from .models import Finding, ScanResult, Severity
 
 _OWASP = "A02:2021 Cryptographic Failures"
 _MULTI_PART_SUFFIXES = {
@@ -1350,3 +1350,121 @@ def analyze_crypto_tls(certificates: Optional[Sequence[Any]] = None,
         out.extend(analyze_source_crypto(text, filename=filename))
     excluded = set(exclude_kinds or ())
     return _dedupe(f for f in out if f.metadata["crypto_kind"] not in excluded)
+
+
+class CryptoTlsScanner:
+    """Scanner wrapper: provided certs / TLS posture / source (offline).
+
+    Reads ``crypto_tls_paths`` from settings.  Each path is a certificate
+    (PEM/DER), a TLS-posture JSON file (``protocols``/``ciphers``/... or a
+    ``crypto_tls``/``tls`` wrapper key), a config/source file, or a
+    directory of those.  The live TLS scanner and white-box lane also
+    exercise this module's analysers on data they already collected.
+    """
+
+    _MAX_FILES = 200
+    _MAX_BYTES = 2_000_000
+    _CERT_EXTS = (".pem", ".crt", ".cer", ".cert", ".der")
+    _SOURCE_EXTS = (".py", ".js", ".ts", ".java", ".go", ".rb", ".php",
+                    ".cs", ".c", ".cpp", ".rs", ".conf", ".cnf", ".ini",
+                    ".yaml", ".yml", ".toml", ".txt")
+
+    def __init__(self, rip_report: Any = None, settings: Any = None,
+                 progress_callback: Any = None, recon: Any = None) -> None:
+        self._report = rip_report
+        self._settings = settings
+        self._callback = progress_callback or (lambda e: None)
+        self._recon = recon
+
+    @property
+    def name(self) -> str:
+        return "crypto_tls"
+
+    @property
+    def description(self) -> str:
+        return ("Certificate, TLS posture and source-crypto analysis of "
+                "provided data (observed tier, offline)")
+
+    def scan(self) -> ScanResult:
+        import json
+        import time
+        from pathlib import Path
+
+        started = time.time()
+        paths = [str(p) for p in
+                 (getattr(self._settings, "crypto_tls_paths", []) or [])]
+        if not paths:
+            return ScanResult(scanner_name="crypto_tls",
+                              description=self.description,
+                              scan_time=time.time() - started,
+                              metadata={"enabled": False})
+        files: List[Path] = []
+        errors: List[str] = []
+        for path in paths:
+            p = Path(path)
+            if p.is_dir():
+                files.extend(sorted(f for f in p.rglob("*") if f.is_file()))
+            elif p.is_file():
+                files.append(p)
+            else:
+                errors.append(f"{path}: not found")
+        certificates: List[Any] = []
+        tls: Dict[str, Any] = {}
+        sources: Dict[str, str] = {}
+        examined: List[str] = []
+        for f in files[:self._MAX_FILES]:
+            try:
+                if f.stat().st_size > self._MAX_BYTES:
+                    errors.append(f"{f}: skipped (over size cap)")
+                    continue
+                suffix = f.suffix.lower()
+                if suffix == ".der":
+                    certificates.append(f.read_bytes())
+                elif suffix in self._CERT_EXTS:
+                    text = f.read_text(encoding="utf-8", errors="ignore")
+                    certs = parse_pem_certificates(text)
+                    if certs:
+                        certificates.extend(certs)
+                    else:
+                        sources[str(f)] = text
+                elif suffix == ".json":
+                    data = json.loads(
+                        f.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(data, dict):
+                        for key in ("crypto_tls", "tls"):
+                            if isinstance(data.get(key), dict):
+                                data = data[key]
+                                break
+                        certs = data.get("certificates")
+                        if isinstance(certs, list):
+                            certificates.extend(certs)
+                        tls.update({k: v for k, v in data.items()
+                                    if k != "certificates"})
+                    elif isinstance(data, list):
+                        certificates.extend(data)
+                elif suffix in self._SOURCE_EXTS:
+                    sources[str(f)] = f.read_text(
+                        encoding="utf-8", errors="ignore")
+                else:
+                    continue
+            except Exception as exc:  # one bad input must not kill the lane
+                errors.append(f"{f}: {exc}")
+                continue
+            examined.append(str(f))
+        findings = analyze_crypto_tls(
+            certificates=certificates or None,
+            tls=tls or None,
+            sources=sources or None,
+        )
+        return ScanResult(
+            scanner_name="crypto_tls",
+            description=self.description,
+            scan_time=time.time() - started,
+            findings=findings,
+            metadata={
+                "enabled": True, "tier": "observed",
+                "summary": {"files": len(examined),
+                            "certificates": len(certificates),
+                            "findings": len(findings)},
+                "sources": examined, "errors": errors,
+            })

@@ -1560,3 +1560,88 @@ def analyze_network_ad_data(ctx: Any,
             },
             "dns": {"inventory": dns_result["inventory"]},
         })
+
+
+class NetworkAdScanner:
+    """Scanner wrapper: provided SMB/LDAP/Kerberos/AD/DNS exports (offline).
+
+    Reads ``network_ad_paths`` from settings; each path is a JSON/YAML file
+    (a top-level ``network_ad`` key is unwrapped, matching
+    --universal-input) or a directory of such files.
+    """
+
+    def __init__(self, rip_report: Any = None, settings: Any = None,
+                 progress_callback: Any = None, recon: Any = None) -> None:
+        self._report = rip_report
+        self._settings = settings
+        self._callback = progress_callback or (lambda e: None)
+        self._recon = recon
+
+    @property
+    def name(self) -> str:
+        return "network_ad"
+
+    @property
+    def description(self) -> str:
+        return ("SMB/LDAP/Kerberos posture, AD attack paths and DNS "
+                "posture over provided data (offline)")
+
+    def scan(self) -> ScanResult:
+        from pathlib import Path
+
+        started = time.time()
+        paths = [str(p) for p in
+                 (getattr(self._settings, "network_ad_paths", []) or [])]
+        if not paths:
+            return ScanResult(scanner_name="network_ad",
+                              description=self.description,
+                              scan_time=time.time() - started,
+                              metadata={"enabled": False})
+        files: List[Path] = []
+        errors: List[str] = []
+        for path in paths:
+            p = Path(path)
+            if p.is_dir():
+                files.extend(sorted(
+                    f for f in p.rglob("*")
+                    if f.is_file() and f.suffix.lower()
+                    in (".json", ".yaml", ".yml")))
+            elif p.is_file():
+                files.append(p)
+            else:
+                errors.append(f"{path}: not found")
+        findings: List[Finding] = []
+        sources: List[str] = []
+        hosts = 0
+        for f in files[:200]:
+            try:
+                text = f.read_text(encoding="utf-8", errors="ignore")
+                if f.suffix.lower() in (".yaml", ".yml"):
+                    from .templates.yaml_loader import load_yaml
+                    data = load_yaml(text)
+                else:
+                    data = json.loads(text)
+                if isinstance(data, dict) and isinstance(
+                        data.get("network_ad"), dict):
+                    data = data["network_ad"]
+                if not isinstance(data, dict):
+                    errors.append(f"{f}: expected a JSON/YAML object")
+                    continue
+                result = analyze_network_ad_data(None, data)
+            except Exception as exc:  # one bad input must not kill the lane
+                errors.append(f"{f}: {exc}")
+                continue
+            findings.extend(result.findings)
+            hosts += int(result.metadata.get("hosts", 0) or 0)
+            sources.append(str(f))
+        return ScanResult(
+            scanner_name="network_ad",
+            description=self.description,
+            scan_time=time.time() - started,
+            findings=findings,
+            metadata={
+                "enabled": True, "tier": "observed",
+                "summary": {"files": len(sources), "hosts": hosts,
+                            "findings": len(findings)},
+                "hosts": hosts, "sources": sources, "errors": errors,
+            })

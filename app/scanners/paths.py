@@ -18,6 +18,7 @@ from urllib.parse import urljoin, urlparse
 import aiohttp
 
 from .base import BaseScanner
+from .endpoints import infer_params_for_path, parse_endpoint_response
 from ..models import Finding, ScanResult, Severity
 from ..wordlists.paths import load_wordlist
 
@@ -794,6 +795,24 @@ class PathScanner(BaseScanner):
 
             exploit_intel = _get_exploit_intel(item["path"], severity)
             confidence = "LIKELY" if status_code == 200 else "POSSIBLE"
+            path_meta: Dict = {
+                "status_code": status_code,
+                "verified": is_verified,
+                "content_type": item.get("content_type", ""),
+                "content_length": item.get("content_length", 0),
+                "response_url": item.get("response_url", ""),
+                "exploit": exploit_intel["exploit"],
+                "impact": exploit_intel["impact"],
+                "cwe": exploit_intel["cwe"],
+                "owasp": exploit_intel["owasp"],
+                "time_to_exploit": exploit_intel["time_to_exploit"],
+            }
+            for key in ("params", "inferred_params", "param_sources", "forms", "link_params", "json_keys", "allowed_methods"):
+                val = item.get(key)
+                if val:
+                    path_meta[key] = val
+            if item.get("allowed_methods"):
+                path_meta["method"] = item["allowed_methods"][0]
             self._add_finding(Finding(
                 severity=severity,
                 category="paths",
@@ -803,18 +822,7 @@ class PathScanner(BaseScanner):
                 url=item["url"],
                 confidence=confidence,
                 remediation=_get_remediation(item["path"]),
-                metadata={
-                    "status_code": status_code,
-                    "verified": is_verified,
-                    "content_type": item.get("content_type", ""),
-                    "content_length": item.get("content_length", 0),
-                    "response_url": item.get("response_url", ""),
-                    "exploit": exploit_intel["exploit"],
-                    "impact": exploit_intel["impact"],
-                    "cwe": exploit_intel["cwe"],
-                    "owasp": exploit_intel["owasp"],
-                    "time_to_exploit": exploit_intel["time_to_exploit"],
-                },
+                metadata=path_meta,
             ))
 
         self._log(f"Path scan complete: {len(found)} exposed paths found")
@@ -1106,7 +1114,23 @@ class PathScanner(BaseScanner):
                             if not self._looks_like_admin_page(body):
                                 return None
 
-                        return {
+                        parsed_resp = parse_endpoint_response(
+                            body,
+                            url,
+                            content_type=ct,
+                            headers=dict(resp.headers.items()),
+                            is_in_scope_fn=self._is_url_in_scope,
+                        )
+                        params_list = list(parsed_resp.get("params") or [])
+                        param_sources = dict(parsed_resp.get("param_sources") or {})
+                        inferred_params: List[str] = []
+                        for inf_p in infer_params_for_path(path):
+                            if inf_p not in params_list:
+                                params_list.append(inf_p)
+                                inferred_params.append(inf_p)
+                                param_sources[inf_p] = "inferred"
+
+                        result_entry: Dict = {
                             "path": path,
                             "url": url,
                             "status": status,
@@ -1114,6 +1138,17 @@ class PathScanner(BaseScanner):
                             "content_length": body_len,
                             "verified": True,
                         }
+                        if params_list:
+                            result_entry["params"] = params_list
+                        if inferred_params:
+                            result_entry["inferred_params"] = inferred_params
+                        if param_sources:
+                            result_entry["param_sources"] = param_sources
+                        for key in ("forms", "link_params", "json_keys", "allowed_methods"):
+                            val = parsed_resp.get(key)
+                            if val:
+                                result_entry[key] = val
+                        return result_entry
 
                     # ---- 403 FORBIDDEN ----
                     if status == 403:

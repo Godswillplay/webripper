@@ -205,6 +205,12 @@ class CORSScanner(BaseScanner):
                         content_type=str(meta.get("content_type", "") or ""),
                         force_priority=(cat == "endpoints"),
                     )
+                    for frm in (meta.get("forms") or []):
+                        if isinstance(frm, dict) and frm.get("action"):
+                            _consider_candidate(frm["action"], force_priority=(cat == "endpoints"))
+                    for lp in (meta.get("link_params") or []):
+                        if isinstance(lp, dict) and lp.get("url"):
+                            _consider_candidate(lp["url"])
 
         # 3. Direct JS/HTML route extraction (works even without EndpointScanner)
         for js_path in self._extract_paths_from_files():

@@ -244,7 +244,7 @@ def extract_object_id_candidates(captured_requests_or_urls: List[Any]) -> List[D
             dedup_key = f"{method}:{parsed.netloc}{parsed.path}"
             if dedup_key not in seen:
                 seen.add(dedup_key)
-                candidates.append({
+                cand_entry: Dict[str, Any] = {
                     "url": url,
                     "method": method,
                     "object_id": obj_id,
@@ -252,7 +252,12 @@ def extract_object_id_candidates(captured_requests_or_urls: List[Any]) -> List[D
                     "headers": req.get("headers", {}),
                     "body": raw_req_body,
                     "original_status": req.get("status", 200),
-                })
+                }
+                if req.get("inferred"):
+                    cand_entry["inferred"] = True
+                if req.get("allowed_methods"):
+                    cand_entry["allowed_methods"] = list(req["allowed_methods"])
+                candidates.append(cand_entry)
 
     return candidates
 
@@ -477,13 +482,16 @@ def extract_admin_route_candidates(captured_requests_or_urls: List[Any]) -> List
             dedup_key = f"{method}:{parsed.netloc}{parsed.path}"
             if dedup_key not in seen:
                 seen.add(dedup_key)
-                candidates.append({
+                adm_entry: Dict[str, Any] = {
                     "url": url,
                     "method": method,
                     "headers": req.get("headers", {}),
                     "body": req.get("body", None),
                     "original_status": req.get("status", 200),
-                })
+                }
+                if req.get("allowed_methods"):
+                    adm_entry["allowed_methods"] = list(req["allowed_methods"])
+                candidates.append(adm_entry)
 
     return candidates
 
@@ -1604,6 +1612,75 @@ class BOLAScanner(BaseScanner):
             if mt:
                 all_items.append({"url": mt, "method": "GET"})
 
+        def _append_finding_candidates(finding: Finding) -> None:
+            meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+            if meta.get("type") == "graphql_operation":
+                return
+            cand_u = (
+                finding.url
+                or meta.get("full_url", "")
+                or (finding.title if finding.title.startswith(("http://", "https://", "/")) else "")
+            )
+            if not cand_u or "${" in cand_u:
+                return
+            if cand_u.startswith("/") and target_url:
+                cand_u = urljoin(target_url, cand_u)
+            if not self._is_url_in_scope(cand_u):
+                return
+            raw_method = str(meta.get("method", "GET") or "GET").upper()
+            cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
+            base_item: Dict[str, Any] = {"url": cand_u, "method": cand_method}
+            allowed_m = meta.get("allowed_methods")
+            if isinstance(allowed_m, list) and allowed_m:
+                base_item["allowed_methods"] = [str(m).upper() for m in allowed_m]
+            all_items.append(base_item)
+
+            # Wire link query URLs discovered inside pages (e.g. /item?id=42)
+            for lp in (meta.get("link_params") or []):
+                if isinstance(lp, dict):
+                    lp_u = str(lp.get("url", "") or "").strip()
+                    if lp_u.startswith("/") and target_url:
+                        lp_u = urljoin(target_url, lp_u)
+                    if lp_u and "${" not in lp_u and self._is_url_in_scope(lp_u):
+                        all_items.append({"url": lp_u, "method": "GET"})
+
+            # Wire ID-like params (including inferred) when URL has no query or path ID yet
+            parsed_cand_path = urlparse(cand_u).path
+            has_path_id = bool(_ID_PATH_PATTERN.search(parsed_cand_path)) or any(
+                _RE_INT.match(seg) or _RE_UUID.match(seg) or _RE_HASH.match(seg)
+                for seg in parsed_cand_path.split("/")
+                if seg
+            )
+            if "?" not in cand_u and not has_path_id:
+                inferred_set = {
+                    str(ip) for ip in (meta.get("inferred_params") or []) if isinstance(ip, str)
+                }
+                for pname in (meta.get("params") or []):
+                    if isinstance(pname, str) and pname.lower() in _ID_QUERY_KEYS:
+                        syn_u = f"{cand_u}?{urlencode({pname: '1'})}"
+                        all_items.append({
+                            "url": syn_u,
+                            "method": cand_method,
+                            "inferred": pname in inferred_set,
+                        })
+                        break
+
+            # Wire form actions (with fields) into BOLA/BFLA candidates
+            for frm in (meta.get("forms") or []):
+                if not isinstance(frm, dict):
+                    continue
+                fa = str(frm.get("action", "") or "").strip()
+                if fa.startswith("/") and target_url:
+                    fa = urljoin(target_url, fa)
+                if fa and "${" not in fa and self._is_url_in_scope(fa):
+                    fm = str(frm.get("method", "GET") or "GET").upper()
+                    f_body = {
+                        str(fl["name"]): str(fl.get("value") or "")
+                        for fl in (frm.get("fields") or [])
+                        if isinstance(fl, dict) and fl.get("name")
+                    }
+                    all_items.append({"url": fa, "method": fm, "body": f_body or None})
+
         has_recon_endpoints = False
         if self._recon and hasattr(self._recon, "scan_results"):
             for sr in self._recon.scan_results:
@@ -1613,16 +1690,7 @@ class BOLAScanner(BaseScanner):
                     cat = getattr(f, "category", "")
                     if cat not in ("endpoints", "paths"):
                         continue
-                    meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
-                    if meta.get("type") == "graphql_operation":
-                        continue
-                    cand_u = f.url or meta.get("full_url", "") or (f.title if f.title.startswith(("http://", "https://", "/")) else "")
-                    if cand_u and "${" not in cand_u:
-                        if cand_u.startswith("/") and target_url:
-                            cand_u = urljoin(target_url, cand_u)
-                        raw_method = str(meta.get("method", "GET") or "GET").upper()
-                        cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
-                        all_items.append({"url": cand_u, "method": cand_method})
+                    _append_finding_candidates(f)
 
         # Also extract routes from downloaded JS/HTML forms/OpenAPI when EndpointScanner hasn't run
         if not has_recon_endpoints and files:
@@ -1630,16 +1698,7 @@ class BOLAScanner(BaseScanner):
                 from .endpoints import EndpointScanner
                 ep_res = EndpointScanner(self._report, self._settings).scan()
                 for f in ep_res.findings:
-                    meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
-                    if meta.get("type") == "graphql_operation":
-                        continue
-                    cand_u = f.url or meta.get("full_url", "") or (f.title if f.title.startswith(("http://", "https://", "/")) else "")
-                    if cand_u and "${" not in cand_u:
-                        if cand_u.startswith("/") and target_url:
-                            cand_u = urljoin(target_url, cand_u)
-                        raw_method = str(meta.get("method", "GET") or "GET").upper()
-                        cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
-                        all_items.append({"url": cand_u, "method": cand_method})
+                    _append_finding_candidates(f)
             except Exception:
                 pass
 

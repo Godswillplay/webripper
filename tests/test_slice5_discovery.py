@@ -275,7 +275,8 @@ paths:
 
 def test_common_endpoint_paths_present_in_builtin_wordlist():
     expected = {
-        "/api", "/api/data", "/api/users", "/fetch", "/checkout",
+        "/api", "/api/data", "/api/users", "/api/admin", "/api/admin/users",
+        "/api/v1/admin", "/api/internal", "/fetch", "/checkout",
         "/profile", "/account", "/admin", "/backup", "/upload",
         "/search", "/login", "/register", "/settings", "/dashboard",
     }

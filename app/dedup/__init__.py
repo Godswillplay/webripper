@@ -15,6 +15,8 @@ from .simhash import (
 )
 from .cluster import (
     cluster_findings,
+    deduplicate_header_cookie_findings,
+    deduplicate_scan_results,
 )
 from .submission import (
     DuplicateRiskScorer,
@@ -28,6 +30,8 @@ __all__ = [
     "simhash_hamming_distance",
     "simhash_similarity",
     "cluster_findings",
+    "deduplicate_header_cookie_findings",
+    "deduplicate_scan_results",
     "DuplicateRiskScorer",
     "score_finding_submission_risk",
     "evaluate_submission_quality",

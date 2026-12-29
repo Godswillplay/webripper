@@ -81,7 +81,14 @@ class RipperWorker(threading.Thread):
         error: Emits an error message string on fatal failure.
     """
 
-    def __init__(self, settings: RipperSettings, parent=None):
+    def __init__(
+        self,
+        settings: RipperSettings,
+        parent=None,
+        *,
+        auth_manager: Optional[Any] = None,
+        session_store: Optional[Any] = None,
+    ):
         super().__init__(daemon=True)
         self.progress = CallbackSignal()
         self.finished = CallbackSignal()
@@ -95,6 +102,11 @@ class RipperWorker(threading.Thread):
         self._pause_event = threading.Event()
         self._pause_event.set()
         self._lock = threading.Lock()
+        self._auth_manager = auth_manager
+        self._session_store = session_store
+        self._session_id: str = ""
+        self._completed_families: set = set()
+        self._completed_scanners: set = set()
 
     def pause(self):
         """Pause worker thread execution."""
@@ -169,6 +181,10 @@ class RipperWorker(threading.Thread):
             except Exception:
                 pass
 
+            # Initialize optional auth context manager and resumable session store
+            self._init_auth_manager()
+            self._init_session_store(targets[0])
+
             # Primary recon report
             recon = ReconReport(
                 url=targets[0],
@@ -180,6 +196,7 @@ class RipperWorker(threading.Thread):
 
             for i, target_url in enumerate(targets):
                 if self._is_cancelled:
+                    self._mark_session_status("interrupted")
                     self._emit_cancelled()
                     return
 
@@ -196,6 +213,17 @@ class RipperWorker(threading.Thread):
                 import copy
                 target_settings = copy.deepcopy(self.settings)
                 target_settings.url = target_url
+
+                # Apply active auth context credentials and probe session validity
+                if self._auth_manager and self._auth_manager.active:
+                    try:
+                        self._auth_manager.active.apply_to_settings(target_settings)
+                        self._ensure_auth_valid(target_settings)
+                    except Exception as auth_err:
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message=f"Auth context notice: {auth_err}",
+                        ))
 
                 zap_ctx = None
                 zap_session = None
@@ -252,23 +280,65 @@ class RipperWorker(threading.Thread):
                             zap_session = None
 
                 try:
-                    # Phase 1: Crawl
-                    with self._lock:
-                        if self._is_cancelled:
-                            self._emit_cancelled()
-                            return
-                        self._ripper = WebRipper(
-                            settings=target_settings,
-                            progress_callback=self._on_progress,
-                        )
-                        if self._is_cancelled:
-                            self._ripper.cancel()
-                            self._emit_cancelled()
-                            return
+                    # Phase 1: Crawl (or restore persisted surface on --resume)
+                    rip_report = None
+                    resumed_surface = False
+                    if (
+                        self._session_store is not None
+                        and self._session_id
+                        and getattr(self.settings, "resume_session", False)
+                        and i == 0
+                    ):
+                        saved_surface = self._session_store.load_surface(self._session_id)
+                        if saved_surface and saved_surface.pages_crawled > 0:
+                            rip_report = saved_surface
+                            resumed_surface = True
+                            self._on_progress(ProgressEvent(
+                                event_type=EventType.LOG,
+                                message=(
+                                    f"Resuming session '{self._session_id}': restored {saved_surface.pages_crawled} "
+                                    f"page(s), {len(saved_surface.files)} file(s), "
+                                    f"{len(self._completed_families)} completed family(ies)."
+                                ),
+                            ))
+                            prev_results = self._session_store.load_scan_results(self._session_id)
+                            if prev_results:
+                                recon.scan_results.extend(prev_results)
 
-                    rip_report = loop.run_until_complete(self._ripper.run())
+                    if not resumed_surface:
+                        with self._lock:
+                            if self._is_cancelled:
+                                self._mark_session_status("interrupted")
+                                self._emit_cancelled()
+                                return
+                            self._ripper = WebRipper(
+                                settings=target_settings,
+                                progress_callback=self._on_progress,
+                            )
+                            if self._is_cancelled:
+                                self._ripper.cancel()
+                                self._mark_session_status("interrupted")
+                                self._emit_cancelled()
+                                return
+
+                        rip_report = loop.run_until_complete(self._ripper.run())
+                        if self._session_store is not None and self._session_id and rip_report:
+                            try:
+                                self._session_store.save_surface(self._session_id, rip_report)
+                                if hasattr(self._ripper, "get_crawl_ledger"):
+                                    self._session_store.save_ledger(
+                                        self._session_id,
+                                        "crawl",
+                                        self._ripper.get_crawl_ledger(),
+                                    )
+                            except Exception as sess_err:
+                                self._on_progress(ProgressEvent(
+                                    event_type=EventType.LOG,
+                                    message=f"Session persist notice: {sess_err}",
+                                ))
 
                     if self._is_cancelled:
+                        self._mark_session_status("interrupted")
                         self._emit_cancelled()
                         return
 
@@ -327,8 +397,13 @@ class RipperWorker(threading.Thread):
                     if not recon.url:
                         recon.url = target_url
 
+                    # Phase 1.5: Match Markdown skill packs to discovered surface
+                    matched_packs_summary = self._apply_skill_packs(rip_report, target_settings)
+
                     # Phase 2: Run scanners for this target with target_settings
                     self._run_scanners(recon, rip_report, target_settings)
+                    if matched_packs_summary and isinstance(recon.scan_plan, dict):
+                        recon.scan_plan["skill_packs"] = matched_packs_summary
                     # Restore the worker thread's event loop in case an async scanner replaced/closed it
                     try:
                         if loop.is_closed():
@@ -622,10 +697,12 @@ class RipperWorker(threading.Thread):
                     message=f"Report generation error: {exc}",
                 ))
 
+            self._mark_session_status("completed")
             self.report = recon
             self.finished.emit(recon)
 
         except Exception as e:
+            self._mark_session_status("failed", last_error=str(e))
             tb = traceback.format_exc()
             self.error.emit(f"{e}\n\n{tb}")
 
@@ -652,6 +729,162 @@ class RipperWorker(threading.Thread):
     def _on_progress(self, event: ProgressEvent):
         """Forward progress events from the ripper to callback signals."""
         self.progress.emit(event)
+
+    def _init_auth_manager(self) -> None:
+        """Initialize AuthContextManager from settings when not already injected."""
+        if self._auth_manager is not None:
+            return
+        ctx_file = (getattr(self.settings, "auth_contexts_file", "") or "").strip()
+        probe_url = (getattr(self.settings, "auth_probe_url", "") or "").strip()
+        probe_marker = (getattr(self.settings, "auth_probe_marker", "") or "").strip()
+        active_name = (getattr(self.settings, "auth_context_name", "") or "").strip()
+        if not ctx_file and not probe_url:
+            return
+        try:
+            from .auth_context import AuthContext, AuthContextManager, load_auth_contexts_file
+            if ctx_file:
+                contexts = load_auth_contexts_file(ctx_file)
+                self._auth_manager = AuthContextManager(contexts, active_name=active_name)
+            elif probe_url:
+                name = active_name or "default"
+                auth_cookie = getattr(self.settings, "auth_cookie", "") or getattr(self.settings, "custom_cookies", "") or ""
+                auth_token = getattr(self.settings, "auth_token", "") or ""
+                custom_hdrs = dict(getattr(self.settings, "custom_headers", {}) or {})
+                if auth_cookie:
+                    auth_type = "cookie"
+                elif auth_token:
+                    auth_type = "bearer"
+                elif custom_hdrs:
+                    auth_type = "header"
+                else:
+                    auth_type = "none"
+                ctx = AuthContext(
+                    name=name,
+                    auth_type=auth_type,
+                    cookies=auth_cookie,
+                    headers=custom_hdrs,
+                    token=auth_token,
+                    probe_url=probe_url,
+                    probe_marker=probe_marker,
+                )
+                self._auth_manager = AuthContextManager({name: ctx}, active_name=name)
+        except Exception as exc:
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=f"Auth context initialization notice: {exc}",
+            ))
+
+    def _ensure_auth_valid(self, target_settings: RipperSettings) -> None:
+        """Probe active auth context and re-apply refreshed credentials if re-authenticated."""
+        if not self._auth_manager or not self._auth_manager.active:
+            return
+        active = self._auth_manager.active
+        if not active.probe_url:
+            return
+        is_valid, reauthed = self._auth_manager.ensure_valid(
+            active.name,
+            timeout=max(5.0, float(getattr(target_settings, "timeout", 10) or 10)),
+        )
+        if reauthed and is_valid:
+            active.apply_to_settings(target_settings)
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=f"Auth context '{active.name}' expired and was re-authenticated automatically.",
+            ))
+        elif not is_valid:
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=f"[!] Auth context '{active.name}' session probe failed (continuing with current context).",
+            ))
+        if self._session_store is not None and self._session_id:
+            try:
+                self._session_store.save_ledger(
+                    self._session_id,
+                    "auth_events",
+                    self._auth_manager.to_summary().get("events", []),
+                )
+            except Exception:
+                pass
+
+    def _init_session_store(self, primary_target: str) -> None:
+        """Initialize SQLite session store if configured or injected."""
+        db_path = (getattr(self.settings, "session_db", "") or "").strip()
+        resume = bool(getattr(self.settings, "resume_session", False))
+        explicit_id = (getattr(self.settings, "session_id", "") or "").strip()
+        if self._session_store is None:
+            if not db_path and not resume and not explicit_id:
+                return
+            if not db_path:
+                out_dir = getattr(self.settings, "output_dir", "") or os.getcwd()
+                db_path = os.path.join(out_dir, "webripper_session.db")
+            from .session_store import ScanSessionStore
+            self._session_store = ScanSessionStore(db_path)
+
+        from .session_store import compute_session_id
+        self._session_id = explicit_id or compute_session_id(primary_target, getattr(self.settings, "profile", "standard"))
+        self._session_store.create_or_load(
+            self._session_id,
+            primary_target,
+            profile=getattr(self.settings, "profile", "standard"),
+            settings_dict=self.settings.to_dict(),
+        )
+        if resume:
+            self._completed_families = self._session_store.get_completed_families(self._session_id)
+            self._completed_scanners = self._session_store.get_completed_scanners(self._session_id)
+        else:
+            self._completed_families = set()
+            self._completed_scanners = set()
+
+    def _mark_session_status(self, status: str, last_error: str = "") -> None:
+        if self._session_store is not None and self._session_id:
+            try:
+                self._session_store.set_status(self._session_id, status, last_error=last_error)
+            except Exception:
+                pass
+
+    def _apply_skill_packs(self, rip_report: RipReport, target_settings: RipperSettings) -> List[dict]:
+        """Load and match markdown skill packs to discovered surface when configured."""
+        packs_dir = (getattr(target_settings, "skill_packs_dir", "") or "").strip()
+        auto_skills = bool(getattr(target_settings, "auto_skills", False))
+        if not packs_dir and not auto_skills:
+            return []
+        try:
+            from .skill_packs import (
+                apply_matched_skill_packs,
+                get_default_skill_packs_dir,
+                load_skill_packs,
+                match_skill_packs,
+            )
+            effective_dir = packs_dir or get_default_skill_packs_dir()
+            packs = load_skill_packs(effective_dir)
+            matches = match_skill_packs(
+                packs,
+                rip_report,
+                enabled_scanners=getattr(target_settings, "active_scanners", None) or None,
+            )
+            if matches:
+                names = ", ".join(f"{m.pack.name}(score={m.score})" for m in matches)
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Matched skill packs: {names}",
+                ))
+                if auto_skills:
+                    enabled = apply_matched_skill_packs(matches, target_settings)
+                    if enabled:
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message=f"Skill packs suggested/enabled scanners: {', '.join(enabled)}",
+                        ))
+            summary = [m.to_dict() for m in matches]
+            if self._session_store is not None and self._session_id:
+                self._session_store.save_ledger(self._session_id, "matched_skill_packs", summary)
+            return summary
+        except Exception as exc:
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=f"Skill packs notice: {exc}",
+            ))
+            return []
 
     def _run_scanners(
         self,
@@ -921,15 +1154,48 @@ class RipperWorker(threading.Thread):
                 message=f"Scan plan estimate notice: {exc}",
             ))
 
+        from .scan_plan import get_scanner_family
+
+        # Track remaining scanners per family so a family is only marked completed
+        # once every scheduled scanner in that family finishes cleanly.
+        family_remaining: dict[str, int] = {}
+        resume_active = bool(getattr(cfg, "resume_session", False) and self._session_store is not None)
+        for s in scanners:
+            s_fam = get_scanner_family(s.name)
+            s_name_low = s.name.lower()
+            if resume_active and (s_fam in self._completed_families or s_name_low in self._completed_scanners):
+                continue
+            family_remaining[s_fam] = family_remaining.get(s_fam, 0) + 1
+
+        if self._session_store is not None and self._session_id and getattr(recon, "scan_plan", None):
+            try:
+                self._session_store.save_scan_plan(self._session_id, recon.scan_plan)
+            except Exception:
+                pass
+
         for scanner in scanners:
+            scanner_name_low = scanner.name.lower()
+            fam = get_scanner_family(scanner.name)
+            if resume_active and (fam in self._completed_families or scanner_name_low in self._completed_scanners):
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Resume: skipping already-completed scanner '{scanner.name}' (family '{fam}')",
+                ))
+                continue
+
             scanner._recon = recon
             self._pause_event.wait()
             if self._is_cancelled:
+                self._mark_session_status("interrupted")
                 self._on_progress(ProgressEvent(
                     event_type=EventType.LOG,
                     message="Audit scan aborted by operator.",
                 ))
                 break
+
+            # Mid-scan session validity probe + auto re-auth hook
+            self._ensure_auth_valid(cfg)
+            scanner._settings = cfg
 
             self._on_progress(ProgressEvent(
                 event_type=EventType.PHASE_CHANGE,
@@ -938,12 +1204,47 @@ class RipperWorker(threading.Thread):
             ))
             try:
                 result = scanner.scan()
+                # Tag findings with active auth context name if present
+                auth_ctx_name = (
+                    self._auth_manager.active_name
+                    if (self._auth_manager and self._auth_manager.active_name)
+                    else (getattr(cfg, "auth_context_name", "") or "").strip()
+                )
+                if auth_ctx_name and result.findings:
+                    for f in result.findings:
+                        if f.metadata is None:
+                            f.metadata = {}
+                        f.metadata.setdefault("auth_context", auth_ctx_name)
                 recon.scan_results.append(result)
                 count = len(result.findings)
                 self._on_progress(ProgressEvent(
                     event_type=EventType.SCAN_COMPLETE,
                     message=f"{scanner.name}: {count} findings ({result.critical_count} critical, {result.high_count} high)",
                 ))
+                if self._session_store is not None and self._session_id:
+                    try:
+                        self._session_store.save_scanner_result(self._session_id, result, family=fam)
+                        self._completed_scanners.add(scanner_name_low)
+                        rem = family_remaining.get(fam, 1) - 1
+                        family_remaining[fam] = rem
+                        if rem <= 0:
+                            self._session_store.mark_family_completed(self._session_id, fam)
+                            self._completed_families.add(fam)
+                        self._session_store.save_ledger(
+                            self._session_id,
+                            "completed_scanners",
+                            sorted(self._completed_scanners),
+                        )
+                        self._session_store.save_ledger(
+                            self._session_id,
+                            "completed_families",
+                            sorted(self._completed_families),
+                        )
+                    except Exception as sess_err:
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message=f"Session checkpoint notice ({scanner.name}): {sess_err}",
+                        ))
             except Exception as exc:
                 self._on_progress(ProgressEvent(
                     event_type=EventType.LOG,
@@ -993,6 +1294,16 @@ class RipperWorker(threading.Thread):
                 getattr(recon, "scan_plan", None),
                 recon.scan_results,
             )
+            if self._session_store is not None and self._session_id:
+                self._session_store.save_scan_plan(self._session_id, recon.scan_plan)
+                self._session_store.save_ledger(
+                    self._session_id,
+                    "request_totals",
+                    {
+                        "total_requests": (recon.scan_plan.get("actual") or {}).get("total_requests", 0),
+                        "total_time_seconds": (recon.scan_plan.get("actual") or {}).get("total_time_seconds", 0.0),
+                    },
+                )
             self._on_progress(ProgressEvent(
                 event_type=EventType.LOG,
                 message=format_scan_plan_actual(recon.scan_plan),

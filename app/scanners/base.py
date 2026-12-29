@@ -119,6 +119,11 @@ class BaseScanner(ABC):
 
     def _add_finding(self, finding: Finding) -> None:
         """Record a finding and emit a progress event."""
+        auth_ctx = (getattr(self._settings, "auth_context_name", "") or "").strip()
+        if auth_ctx:
+            if finding.metadata is None:
+                finding.metadata = {}
+            finding.metadata.setdefault("auth_context", auth_ctx)
         self._findings.append(finding)
         self._callback(ProgressEvent(
             event_type=EventType.SCAN_FINDING,

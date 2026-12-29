@@ -28,6 +28,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 import aiohttp
 
 from .base import BaseScanner
+from .discovery import input_params, iter_discovered
 from ..models import Finding, ScanResult, Severity
 
 _MAX_HEADER_ENDPOINTS = 20
@@ -173,19 +174,33 @@ class AccessScanner(BaseScanner):
             raw_items.append(target_url)
         for mt in getattr(self._settings, "multi_targets", []) or []:
             raw_items.append(mt)
-        if self._recon and hasattr(self._recon, "scan_results"):
-            for sr in self._recon.scan_results:
-                for f in getattr(sr, "findings", []) or []:
-                    if getattr(f, "category", "") != "endpoints":
-                        continue
-                    meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
-                    cand = (
-                        getattr(f, "url", "")
-                        or meta.get("full_url", "")
-                        or (f.title if isinstance(getattr(f, "title", ""), str)
-                            and f.title.startswith(("http://", "https://", "/")) else "")
-                    )
-                    raw_items.append(cand)
+        # Discovered endpoints/paths first, prioritized so the header-check
+        # cap cannot be flooded by crawled files/pages: known 401/403 and
+        # admin/API-shaped paths go first.
+        discovered = iter_discovered(self._recon, target_url or "")
+        self._discovered = discovered
+
+        def _priority(entry):
+            path = entry["path"].lower()
+            score = 0
+            if entry.get("status_code") in (401, 403):
+                score -= 4
+            if any(h in path for h in ("/admin", "/internal", "/manage", "/dashboard")):
+                score -= 3
+            if "/api" in path:
+                score -= 2
+            if any(h in path for h in ("fetch", "proxy", "redirect", "callback")):
+                score -= 1
+            return score
+
+        discovered_urls: List[str] = []
+        for entry in sorted(discovered, key=_priority):
+            discovered_urls.append(entry["url"])
+            for form in entry["forms"]:
+                action = str(form.get("action") or "")
+                if action:
+                    discovered_urls.append(action)
+        raw_items = discovered_urls + raw_items
 
         urls: List[str] = []
         seen = set()
@@ -246,14 +261,17 @@ class AccessScanner(BaseScanner):
         session: aiohttp.ClientSession,
         url: str,
         extra_headers: Optional[Dict[str, str]] = None,
+        method: str = "GET",
+        data: Optional[Dict[str, str]] = None,
     ) -> Optional[Tuple[int, str]]:
         delay = self._effective_delay()
         if delay > 0:
             await asyncio.sleep(delay)
         try:
-            async with session.get(
-                url,
+            async with session.request(
+                method, url,
                 headers=extra_headers or {},
+                data=data,
                 proxy=self._get_proxy(),
                 allow_redirects=False,
             ) as resp:
@@ -344,18 +362,55 @@ class AccessScanner(BaseScanner):
     async def _check_ssrf_params(
         self, session: aiohttp.ClientSession, candidates: List[str]
     ) -> None:
-        targets: List[Tuple[str, str]] = []  # (url, param)
+        # (url, param, method, form_fields_or_None)
+        targets: List[Tuple[str, str, str, Optional[Dict[str, str]]]] = []
         seen = set()
+
+        def _add(url: str, param: str, method: str = "GET",
+                 fields: Optional[Dict[str, str]] = None) -> None:
+            if param.lower() not in _URL_PARAMS or not self._is_url_in_scope(url):
+                return
+            dedup = (urlparse(url).path, param.lower(), method)
+            if dedup in seen:
+                return
+            seen.add(dedup)
+            targets.append((url, param, method, fields))
+
         for u in candidates:
             parsed = urlparse(u)
             for key, _value in parse_qsl(parsed.query, keep_blank_values=True):
-                if key.lower() not in _URL_PARAMS:
-                    continue
-                dedup = (parsed.path, key.lower())
-                if dedup in seen:
-                    continue
-                seen.add(dedup)
-                targets.append((u, key))
+                _add(u, key)
+            # Path-implied URL param (e.g. /fetch -> url) even with no query.
+            segments = {seg.lower() for seg in parsed.path.split("/") if seg}
+            if segments & {"fetch", "proxy", "redirect", "callback"}:
+                _add(u, "url")
+
+        # Bounded path hypotheses: fetch-like endpoints often answer 400 to
+        # a bare probe (no url param) and never become discovery findings.
+        target_url = self._get_target_url()
+        if target_url:
+            for hyp_path in ("/fetch", "/proxy", "/redirect", "/callback",
+                             "/api/fetch", "/api/proxy"):
+                _add(urljoin(target_url, hyp_path), "url")
+
+        # Discovery metadata: inferred/observed input params and forms.
+        for entry in getattr(self, "_discovered", []) or []:
+            for name in input_params(entry):
+                _add(entry["url"], name)
+            for form in entry["forms"]:
+                action = str(form.get("action") or entry["url"])
+                if action.startswith("/") and self._get_target_url():
+                    action = urljoin(self._get_target_url(), action)
+                method = str(form.get("method") or "GET").upper()
+                fields: Dict[str, str] = {}
+                for fld in form.get("fields") or []:
+                    if isinstance(fld, dict) and fld.get("name") and not fld.get("disabled"):
+                        fields[str(fld["name"])] = str(fld.get("value") or "")
+                for name in fields:
+                    if method == "GET":
+                        _add(action, name)
+                    else:
+                        _add(action, name, method=method, fields=dict(fields))
         targets = targets[:_MAX_SSRF_PARAMS]
         if not targets:
             return
@@ -367,26 +422,39 @@ class AccessScanner(BaseScanner):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for url, param in targets:
+            # Send all probes first, then one shared canary wait, so
+            # non-fetching params cost one wait total, not one each.
+            probes = []
+            for url, param, method, form_fields in targets:
                 token = _secrets.token_hex(8)
                 canary_url = f"http://127.0.0.1:{port}/wrcanary/{token}"
                 parsed = urlparse(url)
-                pairs = [
-                    (k, canary_url if k == param else v)
-                    for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-                ]
-                probe_url = urlunparse(parsed._replace(query=urlencode(pairs)))
-                await self._fetch(session, probe_url)
-                # Give the target a moment to fetch the canary.
-                deadline = time.time() + _SSRF_WAIT_SECONDS
-                hit = False
-                while time.time() < deadline:
-                    with _CanaryHandler.lock:
-                        hit = any(token in h for h in _CanaryHandler.hits)
-                    if hit:
-                        break
-                    await asyncio.sleep(0.1)
-                if not hit:
+                if form_fields is not None:
+                    probe_url = url
+                    data = dict(form_fields)
+                    data[param] = canary_url
+                    await self._fetch(session, probe_url, method=method, data=data)
+                else:
+                    pairs = [
+                        (k, canary_url if k == param else v)
+                        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                    ]
+                    if param not in [k for k, _ in pairs]:
+                        pairs.append((param, canary_url))
+                    probe_url = urlunparse(parsed._replace(query=urlencode(pairs)))
+                    await self._fetch(session, probe_url)
+                probes.append((url, param, method, probe_url, token, parsed))
+            deadline = time.time() + _SSRF_WAIT_SECONDS
+            while time.time() < deadline:
+                with _CanaryHandler.lock:
+                    hits = list(_CanaryHandler.hits)
+                if all(any(tok in h for h in hits) for *_, tok, _p in probes):
+                    break
+                await asyncio.sleep(0.1)
+            with _CanaryHandler.lock:
+                hits = list(_CanaryHandler.hits)
+            for url, param, method, probe_url, token, parsed in probes:
+                if not any(token in h for h in hits):
                     continue
                 self._add_finding(Finding(
                     severity=Severity.HIGH,
@@ -415,7 +483,7 @@ class AccessScanner(BaseScanner):
                             "validator": "access_ssrf_canary",
                             "verified_at": datetime.now(timezone.utc).isoformat(),
                             "request": {
-                                "method": "GET",
+                                "method": method,
                                 "url": probe_url,
                                 "verification_type": "local_canary_listener",
                             },

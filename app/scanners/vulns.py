@@ -524,8 +524,16 @@ class VulnScanner(BaseScanner):
                         str(ip) for ip in (meta.get("inferred_params") or []) if isinstance(ip, str) and ip.strip()
                     }
                     meta_params = meta.get("params") or []
+                    param_sources = meta.get("param_sources") if isinstance(
+                        meta.get("param_sources"), dict) else {}
                     if isinstance(meta_params, list) and meta_params:
-                        clean_names = [p for p in meta_params if isinstance(p, str) and p.strip()]
+                        # Response JSON keys are not inputs: skip params whose
+                        # only source is a JSON response body.
+                        clean_names = [
+                            p for p in meta_params
+                            if isinstance(p, str) and p.strip()
+                            and param_sources.get(p, "") != "json_response"
+                        ]
                         all_p = {p: "test" for p in clean_names}
                         for param_name in clean_names:
                             is_inf = param_name in inferred_set
@@ -553,22 +561,10 @@ class VulnScanner(BaseScanner):
                                 inferred=True,
                             )
 
-                    # Wire JSON response keys from API responses as candidates
-                    json_keys = meta.get("json_keys") or []
-                    if isinstance(json_keys, list) and json_keys:
-                        clean_jkeys = [k for k in json_keys[:25] if isinstance(k, str) and k.strip()]
-                        if clean_jkeys:
-                            all_jp = {k: "test" for k in clean_jkeys}
-                            for jk in clean_jkeys:
-                                _add_target(
-                                    full_base,
-                                    jk,
-                                    "test",
-                                    all_jp,
-                                    f"{source_tag}_json",
-                                    method=req_method,
-                                    content_type=req_ctype,
-                                )
+                    # Response JSON keys (total, coupon_reused_ok, ...) are
+                    # output fields, not inputs: never fuzz them unless the
+                    # same name was also observed as a request/form/link
+                    # parameter, in which case it is already wired above.
 
         combined = targets + inferred_targets
         return combined[:100]  # Cap to prevent excessive testing

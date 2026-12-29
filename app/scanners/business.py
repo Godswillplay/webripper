@@ -8,7 +8,9 @@ quantities/prices, or update a configured test account's profile.
 
 1. Coupon reuse: same code applied twice in one session stacks the
    discount (total drops twice). VERIFIED only when both drops are
-   near-equal; otherwise POSSIBLE.
+   near-equal; otherwise POSSIBLE. Only an observed code is ever used;
+   codes are never guessed, so an empty coupon field skips this check
+   (the negative-quantity check needs no code and still runs).
 2. Negative/zero quantity or price: VERIFIED only when the resulting
    total goes negative; a mere drop stays POSSIBLE.
 3. Mass assignment: role/is_admin/verified fields sent to a profile
@@ -30,6 +32,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 import aiohttp
 
 from .base import BaseScanner
+from .discovery import input_params, iter_discovered
 from ..models import Finding, ScanResult, Severity
 
 _MAX_ENDPOINTS = 15
@@ -66,6 +69,8 @@ class _Candidate:
     url: str
     params: Dict[str, Any] = field(default_factory=dict)
     content_type: str = "form"  # form | json | query
+    allowed_methods: List[str] = field(default_factory=list)
+    source: str = ""
 
 
 def _extract_total(body: str) -> Optional[float]:
@@ -217,7 +222,8 @@ class BusinessLogicScanner(BaseScanner):
         out: List[_Candidate] = []
         seen = set()
 
-        def add(method: str, url: str, params: Dict[str, Any], ctype: str) -> None:
+        def add(method: str, url: str, params: Dict[str, Any], ctype: str,
+                allowed_methods: Optional[List[str]] = None, source: str = "") -> None:
             if not isinstance(url, str):
                 return
             u = url.strip().split("#")[0]
@@ -236,7 +242,8 @@ class BusinessLogicScanner(BaseScanner):
             if key in seen:
                 return
             seen.add(key)
-            out.append(_Candidate(method.upper(), u, dict(params), ctype))
+            out.append(_Candidate(method.upper(), u, dict(params), ctype,
+                                  list(allowed_methods or []), source))
 
         for req in getattr(self._report, "captured_requests", None) or []:
             if isinstance(req, dict):
@@ -284,7 +291,50 @@ class BusinessLogicScanner(BaseScanner):
                     params[name_m.group(1)] = val_m.group(1) if val_m else ""
                 if params:
                     add(method, urljoin(getattr(f, "url", "") or target, action),
-                        params, "form" if method != "GET" else "query")
+                        params, "form" if method != "GET" else "query", source="html_form")
+
+        # Discovery metadata (endpoints + paths findings): forms, observed /
+        # inferred input params, allowed_methods. Response JSON keys are
+        # NOT inputs and are never used as candidate fields.
+        for entry in iter_discovered(self._recon, target or ""):
+            url = entry["url"]
+            allowed = entry["allowed_methods"]
+            for form in entry["forms"]:
+                action = str(form.get("action") or url)
+                fmethod = str(form.get("method") or "GET").upper()
+                fparams: Dict[str, Any] = {}
+                for fld in form.get("fields") or []:
+                    if isinstance(fld, dict) and fld.get("name") and not fld.get("disabled"):
+                        fparams[str(fld["name"])] = str(fld.get("value") or "")
+                if fparams:
+                    add(fmethod, action, fparams,
+                        "form" if fmethod != "GET" else "query",
+                        allowed_methods=allowed, source="discovered_form")
+            params: Dict[str, Any] = {}
+            parsed = urlparse(url)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+                params[k] = v
+            for lp in entry["link_params"]:
+                lp_map = lp.get("params") if isinstance(lp.get("params"), dict) else {}
+                for k, v in lp_map.items():
+                    params.setdefault(str(k), str(v or ""))
+            for name in input_params(entry):
+                params.setdefault(name, "")
+            path = entry["path"].lower()
+            # Checkout-shaped endpoint with no field metadata: hypothesize a
+            # quantity field only (opt-in scanner). Coupon codes are never
+            # guessed; coupon check still requires an observed code.
+            if any(h in path for h in _CHECKOUT_HINTS) and not (
+                    {k.lower() for k in params} & (_QTY_FIELDS | _PRICE_FIELDS)):
+                params.setdefault("qty", "1")
+            for name in list(params):
+                if name.lower() in _QTY_FIELDS and str(params[name]).strip() == "":
+                    params[name] = "1"
+            method = entry["method"] if entry["method"] in ("GET", "POST", "PUT", "PATCH") else "GET"
+            if method == "GET" and any(h in path for h in _CHECKOUT_HINTS):
+                method = "POST"
+            add(method, url, params, "form" if method != "GET" else "query",
+                allowed_methods=allowed, source="discovered")
         return out
 
     # -- entry point -----------------------------------------------------------
@@ -292,8 +342,23 @@ class BusinessLogicScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
         candidates = self._collect_candidates()
-        checkout = [c for c in candidates if self._is_checkout(c)][:_MAX_ENDPOINTS]
-        profile = [c for c in candidates if self._is_profile(c)][:_MAX_ENDPOINTS]
+        def _prio(c: _Candidate) -> int:
+            score = 0
+            if c.source in ("discovered_form", "html_form"):
+                score -= 3
+            elif c.source == "discovered":
+                score -= 2
+            keys = {k.lower() for k in c.params}
+            if keys & (_COUPON_FIELDS | _QTY_FIELDS | _PRICE_FIELDS):
+                score -= 2
+            if c.method in ("POST", "PUT", "PATCH"):
+                score -= 1
+            return score
+
+        checkout = sorted((c for c in candidates if self._is_checkout(c)),
+                          key=_prio)[:_MAX_ENDPOINTS]
+        profile = sorted((c for c in candidates if self._is_profile(c)),
+                         key=_prio)[:_MAX_ENDPOINTS]
         self._log(
             f"Business-logic checks: {len(checkout)} checkout, {len(profile)} profile candidates")
         try:
@@ -508,8 +573,20 @@ class BusinessLogicScanner(BaseScanner):
         for k, v in _PRIVILEGE_FIELDS.items():
             params[k] = v if cand.content_type == "json" else str(v).lower() \
                 if isinstance(v, bool) else v
-        verb = cand.method if cand.method in ("POST", "PUT", "PATCH") else "PATCH"
-        update = await self._send(session, cand, params, method=verb)
+        if cand.method in ("POST", "PUT", "PATCH"):
+            verbs = [cand.method]
+        elif cand.allowed_methods:
+            verbs = [v for v in ("PATCH", "PUT", "POST")
+                     if v in cand.allowed_methods] or ["PATCH"]
+        else:
+            # No verb evidence: try update verbs in order; many servers
+            # implement POST/PUT but not PATCH (501).
+            verbs = ["PATCH", "PUT", "POST"]
+        verb, update = verbs[0], None
+        for verb in verbs:
+            update = await self._send(session, cand, params, method=verb)
+            if update and 200 <= update[0] < 300:
+                break
         if not update or not (200 <= update[0] < 300):
             return
         follow = await self._send(session, cand, {}, method="GET")

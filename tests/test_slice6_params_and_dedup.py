@@ -359,13 +359,14 @@ def test_live_local_fixture_discovery_and_downstream_wiring(tmp_path):
 
         recon = ReconReport(url=base_url, scan_results=[ep_res, path_res])
 
-        # VulnScanner consumes form fields, link query params, JSON keys, and inferred params
+        # VulnScanner consumes form fields, link query params, and inferred params;
+        # response JSON keys are not inputs and must not be fuzzed (slice 7)
         vuln_targets = VulnScanner(report, settings, recon=recon)._collect_targets()
         vuln_keys = {(t["base_url"], t["param"], t["method"]) for t in vuln_targets}
         assert (f"{base_url}/checkout", "item_id", "POST") in vuln_keys
         assert (f"{base_url}/checkout", "total", "POST") in vuln_keys
         assert (f"{base_url}/product", "id", "GET") in vuln_keys
-        assert (f"{base_url}/api/data", "unit_price", "GET") in vuln_keys
+        assert (f"{base_url}/api/data", "unit_price", "GET") not in vuln_keys
         assert any(
             t["base_url"] == f"{base_url}/fetch" and t["param"] == "url" and t["inferred"] is True
             for t in vuln_targets

@@ -954,6 +954,13 @@ def run_universal_lanes(settings: Any,
             from .privacy import analyze_privacy
             return analyze_privacy(data.get("privacy") or {}).to_scan_result()
         _run("privacy", _privacy_lane)
+    if data.get("database"):
+        # Provided-path analysis runs as the worker/CLI database scanner;
+        # the universal lane handles the inline bundle only.
+        def _database_lane() -> ScanResult:
+            from .database import analyze_database
+            return analyze_database(data.get("database") or {}).to_scan_result()
+        _run("database", _database_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

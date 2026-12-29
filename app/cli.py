@@ -234,6 +234,7 @@ _VALID_SCANNERS = frozenset({
     "osint_defense",
     "physical", "privacy",
     "physical", "web3",
+    "physical", "database",
     # family-level names accepted in plan files
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
@@ -249,6 +250,7 @@ _VALID_SCANNERS = frozenset({
     "hardware", "badge", "access-control", "bios", "usb",
     "gdpr", "ccpa", "consent", "pii",
     "blockchain", "smart-contract", "smart_contract", "solidity",
+    "db", "sql", "nosql",
 })
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -652,6 +654,9 @@ def _validate_root_opts(opts: Any) -> List[str]:
     for wpath in getattr(opts, "web3_paths", []) or []:
         if not os.path.exists(str(wpath)):
             errors.append(f"--web3 path does not exist: {wpath}")
+    for dpath in getattr(opts, "database_paths", []) or []:
+        if not os.path.exists(str(dpath)):
+            errors.append(f"--database path does not exist: {dpath}")
     _check_input_file(errors, "--registry-catalog", getattr(opts, "supply_chain_registry_catalog", ""))
     _check_input_file(errors, "--advisory-feed", getattr(opts, "supply_chain_advisory_feed", ""))
     _check_output_file(errors, "--sbom-out", getattr(opts, "supply_chain_sbom_out", ""))
@@ -805,6 +810,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--physical", dest="physical_paths", action="append", default=[], metavar="PATH", help="Opt-in provided physical/hardware export file or directory for offline analysis (badge/access-control, USB policy, BIOS/UEFI, disk encryption, endpoint; repeatable; target optional)")
     p.add_argument("--privacy", dest="privacy_paths", action="append", default=[], metavar="PATH", help="Opt-in provided dataset/page/cookie/retention/privacy-policy file or directory for offline privacy/compliance analysis (PII masked, cookies/consent, retention, GDPR/CCPA surface; repeatable; target optional)")
     p.add_argument("--web3", "--blockchain", dest="web3_paths", action="append", default=[], metavar="PATH", help="Opt-in provided smart-contract source, wallet/key config or node RPC config file or directory for offline blockchain/Web3 analysis (repeatable; target optional; no chain interaction)")
+    p.add_argument("--database", dest="database_paths", action="append", default=[], metavar="PATH", help="Opt-in provided database config/scan/query-log/backup file or directory for offline analysis (MySQL/Postgres/Mongo/Redis/Elasticsearch/Cassandra posture, exposed DB indicators, query logs, backup exposure; repeatable; target optional; never connects to a DB)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -1688,6 +1694,9 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     # 3.9 Web3-only mode: provided contract/wallet/RPC data needs no target.
     if getattr(opts, "web3_paths", []) and not primary_url and not opts.urls:
         return _execute_web3_only(opts)
+    # Database-only mode: provided DB config/scan/log/backup data needs no target.
+    if getattr(opts, "database_paths", []) and not primary_url and not opts.urls:
+        return _execute_database_only(opts)
 
     # 3.7 Container/K8s-only mode: local container/Kubernetes configs need no target.
     if getattr(opts, "container_k8s_dir", "") and not primary_url and not opts.urls:
@@ -2844,6 +2853,64 @@ def _execute_web3_only(opts) -> int:
                      for f in result.findings)
     return 2 if has_severe else 0
 
+def _execute_database_only(opts) -> int:
+    """Run only the opt-in offline database lane on provided config/scan/log/backup data."""
+    paths = [str(p) for p in (getattr(opts, "database_paths", []) or [])]
+    missing = [p for p in paths if not os.path.exists(p)]
+    if not paths or missing:
+        print(_red(f"Error: Database path not found: {missing or paths}"),
+              file=sys.stderr)
+        return 1
+    from .models import ReconReport, RipReport, Severity
+    from .database import analyze_database_paths
+    from .report import generate_html_report, generate_json_report
+
+    settings = RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        database_paths=paths,
+    )
+    analysis = analyze_database_paths(paths)
+    result = analysis.to_scan_result()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    report = ReconReport(
+        url="", start_time=now_iso, end_time=now_iso,
+        settings=settings.to_dict(), rip_report=RipReport(url=""),
+        scan_results=[result],
+    )
+    report.database = {
+        "summary": analysis.summary, "sources": analysis.sources,
+        "errors": analysis.errors,
+    }
+    out_html = opts.output if opts.output and opts.output.lower().endswith((".html", ".htm")) else None
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json") else None)
+    if getattr(opts, "out_dir", ""):
+        os.makedirs(opts.out_dir, exist_ok=True)
+        out_html = out_html or os.path.join(opts.out_dir, "recon_report.html")
+        out_json = out_json or os.path.join(opts.out_dir, "recon_report.json")
+    if out_html:
+        os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
+        with open(out_html, "w", encoding="utf-8") as fh:
+            fh.write(generate_html_report(report))
+    if out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(generate_json_report(report))
+    if not getattr(opts, "quiet", False):
+        s = analysis.summary
+        print(f"Database lane: files={s.get('files', 0)} "
+              f"areas={','.join(s.get('areas_present', []))} "
+              f"findings={len(result.findings)}")
+        if out_html:
+            print(f"  Report: {_green(os.path.abspath(out_html))}")
+        if out_json:
+            print(f"  JSON:   {_green(os.path.abspath(out_json))}")
+    has_severe = any(f.severity in (Severity.CRITICAL, Severity.HIGH)
+                     for f in result.findings)
+    return 2 if has_severe else 0
+
 def _execute_mobile_only(opts) -> int:
     """Run only the opt-in offline mobile package analyzer."""
     artifact = (getattr(opts, "mobile_artifact", "") or "").strip()
@@ -3069,6 +3136,7 @@ def _scan_target(
         physical_paths=list(getattr(opts, "physical_paths", []) or []),
         privacy_paths=list(getattr(opts, "privacy_paths", []) or []),
         web3_paths=list(getattr(opts, "web3_paths", []) or []),
+        database_paths=list(getattr(opts, "database_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
         supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",
@@ -3478,6 +3546,7 @@ def _scan_target(
             data["physical"] = getattr(report, "physical", {}) or {}
             data["privacy"] = getattr(report, "privacy", {}) or {}
             data["web3"] = getattr(report, "web3", {}) or {}
+            data["database"] = getattr(report, "database", {}) or {}
             data["forensics"] = getattr(report, "forensics", {}) or {}
             data["hypothesis_ledger"] = getattr(report, "hypothesis_ledger", {}) or {}
             data["noise_profile"] = getattr(report, "noise_profile", {}) or {}

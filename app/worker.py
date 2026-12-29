@@ -1023,6 +1023,19 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("web3 lane", exc)
+        try:
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "database":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    if meta.get("summary"):
+                        recon.database = {
+                            "summary": meta.get("summary", {}),
+                            "sources": meta.get("sources", []),
+                            "errors": meta.get("errors", []),
+                        }
+                    break
+        except Exception as exc:
+            _notice("database lane", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1718,6 +1731,15 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in database lane: provided config/scan/log/backup data only.
+        if (getattr(cfg, "database_paths", None) or
+                active_set & {"database", "db", "sql", "nosql"}):
+            try:
+                from .database import DatabaseScanner
+                scanners.append(DatabaseScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -1768,6 +1790,9 @@ class RipperWorker(threading.Thread):
                 "smart-contract": "web3",
                 "smart_contract": "web3",
                 "solidity": "web3",
+                "db": "database",
+                "sql": "database",
+                "nosql": "database",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

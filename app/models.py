@@ -287,6 +287,7 @@ class RipperSettings:
     physical_paths: List[str] = field(default_factory=list)  # Provided physical/hardware exports (badge/USB/BIOS/disk/endpoint)
     privacy_paths: List[str] = field(default_factory=list)   # Provided datasets/pages/policies for privacy/compliance lane
     web3_paths: List[str] = field(default_factory=list)      # Provided contract source/wallet config/RPC config for Web3 lane
+    database_paths: List[str] = field(default_factory=list)  # Provided DB config/scan/query-log/backup data (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -467,6 +468,7 @@ class RipperSettings:
             "physical_paths": list(self.physical_paths),
             "privacy_paths": list(self.privacy_paths),
             "web3_paths": list(self.web3_paths),
+            "database_paths": list(self.database_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,
@@ -1008,6 +1010,7 @@ class ReconReport:
     physical: dict = field(default_factory=dict)       # provided physical/hardware export analysis (observed)
     privacy: dict = field(default_factory=dict)        # provided-data privacy/compliance analysis (observed, PII masked)
     web3: dict = field(default_factory=dict)           # provided contract/wallet/RPC analysis (observed)
+    database: dict = field(default_factory=dict)       # provided database config/scan/log/backup analysis (observed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1110,6 +1113,7 @@ class ReconReport:
             "physical": self.physical,
             "privacy": self.privacy,
             "web3": self.web3,
+            "database": self.database,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

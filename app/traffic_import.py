@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import parse_qsl, urlsplit
 
-from .ledger import TrafficLedger, redact_headers, redact_url
+from .ledger import TrafficLedger, redact_headers, redact_url, strip_controls
 
 MAX_ENTRIES = 5000
 MAX_BODY_BYTES = 1_000_000
@@ -28,16 +28,25 @@ _AUTH_HEADERS = {"authorization", "cookie", "x-api-key", "api-key",
 _FORM_CONTENT_TYPES = ("application/x-www-form-urlencoded", "multipart/form-data")
 
 
+def _clean_name(name: Any) -> str:
+    """Header/cookie/param name with ANSI/control characters removed."""
+    return strip_controls(name, keep_whitespace=False).strip()[:256]
+
+
 def _header_dict(raw: Any) -> Dict[str, str]:
     """HAR header list / dict -> plain dict (values kept only in memory)."""
     out: Dict[str, str] = {}
     if isinstance(raw, dict):
         for k, v in raw.items():
-            out[str(k)] = str(v)
+            name = _clean_name(k)
+            if name:
+                out[name] = str(v)
     elif isinstance(raw, list):
-        for item in raw:
+        for item in raw[:500]:
             if isinstance(item, dict) and item.get("name"):
-                out[str(item["name"])] = str(item.get("value") or "")
+                name = _clean_name(item["name"])
+                if name:
+                    out[name] = str(item.get("value") or "")
     return out
 
 
@@ -47,11 +56,11 @@ def _body_keys(body: Any, content_type: str = "") -> List[str]:
     if isinstance(body, dict):
         keys.extend(str(k) for k in body.keys())
     elif isinstance(body, str) and body.strip():
-        text = body.strip()
+        text = body.strip()[:MAX_BODY_BYTES]
         if text[:1] in "{[":
             try:
                 doc = json.loads(text)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 doc = None
             if isinstance(doc, dict):
                 keys.extend(str(k) for k in doc.keys())
@@ -62,7 +71,8 @@ def _body_keys(body: Any, content_type: str = "") -> List[str]:
         if not keys and "multipart" in content_type:
             keys.extend(re.findall(r'name="([^"]+)"', text))
     seen: List[str] = []
-    for k in keys:
+    for k in keys[:1000]:
+        k = _clean_name(k)
         if k and k not in seen:
             seen.append(k)
     return seen[:100]
@@ -255,16 +265,25 @@ def _exchange_from_parts(*, method: str, url: str, status: int,
         _ = split_url.port
     except ValueError:
         return None
-    query = [k for k, _ in parse_qsl(split_url.query, keep_blank_values=True)]
+    query = [_clean_name(k) for k, _ in parse_qsl(
+        split_url.query.replace(";", "&"), keep_blank_values=True)][:200]
     cookies = list(cookie_names or [])
     if not cookies:
         for k, v in request_headers.items():
             if k.lower() == "cookie":
-                cookies = [p.split("=", 1)[0].strip()
+                cookies = [_clean_name(p.split("=", 1)[0])
                            for p in v.split(";") if p.strip()]
     resp = (response_body or b"")[:MAX_BODY_BYTES]
+    if isinstance(request_body, str):
+        request_len = len(request_body.encode("utf-8", "ignore"))
+    elif isinstance(request_body, (bytes, bytearray)):
+        request_len = len(request_body)
+    elif isinstance(request_body, dict):
+        request_len = len(request_body)
+    else:
+        request_len = 0
     return ImportedExchange(
-        method=(method or "GET").upper(),
+        method=strip_controls(method or "GET", keep_whitespace=False).upper()[:16] or "GET",
         url=clean_url,
         status=int(status or 0),
         request_header_names=sorted(request_headers.keys()),
@@ -274,12 +293,11 @@ def _exchange_from_parts(*, method: str, url: str, status: int,
         query_params=list(dict.fromkeys(query)),
         body_params=body_params,
         form_fields=form_fields,
-        cookie_names=[c for c in cookies if c][:50],
-        request_bytes=len(request_body.encode("utf-8", "ignore"))
-        if isinstance(request_body, str) else len(request_body or b""),
+        cookie_names=[c for c in (_clean_name(c) for c in cookies) if c][:50],
+        request_bytes=request_len,
         response_bytes=len(resp),
         response_sha256=hashlib.sha256(resp).hexdigest() if resp else "",
-        content_type=(content_type or "")[:128],
+        content_type=strip_controls(content_type or "", keep_whitespace=False)[:128],
         source=source,
     )
 
@@ -290,7 +308,7 @@ def import_har(data: Any, *, source: str = "import:har") -> ImportedSurface:
     if isinstance(data, (str, bytes)):
         try:
             data = json.loads(data)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             surface.errors.append(f"invalid HAR JSON: {exc}")
             return surface
     entries = []
@@ -309,6 +327,8 @@ def import_har(data: Any, *, source: str = "import:har") -> ImportedSurface:
             continue
         post = req.get("postData") or {}
         req_body = post.get("text") if isinstance(post, dict) else ""
+        if not isinstance(req_body, (str, dict)):
+            req_body = ""
         if isinstance(post, dict) and post.get("params"):
             req_body = {str(p.get("name")): ""
                         for p in post["params"]
@@ -323,7 +343,11 @@ def import_har(data: Any, *, source: str = "import:har") -> ImportedSurface:
         resp_text = content.get("text") or "" if isinstance(content, dict) else ""
         if isinstance(content, dict) and content.get("encoding") == "base64":
             try:
-                resp_body = base64.b64decode(resp_text, validate=False)
+                # Decode only enough base64 to fill the body cap; a
+                # hostile HAR must not materialise an unbounded blob.
+                raw_b64 = resp_text if isinstance(resp_text, str) else ""
+                keep = ((MAX_BODY_BYTES + 2) // 3) * 4
+                resp_body = base64.b64decode(raw_b64[:keep], validate=False)
             except (ValueError, TypeError):
                 resp_body = b""
         else:
@@ -337,7 +361,7 @@ def import_har(data: Any, *, source: str = "import:har") -> ImportedSurface:
         raw_status = resp.get("status") if isinstance(resp, dict) else 0
         try:
             status_int = int(raw_status) if not isinstance(raw_status, bool) and raw_status not in (None, "") else 0
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             status_int = 0
         ex = _exchange_from_parts(
             method=str(req.get("method") or "GET"),

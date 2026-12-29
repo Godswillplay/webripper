@@ -49,6 +49,75 @@ from .selection import filter_templates
 
 _VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 _MAX_REDIRECT_HOPS = 5
+# Regex matchers run against hostile response bodies; cap the haystack
+# and refuse catastrophic-backtracking shapes (a group quantified with
+# + or * whose body itself contains a quantifier or alternation, e.g.
+# ``(a+)+$`` or ``(\w+\s?)*$``).  Bounded repeats like ``(?:\d+\.){3}``
+# stay allowed.
+_MAX_REGEX_HAYSTACK = 512_000
+
+
+def is_catastrophic_regex(pattern: str) -> bool:
+    """Heuristic ReDoS screen for template/canary-supplied regexes."""
+    if not isinstance(pattern, str) or len(pattern) > 4096:
+        return True
+    # Stack of [has_inner_quantifier_or_alternation] per open group.
+    stack: List[bool] = []
+    i = 0
+    n = len(pattern)
+    in_class = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "(":
+            stack.append(False)
+            # Skip group-type prefixes (?:, ?=, ?P<name>, ?i, ...) so a
+            # '?' there is not mistaken for a quantifier.
+            if pattern.startswith("?", i + 1):
+                j = i + 2
+                while j < n and pattern[j] not in "):":
+                    j += 1
+                if j < n and pattern[j] == ")":
+                    stack.pop()  # flag group (?i): no body
+                i = j
+        elif ch == ")":
+            inner_risky = stack.pop() if stack else False
+            nxt = pattern[i + 1] if i + 1 < n else ""
+            if nxt in ("+", "*") and inner_risky:
+                return True
+            if stack and (inner_risky or nxt in ("+", "*", "?", "{")):
+                stack[-1] = True
+        elif ch in ("+", "*", "?", "|"):
+            if stack:
+                stack[-1] = True
+        elif ch == "{":
+            # {m,n} quantifier (not a literal brace)
+            if re.match(r"\{\d*(,\d*)?\}", pattern[i:]):
+                if stack:
+                    stack[-1] = True
+        i += 1
+    return False
+
+
+def _safe_regex_search(pattern: str, haystack: str, flags: int = 0):
+    if is_catastrophic_regex(pattern):
+        return None
+    return re.search(pattern, haystack[:_MAX_REGEX_HAYSTACK], flags)
+
+
+def _safe_regex_finditer(pattern: str, haystack: str, flags: int = 0):
+    if is_catastrophic_regex(pattern):
+        return iter(())
+    return re.finditer(pattern, haystack[:_MAX_REGEX_HAYSTACK], flags)
 _SEVERITY_MAP = {
     "critical": Severity.CRITICAL,
     "high": Severity.HIGH,
@@ -250,7 +319,7 @@ def _evaluate_matcher(matcher: TemplateMatcher, resp: _HTTPResult) -> Tuple[bool
         hits = []
         for pat in matcher.regex:
             try:
-                m = re.search(pat, haystack, flags)
+                m = _safe_regex_search(pat, haystack, flags)
             except re.error:
                 hits.append(False)
                 continue
@@ -266,7 +335,7 @@ def _evaluate_matcher(matcher: TemplateMatcher, resp: _HTTPResult) -> Tuple[bool
             hits = []
             for pat in matcher.regex:
                 try:
-                    m = re.search(pat, headers_txt, flags)
+                    m = _safe_regex_search(pat, headers_txt, flags)
                 except re.error:
                     hits.append(False)
                     continue
@@ -347,7 +416,7 @@ def _run_extractors(
             haystack = _get_part_text(resp, ex.part)
             for pat in ex.regex:
                 try:
-                    for m in re.finditer(pat, haystack):
+                    for m in _safe_regex_finditer(pat, haystack):
                         try:
                             val = m.group(ex.group)
                         except IndexError:
@@ -370,7 +439,7 @@ def _run_extractors(
                 hdr_text = resp.headers_text()
                 for pat in ex.regex:
                     try:
-                        for m in re.finditer(pat, hdr_text, re.IGNORECASE):
+                        for m in _safe_regex_finditer(pat, hdr_text, re.IGNORECASE):
                             try:
                                 val = m.group(ex.group)
                             except IndexError:

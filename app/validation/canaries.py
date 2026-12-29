@@ -76,8 +76,12 @@ class CanaryValidator(BaseValidator):
             )
             return finding
 
-        # Compile regex safely
+        # Compile regex safely (screen catastrophic-backtracking shapes:
+        # the pattern is metadata-supplied, the corpus is hostile)
         try:
+            from ..templates.runner import is_catastrophic_regex
+            if is_catastrophic_regex(match_regex):
+                raise re.error("catastrophic-backtracking pattern refused")
             pattern = re.compile(match_regex, re.IGNORECASE)
         except re.error as e:
             finding.confidence = "POSSIBLE"
@@ -87,7 +91,9 @@ class CanaryValidator(BaseValidator):
         neg_pattern = None
         if negative_regex:
             try:
-                neg_pattern = re.compile(negative_regex, re.IGNORECASE)
+                from ..templates.runner import is_catastrophic_regex
+                if not is_catastrophic_regex(negative_regex):
+                    neg_pattern = re.compile(negative_regex, re.IGNORECASE)
             except re.error:
                 neg_pattern = None
 

@@ -32,18 +32,59 @@ MAX_TRAFFIC_ROWS = 5000
 MAX_SNIPPET_CHARS = 512
 MAX_OUTCOME_ROWS = 10000
 
-_SENSITIVE_HEADERS = {
-    "authorization", "cookie", "set-cookie", "x-api-key", "api-key",
-    "x-auth-token", "auth-token", "proxy-authorization",
+# Normalized (lowercase, -/_/. removed) credential-bearing names.  Matching
+# is by normalized form plus credential substrings, so accessToken,
+# client_secret, X-Amz-Signature and friends cannot slip past an exact
+# snake_case allowlist.
+_SENSITIVE_NORMALIZED = {
+    "token", "accesstoken", "refreshtoken", "idtoken", "authtoken",
+    "sessiontoken", "csrftoken", "apikey", "appkey", "key", "password",
+    "passwd", "pwd", "secret", "clientsecret", "session", "sessionid",
+    "jsessionid", "phpsessid", "auth", "authorization", "signature",
+    "sig", "code", "jwt", "privatekey", "credential", "credentials",
+    "xamzsignature", "xamzcredential", "xamzsecuritytoken",
+    "awsaccesskeyid", "googleaccessid", "cookie", "setcookie",
 }
-_SENSITIVE_QUERY_KEYS = {
-    "token", "access_token", "api_key", "apikey", "key", "password",
-    "passwd", "secret", "session", "auth", "signature", "sig",
-}
-_SECRET_SNIPPET_RE = re.compile(
-    r"(?i)\b(authorization|cookie|set-cookie|x-api-key|api[_-]?key|"
-    r"access[_-]?token|password|secret)\b\s*[:=]\s*[^\s,;\"']+"
+_SENSITIVE_SUBSTRINGS = (
+    "token", "secret", "password", "passwd", "apikey", "signature",
+    "authorization", "cookie", "privatekey",
 )
+# C0/C1 controls + DEL: target-controlled text must not carry ANSI escape
+# sequences into terminals, reports or drafts.  Tab/newline survive in
+# snippets; URLs and header names strip those too (see callers).
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_CONTROL_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_AUTH_LINE_RE = re.compile(
+    r"(?i)\b(authorization|proxy-authorization)(\s*:\s*)[^\r\n]+")
+_COOKIE_LINE_RE = re.compile(r"(?i)\b(cookie|set-cookie)(\s*:\s*)[^\r\n]+")
+_BEARER_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._\-+/=]{4,}")
+_SECRET_KV_RE = re.compile(
+    r"(?i)([\"']?(?:password|passwd|pwd|secret|client[_-]?secret|"
+    r"api[_-]?key|app[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|auth[_-]?token|session[_-]?id|sessionid|jsessionid|"
+    r"private[_-]?key|token)[\"']?\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
+)
+_USERINFO_FALLBACK_RE = re.compile(r"(://)[^/@\s]*@")
+
+
+def strip_controls(text: Any, *, keep_whitespace: bool = True) -> str:
+    """Remove ANSI/control characters from target-controlled text."""
+    pattern = _CONTROL_RE if keep_whitespace else _CONTROL_ALL_RE
+    return pattern.sub("", str(text or ""))
+
+
+def _normalize_name(name: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name or "").strip().lower())
+
+
+def is_sensitive_name(name: Any) -> bool:
+    """True if a query/header/setting name looks credential-bearing."""
+    norm = _normalize_name(name)
+    if not norm:
+        return False
+    return norm in _SENSITIVE_NORMALIZED or any(
+        s in norm for s in _SENSITIVE_SUBSTRINGS)
 
 OUTCOMES = ("tested-clean", "finding", "inconclusive", "skipped")
 _OUTCOME_RANK = {"skipped": 0, "tested-clean": 1, "inconclusive": 2, "finding": 3}
@@ -57,8 +98,11 @@ def redact_headers(headers: Optional[Dict[str, Any]]) -> Dict[str, str]:
     """Copy headers with credential-bearing values replaced."""
     out: Dict[str, str] = {}
     for key, value in (headers or {}).items():
-        name = str(key)
-        out[name] = "[redacted]" if name.lower() in _SENSITIVE_HEADERS else str(value)[:256]
+        name = strip_controls(key, keep_whitespace=False).strip()
+        if not name:
+            continue
+        out[name] = ("[redacted]" if is_sensitive_name(name)
+                     else strip_controls(value)[:256])
     return out
 
 
@@ -70,21 +114,30 @@ def redact_url(url: str) -> str:
     brackets (``http://[::1]:8899``) and a malformed port must not blow
     up finalization (that once emptied both ledgers in the report).
     """
+    text = strip_controls(url, keep_whitespace=False)
     try:
-        parts = urlsplit(str(url or ""))
+        parts = urlsplit(text)
         host = parts.hostname or ""
         try:
             port = parts.port
         except ValueError:
             port = None  # malformed/out-of-range port: drop it, keep host
     except ValueError:
-        return str(url or "")[:512]
+        # Unparseable (e.g. invalid IPv6 literal): never echo the raw URL
+        # back, it may carry userinfo credentials.  Strip userinfo and
+        # any credential-looking query values textually.
+        cleaned = _USERINFO_FALLBACK_RE.sub(r"\1", text)
+        cleaned = _SECRET_KV_RE.sub(r"\1[redacted]", cleaned)
+        return cleaned[:512]
     netloc = f"[{host}]" if ":" in host else host
     if port:
         netloc = f"{netloc}:{port}"
+    # ';' is a legacy query separator some servers honour; normalize it
+    # so `?a=1;token=x` cannot hide the token inside another value.
+    raw_query = parts.query.replace(";", "&")
     query = urlencode([
-        (k, "[redacted]" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        (k, "[redacted]" if is_sensitive_name(k) else v)
+        for k, v in parse_qsl(raw_query, keep_blank_values=True)
     ])
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))[:1024]
 
@@ -95,9 +148,30 @@ def _snippet(body: Any) -> str:
     if isinstance(body, bytes):
         text = body[:MAX_SNIPPET_CHARS * 2].decode("utf-8", errors="ignore")
     else:
-        text = str(body)
-    text = _SECRET_SNIPPET_RE.sub(lambda m: f"{m.group(1)}=[redacted]", text)
+        # Cap before regex work: a hostile multi-MB body must not make
+        # redaction itself the expensive step.
+        text = str(body)[:MAX_SNIPPET_CHARS * 4]
+    text = strip_controls(text)
+    text = _AUTH_LINE_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+    text = _COOKIE_LINE_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+    text = _BEARER_RE.sub(r"\1 [redacted]", text)
+    text = _SECRET_KV_RE.sub(r"\1[redacted]", text)
     return text[:MAX_SNIPPET_CHARS]
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return out if out == out and abs(out) != float("inf") else default
 
 
 def _body_bytes(body: Any) -> bytes:
@@ -177,14 +251,16 @@ class TrafficLedger:
                 self.dropped += 1
                 return None
             row = TrafficRow(
-                row_id=row_id, at=_now_iso(), source=source or current_source(),
-                method=(method or "GET").upper(), url=redact_url(url),
-                status=int(status or 0),
-                request_bytes=int(request_bytes if request_bytes is not None
-                                   else len(_body_bytes(request_body))),
-                response_bytes=int(response_bytes if response_bytes is not None else len(resp)),
-                body_sha256=digest, elapsed_ms=float(elapsed_ms or 0.0),
-                error=str(error or "")[:256],
+                row_id=row_id, at=_now_iso(),
+                source=strip_controls(source or current_source(), keep_whitespace=False)[:128],
+                method=strip_controls(method or "GET", keep_whitespace=False).upper()[:16],
+                url=redact_url(url),
+                status=_safe_int(status),
+                request_bytes=_safe_int(request_bytes if request_bytes is not None
+                                        else len(_body_bytes(request_body))),
+                response_bytes=_safe_int(response_bytes if response_bytes is not None else len(resp)),
+                body_sha256=digest, elapsed_ms=_safe_float(elapsed_ms),
+                error=strip_controls(error)[:256],
                 request_headers=redact_headers(request_headers),
                 response_headers=redact_headers(response_headers),
                 body_snippet=_snippet(response_body),
@@ -199,7 +275,7 @@ class TrafficLedger:
         with self._lock:
             row = self._row_index.get(row_id)
             if row is not None:
-                row.response_bytes = int(response_bytes)
+                row.response_bytes = _safe_int(response_bytes)
                 row.body_sha256 = body_sha256
                 row.body_snippet = _snippet(snippet)
 

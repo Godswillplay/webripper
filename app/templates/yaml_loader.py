@@ -24,6 +24,13 @@ class YamlParseError(ValueError):
     """Raised when a YAML template document cannot be parsed safely."""
 
 
+# Hostile-template guards: deeply nested flow/block collections recurse
+# in this parser, so cap depth (and input size) well below Python's
+# recursion limit and report a parse error instead of crashing.
+MAX_YAML_DEPTH = 100
+MAX_YAML_CHARS = 2_000_000
+
+
 _UNSAFE_TAG_RE = re.compile(r"^!!(?:python|binary|ruby|java|js)\b|^![A-Za-z0-9_]", re.IGNORECASE)
 _INT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 _FLOAT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)\.[0-9]+(?:[eE][+-]?[0-9]+)?$")
@@ -256,8 +263,11 @@ def _split_mapping_kv(text: str, line_no: int) -> Optional[Tuple[str, str]]:
     return None
 
 
-def _parse_scalar(raw: str, line_no: int, force_str: bool = False) -> Any:
+def _parse_scalar(raw: str, line_no: int, force_str: bool = False,
+                  _depth: int = 0) -> Any:
     """Parse a YAML scalar or inline flow collection."""
+    if _depth > MAX_YAML_DEPTH:
+        raise YamlParseError(f"Line {line_no}: nesting deeper than {MAX_YAML_DEPTH}")
     s = raw.strip()
     if not s:
         return "" if force_str else None
@@ -279,7 +289,8 @@ def _parse_scalar(raw: str, line_no: int, force_str: bool = False) -> Any:
         inner = s[1:end].strip()
         if not inner:
             return []
-        return [_parse_scalar(item, line_no) for item in _split_flow_items(inner)]
+        return [_parse_scalar(item, line_no, _depth=_depth + 1)
+                for item in _split_flow_items(inner)]
 
     # Flow mapping
     if not force_str and s.startswith("{"):
@@ -295,7 +306,7 @@ def _parse_scalar(raw: str, line_no: int, force_str: bool = False) -> Any:
             if kv is None:
                 raise YamlParseError(f"Line {line_no}: expected 'key: value' inside flow mapping, got '{item}'")
             k, v = kv
-            mapping[k] = _parse_scalar(v, line_no)
+            mapping[k] = _parse_scalar(v, line_no, _depth=_depth + 1)
         return mapping
 
     if force_str:
@@ -442,7 +453,9 @@ class _Parser:
         val = self._parse_node(self._lines[self._pos].indent)
         return val
 
-    def _parse_node(self, expected_indent: int) -> Any:
+    def _parse_node(self, expected_indent: int, _depth: int = 0) -> Any:
+        if _depth > MAX_YAML_DEPTH:
+            raise YamlParseError(f"nesting deeper than {MAX_YAML_DEPTH}")
         if self._pos >= len(self._lines):
             return None
         cur = self._lines[self._pos]
@@ -451,13 +464,14 @@ class _Parser:
         if cur.indent < expected_indent:
             return None
         if _is_seq_item(cur.text):
-            return self._parse_sequence(cur.indent)
+            return self._parse_sequence(cur.indent, _depth)
         if _split_mapping_kv(cur.text, cur.line_no) is not None:
-            return self._parse_mapping(cur.indent)
+            return self._parse_mapping(cur.indent, _depth=_depth)
         self._pos += 1
         return _parse_scalar(cur.text, cur.line_no)
 
-    def _parse_value(self, val_raw: str, parent_indent: int, line_no: int) -> Any:
+    def _parse_value(self, val_raw: str, parent_indent: int, line_no: int,
+                     _depth: int = 0) -> Any:
         if val_raw in ("|", "|-", "|+", ">", ">-", ">+"):
             text, next_line_no = _consume_block_scalar(
                 self._raw_lines, line_no, parent_indent, val_raw
@@ -468,14 +482,15 @@ class _Parser:
             if self._pos < len(self._lines):
                 nxt = self._lines[self._pos]
                 if nxt.indent > parent_indent:
-                    return self._parse_node(nxt.indent)
+                    return self._parse_node(nxt.indent, _depth + 1)
                 # Standard YAML allows sequence items aligned with mapping key indent
                 if nxt.indent == parent_indent and _is_seq_item(nxt.text):
-                    return self._parse_sequence(nxt.indent)
+                    return self._parse_sequence(nxt.indent, _depth + 1)
             return None
         return _parse_scalar(val_raw, line_no)
 
-    def _parse_mapping(self, indent: int, initial: Optional[dict] = None) -> dict:
+    def _parse_mapping(self, indent: int, initial: Optional[dict] = None,
+                       _depth: int = 0) -> dict:
         result: dict = dict(initial) if initial is not None else {}
         while self._pos < len(self._lines):
             cur = self._lines[self._pos]
@@ -492,10 +507,10 @@ class _Parser:
                 raise YamlParseError(f"Line {cur.line_no}: expected 'key: value', got '{cur.text}'")
             key, val_raw = kv
             self._pos += 1
-            result[key] = self._parse_value(val_raw, indent, cur.line_no)
+            result[key] = self._parse_value(val_raw, indent, cur.line_no, _depth)
         return result
 
-    def _parse_sequence(self, indent: int) -> list:
+    def _parse_sequence(self, indent: int, _depth: int = 0) -> list:
         result: list = []
         while self._pos < len(self._lines):
             cur = self._lines[self._pos]
@@ -513,7 +528,7 @@ class _Parser:
 
             if rest == "":
                 if self._pos < len(self._lines) and self._lines[self._pos].indent > indent:
-                    result.append(self._parse_node(self._lines[self._pos].indent))
+                    result.append(self._parse_node(self._lines[self._pos].indent, _depth + 1))
                 else:
                     result.append(None)
                 continue
@@ -529,14 +544,14 @@ class _Parser:
             kv = _split_mapping_kv(rest, cur.line_no)
             if kv is not None:
                 key, val_raw = kv
-                first_val = self._parse_value(val_raw, item_indent, cur.line_no)
+                first_val = self._parse_value(val_raw, item_indent, cur.line_no, _depth)
                 item_map: dict = {key: first_val}
                 if self._pos < len(self._lines) and self._lines[self._pos].indent == item_indent:
-                    item_map = self._parse_mapping(item_indent, initial=item_map)
+                    item_map = self._parse_mapping(item_indent, initial=item_map, _depth=_depth)
                 elif self._pos < len(self._lines) and self._lines[self._pos].indent > indent:
                     nxt = self._lines[self._pos]
                     if not _is_seq_item(nxt.text):
-                        item_map = self._parse_mapping(nxt.indent, initial=item_map)
+                        item_map = self._parse_mapping(nxt.indent, initial=item_map, _depth=_depth)
                 result.append(item_map)
             else:
                 result.append(_parse_scalar(rest, cur.line_no))
@@ -547,4 +562,9 @@ def load_yaml(text: str) -> Any:
     """Parse a safe YAML subset string into plain Python objects."""
     if not isinstance(text, str):
         raise YamlParseError("YAML input must be a string")
-    return _Parser(text).parse()
+    if len(text) > MAX_YAML_CHARS:
+        raise YamlParseError(f"YAML input exceeds {MAX_YAML_CHARS} characters")
+    try:
+        return _Parser(text).parse()
+    except RecursionError as exc:  # belt-and-braces behind the depth cap
+        raise YamlParseError("YAML nesting too deep") from exc

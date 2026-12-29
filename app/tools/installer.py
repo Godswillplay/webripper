@@ -26,6 +26,7 @@ from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .base import extract_tar_capped, extract_zip_capped
 from .burp import BurpManager
 try:
     from .zap import ZAPManager
@@ -154,36 +155,21 @@ COMMON_NMAP_PATHS = [
 ]
 
 
+# Archive-bomb caps (see app.tools.base for the streaming enforcer).
+_MAX_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024
+_MAX_EXTRACT_MEMBERS = 100_000
+
+
 def _safe_extract_zip(zf: zipfile.ZipFile, target_dir: str) -> None:
-    """Extract zip archive safely, preventing Zip Slip directory traversal and symlink attacks."""
-    target_path = Path(target_dir).resolve()
-    target_path.mkdir(parents=True, exist_ok=True)
-    for member in zf.infolist():
-        if stat.S_ISLNK(member.external_attr >> 16):
-            raise RuntimeError(f"Zip Slip symlink attempt detected in archive member: {member.filename}")
-        # Resolve target destination
-        member_dest = (target_path / member.filename).resolve()
-        if not member_dest.is_relative_to(target_path):
-            raise RuntimeError(f"Zip Slip attempt detected in archive member: {member.filename}")
-    zf.extractall(target_path)
+    """Extract zip safely: no Zip Slip, symlinks, or archive bombs."""
+    extract_zip_capped(zf, Path(target_dir),
+                       _MAX_EXTRACT_BYTES, _MAX_EXTRACT_MEMBERS)
 
 
 def _safe_extract_tar(tf: tarfile.TarFile, target_dir: str) -> None:
-    """Extract tar archive safely, preventing Tar Slip directory traversal attacks."""
-    target_path = Path(target_dir).resolve()
-    target_path.mkdir(parents=True, exist_ok=True)
-    for member in tf.getmembers():
-        member_dest = (target_path / member.name).resolve()
-        if not member_dest.is_relative_to(target_path):
-            raise RuntimeError(f"Tar Slip attempt detected in archive member: {member.name}")
-        if member.issym() or member.islnk():
-            link_dest = (target_path / member.linkname).resolve()
-            if not link_dest.is_relative_to(target_path):
-                raise RuntimeError(f"Tar Slip symlink attempt detected: {member.linkname}")
-    if hasattr(tarfile, "data_filter"):
-        tf.extractall(target_path, filter="data")
-    else:
-        tf.extractall(target_path)
+    """Extract tar safely: no Tar Slip, escaping links, or archive bombs."""
+    extract_tar_capped(tf, Path(target_dir),
+                       _MAX_EXTRACT_BYTES, _MAX_EXTRACT_MEMBERS)
 
 
 class ToolInstaller:

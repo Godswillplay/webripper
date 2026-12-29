@@ -110,7 +110,7 @@ class TaskLeaseStore:
             try:
                 value = json.loads(text or "{}")
                 return value if isinstance(value, dict) else {}
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 return {}
         return WorkItem(
             item_id=row["item_id"], kind=row["kind"], lane=row["lane"],

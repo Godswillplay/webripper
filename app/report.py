@@ -18,7 +18,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .anomalies import build_anomaly_summary
-from .ledger import redact_url
+from .ledger import is_sensitive_name, redact_url, strip_controls
 from .models import Finding, ReconReport, ScanResult, Severity, _format_size
 from .cvss import score_finding, CVSSScore
 from .sarif import generate_sarif_report, save_sarif_report
@@ -63,7 +63,8 @@ def _clean_text(value: Any) -> str:
             text = str(value)
         except Exception:
             text = "<unprintable>"
-    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    text = text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return strip_controls(text)
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -180,13 +181,8 @@ def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
 
 
 _SENSITIVE_SETTING_RE = re.compile(
-    r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|"
-    r"auth[_-]?cookie|custom[_-]?cookies|private[_-]?key|authorization|"
-    r"identity_[ab]_(token|cookie)|session[_-]?cookie|bearer)")
-_SENSITIVE_HEADER_NAMES = {
-    "authorization", "cookie", "set-cookie", "x-api-key", "api-key",
-    "x-auth-token", "auth-token", "proxy-authorization",
-}
+    r"(?i)(password|passwd|secret|api[_-]?key|token|cookie|"
+    r"private[_-]?key|authorization|bearer|credential)")
 
 
 def _strip_userinfo(url: Any) -> str:
@@ -206,7 +202,9 @@ def _strip_userinfo(url: Any) -> str:
         return urlunsplit((parts.scheme, netloc, parts.path,
                            parts.query, parts.fragment))
     except ValueError:
-        return text
+        # Unparseable URL (e.g. invalid IPv6): strip userinfo textually
+        # rather than echoing credentials back into the report.
+        return re.sub(r"(://)[^/@\s]*@", r"\1", text)
 
 
 def _redact_settings(value: Any, key: str = "") -> Any:
@@ -224,16 +222,22 @@ def _redact_settings(value: Any, key: str = "") -> Any:
             name = _clean_text(k)
             if key.lower() in ("custom_headers", "headers",
                                "request_headers", "response_headers") and \
-                    name.lower() in _SENSITIVE_HEADER_NAMES:
+                    is_sensitive_name(name):
                 out[name] = "[redacted]" if v else v
             else:
                 out[name] = _redact_settings(v, name)
         return out
     if isinstance(value, (list, tuple)):
         return [_redact_settings(v, key) for v in value]
-    if isinstance(value, str) and key.lower() in (
-            "proxy", "url", "multi_targets", "targets", "target"):
-        return _strip_userinfo(value)
+    if isinstance(value, str):
+        if key.lower() in ("proxy", "url", "multi_targets", "targets", "target"):
+            return _strip_userinfo(value)
+        if key.lower() in ("custom_headers", "headers",
+                           "request_headers", "response_headers"):
+            # List form: "Authorization: Bearer ..." strings.
+            name, sep, _rest = value.partition(":")
+            if sep and is_sensitive_name(name):
+                return f"{name.strip()}: [redacted]"
     return value
 
 

@@ -202,13 +202,19 @@ def parse_watch_config(config_source: Union[str, Path, Dict[str, Any]]) -> Watch
         p = Path(config_source)
         if p.is_file():
             with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
+                try:
+                    data = json.load(f)
+                except RecursionError as exc:
+                    raise ValueError("watch config JSON nested too deeply") from exc
             return WatchConfig.from_dict(data)
 
         # Try parsing as JSON string directly
         s = str(config_source).strip()
         if s.startswith("{"):
-            data = json.loads(s)
+            try:
+                data = json.loads(s)
+            except RecursionError as exc:
+                raise ValueError("watch config JSON nested too deeply") from exc
             return WatchConfig.from_dict(data)
 
     raise ValueError(f"Unable to parse watch config from source: {config_source}")

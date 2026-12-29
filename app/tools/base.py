@@ -70,19 +70,140 @@ def _download_file(
         return False
 
 
+# Archive-bomb caps for tool downloads: total uncompressed bytes and
+# member count.  Enforced on bytes actually written (streaming), not
+# just declared header sizes, which a crafted archive can lie about.
+_MAX_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024
+_MAX_EXTRACT_MEMBERS = 100_000
+
+
+def _member_dest(dest_path: Path, name: str) -> Path:
+    member_dest = (dest_path / name).resolve()
+    if member_dest != dest_path and not member_dest.is_relative_to(dest_path):
+        raise RuntimeError(f"archive slip attempt detected: {name}")
+    return member_dest
+
+
+def extract_zip_capped(zf: zipfile.ZipFile, dest_path: Path,
+                       max_bytes: int, max_members: int) -> None:
+    """Stream-extract *zf* under *dest_path* with slip + bomb caps."""
+    dest_path = Path(dest_path).resolve()
+    dest_path.mkdir(parents=True, exist_ok=True)
+    infos = zf.infolist()
+    if len(infos) > max_members:
+        raise RuntimeError(
+            f"archive has {len(infos)} members (cap {max_members})")
+    # Validate every member before writing anything.
+    planned = []
+    declared = 0
+    for member in infos:
+        if stat.S_ISLNK(member.external_attr >> 16):
+            raise RuntimeError(
+                f"Zip Slip symlink attempt detected: {member.filename}")
+        planned.append((member, _member_dest(dest_path, member.filename)))
+        declared += max(0, member.file_size)
+        if declared > max_bytes:
+            raise RuntimeError(
+                f"archive uncompressed size exceeds cap ({max_bytes} bytes)")
+    written = 0
+    for member, member_dest in planned:
+        if member.is_dir() or member_dest == dest_path:
+            member_dest.mkdir(parents=True, exist_ok=True)
+            continue
+        member_dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with zf.open(member) as src, open(member_dest, "wb") as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise RuntimeError(
+                            f"archive uncompressed size exceeds cap "
+                            f"({max_bytes} bytes)")
+                    dst.write(chunk)
+        except BaseException:
+            member_dest.unlink(missing_ok=True)
+            raise
+        mode = (member.external_attr >> 16) & 0o777
+        if mode:
+            try:
+                os.chmod(member_dest, mode)
+            except OSError:
+                pass
+
+
+def extract_tar_capped(tf, dest_path: Path,
+                       max_bytes: int, max_members: int) -> None:
+    """Stream-extract *tf* under *dest_path* with slip + bomb caps."""
+    dest_path = Path(dest_path).resolve()
+    dest_path.mkdir(parents=True, exist_ok=True)
+    written = 0
+    count = 0
+    for member in tf:
+        count += 1
+        if count > max_members:
+            raise RuntimeError(
+                f"archive has more than {max_members} members")
+        member_dest = _member_dest(dest_path, member.name)
+        if member.isdir():
+            member_dest.mkdir(parents=True, exist_ok=True)
+            continue
+        if member.issym() or member.islnk():
+            # Link targets resolve relative to the link's directory
+            # (symlink) or the archive root (hardlink); either way the
+            # result must stay inside dest_path.
+            base = member_dest.parent if member.issym() else dest_path
+            link_dest = (base / member.linkname).resolve()
+            if not link_dest.is_relative_to(dest_path):
+                raise RuntimeError(
+                    f"Tar Slip link attempt detected: {member.linkname}")
+            member_dest.parent.mkdir(parents=True, exist_ok=True)
+            if member_dest.exists() or member_dest.is_symlink():
+                member_dest.unlink()
+            if member.issym():
+                os.symlink(member.linkname, member_dest)
+            else:
+                os.link(link_dest, member_dest)
+            continue
+        if not member.isfile():
+            raise RuntimeError(
+                f"unsupported archive member type: {member.name}")
+        if written + max(0, member.size) > max_bytes:
+            raise RuntimeError(
+                f"archive uncompressed size exceeds cap ({max_bytes} bytes)")
+        src = tf.extractfile(member)
+        if src is None:
+            continue
+        member_dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with src, open(member_dest, "wb") as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise RuntimeError(
+                            f"archive uncompressed size exceeds cap "
+                            f"({max_bytes} bytes)")
+                    dst.write(chunk)
+        except BaseException:
+            member_dest.unlink(missing_ok=True)
+            raise
+        try:
+            os.chmod(member_dest, member.mode & 0o777)
+        except OSError:
+            pass
+
+
 def _extract_zip(zip_path: Path, dest_dir: Path) -> bool:
     """Extract a zip archive to dest_dir with Zip Slip protection. Returns True on success."""
     try:
-        dest_path = dest_dir.resolve()
-        dest_path.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(str(zip_path), "r") as zf:
-            for member in zf.infolist():
-                if stat.S_ISLNK(member.external_attr >> 16):
-                    raise RuntimeError(f"Zip Slip symlink attempt detected: {member.filename}")
-                member_dest = (dest_path / member.filename).resolve()
-                if not member_dest.is_relative_to(dest_path):
-                    raise RuntimeError(f"Zip Slip attempt detected: {member.filename}")
-            zf.extractall(str(dest_path))
+            extract_zip_capped(zf, Path(dest_dir),
+                               _MAX_EXTRACT_BYTES, _MAX_EXTRACT_MEMBERS)
         return True
     except Exception:
         return False
@@ -92,21 +213,9 @@ def _extract_tar(tar_path: Path, dest_dir: Path) -> bool:
     """Extract a tar archive to dest_dir with Tar Slip protection. Returns True on success."""
     import tarfile
     try:
-        dest_path = dest_dir.resolve()
-        dest_path.mkdir(parents=True, exist_ok=True)
         with tarfile.open(str(tar_path), "r:*") as tf:
-            for member in tf.getmembers():
-                member_dest = (dest_path / member.name).resolve()
-                if not member_dest.is_relative_to(dest_path):
-                    raise RuntimeError(f"Tar Slip attempt detected: {member.name}")
-                if member.issym() or member.islnk():
-                    link_dest = (dest_path / member.linkname).resolve()
-                    if not link_dest.is_relative_to(dest_path):
-                        raise RuntimeError(f"Tar Slip symlink attempt detected: {member.linkname}")
-            if hasattr(tarfile, "data_filter"):
-                tf.extractall(str(dest_path), filter="data")
-            else:
-                tf.extractall(str(dest_path))
+            extract_tar_capped(tf, Path(dest_dir),
+                               _MAX_EXTRACT_BYTES, _MAX_EXTRACT_MEMBERS)
         return True
     except Exception:
         return False

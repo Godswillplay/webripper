@@ -37,7 +37,7 @@ def _safe_json_loads(raw: Any, default: Any = None) -> Any:
         return default
     try:
         return json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return default
 
 

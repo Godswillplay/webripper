@@ -1578,14 +1578,21 @@ class WebRipper:
         """Parse a source map JSON; save embedded sourcesContent to disk."""
         try:
             data = json.loads(content)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError, TypeError):
+            return
+        if not isinstance(data, dict):
             return
 
         sources = data.get("sources", [])
         sources_content = data.get("sourcesContent", [])
+        if not isinstance(sources, list):
+            sources = []
+        if not isinstance(sources_content, list):
+            sources_content = []
         if not sources_content:
             for src in sources:
-                self._add(src, map_url)
+                if isinstance(src, str):
+                    self._add(src, map_url)
             return
 
         for src_path, src_text in zip(sources, sources_content):
@@ -1596,9 +1603,9 @@ class WebRipper:
                     f"Source map extraction capped at max_files={self._settings.max_files}"
                 )
                 return
-            if src_text is None:
+            if not isinstance(src_path, str) or not isinstance(src_text, str):
                 continue
-            if isinstance(src_text, str) and len(src_text) > _MAX_SOURCEMAP_ENTRY_BYTES:
+            if len(src_text) > _MAX_SOURCEMAP_ENTRY_BYTES:
                 self._emit_log(f"Skipping oversized source map entry {src_path}")
                 continue
             resolved = _normalize_url(src_path, map_url)

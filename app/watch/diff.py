@@ -518,10 +518,16 @@ class HistoricalDiffEngine:
             stripped = scan_input.strip()
             if os.path.isfile(scan_input):
                 with open(scan_input, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                    try:
+                        data = json.load(f)
+                    except RecursionError as exc:
+                        raise ValueError("scan JSON nested too deeply") from exc
                     return HistoricalDiffEngine._extract_findings(data)
             if stripped.startswith(("{", "[")):
-                data = json.loads(stripped)
+                try:
+                    data = json.loads(stripped)
+                except RecursionError as exc:
+                    raise ValueError("scan JSON nested too deeply") from exc
                 return HistoricalDiffEngine._extract_findings(data)
             if stripped:
                 raise FileNotFoundError(f"Scan file not found: {scan_input}")

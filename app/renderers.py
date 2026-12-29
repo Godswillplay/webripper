@@ -20,7 +20,7 @@ import os
 import re
 from typing import Any, Dict, Iterable, List, Optional
 
-from .ledger import redact_url
+from .ledger import redact_url, strip_controls
 from .models import Finding, ReconReport
 
 WATERMARK = (
@@ -106,7 +106,9 @@ def _clean(value: Any) -> str:
             text = str(value)
         except Exception:
             text = "<unprintable>"
-    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    text = text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    # ANSI/control injection: drafts get pasted into terminals/trackers.
+    return strip_controls(text)
 
 
 _REDACT_HINT_RE = re.compile(

@@ -132,6 +132,18 @@ _RE_CSS_IMPORT = re.compile(
     re.IGNORECASE,
 )
 _RE_CSS_SOURCEMAP = re.compile(r"/\*[#@]\s*sourceMappingURL=(\S+?)\s*\*/")
+_RE_JS_REDIRECT = re.compile(
+    r"""(?:window\.location|location\.href|location\.replace|location\.assign)\s*(?:=|\()\s*['"`]([^'"`]+)['"`]""",
+    re.I,
+)
+_RE_JS_API_PATH = re.compile(
+    r"""['"`]((?:/api/|/v[1-9]/|/graphql)[^'"`\s\\]+)['"`]""",
+    re.I,
+)
+_LAZY_ATTRS = (
+    "data-src", "data-background", "data-lazy", "data-original",
+    "data-lazy-src", "data-href", "data-url", "data-bg", "data-poster", "data-image",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -312,6 +324,7 @@ class WebRipper:
         # Recursive crawling state
         self._visited_pages: Set[str] = set()
         self._downloaded_urls: Set[str] = set()
+        self._probed_well_known: Set[str] = set()
         self._recorded_redirect_urls: Set[str] = set()
         self._pages_crawled = 0
         self._pages: List[str] = []
@@ -527,13 +540,16 @@ class WebRipper:
     # ------------------------------------------------------------------
 
     async def _fetch_robots(self, session: aiohttp.ClientSession) -> None:
-        """Fetch and parse robots.txt using standard RobotFileParser."""
+        """Fetch and parse robots.txt using standard RobotFileParser, reusing the response."""
         robots_url = urljoin(self._origin + "/", "robots.txt")
         proxy = self._settings.proxy or None
+        self._probed_well_known.add(robots_url)
         try:
             async with session.get(robots_url, proxy=proxy) as resp:
                 if resp.status == 200:
                     text = await resp.text(errors="replace")
+                    resp_headers = _headers_to_dict(resp.headers)
+                    content_type = resp.headers.get("Content-Type", "text/plain")
                     rp = urllib.robotparser.RobotFileParser()
                     rp.set_url(robots_url)
                     rp.parse(text.splitlines())
@@ -544,6 +560,30 @@ class WebRipper:
                             path = line.split(":", 1)[1].strip()
                             if path:
                                 self._robot_disallowed.add(path)
+                    # Record robots.txt directly so well-known probing & download phases don't re-fetch it
+                    if "text/html" not in (content_type or "").lower():
+                        self._discovered.add(robots_url)
+                        if (
+                            robots_url not in self._downloaded_urls
+                            and self._downloaded_count < self._settings.max_files
+                        ):
+                            try:
+                                raw_bytes = text.encode("utf-8", errors="replace")
+                                local_path = _sanitize_path(robots_url, self._settings.output_dir)
+                                local_path = self._safe_write_bytes(local_path, raw_bytes)
+                                self._results.append(FileResult(
+                                    url=robots_url,
+                                    status=200,
+                                    size=len(raw_bytes),
+                                    content_type=content_type,
+                                    local_path=local_path,
+                                    response_headers=resp_headers,
+                                ))
+                                self._downloaded_urls.add(robots_url)
+                                self._downloaded_count += 1
+                                self._total_bytes += len(raw_bytes)
+                            except OSError:
+                                pass
                     self._emit_log(f"Parsed robots.txt ({len(self._robot_disallowed)} disallow rules)")
         except Exception:
             pass
@@ -945,10 +985,7 @@ class WebRipper:
 
         # Generic modern frontend lazy attributes on any tag
         for tag in soup.find_all(True):
-            for attr in (
-                "data-src", "data-background", "data-lazy", "data-original",
-                "data-lazy-src", "data-href", "data-url", "data-bg", "data-poster", "data-image"
-            ):
+            for attr in _LAZY_ATTRS:
                 val = tag.get(attr)
                 if val:
                     self._add(val, base)
@@ -1240,11 +1277,11 @@ class WebRipper:
                 self._add(candidate, base)
 
         # JS redirects (window.location, location.href, location.replace)
-        for m in re.finditer(r"""(?:window\.location|location\.href|location\.replace|location\.assign)\s*(?:=|\()\s*['"`]([^'"`]+)['"`]""", text, re.I):
+        for m in _RE_JS_REDIRECT.finditer(text):
             self._add(m.group(1), base)
 
         # Common API paths in JS code (/api/..., /v1/..., /graphql...)
-        for m in re.finditer(r"""['"`]((?:/api/|/v[1-9]/|/graphql)[^'"`\s\\]+)['"`]""", text, re.I):
+        for m in _RE_JS_API_PATH.finditer(text):
             self._add(m.group(1), base)
 
     def _scan_css(self, text: str, base: str) -> None:
@@ -1277,55 +1314,127 @@ class WebRipper:
     # ------------------------------------------------------------------
 
     async def _probe_well_known(self, session: aiohttp.ClientSession) -> None:
-        """Probe well-known paths via HEAD (falling back to GET on 405), filtering soft-404s."""
+        """Probe well-known paths concurrently via HEAD (falling back to GET on 405), filtering soft-404s."""
         proxy = self._settings.proxy or None
+        delay = float(self._settings.delay or 0.0)
+        pending = []
         for path in WELL_KNOWN_PATHS:
+            probe_url = urljoin(self._origin + "/", path.lstrip("/"))
+            if probe_url in self._probed_well_known or probe_url in self._downloaded_urls:
+                continue
+            self._probed_well_known.add(probe_url)
+            pending.append((path, probe_url))
+        if not pending:
+            return
+
+        sem = asyncio.Semaphore(1 if delay > 0 else min(max(1, self._settings.workers), len(pending)))
+
+        async def _probe_one(path: str, probe_url: str) -> None:
             if self._is_cancelled():
                 return
-            probe_url = urljoin(self._origin + "/", path.lstrip("/"))
-            try:
-                async with session.head(probe_url, allow_redirects=True, proxy=proxy) as resp:
-                    status = resp.status
-                    final_path = urlparse(str(resp.url)).path
-                    ct = (resp.headers.get("Content-Type") or "").lower()
-                    if status == 405:
-                        async with session.get(probe_url, allow_redirects=True, proxy=proxy) as g_resp:
-                            status = g_resp.status
-                            final_path = urlparse(str(g_resp.url)).path
-                            ct = (g_resp.headers.get("Content-Type") or "").lower()
-                    if status == 200:
-                        if final_path.rstrip("/") != path.rstrip("/"):
-                            continue
-                        if not path.endswith((".html", ".htm")) and "text/html" in ct:
-                            continue
-                        self._discovered.add(probe_url)
-                        self._emit_log(f"Found well-known: {path}")
-            except Exception:
-                pass
+            async with sem:
+                if self._is_cancelled():
+                    return
+                if delay > 0:
+                    domain = urlparse(probe_url).netloc.lower()
+                    async with self._domain_locks[domain]:
+                        last_time = self._domain_last_request.get(domain, 0.0)
+                        d = self._throttle.delay_for(domain, floor=delay)
+                        elapsed = time.time() - last_time
+                        if elapsed < d:
+                            await asyncio.sleep(d - elapsed)
+                        self._domain_last_request[domain] = time.time()
+                try:
+                    async with session.head(probe_url, allow_redirects=True, proxy=proxy) as resp:
+                        status = resp.status
+                        final_path = urlparse(str(resp.url)).path
+                        ct = (resp.headers.get("Content-Type") or "").lower()
+                        if status == 405:
+                            async with session.get(probe_url, allow_redirects=True, proxy=proxy) as g_resp:
+                                status = g_resp.status
+                                final_path = urlparse(str(g_resp.url)).path
+                                ct = (g_resp.headers.get("Content-Type") or "").lower()
+                        if status == 200:
+                            if final_path.rstrip("/") != path.rstrip("/"):
+                                return
+                            if not path.endswith((".html", ".htm")) and "text/html" in ct:
+                                return
+                            self._discovered.add(probe_url)
+                            self._emit_log(f"Found well-known: {path}")
+                except Exception:
+                    pass
+
+        await asyncio.gather(*(_probe_one(p, u) for p, u in pending), return_exceptions=True)
 
     # ------------------------------------------------------------------
     # Phase 6-7: Deep scan & source maps
     # ------------------------------------------------------------------
 
     async def _deep_scan(self, session: aiohttp.ClientSession) -> None:
-        """Fetch discovered JS/CSS files (within configured scope) and scan them for more URLs."""
+        """Fetch discovered JS/CSS files (within configured scope) concurrently, save them, and scan for more URLs."""
+        delay = float(self._settings.delay or 0.0)
         to_scan = [
             u for u in list(self._discovered)
             if self._is_scannable(u) and self._is_asset_in_scope(u) and self._is_robot_allowed(u)
         ]
         scanned: Set[str] = set()
-        for _pass in range(2):
-            batch = [u for u in to_scan if u not in scanned]
-            if not batch:
-                break
-            for url in batch:
+        worker_count = 1 if delay > 0 else min(max(1, self._settings.workers), 8)
+        sem = asyncio.Semaphore(worker_count)
+
+        async def _scan_one(url: str) -> None:
+            if self._is_cancelled():
+                return
+            async with sem:
                 if self._is_cancelled():
                     return
-                scanned.add(url)
+                if delay > 0:
+                    domain = urlparse(url).netloc.lower()
+                    async with self._domain_locks[domain]:
+                        last_time = self._domain_last_request.get(domain, 0.0)
+                        d = self._throttle.delay_for(domain, floor=delay)
+                        elapsed = time.time() - last_time
+                        if elapsed < d:
+                            await asyncio.sleep(d - elapsed)
+                        self._domain_last_request[domain] = time.time()
                 try:
-                    content = await self._fetch_text(session, url)
-                    if content is None:
-                        continue
+                    fetched = await self._fetch_asset_for_scan(session, url)
+                    if fetched is None:
+                        return
+                    raw_bytes, content_type, resp_headers, final_url = fetched
+                    # Persist fetched asset immediately so _download_all won't GET it a second time
+                    if (
+                        url not in self._downloaded_urls
+                        and self._downloaded_count < self._settings.max_files
+                        and (self._settings.include_external or not is_ad_or_tracker(url))
+                    ):
+                        try:
+                            local_path = _sanitize_path(url, self._settings.output_dir)
+                            local_path = self._safe_write_bytes(local_path, raw_bytes)
+                            size = len(raw_bytes)
+                            self._results.append(FileResult(
+                                url=url,
+                                status=200,
+                                size=size,
+                                content_type=content_type,
+                                local_path=local_path,
+                                response_headers=resp_headers,
+                            ))
+                            self._downloaded_urls.add(url)
+                            if final_url:
+                                self._downloaded_urls.add(final_url)
+                            self._downloaded_count += 1
+                            self._total_bytes += size
+                            self._callback(ProgressEvent(
+                                event_type=EventType.FILE_DOWNLOADED,
+                                message=f"Downloaded: {url} ({_format_size(size)})",
+                                downloaded=self._downloaded_count,
+                                failed=self._failed_count,
+                                total=len(self._discovered),
+                            ))
+                        except OSError as exc:
+                            self._emit_log(f"Failed to write {url}: {exc}")
+
+                    content = raw_bytes.decode("utf-8", errors="replace")
                     path_lower = urlparse(url).path.lower()
                     if path_lower.endswith((".js", ".mjs", ".cjs")):
                         self._scan_js(content, url)
@@ -1335,6 +1444,13 @@ class WebRipper:
                         await self._handle_source_map(content, url)
                 except Exception as exc:
                     self._emit_log(f"Deep scan error for {url}: {exc}")
+
+        for _pass in range(2):
+            batch = [u for u in to_scan if u not in scanned]
+            if not batch:
+                break
+            scanned.update(batch)
+            await asyncio.gather(*(_scan_one(u) for u in batch), return_exceptions=True)
 
             to_scan = [
                 u for u in list(self._discovered)
@@ -1349,13 +1465,21 @@ class WebRipper:
         lower = urlparse(url).path.lower()
         return lower.endswith((".js", ".mjs", ".cjs", ".css", ".map"))
 
-    async def _fetch_text(
+    async def _fetch_asset_for_scan(
         self, session: aiohttp.ClientSession, url: str
-    ) -> Optional[str]:
+    ) -> Optional[Tuple[bytes, str, Dict[str, str], str]]:
         proxy = self._settings.proxy or None
         max_scan_size = 10 * 1024 * 1024  # 10MB safety cap for scannable assets
+        domain = urlparse(url).netloc.lower()
         try:
+            t0 = time.time()
             async with session.get(url, proxy=proxy) as resp:
+                latency = time.time() - t0
+                resp_headers = _headers_to_dict(resp.headers)
+                await self._throttle.record(
+                    domain, latency, resp.status, resp_headers, floor=self._settings.delay
+                )
+                self._record_redirect_hops(resp, url)
                 if resp.status != 200:
                     return None
                 cl = resp.headers.get("Content-Length")
@@ -1368,16 +1492,25 @@ class WebRipper:
                 sm_hdr = resp.headers.get("SourceMap") or resp.headers.get("X-SourceMap")
                 if sm_hdr:
                     self._add(sm_hdr.strip(), url)
-                chunks = []
+                chunks: List[bytes] = []
                 total = 0
                 async for chunk in resp.content.iter_chunked(65536):
                     total += len(chunk)
                     if total > max_scan_size:
                         return None
                     chunks.append(chunk)
-                return b"".join(chunks).decode("utf-8", errors="replace")
+                content_type = resp.headers.get("Content-Type", "")
+                return b"".join(chunks), content_type, resp_headers, str(resp.url)
         except Exception:
             return None
+
+    async def _fetch_text(
+        self, session: aiohttp.ClientSession, url: str
+    ) -> Optional[str]:
+        fetched = await self._fetch_asset_for_scan(session, url)
+        if fetched is None:
+            return None
+        return fetched[0].decode("utf-8", errors="replace")
 
     async def _handle_source_map(self, content: str, map_url: str) -> None:
         """Parse a source map JSON; save embedded sourcesContent to disk."""

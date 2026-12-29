@@ -316,6 +316,17 @@ def _get_tech_exploit_intel(
 # Scanner
 # ---------------------------------------------------------------------------
 
+_REGEX_CACHE: Dict[str, re.Pattern] = {}
+
+
+def _compile_icase(pattern: str) -> re.Pattern:
+    compiled = _REGEX_CACHE.get(pattern)
+    if compiled is None:
+        compiled = re.compile(pattern, re.IGNORECASE)
+        _REGEX_CACHE[pattern] = compiled
+    return compiled
+
+
 class TechScanner(BaseScanner):
     """Identifies technologies, frameworks, and libraries with version detection."""
 
@@ -333,6 +344,7 @@ class TechScanner(BaseScanner):
 
         # Collect all data sources
         all_headers = self._collect_all_headers()
+        header_items = [(k, k.lower(), v, f"{k}: {v}") for k, v in all_headers.items()]
         html_content = self._collect_html_content()
         js_filenames = self._collect_js_filenames()
         cookie_names = self._collect_cookie_names(all_headers)
@@ -349,30 +361,26 @@ class TechScanner(BaseScanner):
 
             # Check headers (target Server/X-Powered-By for Server tech; avoid CSP/Cookie FPs for CDN)
             for header_pattern in tech.get("headers", []):
-                for hdr_key, hdr_val in all_headers.items():
-                    kl = hdr_key.lower()
+                pat = _compile_icase(header_pattern)
+                for hdr_key, kl, hdr_val, hdr_line in header_items:
                     if category == "Server" and kl not in ("server", "x-powered-by"):
                         continue
                     if category == "CDN" and kl in ("content-security-policy", "set-cookie", "referer", "link"):
                         continue
-                    hdr_line = f"{hdr_key}: {hdr_val}"
-                    if (
-                        re.search(header_pattern, hdr_key, re.IGNORECASE)
-                        or re.search(header_pattern, hdr_val, re.IGNORECASE)
-                        or re.search(header_pattern, hdr_line, re.IGNORECASE)
-                    ):
-                        evidence_parts.append(f"Header: {hdr_key}: {hdr_val}")
+                    if pat.search(hdr_line):
+                        evidence_parts.append(f"Header: {hdr_line}")
 
             # Check HTML content
             for pattern in tech.get("html", []):
-                m = re.search(pattern, html_content, re.IGNORECASE)
+                m = _compile_icase(pattern).search(html_content)
                 if m:
                     evidence_parts.append(f"HTML: {m.group(0)[:80]}")
 
             # Check JS filenames
             for pattern in tech.get("js_files", []):
+                pat = _compile_icase(pattern)
                 for fname in js_filenames:
-                    if re.search(pattern, fname, re.IGNORECASE):
+                    if pat.search(fname):
                         evidence_parts.append(f"JS file: {fname}")
 
             # Check cookies

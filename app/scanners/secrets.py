@@ -301,6 +301,29 @@ def _is_password_false_positive(
 # Scanner
 # ---------------------------------------------------------------------------
 
+_GENERIC_CRED_PATTERNS = frozenset({
+    "Hardcoded Password",
+    "Hardcoded API Key",
+    "Hardcoded Auth Token",
+})
+_NON_SECRET_PATTERNS = frozenset({
+    "Internal IP Address",
+    "Internal/Staging URL",
+    "Debug Mode Enabled",
+    "TODO with Secret Reference",
+    "AWS S3 Bucket",
+    "S3 Protocol URL",
+    "Firebase URL",
+    "GCP Service Account",
+    "Authorization Header",
+    "Stripe Live Publishable Key",
+})
+_NON_EMAIL_EXTS = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".ico",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf", ".js", ".mjs", ".css", ".map",
+)
+
+
 class SecretScanner(BaseScanner):
     """Scans downloaded files for leaked secrets and sensitive data."""
 
@@ -384,13 +407,8 @@ class SecretScanner(BaseScanner):
                     if not _is_valid_basic_auth(match.group(1)):
                         continue
 
-                _generic_cred_patterns = frozenset({
-                    "Hardcoded Password",
-                    "Hardcoded API Key",
-                    "Hardcoded Auth Token",
-                })
                 # Avoid emitting generic credential findings on top of specific credentials (e.g. AWS Secret Key)
-                if pattern_name in _generic_cred_patterns:
+                if pattern_name in _GENERIC_CRED_PATTERNS:
                     if any(not (m_end <= cs or m_start >= ce) for cs, ce in claimed_spans):
                         continue
 
@@ -413,7 +431,7 @@ class SecretScanner(BaseScanner):
                     continue
 
                 # Apply false-positive filtering for generic password/key/token assignment patterns
-                if pattern_name in _generic_cred_patterns:
+                if pattern_name in _GENERIC_CRED_PATTERNS:
                     captured_val = match.group("val")
                     if _is_password_false_positive(
                         evidence,
@@ -434,18 +452,6 @@ class SecretScanner(BaseScanner):
                     context_line = "..." + line[start:end].strip() + "..."
 
                 ei = _EXPLOIT_INFO.get(pattern_name, {})
-                _non_secret_patterns = frozenset({
-                    "Internal IP Address",
-                    "Internal/Staging URL",
-                    "Debug Mode Enabled",
-                    "TODO with Secret Reference",
-                    "AWS S3 Bucket",
-                    "S3 Protocol URL",
-                    "Firebase URL",
-                    "GCP Service Account",
-                    "Authorization Header",
-                    "Stripe Live Publishable Key",
-                })
                 finding_meta = {
                     "pattern_name": pattern_name,
                     "context": context_line,
@@ -455,11 +461,11 @@ class SecretScanner(BaseScanner):
                     "owasp": ei.get("owasp", ""),
                     "time_to_exploit": ei.get("time_to_exploit", ""),
                 }
-                if pattern_name not in _non_secret_patterns:
+                if pattern_name not in _NON_SECRET_PATTERNS:
                     secret_val = ""
                     if pattern_name in ("AWS Secret Key", "Basic Auth"):
                         secret_val = (match.group(1) or "").strip()
-                    elif pattern_name in _generic_cred_patterns:
+                    elif pattern_name in _GENERIC_CRED_PATTERNS:
                         secret_val = (match.group("val") or "").strip()
                     elif pattern_name == "Bearer Token":
                         parts = evidence.split(None, 1)
@@ -490,14 +496,12 @@ class SecretScanner(BaseScanner):
                 ))
 
         # Email addresses (separate handling for false-positive filtering)
-        _NON_EMAIL_EXTS = (
-            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".ico",
-            ".woff", ".woff2", ".ttf", ".eot", ".otf", ".js", ".mjs", ".css", ".map",
-        )
+        if "@" not in line:
+            return
         for match in _RE_EMAIL.finditer(line):
             email = match.group(0).strip(".")
             email_lower = email.lower()
-            if any(email_lower.endswith(ext) for ext in _NON_EMAIL_EXTS):
+            if email_lower.endswith(_NON_EMAIL_EXTS):
                 continue
             domain = email_lower.split("@")[1]
             if domain in _EMAIL_FP_DOMAINS:

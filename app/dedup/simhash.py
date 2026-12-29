@@ -81,6 +81,16 @@ def _normalize_text_for_simhash(text: str) -> str:
     return norm
 
 
+_RE_WORD = re.compile(r"\w+")
+_RE_WS = re.compile(r"\s+")
+_SHA256 = hashlib.sha256
+# 256-entry table packing each byte's 8 bits into 16-bit counter lanes (little-endian bit order)
+_BYTE_TO_PACKED = tuple(
+    sum(((b >> k) & 1) << (k * 16) for k in range(8))
+    for b in range(256)
+)
+
+
 def compute_finding_simhash(
     category: str,
     title: str,
@@ -96,7 +106,6 @@ def compute_finding_simhash(
       - category: 2
       - evidence 3-gram shingles (ID/UUID/hash & whitespace normalized, truncated to 200 chars): 1
     """
-    v = [0] * 64
     features: List[Tuple[str, int]] = []
 
     # Category weight = 2
@@ -107,7 +116,7 @@ def compute_finding_simhash(
 
     # Title tokens weight = 3 (normalize IDs/UUIDs/hashes in title too)
     norm_title = _normalize_text_for_simhash(title)
-    for tok in re.findall(r"\w+", norm_title):
+    for tok in _RE_WORD.findall(norm_title):
         features.append((f"title:{tok}", 3))
 
     # Endpoint shape weight = 3
@@ -115,20 +124,46 @@ def compute_finding_simhash(
         features.append((f"shape:{endpoint_shape}", 3))
 
     # Evidence shingle features weight = 1 (normalized, truncated to 200 chars)
-    clean_ev = re.sub(r"\s+", " ", _normalize_text_for_simhash(evidence).strip())[:200]
+    clean_ev = _RE_WS.sub(" ", _normalize_text_for_simhash(evidence).strip())[:200]
     words = clean_ev.split()
     for i in range(len(words) - 2):
-        shingle = f"ev:{words[i]}_{words[i+1]}_{words[i+2]}"
-        features.append((shingle, 1))
+        features.append((f"ev:{words[i]}_{words[i+1]}_{words[i+2]}", 1))
 
     if not features:
         features.append(("empty", 1))
 
+    total_w = sum(w for _, w in features)
+    if total_w < 65535:
+        acc = 0
+        bp = _BYTE_TO_PACKED
+        sha256 = _SHA256
+        for feat, weight in features:
+            d = sha256(feat.encode("utf-8")).digest()
+            packed = (
+                bp[d[7]]
+                | (bp[d[6]] << 128)
+                | (bp[d[5]] << 256)
+                | (bp[d[4]] << 384)
+                | (bp[d[3]] << 512)
+                | (bp[d[2]] << 640)
+                | (bp[d[1]] << 768)
+                | (bp[d[0]] << 896)
+            )
+            acc += packed * weight
+        # v[i] = 2 * ones[i] - total_w > 0  <==>  ones[i] > (total_w // 2)
+        thresh = total_w >> 1
+        fingerprint = 0
+        for i in range(64):
+            if (acc & 0xFFFF) > thresh:
+                fingerprint |= (1 << i)
+            acc >>= 16
+        return fingerprint
+
+    v = [0] * 64
     for feat, weight in features:
         h = _fnv64(feat)
         for i in range(64):
-            bit = (h >> i) & 1
-            if bit:
+            if (h >> i) & 1:
                 v[i] += weight
             else:
                 v[i] -= weight

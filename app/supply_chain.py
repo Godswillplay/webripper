@@ -2459,11 +2459,35 @@ def _check_manifest_lockfile_drift(
     locked_npm: Dict[str, str],
     manifest_file: str,
 ) -> None:
-    if not declared_npm or not locked_npm:
+    if not declared_npm:
+        return
+    # Unpinned git manifest deps are a finding even with an empty/absent
+    # lockfile entry, so check them before the drift guard below.
+    for pkg, (spec, section, _dev, _opt) in sorted(declared_npm.items()):
+        if spec.startswith(("git+", "github:", "gitlab:", "bitbucket:")) \
+                and _is_unpinned_git_url(spec):
+            issues.append(SupplyChainIssue(
+                kind="manifest-unpinned-git-dependency",
+                title=f"Unpinned git dependency in manifest: {pkg}",
+                description=f"'{pkg}' is declared in {section} of {manifest_file} as a git dependency without a pinned commit, so installs can silently pick up new code.",
+                severity=Severity.MEDIUM,
+                confidence="LIKELY",
+                cwe="CWE-1104",
+                owasp="A08:2021 Software and Data Integrity Failures",
+                file_path=manifest_file,
+                package=pkg,
+                version=spec,
+                ecosystem="npm",
+                evidence=f"{pkg}: {spec}",
+                remediation="Pin the git dependency to a full commit SHA or publish it to a registry with integrity hashes.",
+            ))
+    if not locked_npm:
         return
     for pkg, (spec, section, _dev, _opt) in sorted(declared_npm.items()):
-        if spec.startswith(("file:", "link:", "workspace:", "git+", "github:")):
+        if spec.startswith(("file:", "link:", "workspace:")):
             continue
+        if spec.startswith(("git+", "github:", "gitlab:", "bitbucket:")):
+            continue  # handled above
         if pkg not in locked_npm:
             issues.append(SupplyChainIssue(
                 kind="manifest-lockfile-missing",

@@ -407,6 +407,12 @@ _KIT_PATTERNS: List[Tuple[str, "re.Pattern[str]", Severity, str]] = [
      re.compile(r"(?i)(phish|scam|login[-_ ]?page|brand)[^/]*"
                 r"\.(zip|rar|7z|tar|gz)$"),
      Severity.MEDIUM, "kit-style archive in provided listing"),
+    ("exposed-sensitive-file",
+     re.compile(r"(?i)(?:^|/)(?:\.git(?:/|$)|\.env(?:\.|$)|\.svn(?:/|$)|"
+                r"id_rsa(?:\.pub)?$|wp-config\.php(?:\.bak|~)?$|"
+                r"[^/]*(?:backup|dump)[^/]*\.(?:sql|zip|tar|gz|bak)$|"
+                r"[^/]*\.sql(?:\.gz)?$)"),
+     Severity.HIGH, "sensitive file exposed in provided listing"),
 ]
 
 
@@ -437,10 +443,14 @@ def analyze_file_listing(files: Any, *,
     for path in paths:
         for kind, pattern, sev, label in _KIT_PATTERNS:
             if pattern.search(path):
-                indicator_paths.add(path)
-                indicator_kinds.add(kind)
+                if kind != "exposed-sensitive-file":
+                    indicator_paths.add(path)
+                    indicator_kinds.add(kind)
                 findings.append(_finding(
-                    sev, kind, f"Phishing-kit indicator: {path}",
+                    sev, kind,
+                    (f"Exposed sensitive file in listing: {path}"
+                     if kind == "exposed-sensitive-file"
+                     else f"Phishing-kit indicator: {path}"),
                     f"Provided listing entry matches {label}. Detection "
                     "only; file contents were not executed or fetched.",
                     evidence=path, file_path=path,
@@ -1088,7 +1098,7 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     "organisational-domain mail.", dom, evidence)
 
         # ---- DKIM
-        if extras.get("dkim_checked") and not dkim_recs:
+        if (extras.get("dkim_checked") or inventory) and not dkim_recs:
             add(Severity.MEDIUM, "dkim-missing",
                 f"No DKIM selector found for {dom}",
                 "Checked selectors publish no DKIM key; mail cannot be "

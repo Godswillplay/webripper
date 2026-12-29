@@ -1,0 +1,105 @@
+{
+  "project_id": "acme-prod-123",
+  "iam_policy": {
+    "bindings": [
+      {
+        "role": "roles/storage.admin",
+        "members": ["allUsers"]
+      },
+      {
+        "role": "roles/editor",
+        "members": ["serviceAccount:123456789-compute@developer.gserviceaccount.com"]
+      },
+      {
+        "role": "roles/iam.serviceAccountTokenCreator",
+        "members": ["user:dev@example.com"]
+      },
+      {
+        "role": "roles/iam.workloadIdentityUser",
+        "members": ["principalSet://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/gh/*"]
+      },
+      {
+        "role": "roles/viewer",
+        "members": ["group:sre@example.com"],
+        "condition": {"expression": "request.time < timestamp('2027-01-01T00:00:00Z')"}
+      }
+    ]
+  },
+  "service_accounts": [
+    {
+      "email": "ci-runner@acme-prod-123.iam.gserviceaccount.com",
+      "user_managed_keys": 2
+    }
+  ],
+  "org_policies": {
+    "iam.disableServiceAccountKeyCreation": false,
+    "iam.allowedPolicyMemberDomains": {"enforced": false},
+    "storage.uniformBucketLevelAccess": false
+  },
+  "storage_buckets": [
+    {
+      "name": "acme-gcs-exposed",
+      "uniformBucketLevelAccess": {"enabled": false},
+      "publicAccessPrevention": "inherited",
+      "versioning": false,
+      "logging": false,
+      "iam_policy": {
+        "bindings": [
+          {"role": "roles/storage.objectViewer", "members": ["allAuthenticatedUsers"]}
+        ]
+      }
+    },
+    {
+      "name": "acme-gcs-hardened",
+      "uniformBucketLevelAccess": {"enabled": true},
+      "publicAccessPrevention": "enforced",
+      "versioning": true,
+      "logging": true,
+      "iam_policy": {
+        "bindings": [
+          {"role": "roles/storage.objectViewer", "members": ["serviceAccount:app@acme-prod-123.iam.gserviceaccount.com"]}
+        ]
+      }
+    }
+  ],
+  "compute_instances": [
+    {
+      "name": "gce-exposed",
+      "metadata": {
+        "disable-legacy-endpoints": "false",
+        "block-project-ssh-keys": "false"
+      },
+      "service_accounts": [
+        {
+          "email": "123456789-compute@developer.gserviceaccount.com",
+          "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+        }
+      ]
+    },
+    {
+      "name": "gce-hardened",
+      "metadata": {
+        "disable-legacy-endpoints": "true",
+        "block-project-ssh-keys": "true"
+      },
+      "service_accounts": [
+        {
+          "email": "app-vm@acme-prod-123.iam.gserviceaccount.com",
+          "scopes": ["https://www.googleapis.com/auth/logging.write"]
+        }
+      ]
+    }
+  ],
+  "gke_clusters": [
+    {
+      "name": "gke-legacy",
+      "workloadMetadataConfig": {"mode": "GCE_METADATA"},
+      "disable_legacy_endpoints": false
+    },
+    {
+      "name": "gke-hardened",
+      "workloadMetadataConfig": {"mode": "GKE_METADATA"},
+      "disable_legacy_endpoints": true
+    }
+  ]
+}

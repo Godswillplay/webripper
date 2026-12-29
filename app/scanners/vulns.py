@@ -91,10 +91,13 @@ _SSRF_PAYLOADS = [
     "http://127.0.0.1:80",
     "http://localhost:80",
     "http://[::1]:80",
-    "http://169.254.169.254/latest/meta-data/",  # AWS metadata
+    "http://169.254.169.254/latest/meta-data/",  # AWS IMDS
+    "http://169.254.169.254/metadata/instance?api-version=2021-02-01",  # Azure IMDS
+    "http://metadata.google.internal/computeMetadata/v1/",  # GCP metadata
 ]
 
 _IMDS_SIGNATURES = (
+    # AWS IMDS
     "ami-id",
     "instance-id",
     "instance-type",
@@ -103,6 +106,15 @@ _IMDS_SIGNATURES = (
     "security-credentials",
     "iam/security-credentials",
     "iam/info",
+    # Azure IMDS
+    "azenvironment",
+    "subscriptionid",
+    "resourcegroupname",
+    "vmid",
+    # GCP metadata
+    "service-accounts/default",
+    "computemetadata",
+    "numeric-project-id",
 )
 
 # Open Redirect: redirect to external domain
@@ -1087,14 +1099,23 @@ class VulnScanner(BaseScanner):
                     )
                     body_lower = body.lower()
 
-                    if "169.254.169.254" in ssrf_url:
+                    if "169.254.169.254" in ssrf_url or "metadata.google.internal" in ssrf_url:
+                        ssrf_l = ssrf_url.lower()
+                        imds_body = body_lower.replace(ssrf_l, "").replace(
+                            urllib.parse.quote(ssrf_l, safe=""), ""
+                        )
                         emerged_imds = [
                             sig for sig in _IMDS_SIGNATURES
-                            if sig in body_lower and sig not in orig_body_lower
+                            if sig in imds_body and sig not in orig_body_lower
                         ]
                         if emerged_imds:
                             confidence = "LIKELY"
-                            desc = f"AWS metadata endpoint accessible via SSRF (signatures: {', '.join(emerged_imds)})"
+                            provider = (
+                                "GCP" if "metadata.google.internal" in ssrf_url
+                                else "Azure" if "/metadata/instance" in ssrf_url
+                                else "AWS"
+                            )
+                            desc = f"{provider} metadata endpoint accessible via SSRF (signatures: {', '.join(emerged_imds)})"
                         else:
                             continue
                     elif status == 200 and len(body) > 100 and any(h in ssrf_url for h in ("localhost", "127.0.0.1", "[::1]")):

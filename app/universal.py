@@ -217,7 +217,9 @@ _CREDENTIAL_PATTERNS = [
     (r"(?i)\b(password|passwd|pwd)\s*[:=]\s*['\"]?([^\s'\"]{4,})", "password assignment"),
     (r"(?i)\b(api[_-]?key|secret|token)\s*[:=]\s*['\"]([^'\"]{8,})['\"]", "api key / secret"),
     (r"AKIA[0-9A-Z]{16}", "AWS access key id"),
+    (r"\bASIA[0-9A-Z]{16}\b", "AWS temporary access key id"),
     (r"(?i)aws_secret_access_key\s*[:=]\s*(\S{20,})", "AWS secret access key"),
+    (r"(?i)(?:[?&=\s]|^)sv=20\d{2}-\d{2}-\d{2}[^\s'\"<>]*sig=([A-Za-z0-9%+/=_-]{10,})", "Azure SAS token"),
     (r"gh[pousr]_[A-Za-z0-9_]{20,}", "GitHub token"),
     (r"xox[baprs]-[A-Za-z0-9-]{10,}", "Slack token"),
     (r"(?i)(mongodb|postgres|mysql|redis|amqp)://[^:\s/]+:([^@\s/]+)@",
@@ -913,6 +915,15 @@ def run_universal_lanes(settings: Any,
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))
+    snap_dir = getattr(settings, "snapshot_dir", "") or str(data.get("snapshot_dir") or "")
+    if data.get("cloud"):
+        from .cloud import analyze_cloud_data
+        _run("cloud_posture", lambda: analyze_cloud_data(
+            ctx, data.get("cloud") or {}))
+    elif snap_dir and mode in ("redteam", "audit"):
+        from .cloud import analyze_cloud_snapshot, has_cloud_snapshot_files
+        if has_cloud_snapshot_files(snap_dir):
+            _run("cloud_posture", lambda: analyze_cloud_snapshot(ctx, snap_dir))
 
     live: Dict[str, Any] = {}
     if getattr(settings, "live_redteam", False) or \

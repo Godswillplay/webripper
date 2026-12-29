@@ -1,0 +1,99 @@
+{
+  "rbac": {
+    "role_assignments": [
+      {
+        "principal": "ci-sp",
+        "role": "Owner",
+        "scope": "/subscriptions/00000000-0000-0000-0000-000000000001"
+      },
+      {
+        "principal": "readonly-sp",
+        "role": "Reader",
+        "scope": "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/app-rg"
+      }
+    ],
+    "role_definitions": [
+      {
+        "name": "custom-super-role",
+        "properties": {
+          "assignableScopes": ["/subscriptions/00000000-0000-0000-0000-000000000001"],
+          "permissions": [
+            {
+              "actions": ["*", "Microsoft.Authorization/roleAssignments/write"],
+              "notActions": []
+            }
+          ]
+        }
+      },
+      {
+        "name": "custom-vm-exec",
+        "properties": {
+          "assignableScopes": ["/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/app-rg"],
+          "permissions": [
+            {
+              "actions": ["Microsoft.Compute/virtualMachines/runCommand/action"],
+              "notActions": []
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "entra": {
+    "block_legacy_auth": false,
+    "require_mfa_privileged": false,
+    "guest_invite_unrestricted": true
+  },
+  "storage_accounts": [
+    {
+      "name": "acmeexposedstore",
+      "allowBlobPublicAccess": true,
+      "supportsHttpsTrafficOnly": false,
+      "minimumTlsVersion": "TLS1_0",
+      "allowSharedKeyAccess": true,
+      "networkAcls": {"defaultAction": "Allow"},
+      "containers": [
+        {"name": "backups", "publicAccess": "Container"}
+      ],
+      "sas_policies": [
+        {"name": "open-sas", "permissions": "rwdl", "protocol": "http,https", "ip_restricted": false, "expiry_days": 365, "token": "sv=2021-06-08&ss=b&srt=sco&sp=rwdl&se=2028-01-01T00:00:00Z&spr=http,https&sig=SYNTHETICFAKESIGNATURE123456"}
+      ]
+    },
+    {
+      "name": "acmehardenedstore",
+      "allowBlobPublicAccess": false,
+      "supportsHttpsTrafficOnly": true,
+      "minimumTlsVersion": "TLS1_2",
+      "allowSharedKeyAccess": false,
+      "networkAcls": {"defaultAction": "Deny"},
+      "containers": [
+        {"name": "private-data", "publicAccess": "None"}
+      ]
+    }
+  ],
+  "vms": [
+    {
+      "name": "app-vm-exposed",
+      "metadata_egress_restricted": false,
+      "managed_identity": {
+        "role": "Contributor",
+        "scope": "/subscriptions/00000000-0000-0000-0000-000000000001"
+      }
+    },
+    {
+      "name": "app-vm-hardened",
+      "metadata_egress_restricted": true,
+      "managed_identity": {
+        "role": "Storage Blob Data Reader",
+        "scope": "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/app-rg/providers/Microsoft.Storage/storageAccounts/acmehardenedstore"
+      }
+    }
+  ],
+  "aks_clusters": [
+    {
+      "name": "prod-aks-legacy",
+      "oidc_issuer_enabled": false,
+      "workload_identity_enabled": false
+    }
+  ]
+}

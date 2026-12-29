@@ -54,6 +54,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "c2_beacon_simulation": "state-changing",
     "evasion_testing": "state-changing",
     "network_posture": "passive",
+    "cloud_posture": "passive",
     "network_probe": "active-probe",
     "live_redteam": "state-changing",
     "live_session_local": "state-changing",

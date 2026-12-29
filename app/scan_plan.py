@@ -34,6 +34,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "emails": "passive",
     "cves": "passive",
     "whitebox": "passive",
+    "cloud_posture": "passive",
     # Surface discovery
     "endpoints": "discovery",
     "paths": "discovery",

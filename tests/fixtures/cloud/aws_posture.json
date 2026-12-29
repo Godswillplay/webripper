@@ -1,0 +1,234 @@
+{
+  "account_id": "111122223333",
+  "iam": {
+    "account_summary": {
+      "AccountAccessKeysPresent": 1,
+      "AccountMFAEnabled": 0
+    },
+    "password_policy": {
+      "MinimumPasswordLength": 8,
+      "RequireSymbols": false,
+      "RequireNumbers": false,
+      "RequireUppercaseCharacters": false,
+      "MaxPasswordAge": 180,
+      "PasswordReusePrevention": 2
+    },
+    "users": [
+      {
+        "user_name": "deploy-bot",
+        "mfa_active": false,
+        "access_keys": [
+          {"access_key_id": "AKIAIOSFODNN7EXAMPLE", "status": "Active", "age_days": 240}
+        ]
+      },
+      {
+        "user_name": "alice",
+        "mfa_active": true,
+        "access_keys": [
+          {"access_key_id": "AKIAIOSFODNN7ACTIVE1", "status": "Active", "age_days": 15}
+        ]
+      }
+    ],
+    "policies": [
+      {
+        "name": "overbroad-admin",
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Allow", "Action": "*", "Resource": "*"}
+          ]
+        }
+      },
+      {
+        "name": "privesc-passrole",
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Allow", "Action": ["iam:PassRole", "ec2:RunInstances"], "Resource": "*"},
+            {"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": "*"},
+            {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": "*"}
+          ]
+        }
+      },
+      {
+        "name": "not-action-bypass",
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Allow", "NotAction": ["iam:*", "organizations:*"], "Resource": "*"}
+          ]
+        }
+      },
+      {
+        "name": "not-resource-bypass",
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Allow", "Action": "s3:GetObject", "NotResource": "arn:aws:s3:::restricted/*"}
+          ]
+        }
+      },
+      {
+        "name": "deny-guard-only",
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Deny", "Action": "*", "Resource": "*", "Condition": {"Bool": {"aws:MultiFactorAuthPresent": "false"}}},
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": ["arn:aws:s3:::app-assets", "arn:aws:s3:::app-assets/*"]}
+          ]
+        }
+      },
+      {
+        "name": "scoped-assume-role",
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": "arn:aws:iam::111122223333:role/WorkerRole"}
+          ]
+        }
+      }
+    ],
+    "roles": [
+      {
+        "name": "wildcard-trust-role",
+        "trust_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRole"}
+          ]
+        }
+      },
+      {
+        "name": "cross-account-no-ext-id",
+        "trust_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::999988887777:root"}, "Action": "sts:AssumeRole"}
+          ]
+        }
+      },
+      {
+        "name": "cross-account-with-ext-id",
+        "trust_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {"AWS": "arn:aws:iam::999988887777:root"},
+              "Action": "sts:AssumeRole",
+              "Condition": {"StringEquals": {"sts:ExternalId": "vendor-unique-id-123"}}
+            }
+          ]
+        }
+      },
+      {
+        "name": "same-account-trust",
+        "trust_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::111122223333:root"}, "Action": "sts:AssumeRole"}
+          ]
+        }
+      },
+      {
+        "name": "github-oidc-unrestricted",
+        "trust_policy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {"Federated": "arn:aws:iam::111122223333:oidc-provider/token.actions.githubusercontent.com"},
+              "Action": "sts:AssumeRoleWithWebIdentity",
+              "Condition": {
+                "StringLike": {"token.actions.githubusercontent.com:sub": "repo:acme/*:*"}
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "s3_buckets": [
+    {
+      "name": "acme-exposed-backups",
+      "public_access_block": {
+        "BlockPublicAcls": false,
+        "IgnorePublicAcls": false,
+        "BlockPublicPolicy": false,
+        "RestrictPublicBuckets": false
+      },
+      "acl": {
+        "Grants": [
+          {"Grantee": {"Type": "Group", "URI": "http://acs.amazonaws.com/groups/global/AllUsers"}, "Permission": "READ"}
+        ]
+      },
+      "policy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {"Effect": "Allow", "Principal": "*", "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": ["arn:aws:s3:::acme-exposed-backups", "arn:aws:s3:::acme-exposed-backups/*"]}
+        ]
+      },
+      "encryption": {"enabled": false},
+      "versioning": false,
+      "logging": false
+    },
+    {
+      "name": "acme-hardened-artifacts",
+      "public_access_block": {
+        "BlockPublicAcls": true,
+        "IgnorePublicAcls": true,
+        "BlockPublicPolicy": true,
+        "RestrictPublicBuckets": true
+      },
+      "acl": {
+        "Grants": [
+          {"Grantee": {"Type": "CanonicalUser", "ID": "owner-id"}, "Permission": "FULL_CONTROL"}
+        ]
+      },
+      "policy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Deny",
+            "Principal": "*",
+            "Action": "s3:*",
+            "Resource": ["arn:aws:s3:::acme-hardened-artifacts", "arn:aws:s3:::acme-hardened-artifacts/*"],
+            "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+          }
+        ]
+      },
+      "encryption": {"enabled": true, "algorithm": "aws:kms"},
+      "versioning": true,
+      "logging": true
+    }
+  ],
+  "ec2_instances": [
+    {
+      "instance_id": "i-0badimdsv1",
+      "metadata_options": {
+        "httpTokens": "optional",
+        "httpPutResponseHopLimit": 2,
+        "httpEndpoint": "enabled",
+        "instanceMetadataTags": "enabled"
+      }
+    },
+    {
+      "instance_id": "i-0hardened",
+      "metadata_options": {
+        "httpTokens": "required",
+        "httpPutResponseHopLimit": 1,
+        "httpEndpoint": "enabled",
+        "instanceMetadataTags": "disabled"
+      }
+    }
+  ],
+  "eks_clusters": [
+    {
+      "name": "prod-eks-bad",
+      "node_metadata_options": {
+        "httpTokens": "optional",
+        "httpPutResponseHopLimit": 2
+      }
+    }
+  ]
+}

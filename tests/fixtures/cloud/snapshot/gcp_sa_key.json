@@ -1,0 +1,7 @@
+{
+  "type": "service_account",
+  "project_id": "acme-prod-123",
+  "private_key_id": "synthetic0000000000000000000000000000",
+  "private_key": "-----BEGIN PRIVATE KEY-----\nSYNTHETICTESTKEYMATERIALNOTREAL1234567890\n-----END PRIVATE KEY-----\n",
+  "client_email": "ci-bot@acme-prod-123.iam.gserviceaccount.com"
+}

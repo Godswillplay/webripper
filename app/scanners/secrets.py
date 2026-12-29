@@ -78,6 +78,7 @@ def _build_patterns() -> List[Tuple[str, re.Pattern, Severity, str]]:
     return [
         # --- API Keys (CRITICAL) ---
         ("AWS Access Key", re.compile(r"AKIA[0-9A-Z]{16}"), Severity.CRITICAL, _rotate),
+        ("AWS Temporary Access Key", re.compile(r"\bASIA[0-9A-Z]{16}\b"), Severity.HIGH, _rotate),
         ("AWS Secret Key", re.compile(r"(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY|aws_secret)\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})", re.IGNORECASE), Severity.CRITICAL, _rotate),
         ("Google API Key", re.compile(r"AIza[0-9A-Za-z\-_]{35}"), Severity.CRITICAL, _rotate),
         ("Google OAuth Client", re.compile(r"[0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com"), Severity.HIGH, _rotate),
@@ -114,7 +115,9 @@ def _build_patterns() -> List[Tuple[str, re.Pattern, Severity, str]]:
         ("AWS S3 Bucket", re.compile(r"[a-z0-9.-]+\.s3\.amazonaws\.com"), Severity.MEDIUM, "Verify S3 bucket permissions. Ensure no sensitive data is publicly accessible."),
         ("S3 Protocol URL", re.compile(r"s3://[a-z0-9.-]+"), Severity.MEDIUM, "Verify S3 bucket permissions."),
         ("Azure Connection String", re.compile(r"DefaultEndpointsProtocol=https;AccountName=[a-zA-Z0-9]+"), Severity.HIGH, _remove),
+        ("Azure SAS Token", re.compile(r"(?:[?&]|^)sv=20\d{2}-\d{2}-\d{2}[^\s'\"<>]*sig=[A-Za-z0-9%+/=_-]{10,}", re.IGNORECASE), Severity.HIGH, _rotate),
         ("GCP Service Account", re.compile(r"[0-9]+-[a-z0-9]+@[a-z]+\.iam\.gserviceaccount\.com"), Severity.MEDIUM, "Service account emails should not be exposed in client-side code."),
+        ("GCP Storage Bucket", re.compile(r"https?://storage\.googleapis\.com/[a-z0-9._-]+", re.IGNORECASE), Severity.MEDIUM, "Verify GCS bucket IAM policies and enforce public access prevention."),
 
         # --- Information Leakage (MEDIUM/LOW) ---
         ("Internal IP Address", re.compile(r"(?<![0-9])(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9])"), Severity.LOW, _internal),
@@ -127,6 +130,7 @@ def _build_patterns() -> List[Tuple[str, re.Pattern, Severity, str]]:
 # Exploit intelligence lookup per secret type
 _EXPLOIT_INFO = {
     "AWS Access Key": {"exploit": "Attacker uses the key with AWS CLI: aws configure set aws_access_key_id AKIAXXXXXXX && aws s3 ls — lists all S3 buckets. Then: aws s3 cp s3://bucket/secrets.db . — downloads everything. Can also spin up crypto miners on EC2.", "impact": "Full AWS account compromise — data theft, resource hijacking, crypto mining, service disruption", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~2 minutes"},
+    "AWS Temporary Access Key": {"exploit": "Combined with secret key and session token, grants temporary AWS STS/IAM role access until expiration.", "impact": "Temporary AWS account/role access and potential lateral movement", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~2 minutes"},
     "AWS Secret Key": {"exploit": "Combined with Access Key, gives full programmatic access to AWS. Attacker can read S3, query databases, create admin users, and exfiltrate all data.", "impact": "Complete AWS account takeover", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~2 minutes"},
     "Google API Key": {"exploit": "Attacker uses key to call Google APIs at your expense. Depending on enabled APIs: read Maps data, access Cloud resources, or run up massive billing charges.", "impact": "Unauthorized API usage, potential data access, billing fraud (charges can reach $10K+ overnight)", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~1 minute"},
     "Google OAuth Client": {"exploit": "Attacker creates phishing page using your OAuth client ID to trick users into authorizing their app, stealing OAuth tokens.", "impact": "OAuth phishing, user token theft", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~15 minutes"},
@@ -156,7 +160,9 @@ _EXPLOIT_INFO = {
     "AWS S3 Bucket": {"exploit": "Attacker checks bucket permissions: aws s3 ls s3://BUCKET --no-sign-request. If public, downloads all contents. Common finds: database backups, user uploads, logs with PII.", "impact": "Data exposure if bucket is misconfigured", "cwe": "CWE-200", "owasp": "A01:2021 Broken Access Control", "time_to_exploit": "~1 minute"},
     "S3 Protocol URL": {"exploit": "Same as S3 Bucket — check for public access and enumerate contents.", "impact": "Data exposure", "cwe": "CWE-200", "owasp": "A01:2021 Broken Access Control", "time_to_exploit": "~1 minute"},
     "Azure Connection String": {"exploit": "Attacker uses Azure Storage Explorer or CLI with the connection string to access blobs, tables, and queues.", "impact": "Azure Storage data theft", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~2 minutes"},
+    "Azure SAS Token": {"exploit": "Attacker replays the SAS URL/token to read, list, or modify Azure Storage resources within the granted permissions and expiry window.", "impact": "Unauthorized Azure Storage access", "cwe": "CWE-798", "owasp": "A07:2021 Identification and Authentication Failures", "time_to_exploit": "~1 minute"},
     "GCP Service Account": {"exploit": "Attacker targets this service account for privilege escalation within GCP. May craft requests impersonating the SA.", "impact": "GCP resource enumeration, potential privilege escalation", "cwe": "CWE-200", "owasp": "A01:2021 Broken Access Control", "time_to_exploit": "~10 minutes"},
+    "GCP Storage Bucket": {"exploit": "Attacker checks bucket permissions for anonymous object listing or retrieval.", "impact": "Data exposure if bucket is misconfigured", "cwe": "CWE-200", "owasp": "A01:2021 Broken Access Control", "time_to_exploit": "~1 minute"},
     "Internal IP Address": {"exploit": "Reveals internal network topology. Attacker maps the network structure and targets internal services via SSRF or after gaining foothold.", "impact": "Network reconnaissance, SSRF targeting", "cwe": "CWE-200", "owasp": "A05:2021 Security Misconfiguration", "time_to_exploit": "Varies"},
     "Internal/Staging URL": {"exploit": "Attacker accesses staging/dev environment which typically has: weaker auth, debug mode, test credentials (admin/admin), verbose errors revealing stack traces.", "impact": "Access to less-secured environments, potential pivot to production", "cwe": "CWE-200", "owasp": "A05:2021 Security Misconfiguration", "time_to_exploit": "~5 minutes"},
     "Debug Mode Enabled": {"exploit": "Debug mode exposes: stack traces with source paths, environment variables, SQL queries, and sometimes an interactive debugger (Django, Flask debug console = RCE).", "impact": "Information disclosure, potential RCE via debug console", "cwe": "CWE-215", "owasp": "A05:2021 Security Misconfiguration", "time_to_exploit": "~2 minutes if debug console is exposed"},
@@ -315,6 +321,7 @@ _NON_SECRET_PATTERNS = frozenset({
     "S3 Protocol URL",
     "Firebase URL",
     "GCP Service Account",
+    "GCP Storage Bucket",
     "Authorization Header",
     "Stripe Live Publishable Key",
 })

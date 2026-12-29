@@ -1,20 +1,23 @@
 """
-HTML form security scanner for WebRipper Recon.
+HTML form and OpenAPI/JSON schema passive security scanner for WebRipper Recon.
 
-Analyzes downloaded HTML for CSRF vulnerabilities, insecure login forms,
-hidden field exposure, file upload risks, and external form actions.
+Analyzes downloaded HTML forms for CSRF vulnerabilities, insecure login forms,
+hidden/readonly client-supplied field exposure, file upload risks, and external
+form actions. Also passively inspects downloaded OpenAPI/Swagger and JSON Schema
+documents for client-supplied price/total/amount/role-like fields without sending
+any mutation requests.
 """
 
 from __future__ import annotations
 
-import os
+import json
 import re
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 from .base import BaseScanner
-from ..models import Finding, ScanResult, Severity
+from ..models import Confidence, Finding, ScanResult, Severity
 
 _RE_FORM = re.compile(r"<form\b([^>]*)>(.*?)</form>", re.IGNORECASE | re.DOTALL)
 _RE_ACTION = re.compile(r"""(?<![\w-])action\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
@@ -24,6 +27,18 @@ _RE_TYPE = re.compile(r"""(?<![\w-])type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))
 _RE_NAME = re.compile(r"""(?<![\w-])name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 _RE_VALUE = re.compile(r"""(?<![\w-])value\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 _RE_AUTOCOMPLETE = re.compile(r"""(?<![\w-])autocomplete\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+_RE_BOOL_READONLY = re.compile(r"""(?<![\w-])readonly(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?(?=[\s/>]|$)""", re.IGNORECASE)
+_RE_BOOL_DISABLED = re.compile(r"""(?<![\w-])disabled(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?(?=[\s/>]|$)""", re.IGNORECASE)
+
+_RE_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
+_RE_SENSITIVE_FIELD = re.compile(
+    r"(?:^|[_\-])("
+    r"user_?id|account_?id|admin|is_?admin|is_?staff|is_?superuser|is_?owner"
+    r"|role|roles|privilege|permission|permissions"
+    r"|price|unit_?price|total|sub_?total|grand_?total|amount|cost"
+    r"|discount|fee|tax|balance|credit|credits|internal"
+    r")(?:[_\-]|$)"
+)
 
 _CSRF_NAMES = {
     "csrf", "csrftoken", "csrf_token", "_csrf", "_csrf_token", "csrf-token",
@@ -31,6 +46,9 @@ _CSRF_NAMES = {
     "authenticity_token", "nonce", "__requestverificationtoken",
     "anti-forgery", "antiforgery",
 }
+
+_OPENAPI_HTTP_METHODS = ("get", "post", "put", "patch", "delete")
+_MAX_SCHEMA_DEPTH = 6
 
 
 def _extract_attr(pattern: re.Pattern, text: str, default: str = "") -> str:
@@ -43,8 +61,58 @@ def _extract_attr(pattern: re.Pattern, text: str, default: str = "") -> str:
     return default
 
 
+def _normalize_field_name(name: str) -> str:
+    """Split camelCase boundaries and lowercase for sensitive field matching."""
+    return _RE_CAMEL_BOUNDARY.sub(r"\1_\2", (name or "").strip()).lower()
+
+
+def _is_sensitive_field(name: str) -> bool:
+    """Return True if a field name resembles a client-tamperable price/total/role attribute."""
+    norm = _normalize_field_name(name)
+    return bool(norm and _RE_SENSITIVE_FIELD.search(norm))
+
+
+def _resolve_local_ref(doc: Dict[str, Any], ref: str) -> Any:
+    """Resolve a local JSON Pointer reference (e.g. '#/components/schemas/Order')."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    node: Any = doc
+    for part in ref[2:].split("/"):
+        unescaped = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and unescaped in node:
+            node = node[unescaped]
+        else:
+            return None
+    return node
+
+
+def _is_schema_document(doc: Any) -> bool:
+    """Return True if parsed JSON looks like an OpenAPI/Swagger or JSON Schema document."""
+    if not isinstance(doc, dict):
+        return False
+    if isinstance(doc.get("openapi"), str) and (
+        isinstance(doc.get("paths"), dict) or isinstance(doc.get("components"), dict)
+    ):
+        return True
+    if isinstance(doc.get("swagger"), str) and (
+        isinstance(doc.get("paths"), dict) or isinstance(doc.get("definitions"), dict)
+    ):
+        return True
+    if isinstance(doc.get("$schema"), str):
+        return True
+    if doc.get("type") == "object" and isinstance(doc.get("properties"), dict):
+        return True
+    for key in ("definitions", "$defs"):
+        defs = doc.get(key)
+        if isinstance(defs, dict) and any(
+            isinstance(v, dict) and isinstance(v.get("properties"), dict) for v in defs.values()
+        ):
+            return True
+    return False
+
+
 class FormScanner(BaseScanner):
-    """Analyzes HTML forms for CSRF, insecure submissions, and information leakage."""
+    """Analyzes HTML forms and OpenAPI/JSON schemas for CSRF, insecure submissions, and sensitive client-supplied fields."""
 
     @property
     def name(self) -> str:
@@ -52,26 +120,40 @@ class FormScanner(BaseScanner):
 
     @property
     def description(self) -> str:
-        return "Analyzes HTML forms for CSRF, insecure login, hidden fields, and file uploads"
+        return "Analyzes HTML forms and OpenAPI/JSON schemas for CSRF, insecure login, sensitive client-supplied fields, and file uploads"
 
     def scan(self) -> ScanResult:
         start = time.time()
         html_exts = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
         html_files = []
+        json_files = []
         for f in self._get_downloaded_files():
             lower_lp = f.local_path.lower()
             ct = (getattr(f, "content_type", "") or "").lower()
             url_path = urlparse(getattr(f, "url", "") or "").path.lower()
             if lower_lp.endswith(html_exts) or "text/html" in ct or url_path.endswith(html_exts):
                 html_files.append(f)
+            elif lower_lp.endswith(".json") or "json" in ct or url_path.endswith(".json"):
+                json_files.append(f)
 
-        self._log(f"Scanning {len(html_files)} HTML files for form vulnerabilities...")
+        self._log(
+            f"Scanning {len(html_files)} HTML files and {len(json_files)} JSON files for form/schema vulnerabilities..."
+        )
 
         for f in html_files:
             self._scan_file(f.local_path, f.url)
 
+        schemas_scanned = 0
+        for f in json_files:
+            if self._scan_schema_file(f.local_path, f.url):
+                schemas_scanned += 1
+
         self._log(f"Form scan complete: {len(self._findings)} findings")
-        return self._build_result(start, files_scanned=len(html_files))
+        return self._build_result(
+            start,
+            files_scanned=len(html_files),
+            schemas_scanned=schemas_scanned,
+        )
 
     def _scan_file(self, filepath: str, url: str) -> None:
         try:
@@ -94,12 +176,15 @@ class FormScanner(BaseScanner):
             has_password = False
             has_csrf = False
             has_file = False
-            hidden_fields = []
+            sensitive_inputs: List[Tuple[str, str, str, str]] = []
 
             for inp_attrs in inputs:
                 inp_type = (_extract_attr(_RE_TYPE, inp_attrs, "text") or "text").lower()
-                inp_name = _extract_attr(_RE_NAME, inp_attrs, "").lower()
+                inp_name_raw = _extract_attr(_RE_NAME, inp_attrs, "").strip()
+                inp_name = inp_name_raw.lower()
                 inp_value = _extract_attr(_RE_VALUE, inp_attrs, "")
+                is_readonly = _RE_BOOL_READONLY.search(inp_attrs) is not None
+                is_disabled = _RE_BOOL_DISABLED.search(inp_attrs) is not None
 
                 if inp_type == "password":
                     has_password = True
@@ -128,8 +213,12 @@ class FormScanner(BaseScanner):
                 if inp_type == "hidden":
                     if inp_name in _CSRF_NAMES:
                         has_csrf = True
-                    elif len(inp_value) >= 1:
-                        hidden_fields.append((inp_name, inp_value))
+                    elif inp_name_raw:
+                        sensitive_inputs.append((inp_name_raw, inp_name, inp_value, "hidden"))
+                elif is_readonly and not is_disabled and inp_name_raw and inp_type not in (
+                    "submit", "button", "reset", "image", "file",
+                ):
+                    sensitive_inputs.append((inp_name_raw, inp_name, inp_value, "readonly"))
 
             # CSRF check (POST forms without CSRF token)
             if method == "POST" and not has_csrf:
@@ -209,21 +298,216 @@ class FormScanner(BaseScanner):
                     },
                 ))
 
-            # Sensitive hidden fields
-            for hname, hvalue in hidden_fields:
-                if re.search(r'(?:^|[_\-])(user_?id|account_?id|admin|role|price|discount|internal|privilege|is_admin|permission)(?:[_\-]|$)', hname):
+            # Sensitive client-supplied hidden/readonly fields
+            for hname_raw, hname_lower, hvalue, input_kind in sensitive_inputs:
+                if _is_sensitive_field(hname_raw):
+                    label = "hidden" if input_kind == "hidden" else "readonly"
+                    title = f"Sensitive {label} field: {hname_lower}"
                     self._add_finding(Finding(
                         severity=Severity.MEDIUM,
                         category="forms",
-                        title=f"Sensitive hidden field: {hname}",
-                        description=f"Hidden field '{hname}' contains value that may be tampered with.",
-                        evidence=f"name=\"{hname}\" value=\"{hvalue}\"",
+                        title=title,
+                        description=f"{label.capitalize()} field '{hname_raw}' contains a value that may be tampered with client-side.",
+                        evidence=f"type=\"{input_kind}\" name=\"{hname_raw}\" value=\"{hvalue}\"",
                         file_path=filepath, url=url,
-                        remediation="Never trust hidden field values. Validate all form data server-side. Use server-side session storage for sensitive values.",
+                        confidence=Confidence.POSSIBLE.value,
+                        remediation="Never trust client-supplied hidden or readonly field values. Compute prices/totals and enforce roles strictly server-side.",
                         metadata={
-                            "exploit": "Attacker opens browser DevTools, modifies the hidden field value (e.g., changes role='user' to role='admin' or price='100' to price='1'), and submits. If the server trusts the hidden field, the attacker escalates privileges or manipulates business logic.",
+                            "field_name": hname_raw,
+                            "field_source": f"html_{input_kind}_input",
+                            "form_action": action,
+                            "form_method": method,
+                            "exploit": "Attacker opens browser DevTools, modifies the hidden/readonly field value (e.g., changes role='user' to role='admin' or price='100' to price='1'), and submits. If the server trusts the field, the attacker escalates privileges or manipulates business logic.",
                             "impact": "Privilege escalation, price manipulation, or business logic bypass",
                             "cwe": "CWE-472", "owasp": "A04:2021 Insecure Design",
                             "time_to_exploit": "~1 minute with browser DevTools",
                         },
                     ))
+
+    def _scan_schema_file(self, filepath: str, url: str) -> bool:
+        """Passively inspect a downloaded OpenAPI/Swagger or JSON Schema file.
+
+        Returns True if the file was recognized as a schema document.
+        """
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                raw = f.read(2_000_000)
+        except (OSError, IOError):
+            return False
+
+        stripped = raw.lstrip()
+        if not stripped.startswith("{"):
+            return False
+
+        try:
+            doc = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return False
+
+        if not _is_schema_document(doc):
+            return False
+
+        seen: Set[Tuple[str, str]] = set()
+
+        def emit(
+            field_name: str,
+            field_path: str,
+            location: str,
+            source_kind: str,
+            schema_node: Any,
+            method: str = "",
+        ) -> None:
+            dedup_key = (location, field_path)
+            if dedup_key in seen:
+                return
+            seen.add(dedup_key)
+
+            type_hint = ""
+            if isinstance(schema_node, dict) and isinstance(schema_node.get("type"), str):
+                type_hint = f" (type={schema_node['type']})"
+            evidence = f"{location} {field_path}{type_hint}"
+            meta: Dict[str, Any] = {
+                "field_name": field_name,
+                "field_path": field_path,
+                "field_source": source_kind,
+                "location": location,
+                "exploit": "Client submits a modified value for this price, total, amount, or role field; if the server binds or trusts it without server-side recalculation or authorization checks, business logic bypass or privilege escalation may occur.",
+                "impact": "Price/total manipulation, privilege escalation, or mass-assignment/business logic bypass",
+                "cwe": "CWE-472",
+                "owasp": "A04:2021 Insecure Design",
+            }
+            if method:
+                meta["method"] = method
+
+            self._add_finding(Finding(
+                severity=Severity.MEDIUM,
+                category="forms",
+                title=f"Client-supplied sensitive API field: {field_name}",
+                description=f"Schema field '{field_path}' at {location} may allow client-side tampering if not enforced server-side.",
+                evidence=evidence,
+                file_path=filepath,
+                url=url,
+                confidence=Confidence.POSSIBLE.value,
+                remediation="Do not trust client-supplied pricing, total, or authorization/role fields. Compute totals and enforce roles strictly server-side, and exclude server-owned attributes from writable request schemas.",
+                metadata=meta,
+            ))
+
+        def walk_schema(
+            schema_node: Any,
+            location: str,
+            source_kind: str,
+            prefix: str = "",
+            method: str = "",
+            depth: int = 0,
+            active_refs: Set[str] | None = None,
+        ) -> None:
+            if not isinstance(schema_node, dict) or depth > _MAX_SCHEMA_DEPTH:
+                return
+            refs = active_refs if active_refs is not None else set()
+
+            ref = schema_node.get("$ref")
+            if isinstance(ref, str):
+                if ref in refs:
+                    return
+                target = _resolve_local_ref(doc, ref)
+                if isinstance(target, dict):
+                    next_refs = refs | {ref}
+                    walk_schema(target, location, source_kind, prefix, method, depth + 1, next_refs)
+                return
+
+            for comb in ("allOf", "oneOf", "anyOf"):
+                entries = schema_node.get(comb)
+                if isinstance(entries, list):
+                    for entry in entries:
+                        walk_schema(entry, location, source_kind, prefix, method, depth + 1, refs)
+
+            props = schema_node.get("properties")
+            if isinstance(props, dict):
+                for prop_name, prop_schema in props.items():
+                    if not isinstance(prop_name, str):
+                        continue
+                    if isinstance(prop_schema, dict) and prop_schema.get("readOnly") is True:
+                        continue
+                    full_path = f"{prefix}.{prop_name}" if prefix else prop_name
+                    if _is_sensitive_field(prop_name):
+                        emit(prop_name, full_path, location, source_kind, prop_schema, method=method)
+                    walk_schema(prop_schema, location, source_kind, full_path, method, depth + 1, refs)
+
+            items = schema_node.get("items")
+            if isinstance(items, dict):
+                arr_prefix = f"{prefix}[]" if prefix else "[]"
+                walk_schema(items, location, source_kind, arr_prefix, method, depth + 1, refs)
+
+        paths = doc.get("paths")
+        if isinstance(paths, dict) and paths:
+            for api_path, path_item in paths.items():
+                if not isinstance(path_item, dict):
+                    continue
+                path_params = path_item.get("parameters") if isinstance(path_item.get("parameters"), list) else []
+                for http_method in _OPENAPI_HTTP_METHODS:
+                    op = path_item.get(http_method)
+                    if not isinstance(op, dict):
+                        continue
+                    method_upper = http_method.upper()
+                    op_location = f"{method_upper} {api_path}"
+
+                    # OpenAPI 3.x requestBody
+                    req_body = op.get("requestBody")
+                    if isinstance(req_body, dict):
+                        if isinstance(req_body.get("$ref"), str):
+                            req_body = _resolve_local_ref(doc, req_body["$ref"])
+                        content = req_body.get("content") if isinstance(req_body, dict) else None
+                        if isinstance(content, dict):
+                            for media_type, media_obj in content.items():
+                                if isinstance(media_obj, dict) and isinstance(media_obj.get("schema"), dict):
+                                    walk_schema(
+                                        media_obj["schema"],
+                                        f"{op_location} requestBody ({media_type})",
+                                        "openapi_request_body",
+                                        method=method_upper,
+                                    )
+
+                    # Parameters (path-level + operation-level)
+                    op_params = op.get("parameters") if isinstance(op.get("parameters"), list) else []
+                    for param in list(path_params) + list(op_params):
+                        if not isinstance(param, dict):
+                            continue
+                        if isinstance(param.get("$ref"), str):
+                            param = _resolve_local_ref(doc, param["$ref"])
+                        if not isinstance(param, dict):
+                            continue
+                        param_in = str(param.get("in", "")).lower()
+                        if param_in == "body" and isinstance(param.get("schema"), dict):
+                            walk_schema(
+                                param["schema"],
+                                f"{op_location} body",
+                                "openapi_request_body",
+                                method=method_upper,
+                            )
+                        elif param_in in ("query", "formdata", "header"):
+                            pname = param.get("name")
+                            if isinstance(pname, str) and _is_sensitive_field(pname):
+                                pschema = param.get("schema") if isinstance(param.get("schema"), dict) else param
+                                emit(
+                                    pname,
+                                    pname,
+                                    f"{op_location} {param_in} parameter",
+                                    "openapi_parameter",
+                                    pschema,
+                                    method=method_upper,
+                                )
+        else:
+            # Standalone JSON Schema or OpenAPI/Swagger with schemas but no paths
+            if isinstance(doc.get("properties"), dict):
+                walk_schema(doc, doc.get("title") or "schema", "json_schema")
+            for container_key in ("definitions", "$defs"):
+                container = doc.get(container_key)
+                if isinstance(container, dict):
+                    for schema_name, schema_obj in container.items():
+                        walk_schema(schema_obj, f"{container_key}.{schema_name}", "json_schema")
+            components = doc.get("components")
+            if isinstance(components, dict) and isinstance(components.get("schemas"), dict):
+                for schema_name, schema_obj in components["schemas"].items():
+                    walk_schema(schema_obj, f"components.schemas.{schema_name}", "json_schema")
+
+        return True

@@ -534,7 +534,9 @@ def generate_html_report(report: ReconReport) -> str:
         html += '<section id="tools"><h2>🔧 External Tools</h2>\n'
         html += '<table><thead><tr><th>Tool</th><th>Status</th><th>Version</th><th>Path</th></tr></thead><tbody>\n'
         for t in report.tool_status:
-            status_str = f"<span style='color:#44aa44'>● INSTALLED</span>" if t.installed else f"<span style='color:#ff6600'>○ Not installed</span>{' (downloadable)' if t.installable else ''}"
+            t_reason = getattr(t, "reason", "") or ""
+            reason_html = f" <span class='dim'>({_esc(t_reason)})</span>" if (not t.installed and t_reason) else ""
+            status_str = f"<span style='color:#44aa44'>● INSTALLED</span>" if t.installed else f"<span style='color:#ff6600'>○ Not installed</span>{reason_html}{' (downloadable)' if t.installable else ''}"
             t_path = str(t.path or "")[:80]
             html += f"<tr><td><strong>{_esc(t.name)}</strong></td><td>{status_str}</td><td class='mono'>{_esc(t.version)}</td><td class='mono dim'>{_esc(t_path)}</td></tr>\n"
         html += '</tbody></table>\n'

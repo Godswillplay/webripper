@@ -602,7 +602,7 @@ class VulnScanner(BaseScanner):
                 async with sem:
                     await self._test_xss(session, None, target, proxy)
                     await self._test_sqli(session, None, target, proxy, baseline_cache=baseline_cache)
-                    await self._test_lfi(session, None, target, proxy)
+                    await self._test_lfi(session, None, target, proxy, baseline_cache=baseline_cache)
                     await self._test_ssrf(session, None, target, proxy, baseline_cache=baseline_cache)
                     await self._test_redirect(session, None, target, proxy)
 
@@ -774,7 +774,29 @@ class VulnScanner(BaseScanner):
                         exec_ctx = _find_executable_xss_context(
                             body, probe_canary, probe_payload, expect_context=expect_ctx
                         )
-                        reflected_dangerous = _head_dangerous or (not is_encoded and bool(exec_ctx))
+                        reflected_dangerous = bool(exec_ctx)
+                        if not reflected_dangerous and _head_dangerous:
+                            # Pattern reflected unencoded, but ensure at least one
+                            # occurrence is outside non-executable containers
+                            # (textarea/title), which the FP lane correctly rejects.
+                            _lower = body.lower()
+                            for _dp in _dangerous_patterns:
+                                _start = 0
+                                while True:
+                                    _idx = _lower.find(_dp.lower(), _start)
+                                    if _idx < 0:
+                                        break
+                                    _before = _lower[:_idx]
+                                    _inert = False
+                                    for _tag in ("textarea", "title"):
+                                        if _before.rfind(f"<{_tag}") > _before.rfind(f"</{_tag}>"):
+                                            _inert = True
+                                    if not _inert:
+                                        reflected_dangerous = True
+                                        break
+                                    _start = _idx + 1
+                                if reflected_dangerous:
+                                    break
 
                         if reflected_dangerous:
                             confidence = "LIKELY"
@@ -968,7 +990,7 @@ class VulnScanner(BaseScanner):
     # LFI Testing
     # ------------------------------------------------------------------
 
-    async def _test_lfi(self, session, sem, target, proxy) -> None:
+    async def _test_lfi(self, session, sem, target, proxy, baseline_cache=None) -> None:
         """Test for Local File Inclusion via path traversal."""
         param_lower = target["param"].lower()
         file_params = ("file", "path", "page", "include", "template", "doc",
@@ -980,8 +1002,8 @@ class VulnScanner(BaseScanner):
         async def _body() -> None:
             baseline_body = ""
             try:
-                _, _, baseline_body, _ = await self._dispatch_target_probe(
-                    session, target, target.get("original", ""), proxy, allow_redirects=True,
+                _, _, baseline_body, _ = await self._get_baseline(
+                    session, target, proxy, baseline_cache=baseline_cache,
                 )
             except Exception:
                 baseline_body = ""

@@ -150,6 +150,7 @@ flowchart TD
 | — | `supply_chain.py` | Supply Chain | Offline dependency confusion, lockfile integrity & manifest drift, CycloneDX 1.5 / SPDX 2.3 SBOM generation, and offline CVE/KEV/advisory-feed matching (`--supply-chain`, `--supply-chain-dir`). |
 | — | `stored_xss.py` | Client-Side | Stored-XSS rescan of previously submitted canaries. |
 | — | `forensics.py` | Forensics/IR | Offline analysis of provided logs/events/artifact listings: auth & web log detectors, IOC extraction with defang/allowlist handling, UTC timeline + correlation, artifact/autorun inventory; observed tier, redacted evidence (`--forensics`). |
+| — | `osint_defense.py` | OSINT Defense | Defensive-only offline analysis of provided artifacts: phishing-kit indicators in listings/page HTML, domain-lookalike scoring against owned domains, SPF/DKIM/DMARC/BIMI/MTA-STS/TLS-RPT depth from provided DNS records, and masked employee/org exposure aggregation; observed tier, PII masked, nothing fetched or generated (`--osint-defense`, `--owned-domain`). |
 | **Ext** | `app/tools/*` | CLI Tools | Coordinates external binaries (Nmap, Nikto, Nuclei, SQLmap, Gobuster, SSLScan, HTTPX, Subfinder, OWASP ZAP). |
 
 ---
@@ -411,6 +412,8 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--mobile-artifact`, `--mobile` | — | Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional) |
 | `--container-k8s-dir`, `--container-dir` | — | Opt-in local directory/file for offline container & Kubernetes audit (Dockerfile, image config JSON, docker-compose, K8s manifests incl. RBAC/NetworkPolicy; target optional) |
 | `--forensics` | — | Opt-in provided log/event/artifact-listing file or directory for offline forensics/IR analysis (repeatable; target optional) |
+| `--osint-defense` | — | Opt-in provided artifact file or directory for offline social-engineering/OSINT defense analysis: phishing-kit indicators, domain lookalikes, email-auth depth, exposure (repeatable; target optional; defensive only) |
+| `--owned-domain` | — | Owned domain for `--osint-defense` lookalike/impersonation scoring (repeatable, comma-separated allowed) |
 | `--allow-incomplete-candidates` | `on` | Do not exit 6 when the candidate reconciliation queue is incomplete |
 | `--no-tools` | — | Skip external tool orchestration (nmap, nuclei, etc.) |
 | `--no-zap` | — | Disable OWASP ZAP passive proxy inspection |

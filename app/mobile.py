@@ -768,6 +768,18 @@ def _analyze_android_manifest(root: ET.Element, rel_path: str, res: MobileAnalys
             masvs="MASVS-PLATFORM-1",
         )
 
+    if res.min_sdk is not None and res.min_sdk < 23:
+        res.add_finding(
+            Severity.MEDIUM,
+            f"Android minSdkVersion below 23 ({res.min_sdk})",
+            "Apps installable on API < 23 predate runtime permissions and modern TLS defaults; dangerous permissions are granted at install time on those devices.",
+            file_path=rel_path,
+            evidence=f"minSdkVersion={res.min_sdk}",
+            remediation="Raise minSdkVersion to >= 23 (preferably >= 26) or gate sensitive features by API level.",
+            cwe="CWE-1104",
+            masvs="MASVS-PLATFORM-1",
+        )
+
     # Permissions
     for perm_el in root.findall("uses-permission") + root.findall("uses-permission-sdk-23"):
         pname = _attr(perm_el, "name") or ""

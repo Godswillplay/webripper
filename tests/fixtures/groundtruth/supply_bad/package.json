@@ -1,0 +1,1 @@
+{"name": "gt-app", "dependencies": {"lodash": "*", "left-pad": "git+https://github.com/example/left-pad.git"}}

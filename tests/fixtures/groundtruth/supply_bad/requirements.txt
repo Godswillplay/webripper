@@ -1,0 +1,3 @@
+requests==2.19.0
+flask
+--extra-index-url http://pypi.example.invalid/simple

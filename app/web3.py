@@ -471,6 +471,14 @@ def _contract_findings(doc: _Doc) -> List[Finding]:
             line_no=_line_no(raw, offset), **meta))
 
     pre08 = _pragma_pre08(src)
+    if pre08:
+        m = re.search(r"pragma\s+solidity[^;]*;", src)
+        add(Severity.MEDIUM, "web3-old-solidity-pragma",
+            "Solidity pragma allows pre-0.8 compiler (no built-in overflow checks)",
+            "The pragma permits a pre-0.8 compiler, where integer "
+            "arithmetic wraps silently instead of reverting; use "
+            "SafeMath or upgrade the pragma to ^0.8.0 or later.",
+            m.start() if m else 0)
     for fn in _parse_functions(src):
         body, base = fn.body, fn.body_offset
         guarded = _is_guarded(fn)

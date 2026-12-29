@@ -359,11 +359,12 @@ def _access_control_lines(lines: List[Line]) -> List[Finding]:
                 "Access granted while controller offline",
                 "The config grants access when the controller/reader is "
                 "offline, so disconnecting it can open doors.")
-        if re.search(r"(?i)card[- ]only|badge[- ]only|no\s+pin\s+required|"
+        if re.search(r"(?i)card[-_ ]only|badge[-_ ]only|no\s+pin\s+required|"
                      r"pin\s*(?:[:=]|is)\s*(?:disabled|off|not required)",
                      line) and re.search(
                          r"(?i)auth|card|badge|pin|reader|door", line) \
-                and not _negated(line):
+                and not _negated(line) and not re.search(
+                    r"(?i)[:=]\s*(?:false|no|off|disabled)\b", line):
             add(Severity.LOW, "physical-card-only-auth",
                 "Card-only authentication (no PIN)",
                 "Doors accept a badge alone with no PIN/second factor, "
@@ -674,8 +675,9 @@ def _disk_lines(lines: List[Line]) -> List[Finding]:
                                      source=src, line_no=no, **meta))
 
         if re.search(r"(?i)protection\s+status\s*:\s*protection\s+off", line) \
-                or re.search(r"(?i)(?:bitlocker|filevault|disk\s+encryption)"
-                             r"\s*(?:[:=]|is)\s*(?:off|disabled|not enabled)",
+                or re.search(r"(?i)(?:bitlocker|filevault|disk[-_ ]encryption|"
+                             r"full[-_ ]disk[-_ ]encryption)"
+                             r"\s*(?:[:=]|is)\s*(?:off|disabled|not enabled|false|no)\b",
                              line) \
                 or re.search(r"(?i)encryption\s+method\s*:\s*none", line):
             add(Severity.HIGH, "physical-disk-protection-off",

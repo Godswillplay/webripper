@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gt, namespace: default}
+spec:
+  template:
+    spec:
+      hostNetwork: true
+      containers:
+      - name: app
+        image: nginx:latest
+        securityContext: {privileged: true, runAsUser: 0, allowPrivilegeEscalation: true}
+        env: [{name: DB_PASSWORD, value: FAKE-PASSWORD-0000}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: gt-admin}
+roleRef: {kind: ClusterRole, name: cluster-admin, apiGroup: rbac.authorization.k8s.io}
+subjects: [{kind: ServiceAccount, name: default, namespace: default}]

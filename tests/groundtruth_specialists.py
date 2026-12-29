@@ -1,0 +1,718 @@
+"""Ground-truth harness for the specialist modules (round 8).
+
+Each specialist module gets planted fixtures with known issues plus a
+hardened clean control.  A planted issue counts as *found* when any
+finding's kind/check_id/title mentions one of its keywords; a clean
+control's non-INFO findings count as false positives.  Expectations
+were written from the planted issues themselves, not from observed
+output, so a miss here is a real measured gap (see MISSES comments in
+test_r8_groundtruth.py for the current known ones).
+
+Everything is synthetic and offline: no network, no real secrets
+(values are obviously fake), no live targets.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Sequence, Tuple
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "groundtruth"
+NOW = datetime(2026, 12, 30, tzinfo=timezone.utc)
+
+
+@dataclass
+class PlantedCase:
+    module: str
+    name: str
+    run: Callable[[], Sequence[Any]]
+    # (issue label, keywords -- any one in kind/check_id/title = found)
+    expected: Tuple[Tuple[str, Tuple[str, ...]], ...]
+
+
+@dataclass
+class CleanCase:
+    module: str
+    name: str
+    run: Callable[[], Sequence[Any]]
+
+
+@dataclass
+class ModuleScore:
+    module: str
+    planted: int = 0
+    found: int = 0
+    missed: List[str] = field(default_factory=list)
+    clean_findings: int = 0
+    false_positives: List[str] = field(default_factory=list)
+
+    @property
+    def detection_rate(self) -> float:
+        return self.found / self.planted if self.planted else 1.0
+
+
+def _findings(result: Any) -> List[Any]:
+    if isinstance(result, list):
+        return result
+    for attr in ("findings", "issues"):
+        if hasattr(result, attr):
+            return list(getattr(result, attr))
+    return []
+
+
+def _finding_text(f: Any) -> str:
+    parts = [str(getattr(f, "title", "") or ""), str(getattr(f, "kind", "") or "")]
+    meta = getattr(f, "metadata", None)
+    if isinstance(meta, dict):
+        parts += [str(meta.get("kind", "")), str(meta.get("check_id", ""))]
+    return " ".join(parts).lower()
+
+
+def _ctx():
+    from app.universal import UniversalContext
+    return UniversalContext(mode="audit")
+
+
+# ------------------------------------------------------------------ cloud
+def _cloud(aws: Dict[str, Any]):
+    from app.cloud import analyze_cloud_data
+    return lambda: _findings(analyze_cloud_data(_ctx(), {"aws": aws}))
+
+
+_CLOUD_BAD = {
+    "iam": {
+        "account_summary": {"AccountAccessKeysPresent": 1, "AccountMFAEnabled": 0},
+        "password_policy": {"MinimumPasswordLength": 6, "RequireSymbols": False,
+                            "MaxPasswordAge": 0},
+        "users": [{"user_name": "svc-deploy", "mfa_active": False,
+                   "access_keys": [{"status": "Active", "age_days": 400}]}],
+        "policies": [{"name": "gt-admin", "document": {"Statement": [
+            {"Effect": "Allow", "Action": "*", "Resource": "*"}]}}],
+    },
+    "s3_buckets": [{"name": "gt-public-bucket", "public": True,
+                    "acl": "public-read", "encryption": None,
+                    "versioning": False}],
+    "ec2_instances": [{"id": "i-gt0001", "metadata_options": {
+        "HttpTokens": "optional", "HttpEndpoint": "enabled"}}],
+}
+_CLOUD_CLEAN = {
+    "iam": {
+        "account_summary": {"AccountAccessKeysPresent": 0, "AccountMFAEnabled": 1},
+        "password_policy": {"MinimumPasswordLength": 16, "RequireSymbols": True,
+                            "RequireNumbers": True,
+                            "RequireUppercaseCharacters": True,
+                            "RequireLowercaseCharacters": True,
+                            "MaxPasswordAge": 90, "PasswordReusePrevention": 24},
+        "users": [{"user_name": "alice", "mfa_active": True,
+                   "access_keys": [{"status": "Active", "age_days": 10}]}],
+        "policies": [{"name": "gt-ro", "document": {"Statement": [
+            {"Effect": "Allow", "Action": ["s3:GetObject"],
+             "Resource": ["arn:aws:s3:::gt-bucket/*"]}]}}],
+    },
+    "s3_buckets": [{
+        "name": "gt-private-bucket", "public": False, "acl": "private",
+        "public_access_block": {"BlockPublicAcls": True,
+                                "IgnorePublicAcls": True,
+                                "BlockPublicPolicy": True,
+                                "RestrictPublicBuckets": True},
+        "policy": {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Deny", "Principal": "*", "Action": "s3:*",
+             "Resource": ["arn:aws:s3:::gt-private-bucket/*"],
+             "Condition": {"Bool": {"aws:SecureTransport": "false"}}}]},
+        "encryption": {"enabled": True, "algorithm": "aws:kms"},
+        "versioning": True, "logging": True}],
+    "ec2_instances": [{"id": "i-gt0002", "metadata_options": {
+        "HttpTokens": "required", "HttpEndpoint": "enabled"}}],
+}
+
+# ----------------------------------------------------------------- mobile
+def _mobile(dirname: str):
+    from app.mobile import analyze_mobile_artifact
+    return lambda: _findings(analyze_mobile_artifact(str(FIXTURES / dirname)))
+
+
+# ------------------------------------------------------------ supply chain
+def _supply(dirname: str):
+    from app.supply_chain import analyse_supply_chain_files
+    root = FIXTURES / dirname
+    files = {p.name: p.read_text(encoding="utf-8")
+             for p in sorted(root.iterdir()) if p.is_file()}
+    return lambda: _findings(analyse_supply_chain_files(files, use_intel_db=False))
+
+
+# -------------------------------------------------------------- network/AD
+def _netad(data: Dict[str, Any]):
+    from app.network_ad import analyze_network_ad_data
+    return lambda: _findings(analyze_network_ad_data(_ctx(), data))
+
+
+_NETAD_BAD = {
+    "hosts": [{"host": "dc01.corp.example",
+               "smb": {"dialects": ["SMBv1"], "signing_required": False,
+                       "null_session": True, "guest_enabled": True,
+                       "shares": [{"name": "Finance", "permissions": [
+                           {"principal": "Everyone", "access": "FullControl"}]}]},
+               "ldap": {"signing_required": False,
+                        "channel_binding": "never", "anonymous_bind": True}}],
+    "kerberos": {"accounts": [{"name": "svc-sql",
+                               "spn": ["MSSQLSvc/db.corp.example:1433"],
+                               "password_age_days": 900,
+                               "encryption_types": ["RC4"],
+                               "dont_require_preauth": True}],
+                 "krbtgt_password_age_days": 2000},
+}
+_NETAD_CLEAN = {
+    "hosts": [{"host": "dc01.corp.example",
+               "smb": {"dialects": ["SMB 3.1.1"], "signing_required": True,
+                       "null_session": False, "guest_enabled": False,
+                       "shares": [{"name": "Finance", "permissions": [
+                           {"principal": "CORP\\Finance", "access": "Read"}]}]},
+               "ldap": {"signing_required": True,
+                        "channel_binding": "always", "anonymous_bind": False}}],
+    "kerberos": {"accounts": [{"name": "svc-sql",
+                               "spn": ["MSSQLSvc/db.corp.example:1433"],
+                               "password_age_days": 30,
+                               "encryption_types": ["AES256"],
+                               "dont_require_preauth": False}],
+                 "krbtgt_password_age_days": 90},
+}
+
+# ------------------------------------------------------------ container/k8s
+def _container(dirname: str):
+    from app.container_k8s import analyze_container_k8s_files
+    root = FIXTURES / dirname
+    files = {p.name: p.read_text(encoding="utf-8")
+             for p in sorted(root.iterdir()) if p.is_file()}
+    return lambda: _findings(analyze_container_k8s_files(files))
+
+
+# --------------------------------------------------------------- crypto/TLS
+def _crypto_bad():
+    from app.crypto_tls import (analyze_certificate, analyze_source_crypto,
+                                analyze_tls_posture)
+    out = []
+    out += analyze_tls_posture({
+        "protocols": ["SSLv3", "TLSv1.0", "TLSv1.2"],
+        "ciphers": ["RC4-SHA", "DES-CBC3-SHA", "EXP-RC4-MD5"],
+        "compression": True, "renegotiation": "insecure"})
+    out += analyze_source_crypto(
+        "import hashlib, random\n"
+        "digest = hashlib.md5(data).hexdigest()\n"
+        "token = random.random()\n"
+        "cipher = DES.new(key)\n"
+        "requests.get(url, verify=False)\n", "gt_app.py")
+    out += analyze_certificate(
+        {"subject": "CN=other.example.com", "issuer": "CN=other.example.com",
+         "not_before": "2020-01-01", "not_after": "2021-01-01",
+         "signature_algorithm": "sha1WithRSAEncryption",
+         "public_key": {"algorithm": "RSA", "bits": 1024},
+         "san": ["other.example.com"], "self_signed": True},
+        hostname="gt.example.com", now=NOW)
+    return out
+
+
+def _crypto_clean():
+    from app.crypto_tls import (analyze_certificate, analyze_source_crypto,
+                                analyze_tls_posture)
+    out = []
+    out += analyze_tls_posture({
+        "protocols": ["TLSv1.2", "TLSv1.3"],
+        "ciphers": ["TLS_AES_256_GCM_SHA384",
+                    "ECDHE-RSA-AES256-GCM-SHA384"],
+        "compression": False})
+    out += analyze_source_crypto(
+        "import hashlib, secrets\n"
+        "digest = hashlib.sha256(data).hexdigest()\n"
+        "token = secrets.token_hex(32)\n", "gt_app.py")
+    out += analyze_certificate(
+        {"subject": "CN=gt.example.com", "issuer": "CN=Example CA",
+         "not_before": "2026-06-01", "not_after": "2027-06-01",
+         "signature_algorithm": "sha256WithRSAEncryption",
+         "public_key": {"algorithm": "RSA", "bits": 2048},
+         "san": ["gt.example.com"], "self_signed": False},
+        hostname="gt.example.com", now=NOW)
+    return out
+
+
+# --------------------------------------------------------------- forensics
+_FORENSICS_BAD = {"logs": {
+    "auth.log": "\n".join(
+        [f"2026-12-01T10:{i:02d}:00Z sshd Failed password for admin "
+         f"from 203.0.113.9 port 22" for i in range(15)]
+        + ["2026-12-01T10:20:00Z sshd Accepted password for admin "
+           "from 203.0.113.9 port 22"]),
+    "access.log": "\n".join([
+        '203.0.113.9 - - [01/Dec/2026:11:00:00 +0000] '
+        '"GET /search?q=1%27%20UNION%20SELECT%20password%20FROM%20users '
+        'HTTP/1.1" 200 512 "-" "Mozilla/5.0"',
+        '203.0.113.9 - - [01/Dec/2026:11:05:00 +0000] '
+        '"GET /../../etc/passwd HTTP/1.1" 200 128 "-" "Mozilla/5.0"',
+        '203.0.113.9 - - [01/Dec/2026:11:10:00 +0000] '
+        '"GET /.env HTTP/1.1" 200 64 "-" "sqlmap/1.7"',
+    ]),
+}}
+_FORENSICS_CLEAN = {"logs": {
+    "auth.log": "2026-12-01T09:00:00Z sshd Accepted publickey for alice "
+                "from 10.0.0.5 port 22",
+    "access.log": '10.0.0.5 - - [01/Dec/2026:09:05:00 +0000] '
+                  '"GET /index.html HTTP/1.1" 200 1024 "-" "Mozilla/5.0"',
+}}
+
+
+def _forensics(data):
+    from app.forensics import analyze_forensics
+    return lambda: _findings(analyze_forensics(data, default_year=2026))
+
+
+# ------------------------------------------------------------------ iot/ot
+_IOT_BAD = {
+    "configs": {"device.conf": (
+        "admin_username=admin\nadmin_password=admin\n"
+        "snmp_community=public\nsnmp_version=v2c\n"
+        "telnet_enable=1\nftp_enable=true\nhttp_admin_enable=1\n"
+        "https_enable=0\nfirmware_verify_signature=false\n"
+        "update_url=http://updates.example.invalid/fw.bin\n"
+        "OpenSSL 1.0.2k  26 Jan 2017\n")},
+    "firmware": [
+        {"path": "/bin/busybox", "mode": "-rwsr-xr-x", "owner": "root"},
+        {"path": "/usr/sbin/telnetd", "mode": "-rwxr-xr-x", "owner": "root"},
+        {"path": "/etc/config/network", "mode": "-rw-rw-rw-", "owner": "root"},
+    ],
+    "mqtt_topics": [{"topic": "#"}],
+    "passwd": "support:x:0:0::/home/support:/bin/sh\n",
+}
+_IOT_CLEAN = {
+    "configs": {"device.conf": (
+        "https_enable=1\ntelnet_enable=0\nftp_enable=0\n"
+        "snmp_version=v3\nfirmware_verify_signature=true\n"
+        "update_url=https://updates.example.invalid/fw.bin\n")},
+    "firmware": [
+        {"path": "/bin/busybox", "mode": "-rwxr-xr-x", "owner": "root"},
+        {"path": "/usr/sbin/dropbear", "mode": "-rwxr-xr-x", "owner": "root"},
+        {"path": "/etc/config/network", "mode": "-rw-------", "owner": "root"},
+    ],
+    "mqtt_topics": ["home/temperature"],
+}
+
+
+def _iot(data):
+    from app.iot_ot import analyze_iot_ot
+    return lambda: _findings(analyze_iot_ot(data))
+
+
+# ---------------------------------------------------------------- wireless
+_WIRELESS_BAD = {"access_points": [
+    {"ssid": "CorpNet", "bssid": "AA:BB:CC:DD:EE:01",
+     "encryption": "WPA2", "channel": 6, "pmf": "required", "wps": False},
+    {"ssid": "CorpNet", "bssid": "11:22:33:44:55:66",
+     "encryption": "OPEN", "channel": 6},
+    {"ssid": "Guest", "bssid": "AA:BB:CC:DD:EE:02", "encryption": "WEP",
+     "channel": 11},
+    {"ssid": "IoT", "bssid": "AA:BB:CC:DD:EE:03", "encryption": "WPA2",
+     "channel": 1, "wps": True, "pmf": "disabled"},
+]}
+_WIRELESS_CLEAN = {"access_points": [
+    {"ssid": "CorpNet", "bssid": "AA:BB:CC:DD:EE:01",
+     "encryption": "WPA3", "channel": 36, "pmf": "required", "wps": False},
+]}
+
+
+def _wireless(data):
+    from app.wireless import analyze_wireless
+    return lambda: _findings(analyze_wireless(data))
+
+
+# ------------------------------------------------------------ osint defense
+_OSINT_BAD = {
+    "owned_domains": ["example.com"],
+    "candidate_domains": ["examp1e.com", "example-login.com", "exampie.com"],
+    "files": [".git/config", "backup.sql", ".env", "index.html",
+              "public_html/results.txt", "public_html/antibot.php",
+              "public_html/example-login/verify.php"],
+    "dns": {"domain": "example.com", "inventory_complete": True, "records": [
+        {"type": "MX", "name": "example.com", "value": "10 mail.example.com"},
+        {"type": "TXT", "name": "example.com", "value": "v=spf1 +all"},
+        {"type": "TXT", "name": "_dmarc.example.com",
+         "value": "v=DMARC1; p=none"}]},
+}
+_OSINT_CLEAN = {
+    "owned_domains": ["example.com"],
+    "candidate_domains": ["unrelated-site.org"],
+    "files": ["index.html", "about.html"],
+    "dns": {"domain": "example.com", "inventory_complete": True, "records": [
+        {"type": "MX", "name": "example.com", "value": "10 mail.example.com"},
+        {"type": "TXT", "name": "example.com",
+         "value": "v=spf1 include:_spf.example.com -all"},
+        {"type": "TXT", "name": "_dmarc.example.com",
+         "value": "v=DMARC1; p=reject; rua=mailto:dmarc@example.com"},
+        {"type": "TXT", "name": "sel._domainkey.example.com",
+         "value": "v=DKIM1; k=rsa; p=" + "A" * 400},
+        {"type": "TXT", "name": "_mta-sts.example.com",
+         "value": "v=STSv1; id=20261230"},
+        {"type": "TXT", "name": "_smtp._tls.example.com",
+         "value": "v=TLSRPTv1; rua=mailto:tlsrpt@example.com"}]},
+}
+
+
+def _osint(data):
+    from app.osint_defense import analyze_osint_defense
+    return lambda: _findings(analyze_osint_defense(data))
+
+
+# ---------------------------------------------------------------- physical
+_PHYSICAL_BAD = (
+    "card_only_access=true\nanti_passback=disabled\n"
+    "wiegand_26bit=true\nusb_mass_storage=enabled\nautorun=enabled\n"
+    "secure_boot=disabled\nbios_password=none\n"
+    "disk_encryption=disabled\nscreen_lock_timeout=never\n"
+    "boot_from_usb=enabled\n")
+_PHYSICAL_CLEAN = (
+    "badge_and_pin_required=true\nanti_passback=enabled\n"
+    "osdp_secure_channel=true\nusb_mass_storage=blocked\nautorun=disabled\n"
+    "secure_boot=enabled\nbios_password=set\n"
+    "disk_encryption=enabled (BitLocker, TPM+PIN)\n"
+    "screen_lock_timeout=5min\nboot_from_usb=disabled\n")
+
+
+def _physical(text):
+    from app.physical import analyze_physical
+    return lambda: _findings(analyze_physical(text))
+
+
+# ----------------------------------------------------------------- privacy
+_PRIVACY_BAD = {
+    "records": ("customer alice.person@acme-corp.com "
+                "card 4539 1488 0343 6467 ssn 219-09-9999 "
+                "phone +1-415-234-5678\n"),
+    "page": ("Set-Cookie: _ga=GA1.2.123456; Path=/\n"
+             "Set-Cookie: session=FAKESESSION0000; Path=/\n"),
+    "retention": "We retain personal data indefinitely. "
+                 "No data deletion process.\n",
+}
+_PRIVACY_CLEAN = {
+    "records": "contact privacy@acme-corp.com for data requests\n",
+    "page": ("Set-Cookie: session=FAKESESSION0000; Path=/; Secure; "
+             "HttpOnly; SameSite=Lax\n"),
+    "retention": "We retain account data for 30 days after closure, "
+                 "then delete it.\n",
+    "policy": ("You may request access, correction, export and deletion "
+               "of your personal data. Contact privacy@acme-corp.com.\n"),
+}
+
+
+def _privacy(data):
+    from app.privacy import analyze_privacy
+    return lambda: _findings(analyze_privacy(data))
+
+
+# -------------------------------------------------------------------- web3
+_WEB3_BAD = {
+    "Vault.sol": """pragma solidity ^0.7.0;
+contract Vault {
+  mapping(address => uint) public balances;
+  address public owner;
+  function withdraw() public {
+    uint amt = balances[msg.sender];
+    (bool ok, ) = msg.sender.call{value: amt}("");
+    require(ok);
+    balances[msg.sender] = 0;
+  }
+  function auth() public view returns (bool) { return tx.origin == owner; }
+  function kill() public { selfdestruct(payable(msg.sender)); }
+}
+""",
+    ".env": "PRIVATE_KEY=0x" + "ab" * 32 + "\n",
+}
+_WEB3_CLEAN = {
+    "Vault.sol": """pragma solidity ^0.8.24;
+contract Vault {
+  mapping(address => uint) public balances;
+  address public owner;
+  modifier onlyOwner() { require(msg.sender == owner, "not owner"); _; }
+  function withdraw() public {
+    uint amt = balances[msg.sender];
+    balances[msg.sender] = 0;
+    (bool ok, ) = msg.sender.call{value: amt}("");
+    require(ok);
+  }
+}
+""",
+}
+
+
+def _web3(data):
+    from app.web3 import analyze_web3
+    return lambda: _findings(analyze_web3(data))
+
+
+# ---------------------------------------------------------------- database
+_DATABASE_BAD = (
+    "bind-address = 0.0.0.0\nport = 3306\n"
+    "require_secure_transport = OFF\n"
+    "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' "
+    "IDENTIFIED BY 'FAKE-PASS-0000';\n"
+    "general_log = ON\nskip-grant-tables\n")
+_DATABASE_CLEAN = (
+    "bind-address = 127.0.0.1\nport = 3306\n"
+    "require_secure_transport = ON\n"
+    "GRANT SELECT, INSERT ON appdb.* TO 'app'@'10.0.0.5';\n")
+
+
+def _database(text):
+    from app.database import analyze_database
+    return lambda: _findings(analyze_database(text))
+
+
+# ------------------------------------------------------------ email security
+_EMAIL_BAD = {"mail_server": {
+    "hostname": "mail.corp.example", "open_relay": True,
+    "mynetworks": "0.0.0.0/0", "starttls": False,
+    "smtpd_tls_security_level": "none", "vrfy_enabled": True,
+    "auth_mechanisms": "PLAIN LOGIN", "smtpd_tls_auth_only": False}}
+_EMAIL_CLEAN = {"mail_server": {
+    "hostname": "mail.corp.example", "open_relay": False,
+    "mynetworks": "127.0.0.0/8", "starttls": True,
+    "smtpd_tls_security_level": "encrypt", "vrfy_enabled": False,
+    "smtpd_tls_auth_only": True, "mta_sts": True, "tls_rpt": True}}
+
+
+def _email(data):
+    from app.email_security import analyze_email_security
+    return lambda: _findings(analyze_email_security(data))
+
+
+# ------------------------------------------------------------------- cases
+PLANTED: List[PlantedCase] = [
+    PlantedCase("cloud", "aws-posture", _cloud(_CLOUD_BAD), (
+        ("root access key", ("root_access_key", "root account has")),
+        ("root MFA disabled", ("root_mfa", "root account mfa")),
+        ("weak password policy", ("password_policy",)),
+        ("user MFA disabled", ("user_mfa", "missing mfa")),
+        ("stale access key", ("stale_access_key", "stale")),
+        ("wildcard admin policy", ("wildcard_admin", "wildcard admin")),
+        ("public S3 ACL", ("public_acl", "public canned acl", "public acl")),
+        ("S3 public access block off", ("public_access_block",)),
+        ("S3 transport not enforced", ("transport",)),
+        ("S3 versioning disabled", ("versioning",)),
+        ("IMDSv1 allowed", ("imdsv1", "metadata")),
+    )),
+    PlantedCase("mobile", "android-manifest", _mobile("mobile_bad"), (
+        ("debuggable app", ("debuggable",)),
+        ("allowBackup enabled", ("backup",)),
+        ("cleartext traffic", ("cleartext",)),
+        ("exported provider", ("exported provider",)),
+        ("dangerous permission READ_SMS", ("read_sms",)),
+        ("old targetSdk", ("targetsdk",)),
+        ("old minSdk", ("minsdk",)),
+    )),
+    PlantedCase("supply_chain", "npm+pip", _supply("supply_bad"), (
+        ("missing lockfile integrity", ("missing-integrity", "missing integrity")),
+        ("insecure HTTP resolved URL", ("insecure-url", "insecure http")),
+        ("unpinned requirement", ("unpinned",)),
+        ("pip extra-index-url", ("extra-index",)),
+        ("npmrc auth token exposed", ("auth-token", "auth token")),
+        ("insecure npm registry", ("insecure-registry", "insecure http registry")),
+        ("vulnerable lodash", ("lodash",)),
+        ("vulnerable requests", ("requests",)),
+        ("unpinned git dependency", ("git",)),
+    )),
+    PlantedCase("network_ad", "smb/ldap/kerberos", _netad(_NETAD_BAD), (
+        ("SMBv1 enabled", ("smbv1",)),
+        ("SMB signing not required", ("smb signing",)),
+        ("SMB null session", ("null session",)),
+        ("SMB guest access", ("guest",)),
+        ("Everyone full-control share", ("everyone",)),
+        ("LDAP anonymous bind", ("anonymous bind",)),
+        ("LDAP signing not required", ("ldap signing",)),
+        ("LDAP channel binding off", ("channel binding",)),
+        ("Kerberos RC4", ("rc4",)),
+        ("kerberoastable SPN account", ("spn",)),
+        ("old krbtgt password", ("krbtgt",)),
+        ("AS-REP roastable (preauth off)", ("pre-auth", "preauth", "as-rep", "asrep")),
+    )),
+    PlantedCase("container_k8s", "dockerfile+k8s",
+                _container("container_bad"), (
+        ("unpinned base image", ("base_image_unpinned", "unpinned base")),
+        ("curl pipe shell", ("curl_pipe", "piped directly")),
+        ("secret in Dockerfile ENV", ("secret_env", "secret baked")),
+        ("root user in image", ("root_user", "runs as root")),
+        ("privileged container", ("privileged",)),
+        ("host network", ("host_network", "host network")),
+        ("cluster-admin binding", ("cluster_admin", "cluster-admin")),
+        ("literal secret in k8s env", ("env_secret", "literal secret")),
+        ("privilege escalation allowed", ("privilege_escalation",
+                                          "privilege escalation")),
+        ("no resource limits", ("resource_limits", "no cpu/memory limit")),
+    )),
+    PlantedCase("crypto_tls", "posture+source+cert", _crypto_bad, (
+        ("SSLv3 enabled", ("sslv3",)),
+        ("TLS 1.0 enabled", ("tlsv1.0", "tls 1.0", "tlsv1_0")),
+        ("RC4 cipher", ("rc4",)),
+        ("3DES cipher", ("des-cbc3", "3des", "des")),
+        ("EXPORT cipher", ("exp-", "export")),
+        ("TLS compression (CRIME)", ("compression", "crime")),
+        ("insecure renegotiation", ("renegotiation",)),
+        ("MD5 in source", ("md5",)),
+        ("non-crypto RNG for token", ("rng", "random")),
+        ("DES cipher in source", ("weak cipher",)),
+        ("TLS verify disabled", ("verification disabled", "verify")),
+        ("expired certificate", ("expired",)),
+        ("self-signed leaf", ("self-signed",)),
+        ("SHA-1 certificate signature", ("sha-1", "sha1")),
+        ("weak 1024-bit key", ("weak certificate key", "weak key")),
+        ("SAN hostname mismatch", ("san does not cover", "san")),
+    )),
+    PlantedCase("forensics", "auth+web logs", _forensics(_FORENSICS_BAD), (
+        ("failed-login burst", ("failure-burst", "burst")),
+        ("success after failures", ("success-after-failures",
+                                    "after failures")),
+        ("SQL injection pattern", ("injection",)),
+        ("path traversal pattern", ("traversal",)),
+        ("sensitive-path probing", ("scanner-path", "sensitive-path",
+                                    "probing")),
+        ("scanner user agent", ("scanner-user-agent", "scanner ua",
+                                "sqlmap")),
+    )),
+    PlantedCase("iot_ot", "config+firmware+mqtt", _iot(_IOT_BAD), (
+        ("default admin credentials", ("default-cred", "default cred",
+                                       "admin")),
+        ("SNMP community public", ("snmp",)),
+        ("telnet enabled", ("telnet",)),
+        ("cleartext HTTP admin / no HTTPS", ("http", "cleartext")),
+        ("unsigned firmware updates", ("signature", "unsigned")),
+        ("insecure update URL", ("update",)),
+        ("old OpenSSL component", ("old-component", "openssl")),
+        ("setuid firmware binary", ("setuid",)),
+        ("world-writable config", ("world-writable",)),
+        ("MQTT wildcard topic", ("mqtt",)),
+        ("uid-0 support account in passwd", ("passwd", "uid", "support")),
+    )),
+    PlantedCase("wireless", "ap-survey", _wireless(_WIRELESS_BAD), (
+        ("WEP encryption", ("wep",)),
+        ("open network", ("open",)),
+        ("evil twin / rogue same-SSID AP", ("rogue", "evil", "twin")),
+        ("WPS enabled", ("wps",)),
+        ("PMF disabled", ("pmf", "protected management")),
+    )),
+    PlantedCase("osint_defense", "lookalikes+files+dns", _osint(_OSINT_BAD), (
+        ("lookalike domains", ("lookalike",)),
+        ("exposed sensitive files", ("exposed", "sensitive file", ".git",
+                                     "backup")),
+        ("phishing-kit indicators", ("phishing-kit", "phishing kit")),
+        ("SPF +all", ("spf",)),
+        ("DMARC p=none", ("dmarc",)),
+        ("missing DKIM", ("dkim",)),
+    )),
+    PlantedCase("physical", "site-controls", _physical(_PHYSICAL_BAD), (
+        ("badge-only access (no PIN)", ("badge", "card-only", "pin")),
+        ("anti-passback disabled", ("passback",)),
+        ("Wiegand 26-bit clonable badges", ("wiegand", "clonable", "26")),
+        ("USB mass storage allowed", ("usb",)),
+        ("autorun enabled", ("autorun",)),
+        ("Secure Boot disabled", ("secure boot", "secure-boot")),
+        ("BIOS password unset", ("bios",)),
+        ("disk encryption disabled", ("disk", "encryption")),
+        ("screen lock never", ("screen lock", "screen-lock")),
+        ("boot from USB enabled", ("boot",)),
+    )),
+    PlantedCase("privacy", "pii+cookies+retention", _privacy(_PRIVACY_BAD), (
+        ("email address in records", ("pii-email", "email")),
+        ("payment card in records", ("card",)),
+        ("SSN in records", ("ssn", "social")),
+        ("phone number in records", ("phone",)),
+        ("tracking cookie", ("tracking", "_ga")),
+        ("cookie without Secure", ("secure",)),
+        ("session cookie without HttpOnly", ("httponly",)),
+        ("indefinite retention", ("retention",)),
+    )),
+    PlantedCase("web3", "contract+env", _web3(_WEB3_BAD), (
+        ("reentrancy pattern", ("reentrancy",)),
+        ("tx.origin auth", ("tx.origin", "tx-origin")),
+        ("unguarded selfdestruct", ("selfdestruct",)),
+        ("private key in env", ("private-key", "private key")),
+        ("old pragma (<0.8)", ("pragma", "compiler", "solidity version")),
+    )),
+    PlantedCase("database", "mysql-config", _database(_DATABASE_BAD), (
+        ("auth disabled (skip-grant-tables)", ("auth-disabled",
+                                               "authentication disabled")),
+        ("bind all interfaces", ("bind", "0.0.0.0")),
+        ("excessive privileges", ("privileges",)),
+        ("TLS disabled", ("tls",)),
+        ("wildcard host grant", ("wildcard",)),
+        ("plaintext password in grant", ("credential", "password")),
+        ("full query logging", ("query log", "query-logging", "logging")),
+    )),
+    PlantedCase("email_security", "mail-server", _email(_EMAIL_BAD), (
+        ("open relay", ("open-relay", "open relay")),
+        ("STARTTLS disabled", ("starttls",)),
+        ("cleartext SMTP AUTH", ("cleartext",)),
+        ("VRFY enabled", ("vrfy",)),
+    )),
+]
+
+CLEAN: List[CleanCase] = [
+    CleanCase("cloud", "aws-hardened", _cloud(_CLOUD_CLEAN)),
+    CleanCase("mobile", "android-hardened", _mobile("mobile_clean")),
+    CleanCase("supply_chain", "npm+pip-pinned", _supply("supply_clean")),
+    CleanCase("network_ad", "smb/ldap/kerberos-hardened", _netad(_NETAD_CLEAN)),
+    CleanCase("container_k8s", "dockerfile+k8s-hardened",
+              _container("container_clean")),
+    CleanCase("crypto_tls", "posture+source+cert-clean", _crypto_clean),
+    CleanCase("forensics", "benign-logs", _forensics(_FORENSICS_CLEAN)),
+    CleanCase("iot_ot", "config+firmware-hardened", _iot(_IOT_CLEAN)),
+    CleanCase("wireless", "wpa3-ap", _wireless(_WIRELESS_CLEAN)),
+    CleanCase("osint_defense", "dns-hardened", _osint(_OSINT_CLEAN)),
+    CleanCase("physical", "site-controls-hardened", _physical(_PHYSICAL_CLEAN)),
+    CleanCase("privacy", "minimal-pii", _privacy(_PRIVACY_CLEAN)),
+    CleanCase("web3", "contract-hardened", _web3(_WEB3_CLEAN)),
+    CleanCase("database", "mysql-hardened", _database(_DATABASE_CLEAN)),
+    CleanCase("email_security", "mail-server-hardened", _email(_EMAIL_CLEAN)),
+]
+
+MODULES = [c.module for c in PLANTED]
+
+
+def run_groundtruth() -> Dict[str, ModuleScore]:
+    """Measure detection + false positives for every specialist module."""
+    scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}
+    for case in PLANTED:
+        score = scores[case.module]
+        texts = [_finding_text(f) for f in case.run()]
+        for label, keywords in case.expected:
+            score.planted += 1
+            if any(kw in text for kw in keywords for text in texts):
+                score.found += 1
+            else:
+                score.missed.append(f"{case.name}: {label}")
+    for case in CLEAN:
+        score = scores[case.module]
+        for f in case.run():
+            sev = str(getattr(getattr(f, "severity", ""), "value",
+                              getattr(f, "severity", "")))
+            if sev == "INFO":
+                continue  # informational notes are not false positives
+            score.clean_findings += 1
+            score.false_positives.append(
+                f"{case.name}: [{sev}] {getattr(f, 'title', f)}")
+    return scores
+
+
+def format_report(scores: Dict[str, ModuleScore]) -> str:
+    lines = [f"{'module':<16} {'found':>7} {'rate':>6} {'clean FP':>8}  missed"]
+    for m in MODULES:
+        s = scores[m]
+        lines.append(
+            f"{m:<16} {s.found:>3}/{s.planted:<3} "
+            f"{s.detection_rate:>6.0%} {s.clean_findings:>8}  "
+            + ("; ".join(s.missed) or "-"))
+    total_p = sum(s.planted for s in scores.values())
+    total_f = sum(s.found for s in scores.values())
+    total_fp = sum(s.clean_findings for s in scores.values())
+    lines.append(f"{'TOTAL':<16} {total_f:>3}/{total_p:<3} "
+                 f"{total_f / total_p:>6.0%} {total_fp:>8}")
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    print(format_report(run_groundtruth()))

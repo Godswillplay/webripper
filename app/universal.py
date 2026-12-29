@@ -931,6 +931,15 @@ def run_universal_lanes(settings: Any,
             from .wireless import analyze_wireless
             return analyze_wireless(data.get("wireless") or {}).to_scan_result()
         _run("wireless", _wireless_lane)
+    if data.get("web3") or data.get("blockchain"):
+        # Provided-path analysis runs as the worker/CLI web3 scanner;
+        # the universal lane handles the inline bundle only.
+        def _web3_lane() -> ScanResult:
+            from .web3 import analyze_web3
+            return analyze_web3(data.get("web3") or
+                                data.get("blockchain") or {}
+                                ).to_scan_result()
+        _run("web3", _web3_lane)
     if data.get("physical"):
         # Provided-path analysis runs as the worker/CLI physical scanner;
         # the universal lane handles the inline bundle only.

@@ -41,6 +41,9 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "osint_defense": "passive",
     "privacy": "passive",
     "forensics": "passive",
+    "physical": "passive",
+    "wireless": "passive",
+    "web3": "passive",
     # Surface discovery
     "endpoints": "discovery",
     "paths": "discovery",

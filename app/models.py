@@ -286,6 +286,7 @@ class RipperSettings:
     osint_owned_domains: List[str] = field(default_factory=list)  # Owned domains for lookalike/impersonation scoring
     physical_paths: List[str] = field(default_factory=list)  # Provided physical/hardware exports (badge/USB/BIOS/disk/endpoint)
     privacy_paths: List[str] = field(default_factory=list)   # Provided datasets/pages/policies for privacy/compliance lane
+    web3_paths: List[str] = field(default_factory=list)      # Provided contract source/wallet config/RPC config for Web3 lane
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -465,6 +466,7 @@ class RipperSettings:
             "osint_owned_domains": list(self.osint_owned_domains),
             "physical_paths": list(self.physical_paths),
             "privacy_paths": list(self.privacy_paths),
+            "web3_paths": list(self.web3_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,
@@ -1005,6 +1007,7 @@ class ReconReport:
     osint_defense: dict = field(default_factory=dict)  # provided-artifact OSINT defense analysis (observed)
     physical: dict = field(default_factory=dict)       # provided physical/hardware export analysis (observed)
     privacy: dict = field(default_factory=dict)        # provided-data privacy/compliance analysis (observed, PII masked)
+    web3: dict = field(default_factory=dict)           # provided contract/wallet/RPC analysis (observed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1106,6 +1109,7 @@ class ReconReport:
             "osint_defense": self.osint_defense,
             "physical": self.physical,
             "privacy": self.privacy,
+            "web3": self.web3,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

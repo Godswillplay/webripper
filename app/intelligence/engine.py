@@ -23,7 +23,10 @@ class ScenarioEngine:
 
     def __init__(self, db_path: Optional[str] = None):
         self._mem_conn: Optional[sqlite3.Connection] = None
-        if db_path is None:
+        if db_path is None and os.environ.get("WEBRIPPER_INTEL_DB"):
+            # Same override the updater/report enrichment honour.
+            self.db_path = os.environ["WEBRIPPER_INTEL_DB"]
+        elif db_path is None:
             # 1. Prefer bundled database shipped directly in app/intelligence/intel.db
             bundled_db = Path(__file__).resolve().parent / "intel.db"
             if bundled_db.is_file():
@@ -617,17 +620,20 @@ class ScenarioEngine:
             if not clean_query:
                 return []
 
+            kev_cols = {r[1] for r in cur.execute("PRAGMA table_info(cisa_kev)")}
+            due_expr = "due_date" if "due_date" in kev_cols else "''"
+            ransom_expr = "ransomware" if "ransomware" in kev_cols else "''"
             if include_description:
-                cur.execute("""
-                    SELECT cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added
+                cur.execute(f"""
+                    SELECT cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added, {due_expr}, {ransom_expr}
                     FROM cisa_kev
                     WHERE cve_id LIKE ? OR product LIKE ? OR vuln_name LIKE ? OR short_description LIKE ?
                     ORDER BY date_added DESC, cve_id DESC
                     LIMIT ?
                 """, (f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", limit * 4))
             else:
-                cur.execute("""
-                    SELECT cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added
+                cur.execute(f"""
+                    SELECT cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added, {due_expr}, {ransom_expr}
                     FROM cisa_kev
                     WHERE cve_id LIKE ? OR product LIKE ?
                     ORDER BY date_added DESC, cve_id DESC
@@ -639,7 +645,7 @@ class ScenarioEngine:
 
             results = []
             for r in rows:
-                cve_id, vendor, product, vuln_name, desc, req_act, notes, cwes, date_added = r
+                cve_id, vendor, product, vuln_name, desc, req_act, notes, cwes, date_added, due_date, ransomware = r
                 matched_comp = None
                 match_type = "component"
 
@@ -657,7 +663,10 @@ class ScenarioEngine:
                 results.append({
                     "cve_id": cve_id, "vendor": vendor, "product": product, "vuln_name": vuln_name,
                     "short_description": desc, "required_action": req_act, "notes": notes,
-                    "cwes": cwes, "date_added": date_added, "matched_component": matched_comp,
+                    "cwes": cwes, "date_added": date_added,
+                    "due_date": due_date or None,
+                    "ransomware": str(ransomware or "").strip().lower() == "known",
+                    "matched_component": matched_comp,
                     "match_type": match_type,
                 })
                 if len(results) >= limit:

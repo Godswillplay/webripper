@@ -439,13 +439,20 @@ class RipperWorker(threading.Thread):
             # Phase 2.7: Deduplication & Submission Quality Guard
             if getattr(self.settings, "enable_dedup", True):
                 try:
-                    from .dedup import cluster_findings, deduplicate_scan_results, DuplicateRiskScorer
+                    from .dedup import (
+                        cluster_findings,
+                        collapse_systemic_scan_results,
+                        deduplicate_scan_results,
+                        DuplicateRiskScorer,
+                    )
                     scorer = DuplicateRiskScorer()
                     for sr in recon.scan_results:
                         if sr.findings:
                             sr.findings = cluster_findings(sr.findings)
                     # Cross-scanner deduplication for security-header/cookie findings (same URL+issue)
                     deduplicate_scan_results(recon.scan_results)
+                    # Systemic collapse: same header/cookie issue across many URLs -> one finding
+                    collapse_systemic_scan_results(recon.scan_results)
                     for sr in recon.scan_results:
                         for f in sr.findings:
                             scorer.score_finding(f, tech_stack=recon.technologies)

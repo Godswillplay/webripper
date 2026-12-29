@@ -15,6 +15,8 @@ from .simhash import (
 )
 from .cluster import (
     cluster_findings,
+    collapse_systemic_findings,
+    collapse_systemic_scan_results,
     deduplicate_header_cookie_findings,
     deduplicate_scan_results,
 )
@@ -30,6 +32,8 @@ __all__ = [
     "simhash_hamming_distance",
     "simhash_similarity",
     "cluster_findings",
+    "collapse_systemic_findings",
+    "collapse_systemic_scan_results",
     "deduplicate_header_cookie_findings",
     "deduplicate_scan_results",
     "DuplicateRiskScorer",

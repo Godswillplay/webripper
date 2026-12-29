@@ -632,6 +632,12 @@ class VulnScanner(BaseScanner):
         async with cm as resp:
             body = await resp.text(errors="ignore")
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            self._record_response_anomalies(
+                status=resp.status,
+                body=body,
+                url=effective_url,
+                metadata={"method": method, "parameter": target.get("param", "")},
+            )
             return resp.status, resp_headers, body, effective_url
 
     # ------------------------------------------------------------------

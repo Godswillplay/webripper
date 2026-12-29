@@ -136,6 +136,13 @@ class ScenarioScanner(BaseScanner):
                 except (URLError, TimeoutError, OSError):
                     continue
 
+                self._record_response_anomalies(
+                    status=status_code,
+                    body=body,
+                    url=probe_url,
+                    metadata={"scenario_id": sc.id},
+                )
+
                 # 4. Evaluate match criteria
                 if status_code in sc.match_status:
                     is_match = False

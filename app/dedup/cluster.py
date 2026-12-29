@@ -274,6 +274,14 @@ def _canonical_header_cookie_issue(f: Any) -> Optional[str]:
             return "header_missing_referrer_policy"
         if is_missing and "permissions-policy" in title:
             return "header_missing_permissions_policy"
+        if is_missing and "cross-origin-opener-policy" in title:
+            return "header_missing_coop"
+        if is_missing and "cross-origin-embedder-policy" in title:
+            return "header_missing_coep"
+        if is_missing and "cross-origin-resource-policy" in title:
+            return "header_missing_corp"
+        if is_missing and "x-xss-protection" in title:
+            return "header_missing_xxp"
         if "server" in title and ("version" in title or "disclosure" in title or "leaks" in title):
             return "header_server_disclosure"
         if "x-powered-by" in title and ("disclosure" in title or "leaks" in title):
@@ -422,6 +430,179 @@ def deduplicate_scan_results(scan_results: List[Any]) -> int:
             continue
         members = [e[2] for e in entries]
         rep = _merge_header_cookie_group(members, issue_key)
+        for sr_idx, f_idx, finding in entries:
+            if finding is not rep:
+                remove_map.setdefault(sr_idx, set()).add(f_idx)
+                removed_count += 1
+
+    for sr_idx, idxs in remove_map.items():
+        sr = scan_results[sr_idx]
+        sr.findings = [f for i, f in enumerate(sr.findings) if i not in idxs]
+
+    return removed_count
+
+
+# ---------------------------------------------------------------------------
+# Systemic finding collapse (same issue across many URLs -> one finding)
+# ---------------------------------------------------------------------------
+
+def _origin_for_systemic(url: str) -> str:
+    """Return normalized ``scheme://netloc`` origin, or empty string if relative/absent."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return ""
+
+
+def _per_url_detail(f: Any) -> Dict[str, Any]:
+    """Capture compact per-URL detail dict for a collapsed systemic finding."""
+    sev = getattr(f, "severity", None)
+    sev_val = sev.value if hasattr(sev, "value") else str(sev or "")
+    conf = getattr(f, "confidence", "POSSIBLE")
+    conf_val = conf.value if hasattr(conf, "value") else str(conf or "")
+    meta = getattr(f, "metadata", None) if isinstance(getattr(f, "metadata", None), dict) else {}
+    compact_meta: Dict[str, Any] = {}
+    for k in ("method", "cookie_name", "status_code", "header", "header_value", "dedup_sources"):
+        if k in meta:
+            compact_meta[k] = meta[k]
+    detail: Dict[str, Any] = {
+        "url": str(getattr(f, "url", "") or ""),
+        "title": str(getattr(f, "title", "") or ""),
+        "category": str(getattr(f, "category", "") or ""),
+        "severity": sev_val,
+        "confidence": conf_val,
+        "evidence": str(getattr(f, "evidence", "") or ""),
+    }
+    if compact_meta:
+        detail["metadata"] = compact_meta
+    return detail
+
+
+def _collapse_systemic_group(members: List[Any], issue_key: str) -> Any:
+    """Collapse findings sharing the same canonical issue across multiple URLs."""
+    # Check distinct normalized URLs across members (including previously collapsed ones)
+    url_order: List[str] = []
+    seen_urls: Set[str] = set()
+    details_by_url: Dict[str, Dict[str, Any]] = {}
+
+    for m in members:
+        m_meta = getattr(m, "metadata", None) if isinstance(getattr(m, "metadata", None), dict) else {}
+        existing_details = m_meta.get("per_url_details")
+        if isinstance(existing_details, list) and existing_details:
+            for d in existing_details:
+                if not isinstance(d, dict):
+                    continue
+                du = str(d.get("url", "") or "")
+                nu = _normalize_dedup_url(du)
+                if nu not in seen_urls:
+                    seen_urls.add(nu)
+                    url_order.append(du)
+                    details_by_url[nu] = dict(d)
+        else:
+            du = str(getattr(m, "url", "") or "")
+            nu = _normalize_dedup_url(du)
+            if nu not in seen_urls:
+                seen_urls.add(nu)
+                url_order.append(du)
+                details_by_url[nu] = _per_url_detail(m)
+
+    rep = _merge_header_cookie_group(members, issue_key)
+    if not hasattr(rep, "metadata") or not isinstance(rep.metadata, dict):
+        rep.metadata = {}
+
+    affected_urls = sorted((u for u in url_order if u), key=lambda x: x.lower())
+    per_url_details = [details_by_url[_normalize_dedup_url(u)] for u in affected_urls]
+    # Also retain any blank-URL entry detail if present
+    if "" in seen_urls and "" in details_by_url:
+        per_url_details.append(details_by_url[""])
+
+    if len(affected_urls) > 1:
+        rep.metadata["systemic"] = True
+        rep.metadata["systemic_issue"] = issue_key
+        rep.metadata["affected_urls"] = affected_urls
+        rep.metadata["affected_count"] = len(affected_urls)
+        rep.metadata["per_url_details"] = per_url_details
+        rep.metadata["grouped_locations"] = [
+            {
+                "url": d.get("url", ""),
+                "method": (d.get("metadata") or {}).get("method", "GET"),
+                "parameter": "",
+                "evidence": d.get("evidence", ""),
+            }
+            for d in per_url_details
+        ]
+        rep.metadata["cluster_size"] = len(affected_urls)
+
+    return rep
+
+
+def collapse_systemic_findings(findings: List[Any]) -> List[Any]:
+    """Collapse identical systemic issues (e.g. missing header, cookie flag) across URLs.
+
+    Groups findings sharing the same ``(origin, canonical_issue)`` into a single
+    representative finding listing ``metadata["affected_urls"]``,
+    ``metadata["affected_count"]``, and ``metadata["per_url_details"]``.
+    Single-URL issues and non-systemic findings pass through untouched.
+    """
+    if not findings:
+        return []
+
+    output: List[Any] = []
+    group_index: Dict[Tuple[str, str], int] = {}
+    group_members: Dict[Tuple[str, str], List[Any]] = {}
+
+    for f in findings:
+        issue_key = _canonical_header_cookie_issue(f)
+        if not issue_key:
+            output.append(f)
+            continue
+        origin = _origin_for_systemic(str(getattr(f, "url", "") or ""))
+        sys_key = (origin, issue_key)
+        if sys_key not in group_index:
+            group_index[sys_key] = len(output)
+            group_members[sys_key] = [f]
+            output.append(f)
+        else:
+            group_members[sys_key].append(f)
+
+    for sys_key, members in group_members.items():
+        if len(members) > 1:
+            output[group_index[sys_key]] = _collapse_systemic_group(members, sys_key[1])
+
+    return output
+
+
+def collapse_systemic_scan_results(scan_results: List[Any]) -> int:
+    """Collapse systemic findings across URLs across all ``ScanResult`` objects in place.
+
+    The representative finding stays in its originating ``ScanResult``; absorbed
+    duplicates from the same or other ``ScanResult`` objects are removed.
+    Returns the number of duplicate findings collapsed.
+    """
+    if not scan_results:
+        return 0
+
+    groups: Dict[Tuple[str, str], List[Tuple[int, int, Any]]] = {}
+    for sr_idx, sr in enumerate(scan_results):
+        findings = getattr(sr, "findings", None) or []
+        for f_idx, f in enumerate(findings):
+            issue_key = _canonical_header_cookie_issue(f)
+            if not issue_key:
+                continue
+            origin = _origin_for_systemic(str(getattr(f, "url", "") or ""))
+            groups.setdefault((origin, issue_key), []).append((sr_idx, f_idx, f))
+
+    remove_map: Dict[int, Set[int]] = {}
+    removed_count = 0
+
+    for (_origin, issue_key), entries in groups.items():
+        if len(entries) <= 1:
+            continue
+        members = [e[2] for e in entries]
+        rep = _collapse_systemic_group(members, issue_key)
         for sr_idx, f_idx, finding in entries:
             if finding is not rep:
                 remove_map.setdefault(sr_idx, set()).add(f_idx)

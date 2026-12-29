@@ -121,6 +121,7 @@ class BaseValidator:
         self._ssl_ctx = ssl.create_default_context()
         self._ssl_ctx.check_hostname = False
         self._ssl_ctx.verify_mode = ssl.CERT_NONE
+        self._anomalies: List[Any] = []
 
     # -----------------------------------------------------------------------
     # Hashing & Utilities
@@ -288,6 +289,20 @@ class BaseValidator:
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+        if status_code:
+            try:
+                from ..anomalies import classify_response_anomaly
+                found_anoms = classify_response_anomaly(
+                    status=status_code,
+                    body=body,
+                    url=url,
+                    scanner=f"validator:{self.name}",
+                )
+                if found_anoms:
+                    self._anomalies.extend(found_anoms)
+            except Exception:
+                pass
+
         return HTTPResponse(
             status=status_code,
             headers=resp_headers,
@@ -389,6 +404,7 @@ class BaseValidator:
         response_info: Dict[str, Any],
         observed_delta: Any,
         extra: Optional[Dict[str, Any]] = None,
+        evidence_quote: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Package machine-checkable proof into finding.metadata["proof"]
@@ -397,6 +413,8 @@ class BaseValidator:
         Adheres strictly to the mandate:
           - Only mark VERIFIED if machine-checkable proof exists.
           - Proof must contain request, response or hash, and observed delta.
+          - When an evidence_quote or captured response body/headers are present,
+            the receipt-verbatim evidence gate enforces exact substring matching.
         """
         proof: Dict[str, Any] = {
             "validator": self.name,
@@ -407,10 +425,15 @@ class BaseValidator:
         }
         if extra:
             proof["extra"] = extra
+        if evidence_quote is not None:
+            proof["evidence_quote"] = evidence_quote
 
         finding.metadata["proof"] = proof
         finding.metadata["proof_attached"] = True
         finding.confidence = "VERIFIED"
+
+        from .receipt import enforce_receipt_gate
+        enforce_receipt_gate(finding, mutate=True)
         return proof
 
     # -----------------------------------------------------------------------

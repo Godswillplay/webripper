@@ -473,6 +473,40 @@ class Finding:
 
 
 @dataclass
+class Anomaly:
+    """Operational anomaly observed during probing (5xx, stack trace).
+
+    Stored separately from findings and NEVER counted as a vulnerability.
+    """
+    kind: str                   # "http_5xx" | "stack_trace"
+    url: str = ""
+    status_code: int = 0
+    scanner: str = ""
+    snippet: str = ""
+    signature: str = ""
+    timestamp: str = ""
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        d: Dict[str, Any] = {
+            "kind": self.kind,
+            "url": self.url,
+            "status_code": self.status_code,
+        }
+        if self.scanner:
+            d["scanner"] = self.scanner
+        if self.signature:
+            d["signature"] = self.signature
+        if self.snippet:
+            d["snippet"] = self.snippet
+        if self.timestamp:
+            d["timestamp"] = self.timestamp
+        if self.metadata:
+            d["metadata"] = self.metadata
+        return d
+
+
+@dataclass
 class ScanResult:
     """Output from a single scanner module or external tool."""
     scanner_name: str
@@ -480,6 +514,7 @@ class ScanResult:
     scan_time: float = 0.0  # seconds
     findings: List[Finding] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    anomalies: List[Anomaly] = field(default_factory=list)
 
     @property
     def critical_count(self) -> int:
@@ -502,7 +537,7 @@ class ScanResult:
         return sum(1 for f in self.findings if f.severity == Severity.INFO)
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "scanner_name": self.scanner_name,
             "description": self.description,
             "scan_time": round(self.scan_time, 2),
@@ -517,6 +552,9 @@ class ScanResult:
             "findings": [f.to_dict() for f in self.findings],
             "metadata": self.metadata,
         }
+        if self.anomalies:
+            d["anomalies"] = [a.to_dict() for a in self.anomalies]
+        return d
 
 
 # ---------------------------------------------------------------------------
@@ -661,6 +699,7 @@ class ReconReport:
     tool_status: List[ToolStatus] = field(default_factory=list)
     tool_commands: Dict[str, str] = field(default_factory=dict)  # tool -> manual command
     ai_summary: str = ""                                         # AI-generated threat narrative
+    anomalies: List[Anomaly] = field(default_factory=list)       # non-vuln operational anomalies
     unreachable: bool = False
 
     @property
@@ -685,6 +724,24 @@ class ReconReport:
         for sr in self.scan_results:
             findings.extend(sr.findings)
         return findings
+
+    @property
+    def all_anomalies(self) -> List[Anomaly]:
+        """Aggregate operational anomalies across report and scan results (deduplicated)."""
+        seen = set()
+        out: List[Anomaly] = []
+        sources: List[Anomaly] = list(self.anomalies or [])
+        for sr in self.scan_results:
+            sources.extend(getattr(sr, "anomalies", None) or [])
+        for a in sources:
+            if not isinstance(a, Anomaly):
+                continue
+            key = (a.kind, a.url, int(a.status_code or 0), a.signature)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(a)
+        return out
 
     @property
     def risk_score(self) -> str:
@@ -726,6 +783,9 @@ class ReconReport:
         }
         if getattr(self, "unreachable", False):
             d["unreachable"] = True
+        all_anom = self.all_anomalies
+        if all_anom:
+            d["anomalies"] = [a.to_dict() for a in all_anom]
         return d
 
     def to_json(self, indent: int = 2) -> str:

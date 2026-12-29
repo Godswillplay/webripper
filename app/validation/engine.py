@@ -15,6 +15,7 @@ from .base import BaseValidator
 from .canaries import CanaryValidator
 from .cors import CORSValidator
 from .exposed_files import ExposedFilesValidator
+from .receipt import enforce_receipt_gate
 from .redirect import OpenRedirectValidator
 from .secrets import SecretsValidator
 from .sqli import SQLiValidator
@@ -114,7 +115,13 @@ class ValidationEngine:
                     candidates_evaluated += 1
                     try:
                         matching_validator.validate(finding)
-                        if getattr(finding, "confidence", "") == "VERIFIED":
+                        eff_conf, downgrade_reason, _ = enforce_receipt_gate(finding, mutate=True)
+                        if downgrade_reason:
+                            self._emit(
+                                EventType.LOG,
+                                f"⚠ [DOWNGRADED] {finding.title} — VERIFIED -> POSSIBLE ({downgrade_reason}).",
+                            )
+                        elif eff_conf == "VERIFIED":
                             verified_count += 1
                             self._emit(
                                 EventType.LOG,
@@ -124,6 +131,28 @@ class ValidationEngine:
                         logger.error("Validation error on finding '%s' with %s: %s", finding.title, matching_validator.name, exc)
                         finding.confidence = "POSSIBLE"
                         finding.metadata["validation_error"] = str(exc)
+                else:
+                    # Enforce receipt-verbatim gate on any pre-marked VERIFIED findings
+                    eff_conf, downgrade_reason, _ = enforce_receipt_gate(finding, mutate=True)
+                    if downgrade_reason:
+                        self._emit(
+                            EventType.LOG,
+                            f"⚠ [DOWNGRADED] {finding.title} — VERIFIED -> POSSIBLE ({downgrade_reason}).",
+                        )
+
+        # Drain operational anomalies observed during validation probes into recon.anomalies
+        try:
+            from ..anomalies import deduplicate_anomalies
+            collected = list(getattr(recon, "anomalies", None) or [])
+            for val in self.validators:
+                val_anoms = getattr(val, "_anomalies", None)
+                if val_anoms:
+                    collected.extend(val_anoms)
+                    val_anoms.clear()
+            if collected:
+                recon.anomalies = deduplicate_anomalies(collected)
+        except Exception:
+            pass
 
         self._emit(
             EventType.LOG,
@@ -141,9 +170,12 @@ class ValidationEngine:
 
         matching_validator = self._select_validator(finding)
         if not matching_validator:
+            enforce_receipt_gate(finding, mutate=True)
             return finding
         try:
-            return matching_validator.validate(finding)
+            result = matching_validator.validate(finding)
+            enforce_receipt_gate(result, mutate=True)
+            return result
         except Exception as exc:
             logger.error("Validation error on finding '%s' with %s: %s", finding.title, matching_validator.name, exc)
             finding.confidence = "POSSIBLE"

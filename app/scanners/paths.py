@@ -1006,6 +1006,8 @@ class PathScanner(BaseScanner):
                     # ---- 200 OK ----
                     if status == 200:
                         body = await resp.read()
+                        body_text = body.decode("utf-8", errors="ignore")
+                        self._record_response_anomalies(status=status, body=body_text, url=url, metadata={"path": path})
                         body_len = len(body)
                         body_hash = hashlib.md5(body[:4096]).hexdigest()
                         ct = resp.headers.get("Content-Type", "")
@@ -1165,7 +1167,18 @@ class PathScanner(BaseScanner):
                             "verified": False,  # not confirmed accessible
                         }
 
-                    # Ignore 404, 500, etc.
+                    # ---- 5xx SERVER ERROR (recorded as anomaly, never a finding) ----
+                    if 500 <= status <= 599:
+                        body_5xx = await resp.read()
+                        self._record_response_anomalies(
+                            status=status,
+                            body=body_5xx.decode("utf-8", errors="ignore"),
+                            url=url,
+                            metadata={"path": path},
+                        )
+                        return None
+
+                    # Ignore 404, etc.
                     return None
 
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError):

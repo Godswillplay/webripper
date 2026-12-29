@@ -13,8 +13,11 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
+from .anomalies import build_anomaly_summary
 from .models import Finding, ReconReport, ScanResult, Severity, _format_size
 from .cvss import score_finding, CVSSScore
+from .sarif import generate_sarif_report, save_sarif_report
+from .validation.receipt import extract_captured_blobs, verify_receipt_evidence
 
 # ---------------------------------------------------------------------------
 # Color scheme
@@ -55,32 +58,54 @@ def _has_proof(finding: Finding) -> bool:
     return False
 
 
-def _effective_confidence(finding: Finding) -> Tuple[str, bool, bool]:
-    """Return ``(confidence, proof_attached, downgraded)`` without mutating the finding.
+def _effective_confidence_with_reason(finding: Finding) -> Tuple[str, bool, bool, Optional[str], Optional[bool]]:
+    """Return ``(confidence, proof_attached, downgraded, reason, receipt_verified)``.
 
-    If a finding claims ``VERIFIED`` without a non-empty proof artifact, downgrade
-    its reported confidence to ``POSSIBLE``.
+    Enforces both the proof mandate and the receipt-verbatim evidence gate
+    without mutating the source ``Finding``.
     """
     raw = getattr(finding, "confidence", "POSSIBLE") or "POSSIBLE"
     conf = (raw.value if hasattr(raw, "value") else str(raw)).upper()
     if conf not in _CONFIDENCE_ORDER:
         conf = "POSSIBLE"
     proof_attached = _has_proof(finding)
-    if conf == "VERIFIED" and not proof_attached:
-        return "POSSIBLE", False, True
-    return conf, proof_attached, False
+    if conf == "VERIFIED":
+        ok, reason = verify_receipt_evidence(finding)
+        if not ok:
+            return "POSSIBLE", proof_attached, True, reason, False
+        meta = getattr(finding, "metadata", None)
+        has_quote = False
+        if isinstance(meta, dict):
+            proof = meta.get("proof")
+            explicit_q = meta.get("evidence_quote") or (proof.get("evidence_quote") if isinstance(proof, dict) else None)
+            has_quote = bool(explicit_q) or bool(getattr(finding, "evidence", ""))
+        receipt_checked = bool(extract_captured_blobs(finding) and has_quote)
+        return "VERIFIED", True, False, None, (True if receipt_checked else None)
+    return conf, proof_attached, False, None, None
+
+
+def _effective_confidence(finding: Finding) -> Tuple[str, bool, bool]:
+    """Return ``(confidence, proof_attached, downgraded)`` without mutating the finding.
+
+    If a finding claims ``VERIFIED`` without a non-empty proof artifact or fails
+    the receipt-verbatim evidence gate, downgrade its reported confidence to ``POSSIBLE``.
+    """
+    conf, proof_attached, downgraded, _reason, _rv = _effective_confidence_with_reason(finding)
+    return conf, proof_attached, downgraded
 
 
 def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -> Dict[str, Any]:
-    """Serialize a finding for HTML/JSON reporting while enforcing the Proof Mandate.
+    """Serialize a finding for HTML/JSON reporting while enforcing Proof Mandate & receipt gate.
 
     - Never mutates the source ``Finding``.
-    - Downgrades ``VERIFIED`` findings without proof to ``POSSIBLE`` and annotates
-      ``downgraded_from`` / ``downgrade_reason``.
+    - Downgrades ``VERIFIED`` findings without proof or with non-verbatim quotes
+      to ``POSSIBLE`` and annotates ``downgraded_from`` / ``downgrade_reason``.
     - Ensures ``VERIFIED`` findings always carry non-empty ``evidence`` and ``proof``
       fields with ``proof_attached: True``.
     """
-    eff_conf, proof_attached, downgraded = _effective_confidence(finding)
+    eff_conf, proof_attached, downgraded, downgrade_reason, receipt_verified = (
+        _effective_confidence_with_reason(finding)
+    )
     meta = dict(finding.metadata or {}) if isinstance(getattr(finding, "metadata", None), dict) else {}
     proof = meta.get("proof")
     sev_val = finding.severity.value if hasattr(finding.severity, "value") else str(finding.severity)
@@ -99,11 +124,15 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
         evidence_str = evidence_str[:evidence_max_len]
 
     if downgraded:
+        reason_str = downgrade_reason or "missing_proof"
         meta["downgraded_from"] = "VERIFIED"
-        meta["downgrade_reason"] = "missing_proof"
-        meta["proof_attached"] = False
+        meta["downgrade_reason"] = reason_str
+        meta["proof_attached"] = proof_attached
+        meta["receipt_verified"] = False
     else:
         meta["proof_attached"] = proof_attached
+        if receipt_verified is True:
+            meta["receipt_verified"] = True
 
     item: Dict[str, Any] = {
         "severity": sev_val,
@@ -122,9 +151,11 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
     }
     if proof_attached:
         item["proof"] = proof
+    if receipt_verified is not None:
+        item["receipt_verified"] = receipt_verified
     if downgraded:
         item["downgraded_from"] = "VERIFIED"
-        item["downgrade_reason"] = "missing_proof"
+        item["downgrade_reason"] = downgrade_reason or "missing_proof"
     return item
 
 
@@ -190,8 +221,8 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
     downgrade_note = ""
     if downgraded_count > 0:
         downgrade_note = (
-            f'<p class="section-note">⚠️ {downgraded_count} finding(s) claimed VERIFIED without proof '
-            f'and were downgraded to POSSIBLE in this report.</p>\n'
+            f'<p class="section-note">⚠️ {downgraded_count} finding(s) claimed VERIFIED without valid '
+            f'verbatim proof and were downgraded to POSSIBLE in this report.</p>\n'
         )
 
     out = (
@@ -235,10 +266,11 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
                 )
             downgrade_tag = ""
             if item.get("downgraded_from"):
+                reason_lbl = _esc(item.get("downgrade_reason") or "missing_proof")
                 downgrade_tag = (
                     " <span class='meta-badge' style='background:#92400e;color:#fde68a;"
                     "padding:1px 6px;border-radius:3px;font-size:10px'>"
-                    "Downgraded from VERIFIED (missing proof)</span>"
+                    f"Downgraded from VERIFIED ({reason_lbl})</span>"
                 )
             url_line = (
                 f"<br><span class='mono dim' style='font-size:11px'>{_esc(item['url'])}</span>"
@@ -263,6 +295,41 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
     return out
 
 
+def _render_anomalies_section_html(anomaly_summary: Dict[str, Any]) -> str:
+    """Render operational anomalies section (separate from vulnerabilities)."""
+    total = int(anomaly_summary.get("total", 0) or 0)
+    if total == 0:
+        return ""
+    by_kind = anomaly_summary.get("counts_by_kind") or {}
+    items = anomaly_summary.get("items") or []
+    pills = (
+        f'<span class="badge" style="background:#475569">5xx: {int(by_kind.get("http_5xx", 0))}</span>'
+        f'<span class="badge" style="background:#6d28d9">Stack Traces: {int(by_kind.get("stack_trace", 0))}</span>'
+    )
+    out = (
+        '<section id="anomalies">\n'
+        f'<h2>Operational Anomalies ({total})</h2>\n'
+        '<p class="section-note">ℹ️ Recorded during probing (HTTP 5xx responses and stack-trace-like bodies). '
+        'Reported separately and <strong>never counted as vulnerabilities</strong>.</p>\n'
+        f'<div class="severity-badges">{pills}</div>\n'
+        '<table class="wide-table">\n'
+        '<thead><tr><th>Kind</th><th>Status</th><th>Scanner</th><th>Signature</th><th>URL</th><th>Snippet</th></tr></thead>\n<tbody>\n'
+    )
+    for item in items:
+        out += (
+            f"<tr>"
+            f"<td class='mono'>{_esc(item.get('kind', ''))}</td>"
+            f"<td class='mono'>{_esc(item.get('status_code', ''))}</td>"
+            f"<td class='mono'>{_esc(item.get('scanner', ''))}</td>"
+            f"<td class='mono'>{_esc(item.get('signature', ''))}</td>"
+            f"<td class='mono'>{_esc(item.get('url', ''))}</td>"
+            f"<td><code class='evidence'>{_esc(str(item.get('snippet', ''))[:200])}</code></td>"
+            f"</tr>\n"
+        )
+    out += "</tbody></table>\n</section>\n"
+    return out
+
+
 # ---------------------------------------------------------------------------
 # HTML report
 # ---------------------------------------------------------------------------
@@ -272,6 +339,7 @@ def generate_html_report(report: ReconReport) -> str:
     findings = report.all_findings
     severity_counts = _count_severities(findings)
     findings_summary = build_findings_summary(findings)
+    anomaly_summary = build_anomaly_summary(getattr(report, "all_anomalies", []) or [])
     all_verified = [
         f for f in findings
         if _effective_confidence(f)[0] == "VERIFIED"
@@ -306,6 +374,7 @@ def generate_html_report(report: ReconReport) -> str:
   <div class="nav-title">SECTIONS</div>
   <a href="#summary">Executive Summary</a>
   <a href="#findings-summary">Findings Summary</a>
+  {"<a href='#anomalies' style='color:#94a3b8'>⚠️ Anomalies (" + str(anomaly_summary["total"]) + ")</a>" if anomaly_summary["total"] else ""}
   {"<a href='#verified-proofs' style='color:#22c55e;font-weight:bold'>🛡️ Verified Proofs</a>" if all_verified else ""}
   {"<a href='#chains'>⚡ Attack Chains</a>" if report.attack_chains else ""}
   {"<a href='#headers'>Security Headers</a>" if "headers" in scans else ""}
@@ -378,6 +447,7 @@ def generate_html_report(report: ReconReport) -> str:
   <div class="stat"><div class="stat-num">{len(report.scan_results)}</div><div class="stat-label">Scans Run</div></div>
   <div class="stat"><div class="stat-num">{len(findings)}</div><div class="stat-label">Total Findings</div></div>
   <div class="stat"><div class="stat-num">{len(report.attack_chains)}</div><div class="stat-label">Attack Chains</div></div>
+  <div class="stat"><div class="stat-num">{anomaly_summary["total"]}</div><div class="stat-label">Anomalies (Non-Vuln)</div></div>
 </div>
 {f'''
 <div class="ai-summary-card" style="margin-top: 1.5rem; padding: 1.2rem; background: rgba(0, 255, 170, 0.05); border-left: 4px solid #00ffaa; border-radius: 4px;">
@@ -436,7 +506,7 @@ def generate_html_report(report: ReconReport) -> str:
 """
         for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
             evidence_html = f"<code>{_esc(f.evidence)}</code>" if f.evidence else ""
-            html += f"<tr><td>{_sev_badge(f.severity)}</td><td><strong>{_esc(f.title)}</strong></td><td>{_esc(f.description)}{' — ' + evidence_html if evidence_html else ''}</td><td class='remediation'>{_esc(f.remediation)}</td></tr>\n"
+            html += f"<tr><td>{_sev_badge(f.severity)}</td><td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}</td><td>{_esc(f.description)}{' — ' + evidence_html if evidence_html else ''}</td><td class='remediation'>{_esc(f.remediation)}</td></tr>\n"
         html += "</tbody></table></section>\n"
 
     # Tech Stack section
@@ -789,6 +859,9 @@ def generate_html_report(report: ReconReport) -> str:
     # OWASP Top 10 Compliance Dashboard
     html += _build_owasp_compliance(findings)
 
+    # Operational Anomalies (never counted as vulnerabilities)
+    html += _render_anomalies_section_html(anomaly_summary)
+
     # D3.js Interactive Attack Graph
     html += _build_attack_graph(findings, report.attack_chains)
 
@@ -814,8 +887,9 @@ def generate_html_report(report: ReconReport) -> str:
 # ---------------------------------------------------------------------------
 
 def generate_json_report(report: ReconReport) -> str:
-    """Generate JSON report with confidence-grouped summary and proof enforcement."""
+    """Generate JSON report with confidence-grouped summary, proof enforcement, and anomalies."""
     findings_summary = build_findings_summary(report.all_findings)
+    anomaly_summary = build_anomaly_summary(getattr(report, "all_anomalies", []) or [])
     raw = report.to_dict()
     normalized_scans = []
     for sr in report.scan_results:
@@ -829,6 +903,8 @@ def generate_json_report(report: ReconReport) -> str:
         "end_time": raw.get("end_time", ""),
         "risk_score": raw.get("risk_score", "A"),
         "findings_summary": findings_summary,
+        "anomaly_summary": anomaly_summary,
+        "anomalies": anomaly_summary["items"],
         "settings": raw.get("settings", {}),
         "crawl": raw.get("crawl", {}),
         "scans": normalized_scans,
@@ -949,7 +1025,16 @@ def _dedup_badges(finding: Finding) -> str:
         loc_count = cluster_size
     elif isinstance(grouped, list) and len(grouped) > 1:
         loc_count = len(grouped)
-    if loc_count > 1:
+    if meta.get("systemic"):
+        affected = meta.get("affected_urls") or []
+        aff_count = int(meta.get("affected_count") or len(affected))
+        aff_preview = ", ".join(str(u) for u in affected[:10])
+        title_attr = f" title='{_esc(aff_preview)}'" if aff_preview else ""
+        badges.append(
+            f"<span class='meta-badge' style='background:#0369a1;color:#e0f2fe;padding:1px 6px;border-radius:3px;font-size:10px;margin-left:6px'{title_attr}>"
+            f"Systemic ({aff_count} URLs)</span>"
+        )
+    elif loc_count > 1:
         loc_preview = ""
         if isinstance(grouped, list):
             parts = []

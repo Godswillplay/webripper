@@ -322,7 +322,7 @@ class CORSScanner(BaseScanner):
                 except ValueError:
                     pass
                 if is_ip_host:
-                    continue
+                    return
 
                 # Test 3: Subdomain of target
                 if delay > 0:

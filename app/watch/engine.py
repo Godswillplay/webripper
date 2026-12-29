@@ -253,18 +253,31 @@ class WatchEngine:
         return Path(base) / _safe_domain(target) / "baseline.json"
 
     def set_baseline(self, target: str, scan_data: Any, output_dir: Optional[str] = None) -> None:
-        """Register or update the baseline scan for a given target (in-memory and on disk)."""
+        """Register or update the baseline scan for a given target (in-memory and atomically on disk)."""
         clean_target = target.strip().rstrip("/")
         with self._lock:
-            self.baselines[clean_target] = scan_data
             b_path = self._baseline_path(clean_target, output_dir=output_dir)
             if b_path is not None:
+                b_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{b_path.name}.", suffix=".tmp", dir=str(b_path.parent)
+                )
                 try:
-                    b_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(b_path, "w", encoding="utf-8") as f:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
                         json.dump(scan_data, f, indent=2, default=str)
+                    os.replace(tmp_name, b_path)
                 except OSError:
-                    pass
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            self.baselines[clean_target] = scan_data
 
     def get_baseline(self, target: str, output_dir: Optional[str] = None) -> Optional[Any]:
         """Retrieve the recorded baseline scan for a given target (from memory or disk)."""
@@ -428,6 +441,7 @@ class WatchEngine:
         max_cycles: Optional[int] = None,
         stop_event: Optional[threading.Event] = None,
         on_briefing: Optional[Callable[[WatchDiffBriefing], None]] = None,
+        max_briefings: int = 1000,
     ) -> List[WatchDiffBriefing]:
         """
         Continuous monitoring execution loop.
@@ -439,6 +453,7 @@ class WatchEngine:
             raise ValueError("No targets configured for watch loop.")
 
         briefings_collected: List[WatchDiffBriefing] = []
+        briefings_cap = max(1, int(max_briefings or 1000))
         run_counts: Dict[int, int] = {i: 0 for i in range(len(active_targets))}
         next_run_at: Dict[int, float] = {i: 0.0 for i in range(len(active_targets))}
         disabled: set[int] = set()
@@ -468,6 +483,8 @@ class WatchEngine:
                     run_counts[i] += 1
                     next_run_at[i] = time.monotonic() + max(0.01, float(t.interval_seconds))
                     briefings_collected.append(briefing)
+                    if len(briefings_collected) > briefings_cap:
+                        del briefings_collected[: len(briefings_collected) - briefings_cap]
                     if on_briefing:
                         on_briefing(briefing)
                 except UnauthorizedTargetError as ute:

@@ -210,7 +210,7 @@ class GitHubDorkScanner(BaseScanner):
             else:
                 resp_ctx = recorded_urlopen(req, timeout=timeout)
             with resp_ctx as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                data = json.loads(resp.read(5 * 1024 * 1024).decode("utf-8", errors="ignore"))
                 return data.get("total_count", 0), data.get("items", []), False
         except HTTPError as e:
             if e.code in (403, 429):

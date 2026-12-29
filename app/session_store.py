@@ -31,6 +31,16 @@ def _json_dumps(value: Any) -> str:
     )
 
 
+def _safe_json_loads(raw: Any, default: Any = None) -> Any:
+    """Parse JSON defensively so a single corrupted checkpoint row cannot abort resume."""
+    if raw is None or raw == "":
+        return default
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 def compute_session_id(target_url: str, profile: str = "standard") -> str:
     """Return a deterministic, filesystem-safe session ID for a target + profile."""
     parsed = urlparse((target_url or "").strip())
@@ -95,7 +105,6 @@ class ScanSessionStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 30000")
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
@@ -103,6 +112,10 @@ class ScanSessionStore:
         with self._lock:
             conn = self._connect()
             try:
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL")
+                except sqlite3.OperationalError:
+                    pass
                 with conn:
                     conn.execute("""
                         CREATE TABLE IF NOT EXISTS sessions (
@@ -380,8 +393,8 @@ class ScanSessionStore:
                 ).fetchone()
                 if not row:
                     return None
-                meta = json.loads(row[1] or "{}") if row[1] else {}
-                if not meta:
+                meta = _safe_json_loads(row[1], {}) if row[1] else {}
+                if not isinstance(meta, dict) or not meta:
                     return None
 
                 file_rows = conn.execute(
@@ -399,7 +412,7 @@ class ScanSessionStore:
                         content_type=fr[3],
                         local_path=fr[4],
                         error=fr[5],
-                        response_headers=json.loads(fr[6] or "{}") if fr[6] else {},
+                        response_headers=hdrs if isinstance((hdrs := _safe_json_loads(fr[6], {})), dict) else {},
                     )
                     for fr in file_rows
                 ]
@@ -410,13 +423,14 @@ class ScanSessionStore:
                         (session_id,),
                     ).fetchall()
                 ]
-                captured = [
-                    json.loads(cr[0])
-                    for cr in conn.execute(
-                        "SELECT request_json FROM captured_requests WHERE session_id = ? ORDER BY id",
-                        (session_id,),
-                    ).fetchall()
-                ]
+                captured = []
+                for cr in conn.execute(
+                    "SELECT request_json FROM captured_requests WHERE session_id = ? ORDER BY id",
+                    (session_id,),
+                ).fetchall():
+                    parsed_req = _safe_json_loads(cr[0], None)
+                    if isinstance(parsed_req, dict):
+                        captured.append(parsed_req)
                 return RipReport(
                     url=meta.get("url") or row[0],
                     start_time=meta.get("start_time", ""),
@@ -560,9 +574,17 @@ class ScanSessionStore:
                         "SELECT anomaly_json FROM anomalies WHERE session_id = ? AND scanner_name = ? ORDER BY id",
                         (session_id, name),
                     ).fetchall()
-                    findings = [_finding_from_dict(json.loads(r[0])) for r in f_rows]
-                    anomalies = [_anomaly_from_dict(json.loads(r[0])) for r in a_rows]
-                    meta = json.loads(meta_raw or "{}") if meta_raw else {}
+                    findings = []
+                    for r in f_rows:
+                        parsed_f = _safe_json_loads(r[0], None)
+                        if isinstance(parsed_f, dict):
+                            findings.append(_finding_from_dict(parsed_f))
+                    anomalies = []
+                    for r in a_rows:
+                        parsed_a = _safe_json_loads(r[0], None)
+                        if isinstance(parsed_a, dict):
+                            anomalies.append(_anomaly_from_dict(parsed_a))
+                    meta = _safe_json_loads(meta_raw, {}) if meta_raw else {}
                     results.append(ScanResult(
                         scanner_name=name,
                         description=desc or "",
@@ -583,7 +605,12 @@ class ScanSessionStore:
                     "SELECT finding_json FROM findings WHERE session_id = ? ORDER BY id",
                     (session_id,),
                 ).fetchall()
-                return [_finding_from_dict(json.loads(r[0])) for r in rows]
+                findings: List[Finding] = []
+                for r in rows:
+                    parsed_f = _safe_json_loads(r[0], None)
+                    if isinstance(parsed_f, dict):
+                        findings.append(_finding_from_dict(parsed_f))
+                return findings
             finally:
                 conn.close()
 
@@ -638,7 +665,7 @@ class ScanSessionStore:
                 ).fetchone()
                 if not row:
                     return default
-                return json.loads(row[0])
+                return _safe_json_loads(row[0], default)
             finally:
                 conn.close()
 
@@ -650,6 +677,12 @@ class ScanSessionStore:
                     "SELECT ledger_key, value_json FROM ledgers WHERE session_id = ? ORDER BY ledger_key",
                     (session_id,),
                 ).fetchall()
-                return {k: json.loads(v) for k, v in rows}
+                out: Dict[str, Any] = {}
+                sentinel = object()
+                for k, v in rows:
+                    parsed = _safe_json_loads(v, sentinel)
+                    if parsed is not sentinel:
+                        out[k] = parsed
+                return out
             finally:
                 conn.close()

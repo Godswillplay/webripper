@@ -146,6 +146,7 @@ class TrafficLedger:
     def __init__(self, max_rows: int = MAX_TRAFFIC_ROWS) -> None:
         self.max_rows = max(1, int(max_rows))
         self._rows: List[TrafficRow] = []
+        self._row_index: Dict[str, TrafficRow] = {}
         self._seq = 0
         self.dropped = 0
         self._lock = threading.Lock()
@@ -175,7 +176,7 @@ class TrafficLedger:
             if len(self._rows) >= self.max_rows:
                 self.dropped += 1
                 return None
-            self._rows.append(TrafficRow(
+            row = TrafficRow(
                 row_id=row_id, at=_now_iso(), source=source or current_source(),
                 method=(method or "GET").upper(), url=redact_url(url),
                 status=int(status or 0),
@@ -187,19 +188,20 @@ class TrafficLedger:
                 request_headers=redact_headers(request_headers),
                 response_headers=redact_headers(response_headers),
                 body_snippet=_snippet(response_body),
-            ))
+            )
+            self._rows.append(row)
+            self._row_index[row_id] = row
             return row_id
 
     def amend_body(self, row_id: str, *, response_bytes: int,
                    body_sha256: str, snippet: bytes) -> None:
-        """Fill in body facts learned after a row was first recorded."""
+        """Fill in body facts learned after a row was first recorded (O(1) lookup)."""
         with self._lock:
-            for row in self._rows:
-                if row.row_id == row_id:
-                    row.response_bytes = int(response_bytes)
-                    row.body_sha256 = body_sha256
-                    row.body_snippet = _snippet(snippet)
-                    return
+            row = self._row_index.get(row_id)
+            if row is not None:
+                row.response_bytes = int(response_bytes)
+                row.body_sha256 = body_sha256
+                row.body_snippet = _snippet(snippet)
 
     @property
     def rows(self) -> List[TrafficRow]:

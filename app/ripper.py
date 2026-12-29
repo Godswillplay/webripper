@@ -96,6 +96,17 @@ ASSET_EXTENSIONS = re.compile(
 _WINDOWS_RESERVED = re.compile(r'[<>:"|?*\x00-\x1f]')
 _MAX_COMPONENT = 200
 _MAX_HTML_BYTES = 10 * 1024 * 1024  # 10MB safety cap for HTML pages
+_MAX_DISCOVERED_URLS = 10000
+_MAX_PATTERN_KEYS = 5000
+_MAX_DOMAIN_ENTRIES = 5000
+_MAX_SOURCEMAP_ENTRY_BYTES = 10 * 1024 * 1024  # 10MB safety cap per source map entry
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_TRANSIENT_NETWORK_ERRORS = (
+    aiohttp.ServerDisconnectedError,
+    aiohttp.ClientPayloadError,
+    aiohttp.ClientOSError,
+    asyncio.TimeoutError,
+)
 
 _WINDOWS_DEVICE_NAMES = frozenset({
     "CON", "PRN", "AUX", "NUL",
@@ -416,7 +427,9 @@ class WebRipper:
                 # Phase 1: Fetch root HTML (resolve redirects & reachability first)
                 self._emit_phase("Fetching root page")
                 root_ok = await self._fetch_root(session)
-                if not root_ok:
+                if self._is_cancelled():
+                    cancelled = True
+                elif not root_ok:
                     if self._blocked_status in (403, 429):
                         self._emit_log(f"Target returned HTTP {self._blocked_status} — aborting crawl")
                         self._unreachable = False
@@ -426,12 +439,12 @@ class WebRipper:
                     return self._build_report(start, unreachable=True)
 
                 # Phase 0 (post-reachability/redirect): Robots.txt
-                if self._settings.respect_robots:
+                if not cancelled and self._settings.respect_robots:
                     await self._fetch_robots(session)
 
                 if self._is_cancelled():
                     cancelled = True
-                else:
+                elif not cancelled:
                     # Phase 2-4: Parse HTML, scan inline JS & CSS
                     self._emit_phase("Parsing HTML & extracting URLs")
                     self._parse_html()
@@ -443,6 +456,9 @@ class WebRipper:
                     if self._settings.depth > 1:
                         self._emit_phase(f"Recursive crawling (depth {self._settings.depth})")
                         await self._recursive_crawl(session)
+
+                    # Release root HTML once parsing and link extraction are complete
+                    self._root_html = ""
 
                 if self._is_cancelled():
                     cancelled = True
@@ -701,6 +717,8 @@ class WebRipper:
         status_code: Optional[int] = None,
     ) -> bool:
         """Resilient fallback mechanism when root page fails due to oversized headers, LineTooLong, or WAF blocks."""
+        if self._is_cancelled():
+            return False
         proxy = self._settings.proxy or None
         observed_status: Optional[int] = status_code
         observed_headers: Dict[str, str] = {}
@@ -763,6 +781,8 @@ class WebRipper:
             self._emit_log(f"Extended buffer retry encountered: {buffer_err}")
 
         # Fallback 2: Dynamic Chromium Browser Render via Playwright (only when dynamic_capture is enabled)
+        if self._is_cancelled():
+            return False
         if not self._settings.dynamic_capture:
             self._emit_log("Dynamic capture disabled (--no-dynamic) — skipping Playwright browser fallback")
         else:
@@ -1058,6 +1078,8 @@ class WebRipper:
 
     def _register_page_pattern(self, url: str) -> None:
         pat = self._normalize_url_pattern(url)
+        if pat not in self._pattern_counts and len(self._pattern_counts) >= _MAX_PATTERN_KEYS:
+            return
         self._pattern_counts[pat] = self._pattern_counts.get(pat, 0) + 1
 
     def _register_content_hash(self, html: str) -> bool:
@@ -1119,7 +1141,8 @@ class WebRipper:
                         self._emit_log(f"Anti-loop budget: skipping {page_url} (pattern '{pat}' reached limit {max_per_pattern})")
                         return
                     self._visited_pages.add(page_url)
-                    self._pattern_counts[pat] = self._pattern_counts.get(pat, 0) + 1
+                    if pat in self._pattern_counts or len(self._pattern_counts) < _MAX_PATTERN_KEYS:
+                        self._pattern_counts[pat] = self._pattern_counts.get(pat, 0) + 1
                     active_reserved += 1
 
                 page_domain = urlparse(page_url).netloc.lower()
@@ -1130,12 +1153,14 @@ class WebRipper:
                         if self._is_cancelled():
                             return
                         # Per-domain pacing lock — release BEFORE HTTP network I/O
+                        self._bound_domain_maps()
                         async with self._domain_locks[page_domain]:
                             last_time = self._domain_last_request.get(page_domain, 0.0)
                             d = self._throttle.delay_for(page_domain, floor=self._settings.delay)
                             elapsed = time.time() - last_time
                             if elapsed < d:
-                                await asyncio.sleep(d - elapsed)
+                                if await self._cancellable_sleep(d - elapsed):
+                                    return
                             self._domain_last_request[page_domain] = time.time()
 
                         t0 = time.time()
@@ -1353,12 +1378,14 @@ class WebRipper:
                     return
                 if delay > 0:
                     domain = urlparse(probe_url).netloc.lower()
+                    self._bound_domain_maps()
                     async with self._domain_locks[domain]:
                         last_time = self._domain_last_request.get(domain, 0.0)
                         d = self._throttle.delay_for(domain, floor=delay)
                         elapsed = time.time() - last_time
                         if elapsed < d:
-                            await asyncio.sleep(d - elapsed)
+                            if await self._cancellable_sleep(d - elapsed):
+                                return
                         self._domain_last_request[domain] = time.time()
                 try:
                     async with session.head(probe_url, allow_redirects=True, proxy=proxy) as resp:
@@ -1405,12 +1432,14 @@ class WebRipper:
                     return
                 if delay > 0:
                     domain = urlparse(url).netloc.lower()
+                    self._bound_domain_maps()
                     async with self._domain_locks[domain]:
                         last_time = self._domain_last_request.get(domain, 0.0)
                         d = self._throttle.delay_for(domain, floor=delay)
                         elapsed = time.time() - last_time
                         if elapsed < d:
-                            await asyncio.sleep(d - elapsed)
+                            if await self._cancellable_sleep(d - elapsed):
+                                return
                         self._domain_last_request[domain] = time.time()
                 try:
                     fetched = await self._fetch_asset_for_scan(session, url)
@@ -1560,7 +1589,17 @@ class WebRipper:
             return
 
         for src_path, src_text in zip(sources, sources_content):
+            if self._is_cancelled():
+                return
+            if self._downloaded_count >= self._settings.max_files:
+                self._emit_log(
+                    f"Source map extraction capped at max_files={self._settings.max_files}"
+                )
+                return
             if src_text is None:
+                continue
+            if isinstance(src_text, str) and len(src_text) > _MAX_SOURCEMAP_ENTRY_BYTES:
+                self._emit_log(f"Skipping oversized source map entry {src_path}")
                 continue
             resolved = _normalize_url(src_path, map_url)
             if resolved:
@@ -1874,12 +1913,15 @@ class WebRipper:
                 domain = urlparse(url).netloc.lower()
 
                 # Per-domain pacing lock — reserve timing slot
+                self._bound_domain_maps()
                 async with self._domain_locks[domain]:
                     last_time = self._domain_last_request.get(domain, 0.0)
                     d = self._throttle.delay_for(domain, floor=self._settings.delay)
                     elapsed = time.time() - last_time
                     if elapsed < d:
-                        await asyncio.sleep(d - elapsed)
+                        if await self._cancellable_sleep(d - elapsed):
+                            queue.task_done()
+                            break
                     self._domain_last_request[domain] = time.time()
 
                 # Perform actual network download OUTSIDE lock for true worker concurrency
@@ -1887,6 +1929,9 @@ class WebRipper:
 
                 self._results.append(result)
                 queue.task_done()
+
+                if self._is_cancelled() and result.error == "Cancelled":
+                    break
 
                 if result.error:
                     self._failed_count += 1
@@ -1915,43 +1960,59 @@ class WebRipper:
                         )
                     )
 
-        tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+        tasks = []
+        for _ in range(worker_count):
+            t = asyncio.create_task(_worker())
+            tasks.append(t)
+            self._background_tasks.add(t)
+            t.add_done_callback(self._background_tasks.discard)
         try:
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
         except asyncio.CancelledError:
             for t in tasks:
-                t.cancel()
+                if not t.done():
+                    t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
     async def _download_one(
         self, session: aiohttp.ClientSession, url: str
     ) -> FileResult:
-        """Download a single URL to disk with AutoThrottle and exponential rate-limit backoff."""
+        """Download a single URL to disk (streaming) with AutoThrottle and transient retry backoff."""
+        import random
+
         local_path = _sanitize_path(url, self._settings.output_dir)
         proxy = self._settings.proxy or None
         domain = urlparse(url).netloc.lower()
-
+        max_file_size = 100 * 1024 * 1024  # 100MB safety cap
         max_attempts = 3
+
         for attempt in range(max_attempts):
+            if self._is_cancelled():
+                return FileResult(url=url, error="Cancelled")
+            tmp_path: Optional[str] = None
             try:
                 t0 = time.time()
                 async with session.get(url, proxy=proxy) as resp:
                     latency = time.time() - t0
+                    resp_headers = _headers_to_dict(resp.headers)
                     await self._throttle.record(
-                        domain, latency, resp.status, _headers_to_dict(resp.headers), floor=self._settings.delay
+                        domain, latency, resp.status, resp_headers, floor=self._settings.delay
                     )
                     self._record_redirect_hops(resp, url)
 
-                    if resp.status in (429, 503) and attempt < max_attempts - 1:
-                        retry_after = parse_retry_after(_headers_to_dict(resp.headers))
+                    if resp.status in _TRANSIENT_HTTP_STATUSES and attempt < max_attempts - 1:
+                        retry_after = parse_retry_after(resp_headers)
                         if retry_after is not None and retry_after > 0:
                             wait_sec = min(retry_after, 15.0)
                         else:
-                            import random
                             wait_sec = min((2.0 ** (attempt + 1)) + random.uniform(0.1, 0.5), 15.0)
-                        self._emit_log(f"Rate limited on {url} (HTTP {resp.status}) — backing off {wait_sec:.1f}s (attempt {attempt+1}/{max_attempts})")
-                        await asyncio.sleep(wait_sec)
+                        self._emit_log(
+                            f"Transient HTTP {resp.status} on {url} — backing off "
+                            f"{wait_sec:.1f}s (attempt {attempt + 1}/{max_attempts})"
+                        )
+                        if await self._cancellable_sleep(wait_sec):
+                            return FileResult(url=url, error="Cancelled")
                         continue
 
                     if resp.status != 200:
@@ -1962,9 +2023,6 @@ class WebRipper:
                         )
 
                     content_type = resp.headers.get("Content-Type", "")
-                    resp_headers = _headers_to_dict(resp.headers)
-                    max_file_size = 100 * 1024 * 1024  # 100MB safety cap
-
                     content_length = resp.headers.get("Content-Length")
                     if content_length:
                         try:
@@ -1977,18 +2035,30 @@ class WebRipper:
                         except (TypeError, ValueError):
                             pass
 
-                    chunks: List[bytes] = []
+                    # Stream response directly to a temporary file so peak RAM stays ~64KB
+                    local_path, tmp_path = self._prepare_stream_target(local_path)
                     size = 0
-                    async for chunk in resp.content.iter_chunked(65536):
-                        size += len(chunk)
-                        if size > max_file_size:
-                            return FileResult(
-                                url=url,
-                                status=resp.status,
-                                error="File exceeded max size limit",
-                            )
-                        chunks.append(chunk)
-                    local_path = self._safe_write_bytes(local_path, b"".join(chunks))
+                    with open(tmp_path, "wb") as fh:
+                        async for chunk in resp.content.iter_chunked(65536):
+                            if self._is_cancelled():
+                                self._remove_quietly(tmp_path)
+                                return FileResult(url=url, error="Cancelled")
+                            size += len(chunk)
+                            if size > max_file_size:
+                                fh.close()
+                                self._remove_quietly(tmp_path)
+                                return FileResult(
+                                    url=url,
+                                    status=resp.status,
+                                    error="File exceeded max size limit",
+                                )
+                            fh.write(chunk)
+
+                    with self._fs_lock:
+                        if os.path.isdir(local_path):
+                            local_path = os.path.join(local_path, "index.html")
+                        os.replace(tmp_path, local_path)
+                        tmp_path = None
 
                     return FileResult(
                         url=url,
@@ -1999,15 +2069,34 @@ class WebRipper:
                         response_headers=resp_headers,
                     )
 
-            except asyncio.TimeoutError:
-                return FileResult(url=url, error="Timeout")
+            except asyncio.CancelledError:
+                self._remove_quietly(tmp_path)
+                return FileResult(url=url, error="Cancelled")
+            except _TRANSIENT_NETWORK_ERRORS as exc:
+                self._remove_quietly(tmp_path)
+                if attempt < max_attempts - 1 and not self._is_cancelled():
+                    wait_sec = min((2.0 ** attempt) + random.uniform(0.1, 0.4), 10.0)
+                    self._emit_log(
+                        f"Transient network error on {url} ({exc}) — retrying "
+                        f"in {wait_sec:.1f}s (attempt {attempt + 1}/{max_attempts})"
+                    )
+                    if await self._cancellable_sleep(wait_sec):
+                        return FileResult(url=url, error="Cancelled")
+                    continue
+                if isinstance(exc, asyncio.TimeoutError):
+                    return FileResult(url=url, error="Timeout")
+                return FileResult(url=url, error=f"Network error: {exc}")
             except aiohttp.ClientSSLError as exc:
+                self._remove_quietly(tmp_path)
                 return FileResult(url=url, error=f"SSL error: {exc}")
             except aiohttp.ClientError as exc:
+                self._remove_quietly(tmp_path)
                 return FileResult(url=url, error=f"Network error: {exc}")
             except OSError as exc:
+                self._remove_quietly(tmp_path)
                 return FileResult(url=url, error=f"File write error: {exc}")
             except Exception as exc:
+                self._remove_quietly(tmp_path)
                 return FileResult(url=url, error=str(exc))
 
         return FileResult(url=url, error="Rate limited after retry")
@@ -2176,39 +2265,68 @@ class WebRipper:
     def _safe_write_text(self, local_path: str, text: str) -> str:
         return self._safe_write_bytes(local_path, text.encode("utf-8", errors="replace"))
 
-    def _safe_write_bytes(self, local_path: str, data: bytes) -> str:
-        """Write file safely under lock, resolving file/directory path collisions without losing FileResult paths."""
+    def _ensure_parent_dirs(self, local_path: str) -> str:
+        """Create parent directories and resolve existing file/directory collisions under _fs_lock."""
+        out_abs = os.path.abspath(self._settings.output_dir or ".")
+        parent_dir = os.path.dirname(os.path.abspath(local_path))
+
+        # Walk ancestors between out_abs and parent_dir; if any ancestor is an existing file,
+        # convert it into <ancestor>/index.html and update matching FileResult.local_path.
+        ancestors: List[str] = []
+        cur = parent_dir
+        while cur and cur != out_abs and len(cur) > len(out_abs):
+            ancestors.append(cur)
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        for anc in reversed(ancestors):
+            if os.path.isfile(anc):
+                tmp_path = anc + ".__wr_tmp__"
+                os.replace(anc, tmp_path)
+                os.makedirs(anc, exist_ok=True)
+                moved_path = os.path.join(anc, "index.html")
+                os.replace(tmp_path, moved_path)
+                for r in self._results:
+                    if r.local_path and os.path.abspath(r.local_path) == anc:
+                        r.local_path = moved_path
+
+        os.makedirs(parent_dir, exist_ok=True)
+        if os.path.isdir(local_path):
+            local_path = os.path.join(local_path, "index.html")
+        return local_path
+
+    def _prepare_stream_target(self, local_path: str) -> Tuple[str, str]:
+        """Prepare parent directories and return (final_path, unique_temp_path)."""
+        import uuid
         with self._fs_lock:
-            out_abs = os.path.abspath(self._settings.output_dir or ".")
-            parent_dir = os.path.dirname(os.path.abspath(local_path))
+            resolved = self._ensure_parent_dirs(local_path)
+            tmp_path = f"{resolved}.__wr_tmp__.{uuid.uuid4().hex[:8]}"
+            return resolved, tmp_path
 
-            # Walk ancestors between out_abs and parent_dir; if any ancestor is an existing file,
-            # convert it into <ancestor>/index.html and update matching FileResult.local_path.
-            ancestors: List[str] = []
-            cur = parent_dir
-            while cur and cur != out_abs and len(cur) > len(out_abs):
-                ancestors.append(cur)
-                nxt = os.path.dirname(cur)
-                if nxt == cur:
-                    break
-                cur = nxt
-            for anc in reversed(ancestors):
-                if os.path.isfile(anc):
-                    tmp_path = anc + ".__wr_tmp__"
-                    os.replace(anc, tmp_path)
-                    os.makedirs(anc, exist_ok=True)
-                    moved_path = os.path.join(anc, "index.html")
-                    os.replace(tmp_path, moved_path)
-                    for r in self._results:
-                        if r.local_path and os.path.abspath(r.local_path) == anc:
-                            r.local_path = moved_path
+    @staticmethod
+    def _remove_quietly(path: Optional[str]) -> None:
+        if not path:
+            return
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
 
-            os.makedirs(parent_dir, exist_ok=True)
-            if os.path.isdir(local_path):
-                local_path = os.path.join(local_path, "index.html")
-
-            with open(local_path, "wb") as f:
-                f.write(data)
+    def _safe_write_bytes(self, local_path: str, data: bytes) -> str:
+        """Atomically write file safely under lock, resolving file/directory path collisions."""
+        import uuid
+        with self._fs_lock:
+            local_path = self._ensure_parent_dirs(local_path)
+            tmp_path = f"{local_path}.__wr_tmp__.{uuid.uuid4().hex[:8]}"
+            try:
+                with open(tmp_path, "wb") as f:
+                    f.write(data)
+                os.replace(tmp_path, local_path)
+            except BaseException:
+                self._remove_quietly(tmp_path)
+                raise
             return local_path
 
     def _record_redirect_hops(self, resp: Any, original_url: str) -> None:
@@ -2246,7 +2364,32 @@ class WebRipper:
                 if len(self._captured_requests) > self._network_recorder.max_records:
                     self._captured_requests = self._captured_requests[-self._network_recorder.max_records:]
 
+    def _bound_domain_maps(self) -> None:
+        """Evict idle domain pacing entries when distinct domains exceed _MAX_DOMAIN_ENTRIES."""
+        if len(self._domain_last_request) > _MAX_DOMAIN_ENTRIES:
+            oldest = sorted(self._domain_last_request.items(), key=lambda kv: kv[1])
+            for dom, _ in oldest[: len(oldest) - (_MAX_DOMAIN_ENTRIES // 2)]:
+                self._domain_last_request.pop(dom, None)
+                lock = self._domain_locks.get(dom)
+                if lock is not None and not lock.locked():
+                    self._domain_locks.pop(dom, None)
+
+    async def _cancellable_sleep(self, seconds: float) -> bool:
+        """Sleep up to *seconds*, returning True immediately if cancelled."""
+        if seconds <= 0:
+            return self._is_cancelled()
+        if self._is_cancelled():
+            return True
+        try:
+            await asyncio.wait_for(self._cancel_event.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return self._is_cancelled()
+
     def _add(self, raw_url: str, base: str) -> None:
+        max_disc = min(max(int(self._settings.max_files or 0) * 20, 1000), _MAX_DISCOVERED_URLS)
+        if len(self._discovered) >= max_disc:
+            return
         normalized = _normalize_url(raw_url, base)
         if normalized:
             if not self._settings.include_external and is_ad_or_tracker(normalized):

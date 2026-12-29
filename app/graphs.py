@@ -103,11 +103,12 @@ class DualGraphStore:
         self.path = path or ":memory:"
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False,
-                                     isolation_level=None)
+                                     isolation_level=None, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         self.dropped_nodes = 0
         self.dropped_edges = 0
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 30000")
             if self.path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)

@@ -110,6 +110,7 @@ class RipperWorker(threading.Thread):
         self._session_id: str = ""
         self._completed_families: set = set()
         self._completed_scanners: set = set()
+        self._is_primary_target: bool = True
         self._approval_prompt = approval_prompt
         self._approval_gate = None
         self._imported_surface = None
@@ -118,8 +119,11 @@ class RipperWorker(threading.Thread):
         self._lease_store = None
 
     def pause(self):
-        """Pause worker thread execution."""
-        self._pause_event.clear()
+        """Pause worker thread execution (no-op once cancelled to avoid deadlock)."""
+        with self._lock:
+            if self._is_cancelled:
+                return
+            self._pause_event.clear()
 
     def resume(self):
         """Resume worker thread execution."""
@@ -146,7 +150,8 @@ class RipperWorker(threading.Thread):
             ripper.cancel()
 
     def _emit_cancelled(self) -> None:
-        """Emit cancellation progress event."""
+        """Mark persisted session interrupted (if any) and emit cancellation event."""
+        self._mark_session_status("interrupted")
         self._on_progress(ProgressEvent(
             event_type=EventType.CANCELLED,
             message="Reconnaissance mission aborted by operator.",
@@ -398,14 +403,17 @@ class RipperWorker(threading.Thread):
                         else:
                             with ledger_context(self._traffic_ledger, "crawler"):
                                 rip_report = loop.run_until_complete(self._ripper.run())
+                        with self._lock:
+                            finished_ripper = self._ripper
+                            self._ripper = None
                         if self._session_store is not None and self._session_id and rip_report:
                             try:
                                 self._session_store.save_surface(self._session_id, rip_report)
-                                if hasattr(self._ripper, "get_crawl_ledger"):
+                                if finished_ripper is not None and hasattr(finished_ripper, "get_crawl_ledger"):
                                     self._session_store.save_ledger(
                                         self._session_id,
                                         "crawl",
-                                        self._ripper.get_crawl_ledger(),
+                                        finished_ripper.get_crawl_ledger(),
                                     )
                             except Exception as sess_err:
                                 self._on_progress(ProgressEvent(
@@ -499,7 +507,11 @@ class RipperWorker(threading.Thread):
                     matched_packs_summary = self._apply_skill_packs(rip_report, target_settings)
 
                     # Phase 2: Run scanners for this target with target_settings
-                    self._run_scanners(recon, rip_report, target_settings)
+                    self._is_primary_target = (i == 0)
+                    try:
+                        self._run_scanners(recon, rip_report, target_settings)
+                    finally:
+                        self._is_primary_target = True
                     if matched_packs_summary and isinstance(recon.scan_plan, dict):
                         recon.scan_plan["skill_packs"] = matched_packs_summary
                     # Restore the worker thread's event loop in case an async scanner replaced/closed it
@@ -558,6 +570,7 @@ class RipperWorker(threading.Thread):
                 if recon.rip_report:
                     recon.rip_report.unreachable = not any_http_block
                 self._finalize_ledgers(recon)
+                self._mark_session_status("completed" if any_http_block else "unreachable")
                 self.report = recon
                 self.finished.emit(recon)
                 return
@@ -648,11 +661,7 @@ class RipperWorker(threading.Thread):
                 self._run_external_tools(recon)
 
             if self._is_cancelled:
-                self._on_progress(ProgressEvent(
-                    event_type=EventType.CANCELLED,
-                    message="Reconnaissance mission aborted by operator.",
-                    phase="Aborted",
-                ))
+                self._emit_cancelled()
                 return
 
             self._pause_event.wait()
@@ -738,11 +747,7 @@ class RipperWorker(threading.Thread):
             recon.end_time = datetime.now().isoformat()
 
             if self._is_cancelled:
-                self._on_progress(ProgressEvent(
-                    event_type=EventType.CANCELLED,
-                    message="Reconnaissance mission aborted by operator.",
-                    phase="Aborted",
-                ))
+                self._emit_cancelled()
                 return
 
             self._pause_event.wait()
@@ -785,11 +790,7 @@ class RipperWorker(threading.Thread):
                     ))
 
             if self._is_cancelled:
-                self._on_progress(ProgressEvent(
-                    event_type=EventType.CANCELLED,
-                    message="Reconnaissance mission aborted by operator.",
-                    phase="Aborted",
-                ))
+                self._emit_cancelled()
                 return
 
             self._pause_event.wait()
@@ -822,6 +823,15 @@ class RipperWorker(threading.Thread):
             self.error.emit(f"{e}\n\n{tb}")
 
         finally:
+            with self._lock:
+                self._ripper = None
+            for store_attr in ("_graph_store", "_lease_store"):
+                store = getattr(self, store_attr, None)
+                if store is not None and hasattr(store, "close"):
+                    try:
+                        store.close()
+                    except Exception:
+                        pass
             try:
                 pending = asyncio.all_tasks(loop)
                 for task in pending:
@@ -1585,7 +1595,11 @@ class RipperWorker(threading.Thread):
         # Track remaining scanners per family so a family is only marked completed
         # once every scheduled scanner in that family finishes cleanly.
         family_remaining: dict[str, int] = {}
-        resume_active = bool(getattr(cfg, "resume_session", False) and self._session_store is not None)
+        resume_active = bool(
+            getattr(self, "_is_primary_target", True)
+            and getattr(cfg, "resume_session", False)
+            and self._session_store is not None
+        )
         for s in scanners:
             s_fam = get_scanner_family(s.name)
             s_name_low = s.name.lower()

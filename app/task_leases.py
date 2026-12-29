@@ -91,9 +91,10 @@ class TaskLeaseStore:
         self._clock = clock or time.time
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.path, check_same_thread=False,
-                                     isolation_level=None)
+                                     isolation_level=None, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout = 30000")
             if self.path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_SCHEMA)
@@ -200,7 +201,11 @@ class TaskLeaseStore:
                 self._conn.execute("COMMIT")
                 return self._row_to_item(claimed) if claimed else None
             except Exception:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.OperationalError:
+                        pass
                 raise
 
     def claim_item(self, item_id: str, owner: str, *,
@@ -214,21 +219,33 @@ class TaskLeaseStore:
         """
         stamp = self._now(now)
         with self._lock:
-            self.reclaim_expired(stamp)
-            row = self._get_row(str(item_id))
-            if row is None or row["state"] in _TERMINAL:
-                return None
-            if row["state"] == "leased" and row["owner"] != str(owner):
-                return None
-            expires = stamp + max(1.0, float(lease_seconds))
-            attempts = int(row["attempts"]) + (0 if row["state"] == "leased" else 1)
-            self._conn.execute(
-                "UPDATE work_items SET state='leased', owner=?, "
-                "lease_expires_at=?, heartbeat_at=?, attempts=?, updated_at=? "
-                "WHERE item_id=?",
-                (str(owner), expires, stamp, attempts, stamp, str(item_id)))
-            claimed = self._get_row(str(item_id))
-            return self._row_to_item(claimed) if claimed else None
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.reclaim_expired(stamp)
+                row = self._get_row(str(item_id))
+                if row is None or row["state"] in _TERMINAL:
+                    self._conn.execute("COMMIT")
+                    return None
+                if row["state"] == "leased" and row["owner"] != str(owner):
+                    self._conn.execute("COMMIT")
+                    return None
+                expires = stamp + max(1.0, float(lease_seconds))
+                attempts = int(row["attempts"]) + (0 if row["state"] == "leased" else 1)
+                self._conn.execute(
+                    "UPDATE work_items SET state='leased', owner=?, "
+                    "lease_expires_at=?, heartbeat_at=?, attempts=?, updated_at=? "
+                    "WHERE item_id=?",
+                    (str(owner), expires, stamp, attempts, stamp, str(item_id)))
+                claimed = self._get_row(str(item_id))
+                self._conn.execute("COMMIT")
+                return self._row_to_item(claimed) if claimed else None
+            except Exception:
+                if self._conn.in_transaction:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.OperationalError:
+                        pass
+                raise
 
     def heartbeat(self, item_id: str, owner: str, *,
                   lease_seconds: float = 300.0,

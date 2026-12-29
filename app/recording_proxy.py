@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 from .ledger import TrafficLedger
@@ -165,6 +165,7 @@ class RecordingProxy:
         allow_non_loopback: bool = False,
         timeout: float = 30.0,
         max_requests: int = 0,
+        max_exchanges: int = 5000,
     ) -> None:
         if not _is_loopback(host) and not allow_non_loopback:
             raise ValueError(
@@ -176,7 +177,9 @@ class RecordingProxy:
         self.surface = ImportedSurface(source="recording-proxy")
         self.timeout = float(timeout)
         self.max_requests = int(max_requests or 0)
+        self.max_exchanges = max(1, int(max_exchanges or 5000))
         self._server: Optional[asyncio.AbstractServer] = None
+        self._client_tasks: Set[asyncio.Task] = set()
         self._served = 0
         self._done = asyncio.Event()
 
@@ -186,16 +189,51 @@ class RecordingProxy:
             return int(self._server.sockets[0].getsockname()[1])
         return self.port
 
+    @staticmethod
+    async def _close_writer(writer: Any) -> None:
+        if writer is None:
+            return
+        try:
+            writer.close()
+        except Exception:
+            return
+        wait_closed = getattr(writer, "wait_closed", None)
+        if callable(wait_closed):
+            try:
+                await asyncio.wait_for(wait_closed(), timeout=2.0)
+            except Exception:
+                pass
+
     async def start(self) -> "RecordingProxy":
         self._server = await asyncio.start_server(
-            self._handle, self.host, self.port)
+            self._handle_tracked, self.host, self.port)
         return self
+
+    async def _handle_tracked(self, reader: asyncio.StreamReader,
+                              writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
+        try:
+            await self._handle(reader, writer)
+        finally:
+            if task is not None:
+                self._client_tasks.discard(task)
 
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
-            self._server = None
+            try:
+                await self._server.wait_closed()
+            finally:
+                self._server = None
+        if self._client_tasks:
+            pending = [t for t in list(self._client_tasks) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            self._client_tasks.clear()
 
     async def serve_until_done(self) -> None:
         """Serve until max_requests reached (or forever if unset)."""
@@ -214,6 +252,8 @@ class RecordingProxy:
         if exchange is None:
             return
         self.surface.exchanges.append(exchange)
+        if len(self.surface.exchanges) > self.max_exchanges:
+            del self.surface.exchanges[: len(self.surface.exchanges) - self.max_exchanges]
         self.ledger.record(
             method=exchange.method, url=exchange.url, status=exchange.status,
             source="recording-proxy",
@@ -263,10 +303,7 @@ class RecordingProxy:
             except Exception:
                 pass
         finally:
-            try:
-                writer.close()
-            except Exception:
-                pass
+            await self._close_writer(writer)
 
     async def _forward(self, method: str, target: str,
                        headers: Dict[str, str], body: bytes,
@@ -339,10 +376,7 @@ class RecordingProxy:
             self._record(exchange,
                          elapsed_ms=(time.perf_counter() - started) * 1000.0)
         finally:
-            try:
-                upstream_writer.close()
-            except Exception:
-                pass
+            await self._close_writer(upstream_writer)
 
     async def _handle_connect(self, target: str, headers: Dict[str, str],
                               reader: asyncio.StreamReader,
@@ -355,38 +389,39 @@ class RecordingProxy:
             return
         upstream_reader, upstream_writer = await asyncio.wait_for(
             asyncio.open_connection(host, port), timeout=self.timeout)
-        writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        await writer.drain()
+        try:
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
 
-        async def _pump(src: asyncio.StreamReader,
-                        dst: asyncio.StreamWriter) -> None:
-            try:
-                while True:
-                    chunk = await src.read(8192)
-                    if not chunk:
-                        break
-                    dst.write(chunk)
-                    await dst.drain()
-            except Exception:
-                pass
-            finally:
+            async def _pump(src: asyncio.StreamReader,
+                            dst: asyncio.StreamWriter) -> None:
                 try:
-                    dst.close()
+                    while True:
+                        chunk = await asyncio.wait_for(
+                            src.read(8192), timeout=self.timeout)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        await dst.drain()
                 except Exception:
                     pass
+                finally:
+                    await self._close_writer(dst)
 
-        # Metadata only: TLS payload is relayed, never inspected/stored.
-        host_display = f"[{host}]" if ":" in host and not host.startswith("[") else host
-        exchange = _exchange_from_parts(
-            method="CONNECT", url=f"https://{host_display}:{port}/", status=200,
-            request_headers=headers, response_headers={},
-            request_body="", response_body=b"",
-            content_type="", source="recording-proxy",
-        )
-        self._record(exchange,
-                     elapsed_ms=(time.perf_counter() - started) * 1000.0)
-        await asyncio.gather(_pump(reader, upstream_writer),
-                             _pump(upstream_reader, writer))
+            # Metadata only: TLS payload is relayed, never inspected/stored.
+            host_display = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            exchange = _exchange_from_parts(
+                method="CONNECT", url=f"https://{host_display}:{port}/", status=200,
+                request_headers=headers, response_headers={},
+                request_body="", response_body=b"",
+                content_type="", source="recording-proxy",
+            )
+            self._record(exchange,
+                         elapsed_ms=(time.perf_counter() - started) * 1000.0)
+            await asyncio.gather(_pump(reader, upstream_writer),
+                                 _pump(upstream_reader, writer))
+        finally:
+            await self._close_writer(upstream_writer)
 
     def to_dict(self) -> Dict[str, Any]:
         return {

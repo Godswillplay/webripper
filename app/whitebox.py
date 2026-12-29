@@ -594,6 +594,25 @@ def analyse_source_tree(source_dir: str) -> WhiteBoxResult:
             rel_path = str(path)
         routes = _extract_routes(rel_path, lines, text)
         candidates = _extract_candidates(rel_path, lines, routes)
+        # Round-5 crypto/TLS lane: weak-crypto candidates from the same
+        # already-read file (static, POSSIBLE ceiling, evidence redacted).
+        try:
+            from .crypto_tls import analyze_source_crypto
+            for finding in analyze_source_crypto(text, filename=rel_path):
+                candidates.append(SourceCandidate(
+                    kind="crypto-" + str(finding.metadata.get("crypto_kind", "")),
+                    check_family="crypto-tls",
+                    title=finding.title,
+                    description=finding.description,
+                    severity=finding.severity,
+                    file_path=rel_path,
+                    line_number=finding.line_number,
+                    evidence=finding.evidence,
+                    route=_nearest_route(routes, finding.line_number),
+                    signals=["weak-crypto static pattern"],
+                ))
+        except Exception:
+            pass  # candidate generation must never break the whitebox lane
         result.routes.extend(routes)
         result.candidates.extend(candidates)
         result.files_scanned += 1

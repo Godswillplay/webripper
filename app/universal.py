@@ -919,6 +919,11 @@ def run_universal_lanes(settings: Any,
             from .forensics import analyze_forensics
             return analyze_forensics(data.get("forensics") or {}).to_scan_result()
         _run("forensics", _forensics_lane)
+    if data.get("wireless"):
+        def _wireless_lane() -> ScanResult:
+            from .wireless import analyze_wireless
+            return analyze_wireless(data.get("wireless") or {}).to_scan_result()
+        _run("wireless", _wireless_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

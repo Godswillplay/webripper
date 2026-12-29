@@ -990,6 +990,16 @@ class RipperWorker(threading.Thread):
                         "sources": _sr.metadata.get("sources", []),
                         "errors": _sr.metadata.get("errors", []),
                     }
+                if _sr.scanner_name == "wireless" and isinstance(
+                        _sr.metadata, dict) and _sr.metadata.get("summary"):
+                    recon.wireless = {
+                        "summary": _sr.metadata.get("summary", {}),
+                        "access_points": _sr.metadata.get("access_points", []),
+                        "bluetooth_devices": _sr.metadata.get(
+                            "bluetooth_devices", []),
+                        "sources": _sr.metadata.get("sources", []),
+                        "errors": _sr.metadata.get("errors", []),
+                    }
         except Exception as exc:
             _notice("universal lanes", exc)
         try:
@@ -1585,6 +1595,16 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in wireless/RF lane: provided captures/configs/exports only.
+        if (getattr(cfg, "wireless_paths", None) or
+                active_set & {"wireless", "wifi", "wi-fi", "bluetooth",
+                              "ble", "rf"}):
+            try:
+                from .wireless import WirelessScanner
+                scanners.append(WirelessScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -1610,6 +1630,11 @@ class RipperWorker(threading.Thread):
                 "k8s": "container_k8s",
                 "kubernetes": "container_k8s",
                 "container": "container_k8s",
+                "wifi": "wireless",
+                "wi-fi": "wireless",
+                "bluetooth": "wireless",
+                "ble": "wireless",
+                "rf": "wireless",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

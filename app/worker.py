@@ -997,6 +997,19 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("physical lane", exc)
+        try:
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "web3":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    if meta.get("summary"):
+                        recon.web3 = {
+                            "summary": meta.get("summary", {}),
+                            "sources": meta.get("sources", []),
+                            "errors": meta.get("errors", []),
+                        }
+                    break
+        except Exception as exc:
+            _notice("web3 lane", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1673,6 +1686,16 @@ class RipperWorker(threading.Thread):
                 scanners.append(PhysicalScanner(rip_report, cfg, self._on_progress))
             except ImportError:
                 pass
+        # Opt-in blockchain/Web3 lane: provided contract/wallet/RPC
+        # data only, offline, no chain interaction.
+        if (getattr(cfg, "web3_paths", None) or
+                active_set & {"web3", "blockchain", "smart-contract",
+                              "smart_contract", "solidity"}):
+            try:
+                from .web3 import Web3Scanner
+                scanners.append(Web3Scanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
 
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
@@ -1716,6 +1739,10 @@ class RipperWorker(threading.Thread):
                 "access-control": "physical",
                 "bios": "physical",
                 "usb": "physical",
+                "blockchain": "web3",
+                "smart-contract": "web3",
+                "smart_contract": "web3",
+                "solidity": "web3",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

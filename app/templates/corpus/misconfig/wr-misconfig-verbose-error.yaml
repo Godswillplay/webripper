@@ -1,0 +1,34 @@
+id: wr-misconfig-verbose-error
+
+info:
+  name: Verbose stack trace in error response
+  author: webripper
+  severity: medium
+  description: Error responses include stack traces with file paths and framework internals.
+  tags:
+    - misconfig
+    - debug
+  classification:
+    cwe-id: CWE-209
+  remediation: Return generic error pages and log details server-side only.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/wr-error-probe-500"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Traceback'
+          - 'Stack trace'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-verbose-error"

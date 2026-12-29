@@ -1,0 +1,38 @@
+id: wr-misconfig-graphql-introspection
+
+info:
+  name: GraphQL introspection enabled
+  author: webripper
+  severity: medium
+  description: GraphQL introspection answers, revealing the complete schema including mutations.
+  tags:
+    - misconfig
+    - graphql
+    - api
+  classification:
+    cwe-id: CWE-200
+  remediation: Disable introspection in production.
+
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/graphql"
+    headers:
+      Content-Type: 'application/json'
+    body: '{"query":"{__schema{queryType{name}}}"}'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '__schema'
+          - 'queryType'
+        case-insensitive: true
+    negative-control:
+      method: POST
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-graphql-introspection"

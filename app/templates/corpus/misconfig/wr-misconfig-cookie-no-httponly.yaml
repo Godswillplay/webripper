@@ -1,0 +1,31 @@
+id: wr-misconfig-cookie-no-httponly
+
+info:
+  name: Session cookie without HttpOnly
+  author: webripper
+  severity: medium
+  description: A cookie is set on the landing response; check whether session cookies carry HttpOnly/Secure/SameSite.
+  tags:
+    - misconfig
+    - cookie
+  classification:
+    cwe-id: CWE-1004
+  remediation: Set HttpOnly, Secure and SameSite on session cookies.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Set-Cookie:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-cookie-no-httponly"

@@ -1,0 +1,35 @@
+id: wr-misconfig-swagger-ui
+
+info:
+  name: Swagger UI publicly reachable
+  author: webripper
+  severity: medium
+  description: Interactive API documentation is public, handing out every endpoint and schema.
+  tags:
+    - misconfig
+    - api
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: Require authentication for API docs in production.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/swagger-ui.html"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Swagger UI'
+          - 'swagger'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-swagger-ui"

@@ -1,0 +1,34 @@
+id: wr-debug-laravel-telescope
+
+info:
+  name: Laravel Telescope reachable
+  author: webripper
+  severity: high
+  description: Telescope's request inspector appears reachable; it records queries, jobs and sometimes credentials.
+  tags:
+    - debug
+    - laravel
+  classification:
+    cwe-id: CWE-200
+  remediation: Disable Telescope in production or gate it behind strict authorization.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/telescope"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Laravel Telescope'
+          - 'telescope'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-laravel-telescope"

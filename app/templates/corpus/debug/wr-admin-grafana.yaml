@@ -1,0 +1,34 @@
+id: wr-admin-grafana
+
+info:
+  name: Grafana login reachable
+  author: webripper
+  severity: low
+  description: Grafana is exposed to the internet; dashboards often leak internal topology and data-source details.
+  tags:
+    - admin
+    - monitoring
+  classification:
+    cwe-id: CWE-200
+  remediation: Put Grafana behind SSO or a private network.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/grafana/login"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Grafana'
+          - 'Welcome to Grafana'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-grafana"

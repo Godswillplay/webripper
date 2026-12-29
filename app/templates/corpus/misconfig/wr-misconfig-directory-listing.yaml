@@ -1,0 +1,34 @@
+id: wr-misconfig-directory-listing
+
+info:
+  name: Directory listing enabled
+  author: webripper
+  severity: medium
+  description: Autoindex listing exposes file names under /uploads/, including files never linked publicly.
+  tags:
+    - misconfig
+    - exposure
+  classification:
+    cwe-id: CWE-548
+  remediation: Disable autoindex and serve uploads through an authorizing handler.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/uploads/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Index of /'
+          - 'Parent Directory'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-directory-listing"

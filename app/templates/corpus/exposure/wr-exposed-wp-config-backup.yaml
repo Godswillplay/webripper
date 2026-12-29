@@ -1,0 +1,35 @@
+id: wr-exposed-wp-config-backup
+
+info:
+  name: WordPress config backup readable
+  author: webripper
+  severity: critical
+  description: A backup copy of wp-config.php is served as plain text, including database credentials.
+  tags:
+    - exposure
+    - wordpress
+    - config
+  classification:
+    cwe-id: CWE-538
+  remediation: Delete editor/backup copies from the web root and rotate the database password.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/wp-config.php.bak"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'DB_NAME'
+          - 'DB_PASSWORD'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-wp-config-backup"

@@ -1,0 +1,33 @@
+id: wr-misconfig-clickjacking
+
+info:
+  name: Framing protection absent
+  author: webripper
+  severity: low
+  description: Neither X-Frame-Options nor CSP frame-ancestors was observed, so pages may be framed for clickjacking.
+  tags:
+    - misconfig
+    - headers
+  classification:
+    cwe-id: CWE-1021
+  remediation: Send X-Frame-Options DENY/SAMEORIGIN or a CSP frame-ancestors directive.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'X-Frame-Options'
+          - 'frame-ancestors'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-clickjacking"

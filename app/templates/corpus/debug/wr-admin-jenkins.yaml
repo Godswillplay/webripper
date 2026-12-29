@@ -1,0 +1,34 @@
+id: wr-admin-jenkins
+
+info:
+  name: Jenkins console reachable
+  author: webripper
+  severity: medium
+  description: A Jenkins login is exposed; CI consoles are high-value targets for credential attacks and plugin exploits.
+  tags:
+    - admin
+    - ci
+  classification:
+    cwe-id: CWE-284
+  remediation: Place Jenkins behind SSO/VPN and keep it patched.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/jenkins/login"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Jenkins'
+          - 'Sign in'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-jenkins"

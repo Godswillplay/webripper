@@ -1,0 +1,35 @@
+id: wr-debug-actuator-mappings
+
+info:
+  name: Spring actuator mappings open
+  author: webripper
+  severity: medium
+  description: Actuator /mappings lists every route and handler, giving an attacker a complete map of the application.
+  tags:
+    - debug
+    - spring
+    - actuator
+  classification:
+    cwe-id: CWE-200
+  remediation: Lock actuator endpoints behind admin authentication.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/mappings"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'dispatcherServlets'
+          - 'handler'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-actuator-mappings"

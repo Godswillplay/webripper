@@ -1,0 +1,34 @@
+id: wr-admin-adminer
+
+info:
+  name: Adminer database UI reachable
+  author: webripper
+  severity: high
+  description: Adminer is reachable; a single database credential turns it into full data access.
+  tags:
+    - admin
+    - database
+  classification:
+    cwe-id: CWE-284
+  remediation: Remove Adminer from production hosts.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/adminer.php"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Adminer'
+          - 'login'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-adminer"

@@ -1,0 +1,35 @@
+id: wr-debug-actuator-env
+
+info:
+  name: Spring actuator env endpoint open
+  author: webripper
+  severity: high
+  description: Spring Boot actuator /env is unauthenticated, exposing configuration properties and profile names.
+  tags:
+    - debug
+    - spring
+    - actuator
+  classification:
+    cwe-id: CWE-200
+  remediation: Require authentication for actuator endpoints and expose only health/info publicly.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/env"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'propertySources'
+          - 'activeProfiles'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-actuator-env"

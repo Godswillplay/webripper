@@ -1,0 +1,36 @@
+id: wr-exposed-dotenv
+
+info:
+  name: Environment file readable over HTTP
+  author: webripper
+  severity: critical
+  description: A dotenv file answers over HTTP, which usually means application secrets are downloadable by anyone.
+  tags:
+    - exposure
+    - config
+    - secrets
+  classification:
+    cwe-id: CWE-538
+  remediation: Move the file outside the web root and rotate every secret it contained.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.env"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'APP_KEY'
+          - 'DB_PASSWORD'
+          - 'DATABASE_URL'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-dotenv"

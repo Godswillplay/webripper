@@ -1,0 +1,33 @@
+id: wr-exposed-git-head
+
+info:
+  name: Git HEAD reference readable
+  author: webripper
+  severity: medium
+  description: The Git HEAD reference is readable, confirming a served checkout and leaking the deployed branch name.
+  tags:
+    - exposure
+    - vcs
+  classification:
+    cwe-id: CWE-200
+  remediation: Deny access to .git paths at the edge.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.git/HEAD"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'ref: refs/heads/'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-git-head"

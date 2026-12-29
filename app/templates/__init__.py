@@ -43,6 +43,17 @@ from .selection import (
 )
 from .yaml_loader import YamlParseError, load_yaml
 
+
+def builtin_corpus_dir() -> str:
+    """Path to WebRipper's built-in original template corpus."""
+    import os
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus")
+
+
+def load_builtin_corpus():
+    """Load the built-in corpus; returns (templates, skip_records)."""
+    return load_templates_from_dir(builtin_corpus_dir())
+
 __all__ = [
     "Template",
     "TemplateExtractor",
@@ -56,6 +67,8 @@ __all__ = [
     "TemplateSkipRecord",
     "HostCalibration",
     "body_similarity",
+    "builtin_corpus_dir",
+    "load_builtin_corpus",
     "calibration_url",
     "cluster_key",
     "cluster_template_requests",

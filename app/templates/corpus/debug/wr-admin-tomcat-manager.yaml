@@ -1,0 +1,33 @@
+id: wr-admin-tomcat-manager
+
+info:
+  name: Tomcat manager console reachable
+  author: webripper
+  severity: high
+  description: The Tomcat manager console answers; with weak or default credentials it allows WAR deployment and code execution.
+  tags:
+    - admin
+    - tomcat
+  classification:
+    cwe-id: CWE-284
+  remediation: Remove the manager app or restrict it to an admin network with strong credentials.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/manager/html"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Tomcat Web Application Manager'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-tomcat-manager"

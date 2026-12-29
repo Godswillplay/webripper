@@ -1,0 +1,34 @@
+id: wr-debug-rails-info
+
+info:
+  name: Rails info page reachable
+  author: webripper
+  severity: medium
+  description: The Rails info page discloses framework and Ruby versions plus middleware stack.
+  tags:
+    - debug
+    - rails
+  classification:
+    cwe-id: CWE-200
+  remediation: Remove or authenticate the rails/info routes outside development.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/rails/info/properties"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Rails version'
+          - 'Ruby version'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-rails-info"

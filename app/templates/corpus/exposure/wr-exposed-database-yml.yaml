@@ -1,0 +1,35 @@
+id: wr-exposed-database-yml
+
+info:
+  name: Rails database config readable
+  author: webripper
+  severity: critical
+  description: Rails database.yml is served, typically including host, user and password for the production database.
+  tags:
+    - exposure
+    - rails
+    - config
+  classification:
+    cwe-id: CWE-538
+  remediation: Serve only the public directory; rotate the database credentials.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/config/database.yml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'adapter:'
+          - 'database:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-database-yml"

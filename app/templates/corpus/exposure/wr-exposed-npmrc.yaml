@@ -1,0 +1,35 @@
+id: wr-exposed-npmrc
+
+info:
+  name: npm config with registry token readable
+  author: webripper
+  severity: high
+  description: An .npmrc file is served and may contain a registry auth token usable for supply-chain attacks.
+  tags:
+    - exposure
+    - secrets
+    - supply-chain
+  classification:
+    cwe-id: CWE-538
+  remediation: Revoke the token and keep .npmrc out of deployed artifacts.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.npmrc"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '_authToken'
+          - 'registry='
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-npmrc"

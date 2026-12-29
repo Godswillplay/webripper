@@ -156,6 +156,9 @@ class RipperSettings:
     auth_contexts_file: str = ""  # Optional YAML/JSON file with named auth contexts
     auth_probe_url: str = ""    # Optional session-validity probe URL
     auth_probe_marker: str = "" # Optional expected substring in probe response
+    browser_session_file: str = ""  # Exported browser session JSON (cookie-editor etc.)
+    renderer_dir: str = ""      # Write disclosure/issue/CSV renderer drafts here
+    renderer_formats: str = ""  # Comma list: hackerone,csv,github,jira (default all)
 
     # Dual-identity differential scanning (BOLA/IDOR & BFLA)
     identity_a_cookie: str = ""
@@ -206,6 +209,7 @@ class RipperSettings:
     engagement_memory: bool = True  # per-target SQLite run memory + diff (CLI)
     engagement_db_path: str = ""    # override engagement DB path
     template_dir: str = ""        # Directory of YAML HTTP check templates
+    template_corpus: bool = False  # Run the built-in original template corpus
     template_tags: str = ""       # Comma-separated template tag filter
     template_severity: str = ""   # Comma-separated template severity filter
     template_kev_only: bool = False  # Filter templates to local CISA KEV CVE IDs
@@ -279,6 +283,9 @@ class RipperSettings:
             "auth_contexts_file": self.auth_contexts_file,
             "auth_probe_url": self.auth_probe_url,
             "auth_probe_marker": self.auth_probe_marker,
+            "browser_session_file": self.browser_session_file,
+            "renderer_dir": self.renderer_dir,
+            "renderer_formats": self.renderer_formats,
             "proxy": self.proxy,
             "custom_headers": self.custom_headers,
             "user_agent": self.user_agent,
@@ -321,6 +328,7 @@ class RipperSettings:
             "scan_oauth": self.scan_oauth,
             "engagement_memory": self.engagement_memory,
             "template_dir": self.template_dir,
+            "template_corpus": self.template_corpus,
             "template_tags": self.template_tags,
             "template_severity": self.template_severity,
             "template_kev_only": self.template_kev_only,

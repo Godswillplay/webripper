@@ -1,0 +1,33 @@
+id: wr-misconfig-trace-method
+
+info:
+  name: HTTP TRACE method enabled
+  author: webripper
+  severity: low
+  description: The server answers TRACE requests, which can reflect headers back to the caller (XST class).
+  tags:
+    - misconfig
+    - http
+  classification:
+    cwe-id: CWE-693
+  remediation: Disable TRACE at the web server.
+
+http:
+  - method: TRACE
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'TRACE'
+        case-insensitive: true
+    negative-control:
+      method: TRACE
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-trace-method"

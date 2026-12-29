@@ -1,0 +1,34 @@
+id: wr-debug-django-debug-page
+
+info:
+  name: Django debug error page enabled
+  author: webripper
+  severity: medium
+  description: Django returns its debug error page, which prints settings, stack traces and local variables.
+  tags:
+    - debug
+    - django
+  classification:
+    cwe-id: CWE-489
+  remediation: Set DEBUG=False in production and configure ALLOWED_HOSTS.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/wr-nonexistent-debug-probe/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Django'
+          - 'DEBUG = True'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-django-debug-page"

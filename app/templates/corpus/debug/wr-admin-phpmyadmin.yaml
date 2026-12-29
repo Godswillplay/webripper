@@ -1,0 +1,35 @@
+id: wr-admin-phpmyadmin
+
+info:
+  name: phpMyAdmin reachable
+  author: webripper
+  severity: high
+  description: phpMyAdmin is internet-facing, inviting credential guessing against the database directly.
+  tags:
+    - admin
+    - database
+    - php
+  classification:
+    cwe-id: CWE-284
+  remediation: Remove phpMyAdmin from production or restrict by IP and MFA.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/phpmyadmin/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'phpMyAdmin'
+          - 'pma_username'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-phpmyadmin"

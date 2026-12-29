@@ -1,0 +1,35 @@
+id: wr-misconfig-openapi-spec
+
+info:
+  name: OpenAPI specification downloadable
+  author: webripper
+  severity: low
+  description: The OpenAPI document is downloadable, mapping the full API surface for attackers.
+  tags:
+    - misconfig
+    - api
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: Gate the specification behind authentication if the API is not public.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/openapi.json"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"openapi"'
+          - '"paths"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-openapi-spec"

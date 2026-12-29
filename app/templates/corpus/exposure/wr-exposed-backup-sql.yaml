@@ -1,0 +1,35 @@
+id: wr-exposed-backup-sql
+
+info:
+  name: Database backup dump downloadable
+  author: webripper
+  severity: critical
+  description: A SQL dump is downloadable from the web root, handing out schema and possibly row data.
+  tags:
+    - exposure
+    - backup
+    - database
+  classification:
+    cwe-id: CWE-538
+  remediation: Store backups outside the web root with access control; assume the dump is compromised.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/backup.sql"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'CREATE TABLE'
+          - 'INSERT INTO'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-backup-sql"

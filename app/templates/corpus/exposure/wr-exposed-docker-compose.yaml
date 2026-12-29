@@ -1,0 +1,35 @@
+id: wr-exposed-docker-compose
+
+info:
+  name: Compose file readable
+  author: webripper
+  severity: high
+  description: A docker-compose file is served, revealing service topology, images and sometimes inline credentials.
+  tags:
+    - exposure
+    - config
+    - docker
+  classification:
+    cwe-id: CWE-538
+  remediation: Keep deployment manifests out of the web root.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/docker-compose.yml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'services:'
+          - 'image:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-docker-compose"

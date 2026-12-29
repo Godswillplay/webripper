@@ -1,0 +1,35 @@
+id: wr-exposed-server-status
+
+info:
+  name: Apache server-status reachable
+  author: webripper
+  severity: medium
+  description: mod_status output is public, leaking request lines, client addresses and internal vhost details.
+  tags:
+    - exposure
+    - apache
+    - debug
+  classification:
+    cwe-id: CWE-200
+  remediation: Restrict server-status to localhost or an admin network.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/server-status"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Apache Server Status'
+          - 'Server uptime'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-server-status"

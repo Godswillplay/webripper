@@ -92,6 +92,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auth-context", dest="auth_context", default="", help="Named auth context to use and tag findings with")
     p.add_argument("--auth-contexts-file", dest="auth_contexts_file", default="", help="YAML/JSON file defining named auth contexts")
     p.add_argument("--auth-probe-url", dest="auth_probe_url", default="", help="Session-validity probe URL for active auth context")
+    p.add_argument("--browser-session", dest="browser_session_file", default="", help="Exported browser session JSON (cookie-editor/EditThisCookie/Playwright storage state) imported as auth contexts; values never written to reports")
+    p.add_argument("--renderers-dir", dest="renderer_dir", default="", help="Write human-review renderer drafts (HackerOne-style, CSV, GitHub/Jira issues) to this directory; never auto-submits")
+    p.add_argument("--renderer-formats", dest="renderer_formats", default="", help="Comma-separated renderer formats: hackerone,csv,github,jira (default: all)")
     p.add_argument("--auth-probe-marker", dest="auth_probe_marker", default="", help="Expected response marker confirming auth session validity")
     p.add_argument("--robots", "--respect-robots", dest="respect_robots", action="store_true", help="Respect robots.txt disallow rules")
     p.add_argument("--no-dynamic", dest="no_dynamic", action="store_true", help="Disable Playwright dynamic browser capture")
@@ -102,6 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wordlist", default="", help="Custom wordlist file path for path/directory discovery")
     p.add_argument("--no-scenarios", action="store_true", help="Disable Scenario Intelligence (#21) canary probes")
     p.add_argument("--template-dir", "--templates-dir", dest="template_dir", default="", help="Directory containing YAML HTTP check templates")
+    p.add_argument("--template-corpus", dest="template_corpus", action="store_true", help="Run the built-in original template corpus (44 checks; combine with tags/severity/KEV filters)")
     p.add_argument("--template-tags", dest="template_tags", default="", help="Comma-separated template tags to select")
     p.add_argument("--template-severity", dest="template_severity", default="", help="Comma-separated template severities to select (e.g. high,critical)")
     p.add_argument("--template-kev-only", dest="template_kev_only", action="store_true", help="Run only templates whose CVE IDs appear in local CISA KEV intel")
@@ -1419,6 +1423,9 @@ def _scan_target(
         auth_contexts_file=getattr(opts, "auth_contexts_file", "") or "",
         auth_probe_url=getattr(opts, "auth_probe_url", "") or "",
         auth_probe_marker=getattr(opts, "auth_probe_marker", "") or "",
+        browser_session_file=getattr(opts, "browser_session_file", "") or "",
+        renderer_dir=getattr(opts, "renderer_dir", "") or "",
+        renderer_formats=getattr(opts, "renderer_formats", "") or "",
         respect_robots=bool(getattr(opts, "respect_robots", False)),
         dynamic_capture=not getattr(opts, "no_dynamic", False),
         include_external=include_ext,
@@ -1468,6 +1475,7 @@ def _scan_target(
         scan_llmapp=bool(getattr(opts, "llmapp", False)),
         scan_mcptarget=bool(getattr(opts, "mcptarget", False)),
         template_dir=getattr(opts, "template_dir", "") or "",
+        template_corpus=bool(getattr(opts, "template_corpus", False)),
         template_tags=getattr(opts, "template_tags", "") or "",
         template_severity=getattr(opts, "template_severity", "") or "",
         template_kev_only=bool(getattr(opts, "template_kev_only", False)),
@@ -1853,6 +1861,16 @@ def _scan_target(
             save_sarif_report(report, out_sarif, include_all=bool(getattr(opts, "sarif_all", False)))
             if not opts.quiet:
                 print(f"  SARIF:  {_green(os.path.abspath(out_sarif))}")
+
+        # Human-review renderer drafts (files only, never submitted)
+        renderer_dir = getattr(opts, "renderer_dir", "") or ""
+        if renderer_dir:
+            from .renderers import write_renderers
+            formats = [f for f in (getattr(opts, "renderer_formats", "") or "").split(",") if f.strip()] or None
+            written = write_renderers(report, renderer_dir, formats=formats)
+            if not opts.quiet:
+                for fmt, paths in written.items():
+                    print(f"  {fmt}: {len(paths)} draft file(s) in {_green(os.path.abspath(renderer_dir))}")
 
         # Baseline Diffing
         if getattr(opts, "diff", None):

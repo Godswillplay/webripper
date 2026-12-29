@@ -1,0 +1,32 @@
+id: wr-misconfig-missing-hsts
+
+info:
+  name: HSTS header absent on HTTPS response
+  author: webripper
+  severity: low
+  description: No Strict-Transport-Security header was observed, leaving downgrade room on first visits.
+  tags:
+    - misconfig
+    - headers
+  classification:
+    cwe-id: CWE-319
+  remediation: Add HSTS with a long max-age once HTTPS is fully enforced.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Strict-Transport-Security'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-missing-hsts"

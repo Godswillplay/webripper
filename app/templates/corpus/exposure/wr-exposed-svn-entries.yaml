@@ -1,0 +1,34 @@
+id: wr-exposed-svn-entries
+
+info:
+  name: Subversion metadata readable
+  author: webripper
+  severity: medium
+  description: Subversion working-copy metadata is served, which can reveal the full source tree layout.
+  tags:
+    - exposure
+    - vcs
+  classification:
+    cwe-id: CWE-538
+  remediation: Remove .svn from the deployed tree and deny dot-paths.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.svn/entries"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'dir'
+          - 'svn:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-svn-entries"

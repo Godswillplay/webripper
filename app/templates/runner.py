@@ -1026,6 +1026,9 @@ class TemplateScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
         template_dir = (getattr(self._settings, "template_dir", "") or "").strip()
+        if not template_dir and getattr(self._settings, "template_corpus", False):
+            from . import builtin_corpus_dir
+            template_dir = builtin_corpus_dir()
         if not template_dir:
             return self._build_result(
                 start,

@@ -988,16 +988,41 @@ class RipperWorker(threading.Thread):
         if self._auth_manager is not None:
             return
         ctx_file = (getattr(self.settings, "auth_contexts_file", "") or "").strip()
+        browser_session = (getattr(self.settings, "browser_session_file", "") or "").strip()
         probe_url = (getattr(self.settings, "auth_probe_url", "") or "").strip()
         probe_marker = (getattr(self.settings, "auth_probe_marker", "") or "").strip()
         active_name = (getattr(self.settings, "auth_context_name", "") or "").strip()
-        if not ctx_file and not probe_url:
+        if not ctx_file and not probe_url and not browser_session:
             return
         try:
             from .auth_context import AuthContext, AuthContextManager, load_auth_contexts_file
-            if ctx_file:
-                contexts = load_auth_contexts_file(ctx_file)
-                self._auth_manager = AuthContextManager(contexts, active_name=active_name)
+            if ctx_file or browser_session:
+                contexts = load_auth_contexts_file(ctx_file) if ctx_file else {}
+                self._auth_manager = AuthContextManager(
+                    contexts, active_name=active_name if active_name in contexts else "")
+                if browser_session:
+                    from .browser_session import (
+                        load_browser_session_file, register_imported_session)
+                    imported = load_browser_session_file(
+                        browser_session,
+                        probe_url=probe_url,
+                        probe_marker=probe_marker,
+                    )
+                    register_imported_session(
+                        self._auth_manager, imported,
+                        activate=not active_name)
+                    if active_name and self._auth_manager.get(active_name):
+                        self._auth_manager.set_active(active_name)
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=(
+                            "Imported browser session: "
+                            f"{len(imported.cookie_names)} cookie(s) across "
+                            f"{len(imported.domains)} domain(s), "
+                            f"{len(imported.expired_names)} expired dropped "
+                            "(values redacted)."
+                        ),
+                    ))
             elif probe_url:
                 name = active_name or "default"
                 auth_cookie = getattr(self.settings, "auth_cookie", "") or getattr(self.settings, "custom_cookies", "") or ""
@@ -1406,7 +1431,7 @@ class RipperWorker(threading.Thread):
                 pass
 
         # Native YAML HTTP Template-Check Engine
-        if (getattr(cfg, "template_dir", "") or "").strip() or "templates" in active_set:
+        if (getattr(cfg, "template_dir", "") or "").strip() or getattr(cfg, "template_corpus", False) or "templates" in active_set:
             try:
                 from .templates.runner import TemplateScanner
                 scanners.append(TemplateScanner(rip_report, cfg, self._on_progress))

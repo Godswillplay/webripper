@@ -1,0 +1,35 @@
+id: wr-exposed-git-config
+
+info:
+  name: Git repository config readable
+  author: webripper
+  severity: high
+  description: The .git directory is served, exposing repository layout and remote URLs and enabling source reconstruction.
+  tags:
+    - exposure
+    - vcs
+    - config
+  classification:
+    cwe-id: CWE-538
+  remediation: Block dot-directories at the web server and deploy from an exported tree, not a checkout.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.git/config"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '[core]'
+          - 'repositoryformatversion'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-git-config"

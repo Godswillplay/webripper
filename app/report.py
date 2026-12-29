@@ -362,6 +362,47 @@ def _render_ledger_sections_html(report: ReconReport) -> str:
     return out
 
 
+def _render_hypothesis_section_html(report: ReconReport) -> str:
+    """Render the hypothesis ledger: ranked expectations and outcomes."""
+    ledger = getattr(report, "hypothesis_ledger", None) or {}
+    summary = ledger.get("summary") or {}
+    hyps = ledger.get("hypotheses") or []
+    if not summary or not hyps:
+        return ""
+    counts = summary.get("counts") or {}
+    pills = "".join(
+        f'<span class="badge" style="background:#334155">{_esc(k)}: {counts.get(k, 0)}</span>'
+        for k in ("confirmed", "refuted", "inconclusive", "skipped", "pending"))
+    budget = summary.get("budget") or {}
+    budget_line = (
+        f"Planned requests: {summary.get('estimated_requests', 0)}"
+        + (f" / budget {budget['request_budget']}" if budget.get("request_budget") else "")
+        + (f"; time budget {budget['time_budget_seconds']}s" if budget.get("time_budget_seconds") else "")
+        + f"; cap {summary.get('cap', 0)} (dropped {summary.get('dropped_over_cap', 0)}).")
+    out = (
+        '<section id="hypotheses">\n<h2>Hypothesis Ledger</h2>\n'
+        '<p class="section-note">Ranked, priced expectations generated from the '
+        'discovered surface. Confirmed requires a matching finding; refuted '
+        'entries are negative results (tested, nothing found).</p>\n'
+        f'<div class="severity-badges">{pills}</div>\n'
+        f"<p>{_esc(budget_line)}</p>\n"
+        '<table class="wide-table"><thead><tr><th>ID</th><th>Priority</th>'
+        '<th>Check</th><th>Endpoint</th><th>Signals</th><th>Est. req</th>'
+        '<th>State</th><th>Outcome</th></tr></thead><tbody>\n'
+    )
+    for h in hyps[:100]:
+        out += (
+            f"<tr><td class='mono'>{_esc(h.get('id', ''))}</td>"
+            f"<td>{float(h.get('priority', 0)):.0f}</td>"
+            f"<td>{_esc(h.get('check_family', ''))}</td>"
+            f"<td class='mono'>{_esc(h.get('method', ''))} {_esc(h.get('endpoint', ''))}</td>"
+            f"<td>{_esc('; '.join(h.get('signals') or []))}</td>"
+            f"<td>{h.get('estimated_requests', 0)}</td>"
+            f"<td>{_esc(h.get('state', ''))}</td>"
+            f"<td>{_esc(h.get('outcome_reason', ''))}</td></tr>\n")
+    out += "</tbody></table>\n</section>\n"
+    return out
+
 def _render_anomalies_section_html(anomaly_summary: Dict[str, Any]) -> str:
     """Render operational anomalies section (separate from vulnerabilities)."""
     total = int(anomaly_summary.get("total", 0) or 0)
@@ -574,6 +615,7 @@ def generate_html_report(report: ReconReport) -> str:
 
     # Findings Summary grouped by confidence (VERIFIED first) with proof attached indicator
     html += _render_findings_summary_html(findings_summary)
+    html += _render_hypothesis_section_html(report)
     html += _render_ledger_sections_html(report)
 
     # Scan Plan (Estimated vs Actual) when recorded
@@ -1029,6 +1071,7 @@ def generate_json_report(report: ReconReport) -> str:
         "ai_summary": raw.get("ai_summary", ""),
         "exchange_ledger": raw.get("exchange_ledger", {}),
         "coverage_ledger": raw.get("coverage_ledger", {}),
+        "hypothesis_ledger": raw.get("hypothesis_ledger", {}),
     }
     if raw.get("unreachable"):
         data["unreachable"] = True

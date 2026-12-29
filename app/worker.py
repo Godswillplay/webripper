@@ -181,6 +181,8 @@ class RipperWorker(threading.Thread):
             any_http_block = False
             self._traffic_ledger = TrafficLedger()
             self._outcome_matrix = OutcomeMatrix()
+            from .hypothesis import IntentPlanner
+            self._planner = IntentPlanner(settings=self.settings)
 
             for i, target_url in enumerate(targets):
                 if self._is_cancelled:
@@ -663,10 +665,21 @@ class RipperWorker(threading.Thread):
         try:
             ledger = getattr(self, "_traffic_ledger", None)
             if ledger is None:
-                return
+                ledger = TrafficLedger()
+                self._traffic_ledger = ledger
             bind_finding_exchanges(recon, ledger)
             matrix = build_outcome_matrix(
                 recon, ledger, getattr(self, "_outcome_matrix", None))
+            planner = getattr(self, "_planner", None)
+            if planner is not None and planner.enabled:
+                if not planner.ledger.hypotheses:
+                    planner.ingest(recon, getattr(recon, "rip_report", None),
+                                   recon.url)
+                planner.resolve(
+                    recon, ledger, final=True,
+                    wrap_reason="cancelled" if self._is_cancelled else "scan complete")
+                planner.apply_to_coverage(matrix)
+                recon.hypothesis_ledger = planner.ledger.to_dict()
             recon.exchange_ledger = ledger.to_dict()
             recon.coverage_ledger = matrix.to_dict()
         except Exception as exc:
@@ -957,7 +970,41 @@ class RipperWorker(threading.Thread):
                 message=f"Scan plan estimate notice: {exc}",
             ))
 
-        for scanner in scanners:
+        # Hypothesis ledger + deterministic planner: rank what the surface
+        # suggests, price it against budgets, and let it order execution.
+        planner = getattr(self, "_planner", None)
+        if planner is None:
+            from .hypothesis import IntentPlanner
+            planner = IntentPlanner(settings=cfg)
+            self._planner = planner
+        if planner.enabled:
+            try:
+                planner.ingest(recon, rip_report, cfg.url)
+                top = planner.ledger.hypotheses[:3]
+                summary = planner.ledger.summary()
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=(
+                        f"Hypothesis planner: {summary['total']} hypotheses, "
+                        f"~{summary['estimated_requests']} planned requests"
+                        + ("; top: " + "; ".join(
+                            f"{h.check_family} {h.endpoint} ({h.priority:.0f})"
+                            for h in top) if top else "")
+                    ),
+                    phase="Hypothesis Planner",
+                ))
+                recon.hypothesis_ledger = planner.ledger.to_dict()
+            except Exception as exc:
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Hypothesis planner notice: {exc}",
+                ))
+
+        remaining = list(scanners)
+        while remaining:
+            if planner.enabled:
+                remaining = planner.order_scanners(remaining)
+            scanner = remaining.pop(0)
             scanner._recon = recon
             self._pause_event.wait()
             if self._is_cancelled:
@@ -966,6 +1013,24 @@ class RipperWorker(threading.Thread):
                     message="Audit scan aborted by operator.",
                 ))
                 break
+
+            if planner.enabled:
+                from .hypothesis import ACTIVE_SCANNERS
+                actual_requests = len(
+                    getattr(getattr(self, "_traffic_ledger", None), "rows", [])
+                    or [])
+                exhausted = planner.budget_exhausted(actual_requests)
+                if exhausted and scanner.name.lower() in ACTIVE_SCANNERS:
+                    planner.skip_scanner(scanner.name.lower(), exhausted)
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=(
+                            f"Hypothesis planner wrap-up: skipping "
+                            f"{scanner.name} ({exhausted})"),
+                        phase="Hypothesis Planner",
+                    ))
+                    continue
+                planner.mark_testing(scanner.name.lower())
 
             self._on_progress(ProgressEvent(
                 event_type=EventType.PHASE_CHANGE,
@@ -986,6 +1051,16 @@ class RipperWorker(threading.Thread):
                     event_type=EventType.LOG,
                     message=f"Scanner error ({scanner.name}): {exc}",
                 ))
+
+            # New surface (discovery findings, technologies) can raise new
+            # hypotheses; merge and re-price before choosing what runs next.
+            if planner.enabled and remaining:
+                try:
+                    planner.ingest(recon, rip_report, cfg.url)
+                    planner.resolve(recon, getattr(self, "_traffic_ledger", None))
+                    recon.hypothesis_ledger = planner.ledger.to_dict()
+                except Exception:
+                    pass
 
         # Permanent / Stored XSS rescan: revisit render pages if stored-content probes were submitted
         if not self._is_cancelled:

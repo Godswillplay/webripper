@@ -183,6 +183,11 @@ class RipperSettings:
     authorized: bool = False      # Explicit authorization scope for active verification modules
     enable_dedup: bool = True     # SimHash clustering and submission quality guard
     feedback_profile: str = ""    # Local feedback profile name (suppression & downranking)
+    hypothesis_planner_enabled: bool = True   # deterministic hypothesis ledger + planner
+    hypothesis_max: int = 250                 # cap on tracked hypotheses
+    hypothesis_request_budget: int = 0        # 0 = unlimited planned requests
+    hypothesis_time_budget_seconds: float = 0.0  # 0 = unlimited planner time
+    enable_llm_hypothesis_proposer: bool = False  # model may propose, never judge
     active_scanners: List[str] = field(default_factory=list)  # explicit scanner whitelist
     wordlist_path: str = ""     # custom wordlist override
 
@@ -253,6 +258,11 @@ class RipperSettings:
             "authorized": self.authorized,
             "enable_dedup": self.enable_dedup,
             "feedback_profile": self.feedback_profile,
+            "hypothesis_planner_enabled": self.hypothesis_planner_enabled,
+            "hypothesis_max": self.hypothesis_max,
+            "hypothesis_request_budget": self.hypothesis_request_budget,
+            "hypothesis_time_budget_seconds": self.hypothesis_time_budget_seconds,
+            "enable_llm_hypothesis_proposer": self.enable_llm_hypothesis_proposer,
             "identity_a_cookie": self.identity_a_cookie,
             "identity_a_token": self.identity_a_token,
             "identity_b_cookie": self.identity_b_cookie,
@@ -710,6 +720,7 @@ class ReconReport:
     unreachable: bool = False
     exchange_ledger: dict = field(default_factory=dict)
     coverage_ledger: dict = field(default_factory=dict)
+    hypothesis_ledger: dict = field(default_factory=dict)
 
     @property
     def scans(self) -> List[ScanResult]:
@@ -791,6 +802,7 @@ class ReconReport:
             "ai_summary": self.ai_summary,
             "exchange_ledger": self.exchange_ledger,
             "coverage_ledger": self.coverage_ledger,
+            "hypothesis_ledger": self.hypothesis_ledger,
         }
         if getattr(self, "unreachable", False):
             d["unreachable"] = True

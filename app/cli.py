@@ -106,6 +106,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--access", dest="scan_access", action="store_true", default=True, help="Enable forwarding-header trust and SSRF canary checks (default: on, skipped in quick profile)")
     p.add_argument("--no-access", dest="scan_access", action="store_false", help="Disable forwarding-header trust and SSRF canary checks")
     p.add_argument("--business-logic", dest="scan_business_logic", action="store_true", help="Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in)")
+    p.add_argument("--hypothesis-max", dest="hypothesis_max", type=int, default=250, help="Cap on tracked planner hypotheses (default: 250)")
+    p.add_argument("--budget-requests", dest="hypothesis_request_budget", type=int, default=0, help="Planner request budget; active checks wrap up when spent (0 = unlimited)")
+    p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=float, default=0.0, help="Planner time budget in seconds; active checks wrap up when spent (0 = unlimited)")
+    p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
     p.add_argument("--llm", "--llmapp", dest="llmapp", action="store_true", help="Enable AI/LLM prompt injection canary scanner")
     p.add_argument("--mcp-target", dest="mcptarget", action="store_true", help="Enable MCP target auditor")
@@ -967,6 +971,10 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         ),
         scan_access=bool(getattr(opts, "scan_access", True)),
         scan_business_logic=bool(getattr(opts, "scan_business_logic", False)),
+        hypothesis_planner_enabled=not bool(getattr(opts, "no_planner", False)),
+        hypothesis_max=max(1, int(getattr(opts, "hypothesis_max", 250) or 250)),
+        hypothesis_request_budget=max(0, int(getattr(opts, "hypothesis_request_budget", 0) or 0)),
+        hypothesis_time_budget_seconds=max(0.0, float(getattr(opts, "hypothesis_time_budget_seconds", 0.0) or 0.0)),
         scan_graphql=bool(getattr(opts, "graphql", False)),
         scan_llmapp=bool(getattr(opts, "llmapp", False)),
         scan_mcptarget=bool(getattr(opts, "mcptarget", False)),

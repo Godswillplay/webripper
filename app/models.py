@@ -279,6 +279,7 @@ class RipperSettings:
     whitebox_source_dir: str = ""  # Opt-in local source tree for white-box lane
     mobile_artifact: str = ""      # Opt-in Android/iOS app package, dir, or config file
     container_k8s_dir: str = ""    # Opt-in local dir/file: Dockerfile/compose/K8s/image-config audit
+    forensics_paths: List[str] = field(default_factory=list)  # Provided logs/events/listings for forensics/IR lane
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -451,6 +452,7 @@ class RipperSettings:
             "whitebox_source_dir": self.whitebox_source_dir,
             "mobile_artifact": self.mobile_artifact,
             "container_k8s_dir": self.container_k8s_dir,
+            "forensics_paths": list(self.forensics_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,
@@ -985,6 +987,7 @@ class ReconReport:
     whitebox: dict = field(default_factory=dict)
     supply_chain: dict = field(default_factory=dict)
     container_k8s: dict = field(default_factory=dict)
+    forensics: dict = field(default_factory=dict)      # provided-artifact IR analysis (observed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1080,6 +1083,7 @@ class ReconReport:
             "whitebox": self.whitebox,
             "supply_chain": self.supply_chain,
             "container_k8s": self.container_k8s,
+            "forensics": self.forensics,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

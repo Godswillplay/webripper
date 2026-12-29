@@ -980,6 +980,16 @@ class RipperWorker(threading.Thread):
             if universal:
                 recon.scan_results.extend(universal.pop("scan_results", []))
                 recon.universal = universal
+            for _sr in recon.scan_results:
+                if _sr.scanner_name == "forensics" and isinstance(
+                        _sr.metadata, dict) and _sr.metadata.get("summary"):
+                    recon.forensics = {
+                        "summary": _sr.metadata.get("summary", {}),
+                        "iocs": _sr.metadata.get("iocs", []),
+                        "timeline": _sr.metadata.get("timeline", {}),
+                        "sources": _sr.metadata.get("sources", []),
+                        "errors": _sr.metadata.get("errors", []),
+                    }
         except Exception as exc:
             _notice("universal lanes", exc)
         try:
@@ -1563,6 +1573,12 @@ class RipperWorker(threading.Thread):
             try:
                 from .container_k8s import ContainerK8sScanner
                 scanners.append(ContainerK8sScanner(rip_report, cfg, self._on_progress))
+        # Opt-in forensics/IR lane: provided logs/events/listings only.
+        if (getattr(cfg, "forensics_paths", None) or
+                active_set & {"forensics", "ir", "dfir"}):
+            try:
+                from .forensics import ForensicsScanner
+                scanners.append(ForensicsScanner(rip_report, cfg, self._on_progress))
             except ImportError:
                 pass
 
@@ -1583,6 +1599,8 @@ class RipperWorker(threading.Thread):
                 "client": "client_discovery",
                 "client-discovery": "client_discovery",
                 "supply-chain": "supply_chain",
+                "ir": "forensics",
+                "dfir": "forensics",
                 "sbom": "supply_chain",
                 "deps": "supply_chain",
                 "container-k8s": "container_k8s",

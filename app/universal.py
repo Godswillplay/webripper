@@ -912,6 +912,13 @@ def run_universal_lanes(settings: Any,
             payload=str(getattr(settings, "evasion_payload", "") or
                         "webripper-evasion-probe"),
             target_url=getattr(settings, "evasion_target_url", "") or ""))
+    if data.get("forensics"):
+        # Provided-path analysis runs as the worker/CLI forensics scanner;
+        # the universal lane handles the inline bundle only (no duplicates).
+        def _forensics_lane() -> ScanResult:
+            from .forensics import analyze_forensics
+            return analyze_forensics(data.get("forensics") or {}).to_scan_result()
+        _run("forensics", _forensics_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

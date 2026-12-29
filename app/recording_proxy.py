@@ -200,7 +200,7 @@ class RecordingProxy:
         wait_closed = getattr(writer, "wait_closed", None)
         if callable(wait_closed):
             try:
-                await asyncio.wait_for(wait_closed(), timeout=2.0)
+                await asyncio.wait_for(wait_closed(), timeout=0.5)
             except Exception:
                 pass
 

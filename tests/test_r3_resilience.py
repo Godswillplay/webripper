@@ -597,8 +597,15 @@ class TestRecordingProxyResilience:
         """CONNECT tunnel must terminate after idle timeout instead of hanging forever."""
         async def _run():
             proxy = RecordingProxy(host="127.0.0.1", port=0, timeout=0.15)
-            # Local TCP echo-less sink that never closes or sends data
-            server = await asyncio.start_server(lambda r, w: asyncio.sleep(5), "127.0.0.1", 0)
+            # Local TCP echo-less sink that never sends data; handler must
+            # close its writer or server.wait_closed() hangs on Python 3.12.
+            async def _sink(reader, writer):
+                try:
+                    await asyncio.sleep(5)
+                finally:
+                    writer.close()
+
+            server = await asyncio.start_server(_sink, "127.0.0.1", 0)
             port = server.sockets[0].getsockname()[1]
             try:
                 cr = asyncio.StreamReader()
@@ -624,7 +631,10 @@ class TestRecordingProxyResilience:
                 return time.monotonic() - t0
             finally:
                 server.close()
-                await server.wait_closed()
+                try:
+                    await asyncio.wait_for(server.wait_closed(), timeout=1.0)
+                except Exception:
+                    pass
 
         elapsed = asyncio.run(_run())
         assert elapsed < 1.5

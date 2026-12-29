@@ -619,6 +619,79 @@ def _distinct_caller_records(body_a: str, body_b: str) -> bool:
     return False
 
 
+_AUTH_REQUIRED_PATH_RE = re.compile(
+    r"/(?:private|admin|internal|account|profile|settings|billing|invoices?|orders?"
+    r"|payments?|secrets?|keys?|tokens?|credentials?|messages?|me|self|whoami"
+    r"|dashboard|wallet|bank|transactions?|payouts?|subscriptions?|audit[_-]?log)(?:/|$)",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_RESPONSE_KEYS = frozenset({
+    "email", "phone", "address", "ssn", "password", "passwd", "api_key", "apikey",
+    "token", "access_token", "refresh_token", "secret", "credit_card", "card_number",
+    "iban", "balance", "salary", "billing", "invoice", "owner", "owner_id",
+    "user_id", "userid", "account_id", "accountid", "tenant_id", "role", "roles",
+    "permissions", "private", "notes", "dob", "birth_date",
+})
+
+
+def _has_auth_required_evidence(
+    url: str,
+    resp_a: ReplayResponse,
+    resp_anon: ReplayResponse,
+    requires_auth: bool = False,
+) -> Tuple[bool, str]:
+    """Check whether there is concrete evidence that an endpoint should require authentication.
+
+    Returns (has_evidence, reason). A public HTML page or public JSON item with no
+    auth-scoped headers, no sensitive/PII fields, and no private route semantics
+    must NOT be reported as VERIFIED Missing Authentication.
+    """
+    if requires_auth:
+        return True, "explicit_requires_auth"
+
+    # Server header signals indicating auth-scoped/private response
+    for resp in (resp_a, resp_anon):
+        vary_val = resp.header("vary").lower()
+        if "authorization" in vary_val or "cookie" in vary_val:
+            return True, "vary_auth_header"
+        if resp.header("www-authenticate"):
+            return True, "www_authenticate_header"
+
+    # Path semantics (e.g. /api/private/..., /profile, /account, /billing, /admin)
+    parsed_path = urlparse(url).path if url else ""
+    if parsed_path and _AUTH_REQUIRED_PATH_RE.search(parsed_path):
+        return True, "sensitive_path"
+
+    # Private/PII fields in JSON payload
+    body_text = (resp_anon.body or resp_a.body or "").strip()
+    if body_text.startswith(("{", "[")):
+        try:
+            parsed_json = json.loads(body_text)
+        except Exception:
+            parsed_json = None
+
+        def _contains_sensitive_key(node: Any, depth: int = 0) -> bool:
+            if depth > 4:
+                return False
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if isinstance(k, str) and k.lower() in _SENSITIVE_RESPONSE_KEYS and v not in (None, "", []):
+                        return True
+                    if _contains_sensitive_key(v, depth + 1):
+                        return True
+            elif isinstance(node, list):
+                for item in node[:10]:
+                    if _contains_sensitive_key(item, depth + 1):
+                        return True
+            return False
+
+        if parsed_json is not None and _contains_sensitive_key(parsed_json):
+            return True, "sensitive_json_fields"
+
+    return False, ""
+
+
 # ---------------------------------------------------------------------------
 # Differential Evaluation Logic (BOLA & BFLA)
 # ---------------------------------------------------------------------------
@@ -630,6 +703,8 @@ def evaluate_differential_response(
     marker_a: str = "",
     self_scoped: bool = False,
     has_identity_b: bool = True,
+    url: str = "",
+    requires_auth: bool = False,
 ) -> Tuple[bool, str, Confidence, Severity]:
     """
     Evaluate responses from Identity A (owner), Identity B (cross-tenant), and Anonymous.
@@ -648,7 +723,18 @@ def evaluate_differential_response(
         if marker_in_anon:
             return True, "MISSING_AUTHENTICATION_WITH_MARKER", Confidence.VERIFIED, Severity.CRITICAL
         elif sim_anon >= 0.85 and not _distinct_caller_records(resp_a.body, resp_anon.body):
-            return True, "MISSING_AUTHENTICATION_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.CRITICAL
+            has_evidence, reason = _has_auth_required_evidence(
+                url=url,
+                resp_a=resp_a,
+                resp_anon=resp_anon,
+                requires_auth=requires_auth,
+            )
+            if has_evidence:
+                if reason in ("explicit_requires_auth", "www_authenticate_header"):
+                    return True, "MISSING_AUTHENTICATION_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.CRITICAL
+                return True, f"MISSING_AUTHENTICATION_{reason.upper()}", Confidence.LIKELY, Severity.HIGH
+            # No evidence this endpoint should require auth — do not flag a public page as Missing Authentication
+            return False, "PUBLIC_RESOURCE_NO_AUTH_EVIDENCE", Confidence.INFO, Severity.INFO
 
     # 3. Check Identity B access (BOLA / IDOR) only when a distinct Identity B is configured
     if has_identity_b and not resp_b.error and resp_b.status == 200 and not is_login_or_error_response(resp_b, ct_a):
@@ -1122,6 +1208,8 @@ class BOLAScanner(BaseScanner):
             marker_a=marker_a,
             self_scoped=self_scoped,
             has_identity_b=has_id_b,
+            url=url,
+            requires_auth=bool(candidate.get("requires_auth", False)),
         )
 
         if not is_vuln:
@@ -1516,18 +1604,44 @@ class BOLAScanner(BaseScanner):
             if mt:
                 all_items.append({"url": mt, "method": "GET"})
 
+        has_recon_endpoints = False
         if self._recon and hasattr(self._recon, "scan_results"):
             for sr in self._recon.scan_results:
+                if getattr(sr, "scanner_name", "") == "endpoints":
+                    has_recon_endpoints = True
                 for f in getattr(sr, "findings", []) or []:
-                    if getattr(f, "category", "") == "endpoints":
-                        meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
-                        cand_u = f.url or meta.get("full_url", "") or (f.title if f.title.startswith(("http://", "https://", "/")) else "")
-                        if cand_u and "${" not in cand_u:
-                            if cand_u.startswith("/") and target_url:
-                                cand_u = urljoin(target_url, cand_u)
-                            raw_method = str(meta.get("method", "GET") or "GET").upper()
-                            cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
-                            all_items.append({"url": cand_u, "method": cand_method})
+                    cat = getattr(f, "category", "")
+                    if cat not in ("endpoints", "paths"):
+                        continue
+                    meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
+                    if meta.get("type") == "graphql_operation":
+                        continue
+                    cand_u = f.url or meta.get("full_url", "") or (f.title if f.title.startswith(("http://", "https://", "/")) else "")
+                    if cand_u and "${" not in cand_u:
+                        if cand_u.startswith("/") and target_url:
+                            cand_u = urljoin(target_url, cand_u)
+                        raw_method = str(meta.get("method", "GET") or "GET").upper()
+                        cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
+                        all_items.append({"url": cand_u, "method": cand_method})
+
+        # Also extract routes from downloaded JS/HTML forms/OpenAPI when EndpointScanner hasn't run
+        if not has_recon_endpoints and files:
+            try:
+                from .endpoints import EndpointScanner
+                ep_res = EndpointScanner(self._report, self._settings).scan()
+                for f in ep_res.findings:
+                    meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
+                    if meta.get("type") == "graphql_operation":
+                        continue
+                    cand_u = f.url or meta.get("full_url", "") or (f.title if f.title.startswith(("http://", "https://", "/")) else "")
+                    if cand_u and "${" not in cand_u:
+                        if cand_u.startswith("/") and target_url:
+                            cand_u = urljoin(target_url, cand_u)
+                        raw_method = str(meta.get("method", "GET") or "GET").upper()
+                        cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
+                        all_items.append({"url": cand_u, "method": cand_method})
+            except Exception:
+                pass
 
         bola_candidates: List[Dict[str, Any]] = []
         bfla_candidates: List[Dict[str, Any]] = []

@@ -8,6 +8,7 @@ a curated wordlist + optional SecLists integration.
 from __future__ import annotations
 
 import asyncio
+import difflib
 import os
 import re
 import time
@@ -542,6 +543,52 @@ def detect_directory_listing(body: bytes | str) -> Optional[str]:
     return None
 
 
+def _normalize_soft404_text(body: bytes, probe_token: str = "") -> str:
+    """Normalize an HTML response body for soft-404 / SPA catch-all comparison.
+
+    Strips dynamic request IDs/timestamps and any echoed probe path token so
+    SPA catch-alls that interpolate the requested path still match baseline.
+    """
+    text = body[:8192].decode("utf-8", errors="ignore").lower()
+    if probe_token:
+        clean_tok = probe_token.strip("/").lower()
+        if clean_tok:
+            text = text.replace(clean_tok, "<path>")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _is_soft_404_body(
+    body: bytes,
+    body_hash: str,
+    is_html_body: bool,
+    ref_status: int,
+    ref_hash: str,
+    ref_length: int,
+    ref_is_html: bool,
+    ref_text: str,
+    probe_token: str,
+    valid_non_html_resp: bool,
+    distinct_dir: bool,
+) -> bool:
+    """Return True if a 200 OK response matches a soft-404 or SPA catch-all baseline."""
+    if ref_status != 200:
+        return False
+    if body_hash and ref_hash and body_hash == ref_hash:
+        return True
+    body_len = len(body)
+    if ref_length > 0 and abs(body_len - ref_length) < ref_length * 0.05:
+        if not ((ref_is_html and valid_non_html_resp) or distinct_dir):
+            return True
+    if is_html_body and ref_is_html and ref_text and not distinct_dir:
+        probe_text = _normalize_soft404_text(body, probe_token)
+        if probe_text == ref_text:
+            return True
+        if difflib.SequenceMatcher(None, ref_text[:4096], probe_text[:4096]).ratio() >= 0.90:
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Scanner
 # ---------------------------------------------------------------------------
@@ -556,6 +603,49 @@ class PathScanner(BaseScanner):
     @property
     def description(self) -> str:
         return "Probes for exposed sensitive files, directories, and misconfigurations"
+
+    def _effective_delay(self) -> float:
+        """Return configured delay or rate_limit_delay in seconds."""
+        raw_delay = getattr(self._settings, "delay", 0.0)
+        if not raw_delay:
+            raw_delay = getattr(self._settings, "rate_limit_delay", 0.0)
+        try:
+            delay = float(raw_delay or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return delay if delay > 0 else 0.0
+
+    def _is_url_in_scope(self, url: str) -> bool:
+        """Respect same_origin_only / include_external / multi_targets scope guards."""
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return False
+        if getattr(self._settings, "include_external", False):
+            return True
+        allowed_urls: List[str] = []
+        target_url = self._get_target_url()
+        if target_url:
+            allowed_urls.append(target_url)
+        for mt in getattr(self._settings, "multi_targets", []) or []:
+            if mt:
+                allowed_urls.append(mt)
+        if not allowed_urls:
+            return True
+        same_origin = bool(getattr(self._settings, "same_origin_only", True))
+        req_netloc = parsed.netloc.lower()
+        req_host = (parsed.hostname or "").lower()
+        for base in allowed_urls:
+            bp = urlparse(base)
+            if not bp.netloc:
+                continue
+            if same_origin:
+                if req_netloc == bp.netloc.lower():
+                    return True
+            else:
+                base_host = (bp.hostname or "").lower()
+                if base_host and (req_host == base_host or req_host.endswith("." + base_host)):
+                    return True
+        return False
 
     def scan(self) -> ScanResult:
         start = time.time()
@@ -742,7 +832,7 @@ class PathScanner(BaseScanner):
         last_req = [0.0]
 
         async def _pace() -> None:
-            delay = float(self._settings.delay or 0.0)
+            delay = self._effective_delay()
             if delay <= 0:
                 return
             async with rate_lock:
@@ -824,6 +914,7 @@ class PathScanner(BaseScanner):
                     "text/html" in ct_b
                     or body.lstrip()[:256].lower().startswith((b"<!doctype", b"<html"))
                 )
+                baseline["body_text"] = _normalize_soft404_text(body, garbage) if baseline["is_html"] else ""
                 baseline["dir_snippet"] = detect_directory_listing(body)
                 if resp.status in (301, 302, 307, 308):
                     baseline["redirect_to"] = resp.headers.get("Location", "")
@@ -838,6 +929,7 @@ class PathScanner(BaseScanner):
                 await asyncio.sleep(self._settings.delay)
             async with session.get(base_url + "/", allow_redirects=True, proxy=proxy) as resp:
                 body = await resp.read()
+                baseline["home_status"] = resp.status
                 baseline["home_length"] = len(body)
                 baseline["home_hash"] = hashlib.md5(body[:4096]).hexdigest()
                 ct_h = (resp.headers.get("Content-Type", "") or "").lower()
@@ -846,12 +938,15 @@ class PathScanner(BaseScanner):
                     "text/html" in ct_h
                     or body.lstrip()[:256].lower().startswith((b"<!doctype", b"<html"))
                 )
+                baseline["home_text"] = _normalize_soft404_text(body) if baseline["home_is_html"] else ""
                 baseline["home_dir_snippet"] = detect_directory_listing(body)
         except Exception:
+            baseline["home_status"] = 0
             baseline["home_length"] = 0
             baseline["home_hash"] = ""
             baseline["home_content_type"] = ""
             baseline["home_is_html"] = False
+            baseline["home_text"] = ""
             baseline["home_dir_snippet"] = None
 
         return baseline
@@ -869,11 +964,13 @@ class PathScanner(BaseScanner):
         """Probe a single path with false-positive filtering."""
         import hashlib
         async with sem:
+            url = urljoin(base_url + "/", path.lstrip("/"))
+            if not self._is_url_in_scope(url):
+                return None
             if pace_fn is not None:
                 await pace_fn()
-            elif self._settings.delay > 0:
-                await asyncio.sleep(self._settings.delay)
-            url = urljoin(base_url + "/", path.lstrip("/"))
+            elif self._effective_delay() > 0:
+                await asyncio.sleep(self._effective_delay())
             try:
                 async with session.get(url, allow_redirects=False, proxy=proxy) as resp:
                     status = resp.status
@@ -941,23 +1038,38 @@ class PathScanner(BaseScanner):
                         )
 
                         # Only filter against /random baseline when baseline itself is 200 (true soft-404)
-                        if baseline.get("status") == 200:
-                            if body_hash == baseline.get("body_hash"):
-                                return None
-                            bl = baseline.get("content_length", 0)
-                            if bl > 0 and abs(body_len - bl) < bl * 0.05:
-                                if not ((baseline.get("is_html") and valid_non_html_resp) or distinct_dir_from_baseline):
-                                    return None
-
-                        # Filter: same page as homepage (catch-all route)
-                        if body_hash == baseline.get("home_hash"):
+                        if _is_soft_404_body(
+                            body=body,
+                            body_hash=body_hash,
+                            is_html_body=is_html_body,
+                            ref_status=int(baseline.get("status", 0) or 0),
+                            ref_hash=str(baseline.get("body_hash", "") or ""),
+                            ref_length=int(baseline.get("content_length", 0) or 0),
+                            ref_is_html=bool(baseline.get("is_html", False)),
+                            ref_text=str(baseline.get("body_text", "") or ""),
+                            probe_token=path,
+                            valid_non_html_resp=valid_non_html_resp,
+                            distinct_dir=distinct_dir_from_baseline,
+                        ):
                             return None
 
-                        # Filter: similar size to homepage (within 5%)
-                        hl = baseline.get("home_length", 0)
-                        if hl > 200 and abs(body_len - hl) < hl * 0.05:
-                            if not ((baseline.get("home_is_html") and valid_non_html_resp) or distinct_dir_from_home):
-                                return None
+                        # Filter: same page as homepage (SPA catch-all route)
+                        home_len = int(baseline.get("home_length", 0) or 0)
+                        home_status = int(baseline.get("home_status", 200 if home_len else 0) or 0)
+                        if _is_soft_404_body(
+                            body=body,
+                            body_hash=body_hash,
+                            is_html_body=is_html_body,
+                            ref_status=home_status,
+                            ref_hash=str(baseline.get("home_hash", "") or ""),
+                            ref_length=home_len if (home_len > 200 or (is_html_body and baseline.get("home_is_html"))) else 0,
+                            ref_is_html=bool(baseline.get("home_is_html", False)),
+                            ref_text=str(baseline.get("home_text", "") or ""),
+                            probe_token=path,
+                            valid_non_html_resp=valid_non_html_resp,
+                            distinct_dir=distinct_dir_from_home,
+                        ):
+                            return None
 
                         # Filter: Reject HTML responses for binary/config/data/key paths (SPA catch-all 200 OK)
                         if is_non_html_path:
@@ -987,9 +1099,10 @@ class PathScanner(BaseScanner):
                                 "proof_snippet": dir_snippet,
                             }
 
-                        # Extra validation for admin/sensitive paths:
-                        # make sure the page actually IS an admin page
-                        if any(k in clean for k in ("admin", "dashboard", "console", "manager", "panel")):
+                        # Extra validation for admin/sensitive HTML pages:
+                        # make sure an HTML page actually IS an admin/login page (not a generic page).
+                        # Non-HTML API responses (e.g. JSON) that passed soft-404 filtering are real endpoints.
+                        if is_html_body and any(k in clean for k in ("admin", "dashboard", "console", "manager", "panel")):
                             if not self._looks_like_admin_page(body):
                                 return None
 

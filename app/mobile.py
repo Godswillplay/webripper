@@ -58,6 +58,8 @@ _MAX_TOTAL_BYTES = 64 * 1024 * 1024
 _MAX_COMPRESS_RATIO = 200
 _MAX_DEX_STRINGS = 50_000
 _MAX_DEX_STRING_LEN = 8192
+_MAX_FINDINGS = 5000
+_MAX_DISCOVERED_URLS = 5000
 
 _ANDROID_NS = "http://schemas.android.com/apk/res/android"
 _ANDROID_ATTR = f"{{{_ANDROID_NS}}}"
@@ -637,6 +639,14 @@ class MobileAnalysisResult:
     truncated: bool = False
     errors: List[str] = field(default_factory=list)
     _seen_keys: Set[Tuple[str, str, str, str]] = field(default_factory=set, repr=False)
+    _seen_urls: Set[str] = field(default_factory=set, repr=False)
+
+    def remember_url(self, url: str) -> None:
+        """Record a discovered URL once (set-backed, capped)."""
+        if url not in self._seen_urls \
+                and len(self.discovered_urls) < _MAX_DISCOVERED_URLS:
+            self._seen_urls.add(url)
+            self.discovered_urls.append(url)
 
     def add_finding(
         self,
@@ -655,6 +665,9 @@ class MobileAnalysisResult:
     ) -> None:
         # Enforce static-analysis ceiling: never VERIFIED.
         safe_conf = confidence if confidence in ("LIKELY", "POSSIBLE", "INFO") else "POSSIBLE"
+        if len(self.findings) >= _MAX_FINDINGS:
+            self.truncated = True
+            return
         key = ("mobile", title, file_path, evidence[:200])
         if key in self._seen_keys:
             return
@@ -1450,6 +1463,9 @@ def _scan_text_for_secrets_and_urls(
 ) -> None:
     lines = text.splitlines()
     for line_num, line in enumerate(lines, start=1):
+        if len(res.findings) >= _MAX_FINDINGS:
+            res.truncated = True
+            return
         if len(line) > 20_000:
             # Scan long JS bundle chunks in overlapping windows
             line_chunks = [line[i:i + 16_000] for i in range(0, len(line), 15_000)]
@@ -1534,8 +1550,7 @@ def _scan_text_for_secrets_and_urls(
             # Firebase DB URLs
             for match in _RE_FIREBASE_DB_URL.finditer(chunk):
                 furl = match.group(0)
-                if furl not in res.discovered_urls:
-                    res.discovered_urls.append(furl)
+                res.remember_url(furl)
                 res.add_finding(
                     Severity.MEDIUM,
                     "Firebase URL",
@@ -1559,8 +1574,7 @@ def _scan_text_for_secrets_and_urls(
                         continue
                     if host.endswith((".example",)) and not ("acme" in host or "corp" in host or "api." in host):
                         continue
-                    if full_url not in res.discovered_urls:
-                        res.discovered_urls.append(full_url)
+                    res.remember_url(full_url)
                     res.add_finding(
                         Severity.LOW if is_code_or_dex else Severity.MEDIUM,
                         f"Cleartext HTTP endpoint: {host}",
@@ -1606,8 +1620,7 @@ def _analyze_google_services_json(raw: bytes, rel_path: str, res: MobileAnalysis
     if isinstance(pinfo, dict):
         fb_url = str(pinfo.get("firebase_url") or "")
         if fb_url:
-            if fb_url not in res.discovered_urls:
-                res.discovered_urls.append(fb_url)
+            res.remember_url(fb_url)
             res.add_finding(
                 Severity.MEDIUM,
                 "Firebase URL",
@@ -1777,16 +1790,20 @@ def _walk_zip_artifact(path: Path, res: MobileAnalysisResult) -> None:
 def _walk_directory_artifact(root: Path, res: MobileAnalysisResult) -> None:
     files: List[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-        for fn in filenames:
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for fn in sorted(filenames):
             files.append(Path(dirpath) / fn)
-    files.sort()
+            if len(files) >= _MAX_ARCHIVE_ENTRIES:
+                break
+        if len(files) >= _MAX_ARCHIVE_ENTRIES:
+            dirnames[:] = []
+            res.truncated = True
+            break
     total_read = 0
     for fpath in files:
         if res.files_examined >= _MAX_ARCHIVE_ENTRIES or total_read >= _MAX_TOTAL_BYTES:
             res.truncated = True
-            res.skipped_files += 1
-            continue
+            break
         if fpath.is_symlink():
             res.skipped_files += 1
             continue

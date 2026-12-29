@@ -30,6 +30,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from .models import Finding, ScanResult, Severity
 
 _OWASP = "A02:2021 Cryptographic Failures"
+_MAX_CERTIFICATES = 128
+_MAX_FINDINGS = 5000
+_MAX_SOURCE_CHARS = 2_000_000
+_MAX_SOURCE_LINES = 100_000
+_MAX_LINE_CHARS = 8192
+_MAX_POSTURE_ITEMS = 1000
 _MULTI_PART_SUFFIXES = {
     "co.uk", "gov.uk", "ac.uk", "org.uk", "com.au", "net.au", "co.nz",
     "com.br", "co.jp", "co.in", "com.cn", "co.za", "com.mx", "co.kr",
@@ -55,6 +61,8 @@ def _finding(kind: str, severity: Severity, title: str, description: str,
 def _dedupe(findings: Iterable[Finding]) -> List[Finding]:
     seen, out = set(), []
     for f in findings:
+        if len(out) >= _MAX_FINDINGS:
+            break
         key = (f.metadata.get("crypto_kind"), f.title, f.file_path,
                f.line_number, f.evidence)
         if key not in seen:
@@ -322,7 +330,7 @@ _PEM_RE = re.compile(
 def parse_pem_certificates(text: str) -> List[Dict[str, Any]]:
     """Parse every CERTIFICATE block in *text*; unparseable blocks are skipped."""
     out = []
-    for block in _PEM_RE.findall(text or ""):
+    for block in _PEM_RE.findall((text or "")[:_MAX_SOURCE_CHARS])[:_MAX_CERTIFICATES]:
         try:
             der = base64.b64decode(re.sub(r"[^A-Za-z0-9+/=]", "", block),
                                    validate=False)
@@ -718,7 +726,7 @@ def analyze_certificate_chain(certificates: Sequence[Any], hostname: str = "",
                               ) -> List[Finding]:
     """Analyse a supplied chain ordered leaf-first (as servers present it)."""
     certs: List[Dict[str, Any]] = []
-    for item in certificates or []:
+    for item in list(certificates or [])[:_MAX_CERTIFICATES]:
         if isinstance(item, str) and "BEGIN CERTIFICATE" in item:
             certs.extend(parse_pem_certificates(item))
         else:
@@ -733,10 +741,16 @@ def analyze_certificate_chain(certificates: Sequence[Any], hostname: str = "",
         out.extend(analyze_certificate(cert, hostname=hostname, now=now,
                                        role=role, exclude_kinds=exclude_kinds))
     subjects = [c["subject"] for c in certs]
+    subject_positions: Dict[str, List[int]] = {}
+    for pos, subject in enumerate(subjects):
+        subject_positions.setdefault(subject, []).append(pos)
+    ca_prefix = [0]
+    for c in certs:
+        ca_prefix.append(ca_prefix[-1] + (1 if c.get("is_ca") else 0))
     for i in range(len(certs) - 1):
         issuer = certs[i]["issuer"]
         if issuer and issuer != subjects[i + 1]:
-            if issuer in subjects[i + 2:]:
+            if any(pos > i + 1 for pos in subject_positions.get(issuer, ())):
                 out.append(_finding(
                     "chain-order", Severity.MEDIUM, "Certificate chain out of order",
                     "Chain is not leaf->intermediate(s)->root; some clients "
@@ -779,7 +793,7 @@ def analyze_certificate_chain(certificates: Sequence[Any], hostname: str = "",
                 f"subject={certs[i]['subject']}",
                 "Replace with a proper CA intermediate."))
         path_len = certs[i].get("path_len")
-        ca_below = sum(1 for c in certs[1:i] if c.get("is_ca"))
+        ca_below = ca_prefix[i] - ca_prefix[1]
         if isinstance(path_len, int) and ca_below > path_len:
             out.append(_finding(
                 "chain-path-len-exceeded", Severity.HIGH,
@@ -793,7 +807,7 @@ def analyze_certificate_chain(certificates: Sequence[Any], hostname: str = "",
             "chain-duplicate", Severity.LOW, "Duplicate certificate in chain",
             "The same subject appears twice, bloating the handshake and "
             "hinting at a misconfigured bundle.",
-            f"subjects={'; '.join(subjects)}", "Serve each certificate once.",
+            f"subjects={'; '.join(subjects)[:400]}", "Serve each certificate once.",
             confidence="POSSIBLE"))
     excluded = set(exclude_kinds or ())
     return _dedupe(f for f in out if f.metadata["crypto_kind"] not in excluded)
@@ -934,15 +948,15 @@ def analyze_tls_posture(data: Optional[Dict[str, Any]] = None, **kwargs: Any
     protocols: List[str] = []
     raw_protocols = data.get("protocols") or data.get("supported_protocols") or []
     if isinstance(raw_protocols, dict):
-        protocols += [k for k, v in raw_protocols.items() if v]
+        protocols += [k for k, v in list(raw_protocols.items())[:_MAX_POSTURE_ITEMS] if v]
     elif isinstance(raw_protocols, (list, tuple)):
-        protocols += [str(p) for p in raw_protocols]
+        protocols += [str(p) for p in list(raw_protocols)[:_MAX_POSTURE_ITEMS]]
     elif isinstance(raw_protocols, str):
-        protocols += re.split(r"[,\s]+", raw_protocols)
+        protocols += re.split(r"[,\s]+", raw_protocols[:65536])[:_MAX_POSTURE_ITEMS]
     if data.get("negotiated_protocol") or data.get("version"):
         protocols.append(str(data.get("negotiated_protocol") or data.get("version")))
     ciphers: List[Tuple[str, Optional[int]]] = []
-    for entry in data.get("ciphers") or data.get("cipher_suites") or []:
+    for entry in list(data.get("ciphers") or data.get("cipher_suites") or [])[:_MAX_POSTURE_ITEMS]:
         if isinstance(entry, dict):
             ciphers.append((str(entry.get("name") or entry.get("cipher") or ""),
                             entry.get("bits")))
@@ -952,7 +966,7 @@ def analyze_tls_posture(data: Optional[Dict[str, Any]] = None, **kwargs: Any
         c = data["cipher"]
         ciphers.append((str(c[0]), c[2] if len(c) > 2 else None)
                        if isinstance(c, (list, tuple)) else (str(c), None))
-    config_text = str(data.get("config") or data.get("config_text") or "")
+    config_text = str(data.get("config") or data.get("config_text") or "")[:_MAX_SOURCE_CHARS]
     if config_text:
         cfg_protocols, cfg_ciphers = _protocols_from_config(config_text)
         protocols += cfg_protocols
@@ -1014,7 +1028,7 @@ def analyze_tls_posture(data: Optional[Dict[str, Any]] = None, **kwargs: Any
             "Sub-2048-bit DH is within Logjam precomputation reach.",
             f"dh_bits={int(dh_bits)}",
             "Use >=2048-bit DH (prefer ECDHE) or RFC 7919 groups.", cwe="CWE-326"))
-    for curve in data.get("curves") or data.get("supported_groups") or []:
+    for curve in list(data.get("curves") or data.get("supported_groups") or [])[:_MAX_POSTURE_ITEMS]:
         bits = _CURVE_BITS.get(str(curve).lower())
         if bits and bits < 256:
             out.append(_finding(
@@ -1118,7 +1132,8 @@ def analyze_source_crypto(source: str, filename: str = "") -> List[Finding]:
     ETag / cache-key uses of MD5/SHA-1 and ``usedforsecurity=False`` are
     deliberately not reported.
     """
-    lines = (source or "").splitlines()
+    lines = [line[:_MAX_LINE_CHARS] for line in
+             (source or "")[:_MAX_SOURCE_CHARS].splitlines()[:_MAX_SOURCE_LINES]]
     out: List[Finding] = []
 
     def add(kind, sev, title, desc, lineno, remediation, cwe="CWE-327"):
@@ -1127,7 +1142,8 @@ def analyze_source_crypto(source: str, filename: str = "") -> List[Finding]:
                             remediation, cwe=cwe, confidence="POSSIBLE",
                             file_path=filename, line_number=lineno))
 
-    if "-----BEGIN" in (source or "") and "PRIVATE KEY-----" in (source or ""):
+    if any("-----BEGIN" in line for line in lines) and \
+            any("PRIVATE KEY-----" in line for line in lines):
         lineno = next(i for i, l in enumerate(lines, 1) if "PRIVATE KEY" in l)
         add("hardcoded-key", Severity.CRITICAL, "Private key embedded in source",
             "A PEM private key in source/config is compromised the moment "
@@ -1365,7 +1381,7 @@ def analyze_crypto_tls(certificates: Optional[Sequence[Any]] = None,
                                              now=now, exclude_kinds=exclude_kinds))
     if tls:
         out.extend(analyze_tls_posture(tls))
-    for filename, text in (sources or {}).items():
+    for filename, text in list((sources or {}).items())[:200]:
         out.extend(analyze_source_crypto(text, filename=filename))
     excluded = set(exclude_kinds or ())
     return _dedupe(f for f in out if f.metadata["crypto_kind"] not in excluded)

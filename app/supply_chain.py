@@ -834,6 +834,8 @@ def load_registry_catalog(path: str) -> Dict[str, Dict[str, Dict[str, Any]]]:
     ``{"npm": {"pkg-name": {"version": "99.0.0", "registry": "https://registry.npmjs.org"}}, "pypi": {...}}``
     """
     p = Path(path)
+    if p.stat().st_size > _MAX_FILE_BYTES:
+        raise ValueError(f"registry catalog exceeds {_MAX_FILE_BYTES} bytes")
     data = json.loads(p.read_text(encoding="utf-8"))
     out: Dict[str, Dict[str, Dict[str, Any]]] = {}
     if not isinstance(data, dict):
@@ -852,6 +854,8 @@ def load_registry_catalog(path: str) -> Dict[str, Dict[str, Dict[str, Any]]]:
 def load_advisory_feed(path: str) -> List[Dict[str, Any]]:
     """Load an offline advisory JSON feed (WebRipper or OSV-shaped)."""
     p = Path(path)
+    if p.stat().st_size > _MAX_FILE_BYTES:
+        raise ValueError(f"advisory feed exceeds {_MAX_FILE_BYTES} bytes")
     data = json.loads(p.read_text(encoding="utf-8"))
     if isinstance(data, dict):
         items = data.get("advisories") or data.get("vulnerabilities") or []
@@ -2661,14 +2665,27 @@ def match_offline_vulnerabilities(
         seen.add(key)
         issues.append(issue)
 
+    # Index dependencies once: advisory/curated matching is then linear in
+    # (deps + advisories + matches) instead of deps x advisories with a
+    # name normalisation per pair.
+    deps_by_key: Dict[Tuple[str, str], List[Dependency]] = {}
+    for dep in dependencies:
+        if dep.version:
+            eco = dep.ecosystem.lower()
+            deps_by_key.setdefault(
+                (eco, normalize_package_name(eco, dep.name)), []).append(dep)
+    curated_by_key: Dict[Tuple[str, str], list] = {}
+    for entry in _CURATED_VULNS:
+        curated_by_key.setdefault((entry[0], entry[1]), []).append(entry)
+
     # 1. Curated multi-ecosystem offline table
     for dep in dependencies:
         if not dep.version:
             continue
         eco = dep.ecosystem.lower()
         norm = normalize_package_name(eco, dep.name)
-        for v_eco, v_pkg, v_range, vuln_id, cvss, cwe, fix_ver, summary, aliases in _CURATED_VULNS:
-            if v_eco == eco and v_pkg == norm and _version_in_range(dep.version, v_range):
+        for v_eco, v_pkg, v_range, vuln_id, cvss, cwe, fix_ver, summary, aliases in curated_by_key.get((eco, norm), ()):
+            if _version_in_range(dep.version, v_range):
                 _emit(SupplyChainIssue(
                     kind="vulnerable-dependency",
                     title=f"{vuln_id}: {dep.name} {dep.version}",
@@ -2711,11 +2728,7 @@ def match_offline_vulnerabilities(
                 a_eco = str(pkg_obj.get("ecosystem") or "").lower()
                 a_eco = {"go": "golang", "crates.io": "cargo", "rubygems": "gem", "packagist": "composer"}.get(a_eco, a_eco)
                 a_pkg = normalize_package_name(a_eco, str(pkg_obj.get("name") or ""))
-                for dep in dependencies:
-                    if not dep.version:
-                        continue
-                    if dep.ecosystem.lower() != a_eco or normalize_package_name(a_eco, dep.name) != a_pkg:
-                        continue
+                for dep in deps_by_key.get((a_eco, a_pkg), ()):
                     hit, fixed = _match_osv_ranges(dep.version, aff)
                     if hit:
                         _emit(SupplyChainIssue(
@@ -2746,11 +2759,7 @@ def match_offline_vulnerabilities(
             a_pkg = normalize_package_name(a_eco, str(adv.get("package") or ""))
             v_range = str(adv.get("vulnerable_range") or "")
             fixed = str(adv.get("fixed_version") or "")
-            for dep in dependencies:
-                if not dep.version:
-                    continue
-                if dep.ecosystem.lower() != a_eco or normalize_package_name(a_eco, dep.name) != a_pkg:
-                    continue
+            for dep in deps_by_key.get((a_eco, a_pkg), ()):
                 if _version_in_range(dep.version, v_range):
                     _emit(SupplyChainIssue(
                         kind="vulnerable-dependency",
@@ -3034,6 +3043,8 @@ def analyse_supply_chain_files(
     use_intel_db: bool = True,
 ) -> SupplyChainResult:
     """Analyze an in-memory mapping of `{relative_path: text_content}`."""
+    if len(files) > _MAX_FILES:
+        files = dict(sorted(files.items())[:_MAX_FILES])
     result = SupplyChainResult(source_dir=source_label, files_scanned=len(files))
     npmrc_infos: List[Dict[str, Any]] = []
     declared_npm: Dict[str, Tuple[str, str, bool, bool]] = {}
@@ -3044,6 +3055,8 @@ def analyse_supply_chain_files(
     registries: Set[str] = set()
 
     for rel_path, content in sorted(files.items()):
+        if len(content) > _MAX_FILE_BYTES:
+            content = content[:_MAX_FILE_BYTES]
         canon = _canonical_filename(rel_path)
         if canon not in _KNOWN_FILES:
             continue
@@ -3170,11 +3183,15 @@ def analyse_supply_chain(
         candidates = []
         base = root
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-            for fn in filenames:
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            for fn in sorted(filenames):
                 if _canonical_filename(fn) in _KNOWN_FILES:
                     candidates.append(Path(dirpath) / fn)
-        candidates.sort()
+                    if len(candidates) >= _MAX_FILES:
+                        break
+            if len(candidates) >= _MAX_FILES:
+                dirnames[:] = []
+                break
 
     for path in candidates[:_MAX_FILES]:
         try:

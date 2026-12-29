@@ -101,7 +101,8 @@ _EXTRA_SECRET_KV_RE = re.compile(
 def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     """Redact secrets from a snippet (forensics redactor + IoT keys)."""
     text = _EXTRA_SECRET_KV_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2)}[redacted]", str(value or ""))
+        lambda m: f"{m.group(1)}{m.group(2)}[redacted]",
+        str(value or "")[:65536])
     return _forensics_redact(text, max_chars)
 
 
@@ -191,22 +192,48 @@ def _parse_kv(text: str) -> Dict[str, List[str]]:
 
 
 def _flatten(data: Any, prefix: str = "") -> Dict[str, List[str]]:
+    """Flatten nested config to {dotted.path: [values], leaf: [values]}.
+
+    Iterative with depth/node budgets: the recursive version raised
+    RecursionError on deeply nested input and re-copied every value at
+    each ancestor level.
+    """
     out: Dict[str, List[str]] = {}
-    if isinstance(data, dict):
-        for key, value in list(data.items())[:MAX_ENTRIES]:
-            name = f"{prefix}.{key}" if prefix else str(key)
-            if isinstance(value, (dict, list)):
-                for k, v in _flatten(value, name).items():
-                    out.setdefault(k, []).extend(v)
-                    out.setdefault(k.rsplit(".", 1)[-1], []).extend(v)
-            else:
-                out.setdefault(name.lower(), []).append(str(value))
-                out.setdefault(str(key).lower(), []).append(str(value))
-    elif isinstance(data, (list, tuple)):
-        for item in list(data)[:MAX_ENTRIES]:
-            for k, v in _flatten(item, prefix).items():
-                out.setdefault(k, []).extend(v)
+    # (node, path, depth, from_dict) — scalars only count under a dict key,
+    # matching the original semantics.
+    stack = [(data, prefix, 0, False)]
+    budget = MAX_ENTRIES * 4
+    while stack and budget > 0:
+        node, path, depth, from_dict = stack.pop()
+        budget -= 1
+        if depth > 64:
+            continue
+        if isinstance(node, dict):
+            for key, value in reversed(list(node.items())[:MAX_ENTRIES]):
+                name = f"{path}.{key}" if path else str(key)
+                stack.append((value, name[:512], depth + 1, True))
+        elif isinstance(node, (list, tuple)):
+            for item in reversed(list(node)[:MAX_ENTRIES]):
+                stack.append((item, path, depth + 1, False))
+        elif from_dict:
+            out.setdefault(path.lower(), []).append(str(node)[:8192])
+            leaf = path.rsplit(".", 1)[-1].lower()
+            if leaf != path.lower():
+                out.setdefault(leaf, []).append(str(node)[:8192])
     return out
+
+
+def _safe_json_text(data: Any) -> str:
+    """Bounded JSON text for scanning; deep/huge structures cannot crash
+    or blow up the scan (json.dumps recurses and is unbounded)."""
+    if isinstance(data, str):
+        return data[:MAX_TEXT_CHARS]
+    try:
+        return json.dumps(data, default=str)[:MAX_TEXT_CHARS]
+    except (ValueError, RecursionError):
+        kv = _flatten(data)
+        return "\n".join(f"{k}={v}" for k, vals in kv.items()
+                         for v in vals)[:MAX_TEXT_CHARS]
 
 
 def _kv_from(data: Any) -> Dict[str, List[str]]:
@@ -472,8 +499,7 @@ def _snmp_findings(text: str, source: str) -> List[Finding]:
 def analyze_default_credentials(data: Any, *, source: str = ""
                                 ) -> List[Finding]:
     """Default credential pairs + default SNMP communities in config."""
-    text = data if isinstance(data, str) else json.dumps(
-        data, default=str)[:MAX_TEXT_CHARS]
+    text = _safe_json_text(data)
     return (_default_cred_findings(text, source) +
             _snmp_findings(text, source))[:MAX_FINDINGS]
 
@@ -1017,8 +1043,7 @@ def analyze_passwd(text: str, *, source: str = "") -> List[Finding]:
 
 def analyze_mqtt_config(data: Any, *, source: str = "") -> List[Finding]:
     """MQTT broker/bridge/client config from provided text or dict."""
-    text = data if isinstance(data, str) else json.dumps(
-        data, default=str)[:MAX_TEXT_CHARS]
+    text = _safe_json_text(data)
     kv = _kv_from(data)
     low = text.lower()
     findings: List[Finding] = []
@@ -1365,8 +1390,7 @@ def _register_writable(reg: Dict[str, Any]) -> bool:
 
 def analyze_modbus(data: Any, *, source: str = "") -> List[Finding]:
     """Modbus register map + config from provided data."""
-    text = data if isinstance(data, str) else json.dumps(
-        data, default=str)[:MAX_TEXT_CHARS]
+    text = _safe_json_text(data)
     kv = _kv_from(data)
     config = data.get("config") if isinstance(data, dict) else None
     config_kv = _kv_from(config) if config is not None else kv
@@ -1471,8 +1495,7 @@ def analyze_modbus(data: Any, *, source: str = "") -> List[Finding]:
 
 def analyze_ot_config(data: Any, *, source: str = "") -> List[Finding]:
     """BACnet / DNP3 / S7 (and generic OT) config indicators."""
-    text = data if isinstance(data, str) else json.dumps(
-        data, default=str)[:MAX_TEXT_CHARS]
+    text = _safe_json_text(data)
     kv = _kv_from(data)
     low = text.lower()
     findings: List[Finding] = []
@@ -2033,7 +2056,7 @@ def _analyze_json_artifact(name: str, doc: Any) -> Tuple[
         return result.findings, result.components, result.upnp_services
     if isinstance(doc, dict) and ("registers" in doc or
                                   "function_codes" in
-                                  json.dumps(doc, default=str) or
+                                  _safe_json_text(doc) or
                                   str(doc.get("protocol", ""))
                                   .lower().startswith("modbus")):
         return analyze_modbus(doc, source=name), [], []
@@ -2055,7 +2078,7 @@ def _analyze_json_artifact(name: str, doc: Any) -> Tuple[
             (isinstance(d, str) or "topic" in d) for d in doc) and \
             "topic" in name.lower():
         return analyze_mqtt_topics(doc, source=name), [], []
-    text = json.dumps(doc, default=str)[:MAX_TEXT_CHARS]
+    text = _safe_json_text(doc)
     return analyze_text_artifact(name, text), \
         extract_components(text), extract_upnp_services(text)
 
@@ -2078,12 +2101,17 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
     files: List[str] = []
     inventory: List[Dict[str, Any]] = []
 
-    for raw in paths or []:
+    for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
                 dirs.sort()
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
                 for dirname in dirs:
+                    if len(inventory) >= MAX_ENTRIES:
+                        break
                     full = os.path.join(root, dirname)
                     try:
                         info = os.lstat(full)
@@ -2117,8 +2145,12 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
                         "symlink_target": os.readlink(full)
                         if stat.S_ISLNK(info.st_mode) else "",
                     })
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
         elif os.path.isfile(path):
-            files.append(path)
+            if len(files) < MAX_FILES:
+                files.append(path)
             try:
                 info = os.lstat(path)
                 inventory.append({
@@ -2135,7 +2167,7 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
         findings += analyze_firmware_inventory(
             inventory[:MAX_ENTRIES], source="filesystem")
         components += extract_components(
-            "\n".join(e["path"] for e in inventory))
+            "\n".join(e["path"] for e in inventory[:MAX_ENTRIES]))
 
     examined = 0
     skipped = 0

@@ -92,7 +92,7 @@ def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     ``-p<password>``, connection-URL passwords, SSNs, and (via the
     forensics redactor) emails, card numbers, tokens and URL secrets.
     """
-    text = str(value or "")
+    text = str(value or "")[:65536]
     text = _CONN_URL_RE.sub(r"\1:[redacted]@", text)
     text = _PASSWORD_KV_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
@@ -115,20 +115,21 @@ def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
 Line = Tuple[str, int, str]
 
 
-def _flatten(data: Any, prefix: str, out: List[str], budget: List[int]) -> None:
-    if budget[0] <= 0:
+def _flatten(data: Any, prefix: str, out: List[str],
+             budget: List[int], _depth: int = 0) -> None:
+    if budget[0] <= 0 or _depth > 64 or len(out) > MAX_LINES:
         return
     budget[0] -= 1
     if isinstance(data, dict):
         for key, val in list(data.items())[:2000]:
             name = f"{prefix}.{key}" if prefix else str(key)
-            _flatten(val, name, out, budget)
+            _flatten(val, name[:512], out, budget, _depth + 1)
     elif isinstance(data, (list, tuple)):
         for idx, val in enumerate(list(data)[:2000]):
-            _flatten(val, f"{prefix}[{idx}]", out, budget)
+            _flatten(val, f"{prefix}[{idx}]"[:512], out, budget, _depth + 1)
     elif isinstance(data, str):
         if "\n" in data:
-            out.extend(data.splitlines())
+            out.extend(data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES])
         elif prefix:
             out.append(f"{prefix} = {data}")
         else:
@@ -148,7 +149,7 @@ def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
     errors: List[str] = []
     raw: List[str] = []
     if isinstance(data, str):
-        text = data.strip()
+        text = data[:MAX_FILE_BYTES].strip()
         if text[:1] in ("{", "["):
             try:
                 doc = json.loads(text)
@@ -157,9 +158,9 @@ def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
             if isinstance(doc, (dict, list)):
                 _flatten(doc, "", raw, [MAX_FLATTEN_NODES])
             else:
-                raw = data.splitlines()
+                raw = data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES]
         else:
-            raw = data.splitlines()
+            raw = data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES]
     elif isinstance(data, (dict, list, tuple)):
         _flatten(data, "", raw, [MAX_FLATTEN_NODES])
     else:
@@ -1067,7 +1068,7 @@ def analyze_database_paths(paths: Sequence[str]) -> DatabaseResult:
     """
     files: List[str] = []
     errors: List[str] = []
-    for raw in paths or []:
+    for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
@@ -1076,8 +1077,12 @@ def analyze_database_paths(paths: Sequence[str]) -> DatabaseResult:
                     if len(files) >= MAX_FILES:
                         break
                     files.append(os.path.join(root, name))
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
         elif os.path.isfile(path):
-            files.append(path)
+            if len(files) < MAX_FILES:
+                files.append(path)
         else:
             errors.append(f"{path}: not found")
     lines: List[Line] = []

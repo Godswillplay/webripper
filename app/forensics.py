@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import bisect
 import math
 import os
 import re
@@ -88,7 +89,7 @@ def _mask_email(match: "re.Match[str]") -> str:
 
 def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     """Redact secrets/PII from a snippet and bound its length."""
-    text = str(value or "")
+    text = str(value or "")[:65536]
     text = _BEARER_RE.sub(lambda m: f"{m.group(1)} [redacted]", text)
     text = _JWT_RE.sub("[redacted-jwt]", text)
     text = _AWS_RE.sub("[redacted-aws-key]", text)
@@ -657,9 +658,9 @@ def extract_iocs(text: Any, *, allowlist: Optional[Iterable[str]] = None,
     possible without retaining the address.
     """
     if isinstance(text, (list, tuple)):
-        lines = [str(x) for x in text]
+        lines = [str(x) for x in text[:MAX_LINES]]
     else:
-        lines = str(text or "").splitlines()
+        lines = str(text or "")[:MAX_FILE_BYTES].splitlines()
     allow = {str(a).strip().lower() for a in (allowlist or []) if str(a).strip()}
     found: Dict[Tuple[str, str], IOC] = {}
 
@@ -677,6 +678,8 @@ def extract_iocs(text: Any, *, allowlist: Optional[Iterable[str]] = None,
                 ctx = redact_text(context, 160)
                 if ctx not in existing.contexts:
                     existing.contexts.append(ctx)
+            return
+        if len(found) >= 10000:
             return
         found[key] = IOC(type=type_, value=value, confidence=confidence,
                          defanged=defanged, first_line=line_no,
@@ -785,9 +788,11 @@ def _window_clusters(events: List[ForensicEvent], window_seconds: int,
     """Non-overlapping clusters of >=minimum timestamped events in window."""
     timed = sorted([e for e in events if e.ts], key=lambda e: e.ts)
     clusters: List[List[ForensicEvent]] = []
-    i = 0
+    # Two pointers: j (first event outside i's window) never moves back,
+    # so this is O(n) instead of rescanning the window for every i.
+    i = j = 0
     while i < len(timed):
-        j = i
+        j = max(j, i)
         while j < len(timed) and \
                 (timed[j].ts - timed[i].ts).total_seconds() <= window_seconds:
             j += 1
@@ -1209,32 +1214,53 @@ def correlate_events(events: Sequence[ForensicEvent], *,
 
     downloads = [e for e in timed if e.kind == "download"]
     execs = [e for e in timed if e.kind == "exec"]
+    # Index execs by actor and by host (time-sorted) so each download
+    # bisects to its earliest in-window match instead of scanning every
+    # exec: O((D+E) log E) rather than O(D*E).  The (ts, index) key keeps
+    # the original "first exec in time order" tie-break exact.
+    exec_by_actor: Dict[str, list] = defaultdict(list)
+    exec_by_host: Dict[str, list] = defaultdict(list)
+    for idx, ex in enumerate(execs):
+        if ex.actor:
+            exec_by_actor[ex.actor].append((ex.ts, idx, ex))
+        if ex.host:
+            exec_by_host[ex.host].append((ex.ts, idx, ex))
+
+    def _earliest_exec(dl):
+        best = None
+        deadline = dl.ts + timedelta(seconds=window_seconds)
+        for index, key in ((exec_by_actor, dl.actor),
+                           (exec_by_host, dl.host)):
+            if not key:
+                continue
+            entries = index.get(key) or []
+            pos = bisect.bisect_left(entries, (dl.ts, -1))
+            if pos < len(entries) and entries[pos][0] <= deadline:
+                if best is None or entries[pos][:2] < best[:2]:
+                    best = entries[pos]
+        return best[2] if best else None
+
     for dl in downloads:
         dl_file = str(dl.fields.get("file") or dl.fields.get("path") or "")
         dl_base = os.path.basename(dl_file) if dl_file else ""
-        for ex in execs:
-            delta = (ex.ts - dl.ts).total_seconds()
-            if delta < 0 or delta > window_seconds:
-                continue
-            same_actor = bool(dl.actor and dl.actor == ex.actor)
-            same_host = bool(dl.host and dl.host == ex.host)
-            if not (same_actor or same_host):
-                continue
-            ex_text = str(ex.fields.get("command") or ex.message)
-            file_match = bool(dl_base and dl_base in ex_text)
-            findings.append(_finding(
-                Severity.HIGH if file_match else Severity.MEDIUM,
-                "download-then-exec",
-                "Download followed by execution",
-                f"A download by {dl.actor or 'unknown'}"
-                + (f" on {dl.host}" if dl.host else "")
-                + f" was followed {int(delta // 60)} minute(s) later by "
-                "a process execution"
-                + (f" referencing {dl_base}" if file_match else "")
-                + " in the provided events.",
-                evidence=ex.message, actor=dl.actor, host=dl.host,
-                file=dl_base, minutes=round(delta / 60, 1)))
-            break
+        ex = _earliest_exec(dl)
+        if ex is None:
+            continue
+        delta = (ex.ts - dl.ts).total_seconds()
+        ex_text = str(ex.fields.get("command") or ex.message)
+        file_match = bool(dl_base and dl_base in ex_text)
+        findings.append(_finding(
+            Severity.HIGH if file_match else Severity.MEDIUM,
+            "download-then-exec",
+            "Download followed by execution",
+            f"A download by {dl.actor or 'unknown'}"
+            + (f" on {dl.host}" if dl.host else "")
+            + f" was followed {int(delta // 60)} minute(s) later by "
+            "a process execution"
+            + (f" referencing {dl_base}" if file_match else "")
+            + " in the provided events.",
+            evidence=ex.message, actor=dl.actor, host=dl.host,
+            file=dl_base, minutes=round(delta / 60, 1)))
 
     scanner_ips: Dict[str, ForensicEvent] = {}
     for e in timed:
@@ -1669,7 +1695,7 @@ def analyze_forensics_paths(paths: Sequence[str], *,
     """
     files: List[str] = []
     errors: List[str] = []
-    for raw in paths or []:
+    for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
@@ -1678,8 +1704,12 @@ def analyze_forensics_paths(paths: Sequence[str], *,
                     if len(files) >= MAX_FILES:
                         break
                     files.append(os.path.join(root, name))
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
         elif os.path.isfile(path):
-            files.append(path)
+            if len(files) < MAX_FILES:
+                files.append(path)
         else:
             errors.append(f"{path}: not found")
     merged_logs: Dict[str, Any] = {}

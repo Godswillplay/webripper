@@ -171,7 +171,7 @@ def _mask_digits(value: str, keep: int = 4) -> str:
 
 def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     """Mask every personal-data shape this lane detects, then bound."""
-    text = str(value or "")
+    text = str(value or "")[:65536]
     text = _COOKIE_VALUE_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}=[redacted]", text)
     text = _LABEL_VALUE_RE.sub(
@@ -200,12 +200,14 @@ def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     return _forensics_redact(text, max_chars)
 
 
-def _clean_meta(value: Any) -> Any:
+def _clean_meta(value: Any, _depth: int = 0) -> Any:
+    if _depth > 32:
+        return "[truncated]"
     if isinstance(value, dict):
-        return {str(k)[:80]: _clean_meta(v)
+        return {str(k)[:80]: _clean_meta(v, _depth + 1)
                 for k, v in list(value.items())[:50]}
     if isinstance(value, (list, tuple)):
-        return [_clean_meta(v) for v in list(value)[:50]]
+        return [_clean_meta(v, _depth + 1) for v in list(value)[:50]]
     if isinstance(value, str):
         return redact_text(value, 200)
     if isinstance(value, (int, float, bool)) or value is None:
@@ -220,20 +222,21 @@ def _clean_meta(value: Any) -> Any:
 Line = Tuple[str, int, str]
 
 
-def _flatten(data: Any, prefix: str, out: List[str], budget: List[int]) -> None:
-    if budget[0] <= 0:
+def _flatten(data: Any, prefix: str, out: List[str],
+             budget: List[int], _depth: int = 0) -> None:
+    if budget[0] <= 0 or _depth > 64 or len(out) > MAX_LINES:
         return
     budget[0] -= 1
     if isinstance(data, dict):
         for key, val in list(data.items())[:2000]:
             name = f"{prefix}.{key}" if prefix else str(key)
-            _flatten(val, name, out, budget)
+            _flatten(val, name[:512], out, budget, _depth + 1)
     elif isinstance(data, (list, tuple)):
         for idx, val in enumerate(list(data)[:2000]):
-            _flatten(val, f"{prefix}[{idx}]", out, budget)
+            _flatten(val, f"{prefix}[{idx}]"[:512], out, budget, _depth + 1)
     elif isinstance(data, str):
         if "\n" in data:
-            out.extend(data.splitlines())
+            out.extend(data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES])
         elif prefix:
             out.append(f"{prefix} = {data}")
         else:
@@ -252,7 +255,7 @@ def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
     errors: List[str] = []
     raw: List[str] = []
     if isinstance(data, str):
-        text = data.strip()
+        text = data[:MAX_FILE_BYTES].strip()
         if text[:1] in ("{", "["):
             try:
                 doc = json.loads(text)
@@ -261,9 +264,9 @@ def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
             if isinstance(doc, (dict, list)):
                 _flatten(doc, "", raw, [MAX_FLATTEN_NODES])
             else:
-                raw = data.splitlines()
+                raw = data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES]
         else:
-            raw = data.splitlines()
+            raw = data[:MAX_FILE_BYTES].splitlines()[:MAX_LINES]
     elif isinstance(data, (dict, list, tuple)):
         _flatten(data, "", raw, [MAX_FLATTEN_NODES])
     else:
@@ -908,13 +911,15 @@ def _cookie_lines(lines: List[Line]) -> List[Finding]:
             cookie.source, cookie.line_no, cookie.line = src, no, line
             cookies.append(cookie)
     cookies.extend(_structured_cookies(lines))
+    cookie_names = {c.name for c in cookies}
     # Bare inventory rows: "_ga .example.com 730 days" style.
     for src, no, line in lines:
         m = re.match(r"\s*(_[A-Za-z0-9_\-]+|sessionid|auth_token)\b"
                      r"[^.\n]*?(?:domain\s*[:=]\s*\.?([\w.\-]+))?"
                      r"[^.\n]*?(?:(\d+(?:\.\d+)?)\s*days?)?\s*$", line)
         if m and _tracker_vendor(m.group(1)) and \
-                not any(c.name == m.group(1) for c in cookies):
+                m.group(1) not in cookie_names:
+            cookie_names.add(m.group(1))
             cookies.append(_Cookie(
                 name=m.group(1), domain=(m.group(2) or "").lower(),
                 max_age_days=float(m.group(3)) if m.group(3) else None,
@@ -1679,7 +1684,7 @@ def analyze_privacy_paths(paths: Sequence[str]) -> PrivacyResult:
     """
     files: List[str] = []
     errors: List[str] = []
-    for raw in paths or []:
+    for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
@@ -1688,8 +1693,12 @@ def analyze_privacy_paths(paths: Sequence[str]) -> PrivacyResult:
                     if len(files) >= MAX_FILES:
                         break
                     files.append(os.path.join(root, name))
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
         elif os.path.isfile(path):
-            files.append(path)
+            if len(files) < MAX_FILES:
+                files.append(path)
         else:
             errors.append(f"{path}: not found")
     lines: List[Line] = []

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -125,13 +126,18 @@ def _image_pin_state(image: str) -> str:
     return "unpinned"
 
 
+_MAX_LIST = 10000
+_MAX_FINDINGS = 10000
+_MAX_DOCS = 10000
+
+
 def _as_list(value: Any) -> List[Any]:
     if value is None:
         return []
     if isinstance(value, list):
-        return value
+        return value[:_MAX_LIST]
     if isinstance(value, tuple):
-        return list(value)
+        return list(value)[:_MAX_LIST]
     return [value]
 
 
@@ -174,6 +180,8 @@ def _finding(
     }
     if extra:
         meta.update(extra)
+    if len(findings) >= _MAX_FINDINGS:
+        return
     findings.append(
         Finding(
             severity=severity,
@@ -1898,6 +1906,7 @@ class _Collector:
         self.docs: List[_K8sDoc] = []
         self.errors: List[str] = []
         self.files_examined = 0
+        self.truncated = False
         self.dockerfiles = 0
         self.compose_files = 0
         self.compose_services = 0
@@ -1922,33 +1931,54 @@ class _Collector:
         return segments
 
     @staticmethod
-    def _doc_line(segment: str, start: int, doc: Dict[str, Any]) -> int:
-        meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
-        name = str(meta.get("name") or "")
-        if name:
-            for offset, line in enumerate(segment.split("\n")):
-                if re.match(rf"\s*name:\s*[\"']?{re.escape(name)}[\"']?\s*$", line):
-                    return start + offset
-        return start
+    def _line_map(segment: str, start: int) -> Dict[str, int]:
+        """First ``name:`` line per name, in one pass over the segment.
+
+        Scanning the whole segment for every document in a List is
+        O(docs x lines); this map is built once per segment instead.
+        """
+        out: Dict[str, int] = {}
+        for offset, line in enumerate(segment.split("\n")):
+            m = re.match(r"\s*name:\s*[\"']?([^\"\s']+)[\"']?\s*$", line)
+            if m and m.group(1) not in out:
+                out[m.group(1)] = start + offset
+        return out
 
     def _add_k8s_doc(self, doc: Any, file_path: str, segment: str,
                      start: int) -> None:
-        if isinstance(doc, dict) and str(doc.get("kind") or "").endswith("List") \
-                and isinstance(doc.get("items"), list):
-            for entry in doc["items"]:
-                self._add_k8s_doc(entry, file_path, segment, start)
-            return
-        if not isinstance(doc, dict) or not doc.get("kind"):
-            return
-        item = _K8sDoc(doc=doc, file_path=file_path,
-                       line=self._doc_line(segment, start, doc))
-        self.docs.append(item)
-        if item.kind in _WORKLOAD_KINDS:
-            _analyze_k8s_workload(self.findings, item)
-        else:
-            _analyze_k8s_simple_resources(self.findings, item)
+        # Iterative List expansion: nesting depth is attacker-controlled,
+        # recursion here would raise RecursionError on a crafted bundle.
+        line_map: Optional[Dict[str, int]] = None
+        stack = [doc]
+        while stack:
+            entry = stack.pop()
+            if isinstance(entry, dict) \
+                    and str(entry.get("kind") or "").endswith("List") \
+                    and isinstance(entry.get("items"), list):
+                stack.extend(reversed(entry["items"][:_MAX_DOCS]))
+                continue
+            if not isinstance(entry, dict) or not entry.get("kind"):
+                continue
+            if len(self.docs) >= _MAX_DOCS:
+                self.truncated = True
+                return
+            if line_map is None:
+                line_map = self._line_map(segment, start)
+            meta = entry.get("metadata") \
+                if isinstance(entry.get("metadata"), dict) else {}
+            name = str(meta.get("name") or "")
+            item = _K8sDoc(doc=entry, file_path=file_path,
+                           line=line_map.get(name, start))
+            self.docs.append(item)
+            if item.kind in _WORKLOAD_KINDS:
+                _analyze_k8s_workload(self.findings, item)
+            else:
+                _analyze_k8s_simple_resources(self.findings, item)
 
     def add_text(self, name: str, text: str) -> None:
+        if len(text) > _MAX_FILE_BYTES:
+            text = text[:_MAX_FILE_BYTES]
+            self.truncated = True
         base = Path(name).name
         lower = base.lower()
         self.files_examined += 1
@@ -1970,6 +2000,10 @@ class _Collector:
             for segment, start in self._split_yaml(text):
                 try:
                     doc = load_yaml(segment)
+                except RecursionError:
+                    self.errors.append(
+                        f"{name}: YAML nesting too deep (content not shown)")
+                    continue
                 except YamlParseError as exc:
                     line_match = re.search(r"Line (\d+)", str(exc))
                     where = f" line {start + int(line_match.group(1)) - 1}" \
@@ -1991,10 +2025,13 @@ class _Collector:
             self.compose_files += 1
             self.compose_services += len(doc["services"])
             line_hint: Dict[str, int] = {}
-            for svc in doc["services"]:
-                for offset, line in enumerate(segment.split("\n")):
-                    if re.match(rf"\s{{2}}{re.escape(str(svc))}:\s*$", line):
-                        line_hint[str(svc)] = start + offset
+            svc_names = {str(svc) for svc in doc["services"]}
+            for offset, line in enumerate(segment.split("\n")):
+                m = re.match(r"\s{2}([^\s:]+):\s*$", line)
+                if m and m.group(1) in svc_names \
+                        and m.group(1) not in line_hint:
+                    line_hint[m.group(1)] = start + offset
+                    if len(line_hint) == len(svc_names):
                         break
             self.findings.extend(analyze_compose(doc, name, line_hint))
             return
@@ -2038,6 +2075,7 @@ class _Collector:
         return ContainerK8sAnalysis(
             source=source, findings=self.findings,
             files_examined=self.files_examined, errors=self.errors,
+            truncated=self.truncated,
             summary=summary,
         )
 
@@ -2052,7 +2090,11 @@ def analyze_container_k8s_text(name: str, text: str) -> List[Finding]:
 def analyze_container_k8s_files(files: Dict[str, str]) -> ContainerK8sAnalysis:
     """Analyze a {filename: text} map with cross-file RBAC/netpol passes."""
     collector = _Collector()
-    for name in sorted(files):
+    names = sorted(files)
+    if len(names) > _MAX_FILES:
+        collector.truncated = True
+        names = names[:_MAX_FILES]
+    for name in names:
         collector.add_text(name, files[name] or "")
     return collector.finalize("<provided-files>")
 
@@ -2061,17 +2103,20 @@ def _iter_candidate_files(root: Path) -> Iterable[Path]:
     if root.is_file():
         yield root
         return
-    for path in sorted(root.rglob("*")):
-        if any(part in _SKIP_DIRS for part in path.parts):
-            continue
-        if path.is_symlink() or not path.is_file():
-            continue
-        lower = path.name.lower()
-        if lower in ("dockerfile", "containerfile") or \
-                lower.startswith(("dockerfile.", "containerfile.")) or \
-                lower.endswith((".dockerfile", ".containerfile",
-                                ".yaml", ".yml", ".json")):
-            yield path
+    # Depth-first with sorted entries; the caller stops at _MAX_FILES, so
+    # a huge tree is never fully materialised/sorted up front.
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if path.is_symlink():
+                continue
+            lower = filename.lower()
+            if lower in ("dockerfile", "containerfile") or \
+                    lower.startswith(("dockerfile.", "containerfile.")) or \
+                    lower.endswith((".dockerfile", ".containerfile",
+                                    ".yaml", ".yml", ".json")):
+                yield path
 
 
 def analyze_container_k8s(path: str) -> ContainerK8sAnalysis:
@@ -2104,7 +2149,7 @@ def analyze_container_k8s(path: str) -> ContainerK8sAnalysis:
         collector.add_text(rel, text)
     analysis = collector.finalize(str(path))
     analysis.skipped_files = skipped
-    analysis.truncated = truncated
+    analysis.truncated = truncated or analysis.truncated
     analysis.summary["skipped_files"] = skipped
     analysis.summary["truncated"] = truncated
     return analysis

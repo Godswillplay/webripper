@@ -27,6 +27,13 @@ from .models import Finding, ScanResult, Severity
 # Helpers: coercion, redaction, finding factory
 # ---------------------------------------------------------------------------
 
+_MAX_LIST = 10000          # any single provided list (accounts, records...)
+_MAX_HOSTS = 5000
+_MAX_GRAPH_NODES = 20000
+_MAX_GRAPH_EDGES = 100000
+_MAX_PATH_STEPS = 200000   # total materialised attack-path steps
+_MAX_VIOLATIONS = 5000
+
 _SECRET_KEY = re.compile(
     r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|"
     r"ntlm|hash|credential|sas|signature_value|bind_pw)")
@@ -51,7 +58,7 @@ def sanitize(obj: Any, _depth: int = 0) -> Any:
         return {str(k): (_redact_value(v) if _SECRET_KEY.search(str(k))
                          and not isinstance(v, (dict, list))
                          else sanitize(v, _depth + 1))
-                for k, v in obj.items()}
+                for k, v in list(obj.items())[:200]}
     if isinstance(obj, (list, tuple)):
         return [sanitize(v, _depth + 1) for v in obj[:200]]
     if isinstance(obj, str):
@@ -72,7 +79,7 @@ def _as_list(value: Any) -> List[Any]:
     if value is None:
         return []
     if isinstance(value, (list, tuple, set)):
-        return list(value)
+        return list(value)[:_MAX_LIST]
     return [value]
 
 
@@ -872,11 +879,15 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
     empty: Dict[str, Any] = {"paths": [], "choke_points": [],
                              "tiering_violations": [], "findings": [],
                              "nodes": 0, "edges": 0,
+                             "paths_total": 0, "paths_truncated": False,
                              "high_value_targets": []}
     if not isinstance(graph, dict) or not graph:
         return empty
     nodes: Dict[str, Dict[str, Any]] = {}
-    for raw in _as_list(_first(graph, "nodes", "principals", "objects")):
+    raw_nodes = _first(graph, "nodes", "principals", "objects")
+    if isinstance(raw_nodes, (list, tuple)):
+        raw_nodes = list(raw_nodes)[:_MAX_GRAPH_NODES]
+    for raw in _as_list(raw_nodes):
         if isinstance(raw, str):
             raw = {"id": raw}
         if not isinstance(raw, dict):
@@ -886,7 +897,10 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
             nodes[nid] = raw
     edges: List[Tuple[str, str, str]] = []  # source, edge-type, target
     seen_edges = set()
-    for raw in _as_list(_first(graph, "edges", "relationships", "links")):
+    raw_edges = _first(graph, "edges", "relationships", "links")
+    if isinstance(raw_edges, (list, tuple)):
+        raw_edges = list(raw_edges)[:_MAX_GRAPH_EDGES]
+    for raw in _as_list(raw_edges):
         if not isinstance(raw, dict):
             continue
         src = str(_first(raw, "source", "from", "start", "principal")
@@ -937,12 +951,18 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
         return dist
 
     dist = distances_to_targets()
+    sources = [src for src in dist
+               if dist[src][0] > 0
+               and _bool(nodes[src].get("enabled")) is not False]
+    # Shortest first (source is unique, so this matches the old
+    # (length, source, target) ordering for every materialised path).
+    sources.sort(key=lambda src: (dist[src][0], src))
     paths: List[Dict[str, Any]] = []
-    for source in sorted(dist):
-        if dist[source][0] == 0:
-            continue
-        if _bool(nodes[source].get("enabled")) is False:
-            continue
+    steps_budget = _MAX_PATH_STEPS
+    for source in sources:
+        if dist[source][0] > steps_budget:
+            break
+        steps_budget -= dist[source][0]
         steps, cursor = [], source
         while dist[cursor][0] > 0:
             _, nxt, etype = dist[cursor]
@@ -960,7 +980,7 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
             "control_edges": [s["edge"] for s in steps
                               if _edge_key(s["edge"]) in _CONTROL_EDGES],
         })
-    paths.sort(key=lambda p: (p["length"], p["source"], p["target"]))
+    paths_truncated = len(paths) < len(sources)
 
     # Choke points: intermediates on many shortest paths, verified by
     # removal impact (sources that lose every path to a target).
@@ -969,7 +989,7 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
         for step in path["steps"][:-1]:
             through[step["to"]] += 1
     choke_points: List[Dict[str, Any]] = []
-    reachable_sources = {p["source"] for p in paths}
+    reachable_sources = set(sources)
     for node, count in sorted(through.items(),
                               key=lambda kv: (-kv[1], kv[0]))[:50]:
         if count < 2:
@@ -1001,7 +1021,7 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
         elif key == "hassession" and dst_tier == 0 and \
                 (src_tier is None or src_tier > 0):
             reason = f"tier-0 session exposed on lower-tier {src}"
-        if reason:
+        if reason and len(violations) < _MAX_VIOLATIONS:
             violations.append({"source": src, "edge": etype,
                                "target": dst, "source_tier": src_tier,
                                "target_tier": dst_tier, "reason": reason})
@@ -1058,6 +1078,8 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
     return {"paths": paths, "choke_points": choke_points,
             "tiering_violations": violations, "findings": findings,
             "nodes": len(nodes), "edges": len(edges),
+            "paths_total": len(sources),
+            "paths_truncated": paths_truncated,
             "high_value_targets": targets}
 
 
@@ -1489,6 +1511,8 @@ def analyze_network_ad_data(ctx: Any,
         hosts = [dict(v, host=k) if isinstance(v, dict) else {"host": k}
                  for k, v in hosts.items()]
     host_count = 0
+    if isinstance(hosts, (list, tuple)):
+        hosts = list(hosts)[:_MAX_HOSTS]
     for host_entry in _as_list(hosts):
         if not isinstance(host_entry, dict):
             continue

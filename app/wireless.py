@@ -65,7 +65,7 @@ def _fingerprint(value: Any) -> str:
 
 def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     """Mask secrets/PII in a snippet and bound its length."""
-    text = str(value or "")
+    text = str(value or "")[:65536]
     text = _SECRET_KV_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
     text = _HEX_KEY_RE.sub("[redacted-key]", text)
@@ -1304,17 +1304,32 @@ _KNOWN_DEFAULT_KEYS = {
 
 def _flatten_config(data: Any, prefix: str = ""
                     ) -> List[Tuple[str, Any]]:
+    """Flatten nested config to (dotted.path, scalar) pairs.
+
+    Iterative with a node budget: recursion raised RecursionError on
+    deeply nested input and list-extension at each level was quadratic.
+    """
     out: List[Tuple[str, Any]] = []
-    if isinstance(data, dict):
-        for key, value in list(data.items())[:512]:
-            path = f"{prefix}.{key}" if prefix else str(key)
-            if isinstance(value, (dict, list)):
-                out.extend(_flatten_config(value, path))
-            else:
-                out.append((path.lower(), value))
-    elif isinstance(data, list):
-        for idx, value in enumerate(data[:512]):
-            out.extend(_flatten_config(value, f"{prefix}[{idx}]"))
+    stack: List[Tuple[Any, str, int, bool]] = [(data, prefix, 0, False)]
+    budget = MAX_RECORDS * 4
+    while stack and budget > 0:
+        node, path, depth, from_dict = stack.pop()
+        budget -= 1
+        if depth > 64:
+            continue
+        if isinstance(node, dict):
+            items = list(node.items())[:512]
+            for key, value in reversed(items):
+                child = f"{path}.{key}" if path else str(key)
+                if isinstance(value, (dict, list)):
+                    stack.append((value, child[:512], depth + 1, True))
+                else:
+                    stack.append((value, child[:512], depth + 1, True))
+        elif isinstance(node, list):
+            for idx, value in reversed(list(enumerate(node[:512]))):
+                stack.append((value, f"{path}[{idx}]"[:512], depth + 1, False))
+        elif path and from_dict:
+            out.append((path.lower(), node))
     return out
 
 
@@ -1346,7 +1361,10 @@ def analyze_zigbee_zwave(data: Any, source: str = "iot-config"
         blob = data.lower()
     else:
         pairs = _flatten_config(data)
-        blob = json.dumps(data, default=str).lower()[:MAX_FILE_BYTES]
+        try:
+            blob = json.dumps(data, default=str).lower()[:MAX_FILE_BYTES]
+        except (ValueError, RecursionError):
+            blob = " ".join(f"{k}={v}" for k, v in pairs)[:MAX_FILE_BYTES].lower()
     findings: List[Finding] = []
     seen_kinds = set()
 
@@ -1679,7 +1697,7 @@ def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
     """Analyse provided files/directories (bounded, errors recorded)."""
     files: List[str] = []
     errors: List[str] = []
-    for raw in paths or []:
+    for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
@@ -1688,8 +1706,12 @@ def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
                     if len(files) >= MAX_FILES:
                         break
                     files.append(os.path.join(root, name))
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
         elif os.path.isfile(path):
-            files.append(path)
+            if len(files) < MAX_FILES:
+                files.append(path)
         else:
             errors.append(f"{path}: not found")
 

@@ -20,6 +20,7 @@ inputs are size/count bounded.
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
 import re
@@ -84,13 +85,15 @@ def _finding(sev: Severity, kind: str, title: str, description: str, *,
                    remediation=remediation or _REMEDIATION["exposure"])
 
 
-def _clean_meta(value: Any) -> Any:
+def _clean_meta(value: Any, _depth: int = 0) -> Any:
     """Bound/redact metadata recursively (strings through redact_text)."""
+    if _depth > 32:
+        return "[truncated]"
     if isinstance(value, dict):
-        return {str(k)[:80]: _clean_meta(v)
+        return {str(k)[:80]: _clean_meta(v, _depth + 1)
                 for k, v in list(value.items())[:50]}
     if isinstance(value, (list, tuple)):
-        return [_clean_meta(v) for v in list(value)[:50]]
+        return [_clean_meta(v, _depth + 1) for v in list(value)[:50]]
     if isinstance(value, str):
         return redact_text(value, 200)
     if isinstance(value, (int, float, bool)) or value is None:
@@ -108,11 +111,13 @@ def _str_list(value: Any, cap: int) -> List[str]:
     else:
         items = [value]
     out: List[str] = []
+    seen = set()
     for item in items:
         if isinstance(item, dict):
             item = item.get("domain") or item.get("name") or ""
         text = str(item or "").strip()
-        if text and text not in out:
+        if text and text not in seen:
+            seen.add(text)
             out.append(text)
         if len(out) >= cap:
             break
@@ -146,11 +151,17 @@ _KEYWORDS = ("login", "logon", "signin", "sign-in", "secure", "security",
              "helpdesk", "help", "update", "billing", "auth", "sso",
              "portal", "mail", "webmail", "password", "reset", "confirm",
              "service", "services", "online", "official", "alert")
+_KEYWORDS_COMPACT = tuple(k.replace("-", "") for k in _KEYWORDS)
 
 
 def normalize_domain(value: Any) -> str:
     """Lowercase host from a domain/URL-ish string (no lookup performed)."""
-    text = str(value or "").strip().strip("[]<>\"'").lower()
+    return _normalize_domain_cached(str(value or ""))
+
+
+@functools.lru_cache(maxsize=8192)
+def _normalize_domain_cached(value: str) -> str:
+    text = value.strip().strip("[]<>\"'").lower()
     if "://" in text:
         text = urllib.parse.urlsplit(text).hostname or ""
     text = text.split("/")[0].split("?")[0].split("#")[0]
@@ -160,6 +171,7 @@ def normalize_domain(value: Any) -> str:
     return text.strip(". ")
 
 
+@functools.lru_cache(maxsize=8192)
 def decode_punycode(domain: str) -> str:
     labels = []
     for label in domain.split("."):
@@ -173,6 +185,7 @@ def decode_punycode(domain: str) -> str:
     return ".".join(labels)
 
 
+@functools.lru_cache(maxsize=8192)
 def _skeleton(label: str) -> str:
     folded = "".join(_HOMOGLYPHS.get(ch, ch) for ch in label.lower())
     folded = unicodedata.normalize("NFKD", folded)
@@ -182,19 +195,50 @@ def _skeleton(label: str) -> str:
     return folded
 
 
+@functools.lru_cache(maxsize=8192)
+def _char_masks(text: str) -> Dict[str, int]:
+    masks: Dict[str, int] = {}
+    for i, ch in enumerate(text):
+        masks[ch] = masks.get(ch, 0) | (1 << i)
+    return masks
+
+
 def _edit_distance(a: str, b: str, cap: int = 3) -> int:
+    """Levenshtein distance, exact when <= cap, else cap+1.
+
+    Bit-parallel Myers algorithm: O(len(a)) big-int ops instead of the
+    O(len(a)*len(b)) DP table, which matters when scoring is
+    owned-domains x candidates.
+    """
     if abs(len(a) - len(b)) > cap:
         return cap + 1
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i]
-        for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1,
-                           prev[j - 1] + (ca != cb)))
-        prev = cur
-        if min(prev) > cap:
-            return cap + 1
-    return prev[-1]
+    if len(b) > len(a):
+        a, b = b, a
+    if not b:
+        return len(a) if len(a) <= cap else cap + 1
+    masks = _char_masks(b)
+    width = (1 << len(b)) - 1
+    pv = width
+    mv = 0
+    score = len(b)
+    top = 1 << (len(b) - 1)
+    for ca in a:
+        eq = masks.get(ca, 0)
+        xv = eq | mv
+        xh = (((eq & pv) + pv) ^ pv) | eq
+        ph = mv | ~(xh | pv)
+        mh = pv & xh
+        if ph & top:
+            score += 1
+        if mh & top:
+            score -= 1
+        ph = ((ph << 1) | 1) & width
+        mh = (mh << 1) & width
+        pv = mh | ~(xv | ph)
+        mv = ph & xv
+        pv &= width
+        mv &= width
+    return score if score <= cap else cap + 1
 
 
 def _is_transposition(a: str, b: str) -> bool:
@@ -289,8 +333,7 @@ def score_lookalike(owned: str, candidate: str) -> Dict[str, Any]:
     compact = c_sld.replace("-", "")
     if o_sld and c_sld != o_sld and o_sld in compact:
         rest = compact.replace(o_sld, "", 1)
-        keyword = next((k.replace("-", "") for k in _KEYWORDS
-                        if k.replace("-", "") in rest), "")
+        keyword = next((k for k in _KEYWORDS_COMPACT if k in rest), "")
         if keyword:
             bump(78, f"brand+keyword combosquat ({keyword})")
         elif rest:
@@ -435,8 +478,9 @@ def analyze_file_listing(files: Any, *,
                          ) -> List[Finding]:
     """Phishing-kit indicators in a provided web-root/file listing."""
     paths = _listing_paths(files)
-    brands = [normalize_domain(d).split(".")[0]
-              for d in owned_domains if normalize_domain(d)]
+    brands = [n.split(".")[0] for n in
+              (normalize_domain(d)
+               for d in list(owned_domains or [])[:MAX_OWNED]) if n]
     findings: List[Finding] = []
     indicator_paths: set = set()
     indicator_kinds: set = set()
@@ -1730,7 +1774,7 @@ def analyze_osint_defense_paths(paths: Sequence[str], *,
     bundle: Dict[str, Any] = {}
     files: List[Tuple[str, str]] = []        # (full path, display name)
     listing: List[str] = []
-    for raw in paths or []:
+    for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
@@ -1742,8 +1786,12 @@ def analyze_osint_defense_paths(paths: Sequence[str], *,
                     rel = os.path.relpath(full, path)
                     files.append((full, rel))
                     listing.append(rel.replace(os.sep, "/"))
+                if len(files) >= MAX_FILES:
+                    dirs[:] = []
+                    break
         elif os.path.isfile(path):
-            files.append((path, os.path.basename(path)))
+            if len(files) < MAX_FILES:
+                files.append((path, os.path.basename(path)))
         else:
             errors.append(f"{path}: not found")
     if listing:

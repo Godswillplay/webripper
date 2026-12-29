@@ -1573,6 +1573,9 @@ class RipperWorker(threading.Thread):
             try:
                 from .container_k8s import ContainerK8sScanner
                 scanners.append(ContainerK8sScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Opt-in forensics/IR lane: provided logs/events/listings only.
         if (getattr(cfg, "forensics_paths", None) or
                 active_set & {"forensics", "ir", "dfir"}):

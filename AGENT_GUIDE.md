@@ -46,6 +46,10 @@ Runs an automated reconnaissance and vulnerability audit against an authorized t
     "profile": { "type": "string", "enum": ["quick", "standard", "aggressive"], "default": "quick" },
     "scanners": { "type": "string", "description": "Comma-separated scanner filter (e.g. 'secrets,headers,scenarios')" },
     "delay": { "type": "number", "default": 0.0, "description": "Delay between requests in seconds" },
+    "scan_bola": { "type": "boolean", "default": false, "description": "Enable BOLA/IDOR & BFLA scanner (adjacent-ID checks run even without identities)" },
+    "scan_graphql": { "type": "boolean", "default": false, "description": "Enable GraphQL schema & authorization auditor" },
+    "scan_llmapp": { "type": "boolean", "default": false, "description": "Enable AI/LLM prompt injection canary scanner" },
+    "scan_mcptarget": { "type": "boolean", "default": false, "description": "Enable Model Context Protocol target auditor" },
     "authorized": { "type": "boolean", "default": false, "description": "Required true for active modules / standard / aggressive profiles" }
   }
   ```
@@ -255,6 +259,16 @@ flowchart TD
 
 3. **DOM XSS Sinks (`app/scanners/javascript.py`)**:
    - Static taint matches for `innerHTML` or `eval()` are only exploitable if untrusted user inputs (`location.search`, `location.hash`, `window.name`, `postMessage`) flow into the sink without sanitization.
+
+### Current Detection & Verification Behavior (Code-Grounded)
+
+* **Adjacent-ID IDOR (`app/scanners/bola.py`)**: When `scan_bola=True` (via CLI `--bola`, `--scanners bola`, or MCP `scan_bola: true`), `extract_adjacent_id_candidates()` extracts deduplicated safe `<resource>/<numeric id>` paths (up to 25 candidates) and probes `id-1` (when `>= 0`) and `id+1` against a not-found baseline (`orig_id + 999999999`). This runs even without configured identities; dual-identity BOLA/BFLA replay still requires identity credentials.
+* **Directory Listing & Soft-404 Filtering (`app/scanners/paths.py`)**: `detect_directory_listing()` checks both active path probe responses and already-downloaded crawled HTML pages for `Index of /`, `Directory listing for /`, `Parent Directory` links, or plain-text `Index of /` combined with `Parent Directory`/`../`/`Last modified` (skipping JSON bodies). Soft-404/SPA catch-all filtering (`_is_soft_404_body`) strips dynamic/echoed path tokens before comparison.
+* **CORS Coverage (`app/scanners/cors.py`, `app/validation/cors.py`)**: Collects candidate URLs from captured network requests, prior `endpoints`/`paths` findings (excluding `graphql_operation`), direct JS/HTML route extraction, and crawled pages/files — prioritizing API/JSON paths, skipping static extensions, enforcing scope, and capping at 30 URLs. `CORSValidator` marks `VERIFIED` only when an untrusted `Origin` is dynamically reflected **and** `Access-Control-Allow-Credentials: true`.
+* **Endpoint & Passive Form/Schema Discovery (`app/scanners/endpoints.py`, `app/scanners/forms.py`)**: `EndpointScanner` extracts routes from JS/HTML, OpenAPI/Swagger JSON/YAML (with local `$ref` resolution), HTML `<form>` tags, link query params, response JSON keys, `Allow` headers, and inferred path params (`fetch_discovered=True` when `scan_paths=True` and `profile != "quick"`). `FormScanner` passively flags sensitive client-supplied fields in HTML forms and OpenAPI/JSON Schema documents without sending mutation requests. Cross-scanner duplicate header/cookie findings are collapsed by `deduplicate_scan_results()` when `enable_dedup=True`.
+* **External Tool Detector Honesty (`app/tools/detector.py`)**: `_probe_tool()` executes each tool's version command (5s timeout, interpreter resolution for `.py`/`.pl`/`.jar`/`.bat`/`.cmd`) and reports `installed=True` only on exit code `0`; failures populate `ToolStatus.reason`. Portable files without `check_args` only verify file existence.
+* **Intel Freshness (`app/intelligence/updater.py`)**: Scan startup runs `check_intel_freshness()` offline (never auto-downloading) and warns when intel metadata is missing or older than 14 days, printing `py -m app.main intel update`.
+* **Report Confidence & Proof Enforcement (`app/report.py`, `app/cli.py`)**: HTML and JSON reports include a top-level findings summary grouped by confidence (`VERIFIED` first) with `proof_attached` indicators. Findings claiming `VERIFIED` without non-empty `metadata["proof"]` are downgraded to `POSSIBLE` in the report (`downgraded_from: "VERIFIED"`, `downgrade_reason: "missing_proof"`), and retained `VERIFIED` findings always carry both `proof` and non-empty `evidence` fields.
 
 ---
 

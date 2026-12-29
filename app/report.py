@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from .models import Finding, ReconReport, ScanResult, Severity, _format_size
@@ -32,6 +32,236 @@ _GRADE_COLORS = {
     "A": "#44aa44", "B": "#88cc44", "C": "#ffaa00", "D": "#ff6600", "F": "#ff2222",
 }
 
+_CONFIDENCE_ORDER = ("VERIFIED", "LIKELY", "POSSIBLE", "INFO")
+
+_CONFIDENCE_COLORS = {
+    "VERIFIED": "#22c55e",
+    "LIKELY": "#f59e0b",
+    "POSSIBLE": "#6b7280",
+    "INFO": "#3b82f6",
+}
+
+
+def _has_proof(finding: Finding) -> bool:
+    """Return True when a finding carries a non-empty proof artifact in metadata."""
+    meta = getattr(finding, "metadata", None)
+    if not isinstance(meta, dict):
+        return False
+    proof = meta.get("proof")
+    if isinstance(proof, dict):
+        return bool(proof)
+    if isinstance(proof, str):
+        return bool(proof.strip())
+    return False
+
+
+def _effective_confidence(finding: Finding) -> Tuple[str, bool, bool]:
+    """Return ``(confidence, proof_attached, downgraded)`` without mutating the finding.
+
+    If a finding claims ``VERIFIED`` without a non-empty proof artifact, downgrade
+    its reported confidence to ``POSSIBLE``.
+    """
+    raw = getattr(finding, "confidence", "POSSIBLE") or "POSSIBLE"
+    conf = (raw.value if hasattr(raw, "value") else str(raw)).upper()
+    if conf not in _CONFIDENCE_ORDER:
+        conf = "POSSIBLE"
+    proof_attached = _has_proof(finding)
+    if conf == "VERIFIED" and not proof_attached:
+        return "POSSIBLE", False, True
+    return conf, proof_attached, False
+
+
+def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -> Dict[str, Any]:
+    """Serialize a finding for HTML/JSON reporting while enforcing the Proof Mandate.
+
+    - Never mutates the source ``Finding``.
+    - Downgrades ``VERIFIED`` findings without proof to ``POSSIBLE`` and annotates
+      ``downgraded_from`` / ``downgrade_reason``.
+    - Ensures ``VERIFIED`` findings always carry non-empty ``evidence`` and ``proof``
+      fields with ``proof_attached: True``.
+    """
+    eff_conf, proof_attached, downgraded = _effective_confidence(finding)
+    meta = dict(finding.metadata or {}) if isinstance(getattr(finding, "metadata", None), dict) else {}
+    proof = meta.get("proof")
+    sev_val = finding.severity.value if hasattr(finding.severity, "value") else str(finding.severity)
+    evidence_str = str(getattr(finding, "evidence", "") or "")
+
+    if eff_conf == "VERIFIED" and not evidence_str:
+        delta = proof.get("observed_delta") if isinstance(proof, dict) else proof
+        if isinstance(delta, (dict, list)):
+            evidence_str = json.dumps(delta, default=str)
+        elif delta is not None and str(delta).strip():
+            evidence_str = str(delta)
+        else:
+            evidence_str = json.dumps(proof, default=str)
+
+    if evidence_max_len and evidence_max_len > 0 and len(evidence_str) > evidence_max_len:
+        evidence_str = evidence_str[:evidence_max_len]
+
+    if downgraded:
+        meta["downgraded_from"] = "VERIFIED"
+        meta["downgrade_reason"] = "missing_proof"
+        meta["proof_attached"] = False
+    else:
+        meta["proof_attached"] = proof_attached
+
+    item: Dict[str, Any] = {
+        "severity": sev_val,
+        "category": finding.category,
+        "title": finding.title,
+        "description": finding.description,
+        "confidence": eff_conf,
+        "proof_attached": proof_attached,
+        "evidence": evidence_str,
+        "url": getattr(finding, "url", "") or "",
+        "file_path": getattr(finding, "file_path", "") or "",
+        "line_number": int(getattr(finding, "line_number", 0) or 0),
+        "remediation": getattr(finding, "remediation", "") or "",
+        "poc_curl": getattr(finding, "poc_curl", "") or "",
+        "metadata": meta,
+    }
+    if proof_attached:
+        item["proof"] = proof
+    if downgraded:
+        item["downgraded_from"] = "VERIFIED"
+        item["downgrade_reason"] = "missing_proof"
+    return item
+
+
+def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
+    """Build top-level findings summary grouped by confidence (VERIFIED first)."""
+    _sev_rank = {"CRITICAL": 40, "HIGH": 20, "MEDIUM": 10, "LOW": 3, "INFO": 0}
+    groups: Dict[str, List[Dict[str, Any]]] = {c: [] for c in _CONFIDENCE_ORDER}
+    downgraded_count = 0
+    proof_attached_count = 0
+
+    for f in findings:
+        norm = _normalize_finding_for_report(f)
+        if norm["proof_attached"]:
+            proof_attached_count += 1
+        if norm.get("downgraded_from") == "VERIFIED":
+            downgraded_count += 1
+        entry: Dict[str, Any] = {
+            "severity": norm["severity"],
+            "confidence": norm["confidence"],
+            "category": norm["category"],
+            "title": norm["title"],
+            "url": norm["url"],
+            "proof_attached": norm["proof_attached"],
+            "evidence": norm["evidence"],
+        }
+        if "proof" in norm:
+            entry["proof"] = norm["proof"]
+        if norm.get("downgraded_from"):
+            entry["downgraded_from"] = norm["downgraded_from"]
+            entry["downgrade_reason"] = norm["downgrade_reason"]
+        groups.setdefault(norm["confidence"], []).append(entry)
+
+    for c in groups:
+        groups[c].sort(key=lambda x: (-_sev_rank.get(x["severity"], 0), x["title"]))
+
+    return {
+        "total": len(findings),
+        "confidence_order": list(_CONFIDENCE_ORDER),
+        "counts_by_confidence": {c: len(groups[c]) for c in _CONFIDENCE_ORDER},
+        "proof_attached_count": proof_attached_count,
+        "downgraded_count": downgraded_count,
+        "groups": groups,
+    }
+
+
+def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
+    """Render top-level HTML findings summary grouped by confidence (VERIFIED first)."""
+    counts = summary.get("counts_by_confidence", {})
+    groups = summary.get("groups", {})
+    downgraded_count = int(summary.get("downgraded_count", 0) or 0)
+    total = int(summary.get("total", 0) or 0)
+
+    pills = "".join(
+        f'<span class="badge" style="background:{_CONFIDENCE_COLORS.get(c, "#6b7280")}">'
+        f'{c}: {counts.get(c, 0)}</span>'
+        for c in _CONFIDENCE_ORDER
+    )
+    proof_pill = (
+        f'<span class="badge" style="background:#0f766e">'
+        f'PROOF ATTACHED: {summary.get("proof_attached_count", 0)}/{total}</span>'
+    )
+
+    downgrade_note = ""
+    if downgraded_count > 0:
+        downgrade_note = (
+            f'<p class="section-note">⚠️ {downgraded_count} finding(s) claimed VERIFIED without proof '
+            f'and were downgraded to POSSIBLE in this report.</p>\n'
+        )
+
+    out = (
+        '<section id="findings-summary">\n'
+        '<h2>Findings Summary by Confidence</h2>\n'
+        f'<div class="severity-badges">{pills}{proof_pill}</div>\n'
+        f'{downgrade_note}'
+    )
+
+    if total == 0:
+        out += '<p class="dim">No findings recorded.</p>\n</section>\n'
+        return out
+
+    for conf in _CONFIDENCE_ORDER:
+        items = groups.get(conf) or []
+        if not items:
+            continue
+        color = _CONFIDENCE_COLORS.get(conf, "#6b7280")
+        heading_label = f"✓ {conf}" if conf == "VERIFIED" else conf
+        out += (
+            f'<h3 style="color:{color};margin-top:16px">'
+            f'{heading_label} ({len(items)})</h3>\n'
+            '<table class="wide-table">\n'
+            '<thead><tr><th>Severity</th><th>Confidence</th><th>Proof Attached</th>'
+            '<th>Category</th><th>Finding</th><th>Evidence</th></tr></thead>\n<tbody>\n'
+        )
+        for item in items:
+            sev = item["severity"]
+            sev_color = _SEVERITY_COLORS.get(sev, "#666")
+            if item["proof_attached"]:
+                proof_badge = (
+                    '<span class="meta-badge" style="background:#16a34a;color:#fff;'
+                    'padding:2px 6px;border-radius:3px;font-size:11px;font-weight:bold">'
+                    '✓ Proof Attached</span>'
+                )
+            else:
+                proof_badge = (
+                    '<span class="meta-badge" style="background:#334155;color:#cbd5e1;'
+                    'padding:2px 6px;border-radius:3px;font-size:11px">'
+                    'No Proof</span>'
+                )
+            downgrade_tag = ""
+            if item.get("downgraded_from"):
+                downgrade_tag = (
+                    " <span class='meta-badge' style='background:#92400e;color:#fde68a;"
+                    "padding:1px 6px;border-radius:3px;font-size:10px'>"
+                    "Downgraded from VERIFIED (missing proof)</span>"
+                )
+            url_line = (
+                f"<br><span class='mono dim' style='font-size:11px'>{_esc(item['url'])}</span>"
+                if item.get("url") else ""
+            )
+            ev_preview = str(item.get("evidence") or "")[:160]
+            conf_label = f"✓ {conf}" if conf == "VERIFIED" else conf
+            out += (
+                f"<tr>"
+                f"<td><span class='sev-tag' style='background:{sev_color}'>{_esc(sev)}</span></td>"
+                f"<td><span class='conf-badge' style='background:{color};color:#fff;"
+                f"padding:2px 6px;border-radius:3px;font-size:0.7em;font-weight:bold'>{_esc(conf_label)}</span></td>"
+                f"<td>{proof_badge}</td>"
+                f"<td class='mono'>{_esc(item['category'])}</td>"
+                f"<td><strong>{_esc(item['title'])}</strong>{downgrade_tag}{url_line}</td>"
+                f"<td><code class='evidence'>{_esc(ev_preview)}</code></td>"
+                f"</tr>\n"
+            )
+        out += "</tbody></table>\n"
+
+    out += "</section>\n"
+    return out
+
 
 # ---------------------------------------------------------------------------
 # HTML report
@@ -41,6 +271,11 @@ def generate_html_report(report: ReconReport) -> str:
     """Generate a complete, self-contained HTML recon report with full detail."""
     findings = report.all_findings
     severity_counts = _count_severities(findings)
+    findings_summary = build_findings_summary(findings)
+    all_verified = [
+        f for f in findings
+        if _effective_confidence(f)[0] == "VERIFIED"
+    ]
 
     scans: Dict[str, ScanResult] = {}
     for sr in report.scan_results:
@@ -70,7 +305,8 @@ def generate_html_report(report: ReconReport) -> str:
 <nav class="sidebar">
   <div class="nav-title">SECTIONS</div>
   <a href="#summary">Executive Summary</a>
-  {"<a href='#verified-proofs' style='color:#22c55e;font-weight:bold'>🛡️ Verified Proofs</a>" if any(getattr(f, 'confidence', '') == 'VERIFIED' for f in report.all_findings) else ""}
+  <a href="#findings-summary">Findings Summary</a>
+  {"<a href='#verified-proofs' style='color:#22c55e;font-weight:bold'>🛡️ Verified Proofs</a>" if all_verified else ""}
   {"<a href='#chains'>⚡ Attack Chains</a>" if report.attack_chains else ""}
   {"<a href='#headers'>Security Headers</a>" if "headers" in scans else ""}
   {"<a href='#tech'>Tech Stack</a>" if "tech" in scans else ""}
@@ -156,8 +392,10 @@ def generate_html_report(report: ReconReport) -> str:
 </section>
 """
 
+    # Findings Summary grouped by confidence (VERIFIED first) with proof attached indicator
+    html += _render_findings_summary_html(findings_summary)
+
     # Verified Findings & Machine-Checkable Proofs Section
-    all_verified = [f for f in report.all_findings if getattr(f, "confidence", "") == "VERIFIED"]
     if all_verified:
         html += f"""
 <section id="verified-proofs" style="border:2px solid #22c55e;border-radius:8px;padding:20px;margin:24px 0;background:#064e3b12">
@@ -411,8 +649,8 @@ def generate_html_report(report: ReconReport) -> str:
     # Verified Vulnerabilities — special highlighted section
     if "vulns" in scans and scans["vulns"].findings:
         sr = scans["vulns"]
-        verified_count = sum(1 for f in sr.findings if getattr(f, 'confidence', '') == 'VERIFIED')
-        likely_count = sum(1 for f in sr.findings if getattr(f, 'confidence', '') == 'LIKELY')
+        verified_count = sum(1 for f in sr.findings if _effective_confidence(f)[0] == 'VERIFIED')
+        likely_count = sum(1 for f in sr.findings if _effective_confidence(f)[0] == 'LIKELY')
         html += f"""
 <section id="vulns" style="border:2px solid #dc2626;border-radius:8px;padding:16px;margin:20px 0">
 <h2 style="color:#dc2626">⚡ Active Vulnerability Testing ({len(sr.findings)} found: {verified_count} verified, {likely_count} likely)</h2>
@@ -427,7 +665,7 @@ def generate_html_report(report: ReconReport) -> str:
             exploit_text = str(meta.get("exploit") or "")
             desc_str = str(f.description or "")[:200]
             ev_str = str(f.evidence or "")[:300]
-            proof_box = _render_proof_artifact(f) if getattr(f, "confidence", "") == "VERIFIED" else ""
+            proof_box = _render_proof_artifact(f) if _effective_confidence(f)[0] == "VERIFIED" else ""
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
@@ -576,8 +814,32 @@ def generate_html_report(report: ReconReport) -> str:
 # ---------------------------------------------------------------------------
 
 def generate_json_report(report: ReconReport) -> str:
-    """Generate JSON report."""
-    return report.to_json(indent=2)
+    """Generate JSON report with confidence-grouped summary and proof enforcement."""
+    findings_summary = build_findings_summary(report.all_findings)
+    raw = report.to_dict()
+    normalized_scans = []
+    for sr in report.scan_results:
+        sr_dict = sr.to_dict()
+        sr_dict["findings"] = [_normalize_finding_for_report(f) for f in sr.findings]
+        normalized_scans.append(sr_dict)
+
+    data = {
+        "url": raw.get("url", ""),
+        "start_time": raw.get("start_time", ""),
+        "end_time": raw.get("end_time", ""),
+        "risk_score": raw.get("risk_score", "A"),
+        "findings_summary": findings_summary,
+        "settings": raw.get("settings", {}),
+        "crawl": raw.get("crawl", {}),
+        "scans": normalized_scans,
+        "attack_chains": raw.get("attack_chains", []),
+        "tool_status": raw.get("tool_status", []),
+        "tool_commands": raw.get("tool_commands", {}),
+        "ai_summary": raw.get("ai_summary", ""),
+    }
+    if raw.get("unreachable"):
+        data["unreachable"] = True
+    return json.dumps(data, indent=2, default=str)
 
 
 # ---------------------------------------------------------------------------
@@ -662,18 +924,15 @@ def _cvss_badge(finding: Finding) -> str:
 
 
 def _conf_badge(finding: Finding) -> str:
-    """Generate a confidence badge (VERIFIED/LIKELY/POSSIBLE)."""
-    conf = getattr(finding, 'confidence', 'POSSIBLE') or 'POSSIBLE'
-    conf_str = str(conf).upper()
-    colors = {
-        "VERIFIED": "#22c55e",   # green
-        "LIKELY": "#f59e0b",     # amber
-        "POSSIBLE": "#6b7280",   # gray
-        "INFO": "#3b82f6",       # blue
-    }
-    color = colors.get(conf_str, "#6b7280")
+    """Generate a confidence badge (VERIFIED/LIKELY/POSSIBLE/INFO), honoring proof mandate."""
+    conf_str, _, downgraded = _effective_confidence(finding)
+    color = _CONFIDENCE_COLORS.get(conf_str, "#6b7280")
     label = f"✓ {conf_str}" if conf_str == "VERIFIED" else conf_str
-    return f'<span class="conf-badge" style="background:{color};color:#fff;padding:2px 6px;border-radius:3px;font-size:0.7em;font-weight:bold">{_esc(label)}</span>'
+    title_attr = " title='Downgraded from VERIFIED (missing proof)'" if downgraded else ""
+    return (
+        f'<span class="conf-badge"{title_attr} style="background:{color};color:#fff;'
+        f'padding:2px 6px;border-radius:3px;font-size:0.7em;font-weight:bold">{_esc(label)}</span>'
+    )
 
 
 def _dedup_badges(finding: Finding) -> str:

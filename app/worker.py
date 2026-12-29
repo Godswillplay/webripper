@@ -157,6 +157,18 @@ class RipperWorker(threading.Thread):
                 self.error.emit("No valid target URL specified.")
                 return
 
+            # Offline intel freshness check (never auto-downloads during scans)
+            try:
+                from .intelligence.updater import check_intel_freshness
+                freshness = check_intel_freshness()
+                if freshness.get("stale") and freshness.get("warning"):
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=f"[!] {freshness['warning']}",
+                    ))
+            except Exception:
+                pass
+
             # Primary recon report
             recon = ReconReport(
                 url=targets[0],

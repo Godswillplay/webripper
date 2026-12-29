@@ -1,0 +1,29 @@
+id: fixture-server-banner-disclosure
+
+info:
+  name: Server Status Banner Disclosure
+  author: webripper-team
+  severity: info
+  description: Extracts the Server response header from a fixed-size status endpoint.
+  tags:
+    - banner
+    - status
+    - fixture
+  remediation: Suppress detailed version information in the HTTP Server response header.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/status"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: size
+        size:
+          - 12
+    extractors:
+      - type: header
+        name: server_banner
+        header: Server

@@ -178,6 +178,11 @@ class RipperSettings:
     scan_llmapp: bool = False     # AI/LLM prompt injection canary scanner (active module)
     scan_mcptarget: bool = False  # Model Context Protocol target auditor (requires opt-in)
     scan_graphql: bool = False    # GraphQL schema & authorization auditor (active module)
+    template_dir: str = ""        # Directory of YAML HTTP check templates
+    template_tags: str = ""       # Comma-separated template tag filter
+    template_severity: str = ""   # Comma-separated template severity filter
+    template_kev_only: bool = False  # Filter templates to local CISA KEV CVE IDs
+    template_budget: int = 100    # Maximum HTTP requests for template checks
     authorized: bool = False      # Explicit authorization scope for active verification modules
     enable_dedup: bool = True     # SimHash clustering and submission quality guard
     feedback_profile: str = ""    # Local feedback profile name (suppression & downranking)
@@ -246,6 +251,11 @@ class RipperSettings:
             "scan_llmapp": self.scan_llmapp,
             "scan_mcptarget": self.scan_mcptarget,
             "scan_graphql": self.scan_graphql,
+            "template_dir": self.template_dir,
+            "template_tags": self.template_tags,
+            "template_severity": self.template_severity,
+            "template_kev_only": self.template_kev_only,
+            "template_budget": self.template_budget,
             "authorized": self.authorized,
             "enable_dedup": self.enable_dedup,
             "feedback_profile": self.feedback_profile,

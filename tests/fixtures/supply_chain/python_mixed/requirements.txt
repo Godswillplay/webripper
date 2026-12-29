@@ -1,0 +1,10 @@
+--index-url https://pypi.org/simple
+--extra-index-url http://pypi.internal.example/simple
+--trusted-host pypi.internal.example
+requests==2.28.0 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+urllib3==1.26.4 --hash=md5:d41d8cd98f00b204e9800998ecf8427e
+PyYAML==5.3.1
+Flask_CORS>=3.0.0
+Django
+git+https://github.com/acme/internal-sdk.git@main#egg=internal-sdk
+acme-secret-helper==1.0.0

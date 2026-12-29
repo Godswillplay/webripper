@@ -253,6 +253,12 @@ class RipperSettings:
     scan_github_dork: bool = True
     scan_vulns: bool = True       # active vulnerability testing (XSS/SQLi/SSRF/LFI)
     scan_cves: bool = True        # CVE mapping for detected libraries
+    scan_supply_chain: bool = False  # Supply-chain audit (dependency confusion, lockfiles, SBOM)
+    supply_chain_dir: str = ""    # Opt-in local directory for offline supply-chain analysis
+    supply_chain_sbom_format: str = ""  # cyclonedx / spdx / both
+    supply_chain_sbom_out: str = ""     # Output path for generated SBOM JSON
+    supply_chain_registry_catalog: str = ""  # Optional local public-registry catalog JSON
+    supply_chain_advisory_feed: str = ""     # Optional local offline advisory feed JSON
     scan_scenarios: bool = True   # Real-world bug bounty scenario intelligence
     scan_bola: bool = False       # Dual-identity differential BOLA/IDOR and BFLA (requires auth credentials)
     scan_llmapp: bool = False     # AI/LLM prompt injection canary scanner (active module)
@@ -409,6 +415,12 @@ class RipperSettings:
             "scan_github_dork": self.scan_github_dork,
             "scan_vulns": self.scan_vulns,
             "scan_cves": self.scan_cves,
+            "scan_supply_chain": self.scan_supply_chain,
+            "supply_chain_dir": self.supply_chain_dir,
+            "supply_chain_sbom_format": self.supply_chain_sbom_format,
+            "supply_chain_sbom_out": self.supply_chain_sbom_out,
+            "supply_chain_registry_catalog": self.supply_chain_registry_catalog,
+            "supply_chain_advisory_feed": self.supply_chain_advisory_feed,
             "scan_scenarios": self.scan_scenarios,
             "scan_bola": self.scan_bola,
             "scan_llmapp": self.scan_llmapp,
@@ -969,6 +981,7 @@ class ReconReport:
     hypothesis_ledger: dict = field(default_factory=dict)
     candidate_queue: dict = field(default_factory=dict)
     whitebox: dict = field(default_factory=dict)
+    supply_chain: dict = field(default_factory=dict)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1062,6 +1075,7 @@ class ReconReport:
             "hypothesis_ledger": self.hypothesis_ledger,
             "candidate_queue": self.candidate_queue,
             "whitebox": self.whitebox,
+            "supply_chain": self.supply_chain,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

@@ -1,0 +1,19 @@
+{
+  "name": "acme-web-portal",
+  "version": "1.2.0",
+  "dependencies": {
+    "lodash": "4.17.15",
+    "axios": "1.5.0",
+    "express": "4.17.1",
+    "@acme/internal-auth": "2.0.0",
+    "acme-internal-telemetry": "1.0.0",
+    "missing-from-lock": "1.0.0",
+    "drifted-pkg": "2.0.0"
+  },
+  "devDependencies": {
+    "handlebars": "4.7.6"
+  },
+  "optionalDependencies": {
+    "minimist": "1.2.5"
+  }
+}

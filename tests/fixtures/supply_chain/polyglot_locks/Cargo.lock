@@ -1,0 +1,23 @@
+version = 3
+
+[[package]]
+name = "serde"
+version = "1.0.188"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[[package]]
+name = "missing-sum"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "bad-sum"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "not-a-sha256"
+
+[[package]]
+name = "git-unpinned"
+version = "0.3.0"
+source = "git+https://github.com/acme/rust-lib"

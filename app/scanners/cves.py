@@ -488,7 +488,9 @@ class CVEScanner(BaseScanner):
                         )
                         if not m_ver:
                             continue
-                        clean_name = name.lower().split("/")[-1]
+                        # Preserve @scope/pkg identity so scoped impostors (e.g. @evil/lodash)
+                        # never alias to unscoped packages in CVE matching.
+                        clean_name = name.lower().strip()
                         self._set_tech(techs, clean_name, m_ver.group(1))
             except (OSError, json.JSONDecodeError):
                 pass

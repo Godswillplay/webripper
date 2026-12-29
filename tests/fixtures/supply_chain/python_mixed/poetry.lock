@@ -1,0 +1,25 @@
+[[package]]
+name = "django"
+version = "4.2.0"
+description = "High-level Python web framework"
+files = [
+    {file = "Django-4.2.0-py3-none-any.whl", hash = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+]
+
+[[package]]
+name = "unhashed-pkg"
+version = "0.2.0"
+description = "No file hashes"
+files = []
+
+[[package]]
+name = "weak-pkg"
+version = "1.0.0"
+description = "Weak hash"
+files = [
+    {file = "weak_pkg-1.0.0.whl", hash = "md5:d41d8cd98f00b204e9800998ecf8427e"},
+]
+
+[source]
+type = "supplemental"
+url = "https://pypi.internal.example/simple"

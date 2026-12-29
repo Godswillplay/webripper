@@ -817,7 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user-agent", dest="user_agent", default="", help="Custom User-Agent header string")
     p.add_argument("--scanners", help="Comma-separated list of active scanners to run (e.g. secrets,headers,scenarios)")
     p.add_argument("--wordlist", default="", help="Custom wordlist file path for path/directory discovery")
-    p.add_argument("--no-scenarios", action="store_true", help="Disable Scenario Intelligence (#21) canary probes")
+    p.add_argument("--no-scenarios", action="store_true", help="Disable Scenario Intelligence canary probes")
     p.add_argument("--template-dir", "--templates-dir", dest="template_dir", default="", help="Directory containing YAML HTTP check templates")
     p.add_argument("--template-corpus", dest="template_corpus", action="store_true", help="Run the built-in original template corpus (154 checks; combine with tags/severity/KEV filters)")
     p.add_argument("--template-tags", dest="template_tags", default="", help="Comma-separated template tags to select")
@@ -3591,7 +3591,7 @@ def _scan_target(
         print(f"{_cyan('Profile:')} {opts.profile}")
         print(f"{_cyan('Depth:')} {opts.depth}")
         print(f"{_cyan('Tools:')} {'disabled' if opts.no_tools else 'enabled'}")
-        print(f"{_cyan('Scenario Probes:')} {'disabled' if opts.no_scenarios else 'active (#21 Bug Bounty Intel)'}")
+        print(f"{_cyan('Scenario Probes:')} {'disabled' if opts.no_scenarios else 'active (Bug Bounty Intel)'}")
         if active_scanners_list:
             print(f"{_cyan('Filtered Scanners:')} {', '.join(active_scanners_list)}")
         print()

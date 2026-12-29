@@ -6,6 +6,12 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Adversarial QA (round 10): credential-leak redaction hardening, ANSI/control
+  stripping, poisoned-fixture parser bounds, template-regex ReDoS screen, and
+  capped archive extraction.
+- Integration audit (round 10): `api_security` fully wired (CLI/MCP/scan-plan/
+  lanes), `list_specialist_lanes` MCP tool, confidence normalization, dead
+  code removed; docs reconciled with every flag, lane, and MCP tool.
 - Release readiness (improvement round 10): `pyproject.toml` packaging with
   a `webripper` console script, `python -m app` entry point, package data
   (template corpus, offline intel DB/data, skill packs, example plan, icon)

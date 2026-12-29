@@ -51,7 +51,54 @@ _BAIT_SUBSTRINGS = (
     "xxxxxx",
     "000000",
     "123456",
+    "process.env",
+    "os.environ",
+    "replace_me",
+    "your_secret",
+    "sk_test_",
+    "pk_test_",
 )
+
+_NON_SECRET_PATTERN_NAMES = frozenset({
+    "internal ip address",
+    "internal/staging url",
+    "debug mode enabled",
+    "todo with secret reference",
+    "aws s3 bucket",
+    "s3 protocol url",
+    "firebase url",
+    "gcp service account",
+    "authorization header",
+    "stripe live publishable key",
+})
+
+_FALLBACK_CRED_KEY_RE = re.compile(
+    r"^(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|auth[_-]?token|"
+    r"access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|credential)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_sequential_placeholder(token: str) -> bool:
+    """Detect long monotonic ASCII/hex sequences (e.g. abcdefghij, 0123456789abcdef)."""
+    if len(token) < 10:
+        return False
+    run_asc = 1
+    run_desc = 1
+    for i in range(1, len(token)):
+        diff = ord(token[i]) - ord(token[i - 1])
+        if diff == 1:
+            run_asc += 1
+            run_desc = 1
+        elif diff == -1:
+            run_desc += 1
+            run_asc = 1
+        else:
+            run_asc = 1
+            run_desc = 1
+        if run_asc >= 10 or run_desc >= 10:
+            return True
+    return False
 
 
 def compute_shannon_entropy(data: str) -> float:
@@ -99,6 +146,8 @@ class SecretsValidator(BaseValidator):
         pattern_name = str(meta.get("pattern_name", "") or "").lower()
         if conf == "INFO" or "example" in pattern_name or "documentation" in pattern_name:
             return False
+        if pattern_name in _NON_SECRET_PATTERN_NAMES:
+            return False
 
         title = (finding.title or "").lower()
         if "cookie" in title:
@@ -144,6 +193,27 @@ class SecretsValidator(BaseValidator):
                     f"Rejected: token contains placeholder/documentation bait '{bait}'."
                 )
                 return finding
+
+        if _is_sequential_placeholder(token):
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = (
+                "Rejected: token contains long sequential ASCII/numeric placeholder pattern."
+            )
+            return finding
+
+        if token_lower.startswith(("http://", "https://")) and "hooks.slack.com/services/" not in token_lower:
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = (
+                "Rejected: extracted candidate is a URL, not a credential token."
+            )
+            return finding
+
+        if token.startswith(("/", "./", "../")) and "-----begin" not in token_lower:
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = (
+                "Rejected: extracted candidate is a filesystem path, not a credential token."
+            )
+            return finding
 
         # -------------------------------------------------------------------
         # 2. Length & Character Diversity Rejection
@@ -248,13 +318,19 @@ class SecretsValidator(BaseValidator):
                 # Return capture group if exists, else full match
                 return m.group(1) if m.groups() else m.group(0)
 
-        # 3. Fallback: line-based extraction for ':' and '=' assignments
+        # 3. Fallback: line-based extraction strictly for credential-named assignments
         for line in evidence.splitlines():
             sep = ":" if ":" in line else ("=" if "=" in line else "")
             if sep:
-                parts = line.split(sep, 1)
-                candidate = parts[1].strip().strip('"\';,')
-                if len(candidate) >= 12 and " " not in candidate:
+                key_part, val_part = line.split(sep, 1)
+                if not _FALLBACK_CRED_KEY_RE.search(key_part.strip()):
+                    continue
+                candidate = val_part.strip().strip('"\';,')
+                if (
+                    len(candidate) >= 12
+                    and " " not in candidate
+                    and not candidate.lower().startswith(("http://", "https://", "/", "./", "../"))
+                ):
                     return candidate
 
         return ""

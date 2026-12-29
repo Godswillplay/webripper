@@ -486,10 +486,11 @@ class GraphQLScanner(BaseScanner):
                             continue
                         match = SUGGESTION_PATTERN.search(msg)
                         if match:
+                            matched_prefix = match.group(0).lower()
                             suggestion_text = match.group(1)
                             # Extract quoted tokens first
                             tokens = re.findall(r'["\']([a-zA-Z0-9_]+)["\']', suggestion_text)
-                            if not tokens:
+                            if not tokens and not matched_prefix.startswith("suggestion"):
                                 raw_parts = re.split(r'[,;\s]+|\bor\b|\band\b', suggestion_text)
                                 tokens = []
                                 for w in raw_parts:
@@ -676,13 +677,14 @@ class GraphQLScanner(BaseScanner):
                 except Exception:
                     return
 
-                # Batching is supported if response is a JSON array with matching length
+                # Batching is supported only if at least 2 items actually resolved a non-null data object
                 if isinstance(data, list) and len(data) >= 2:
-                    all_have_data = any(
-                        isinstance(item, dict) and ("data" in item or "__typename" in str(item))
+                    resolved_count = sum(
+                        1
                         for item in data
+                        if isinstance(item, dict) and isinstance(item.get("data"), dict) and bool(item["data"])
                     )
-                    if all_have_data:
+                    if resolved_count >= 2:
                         finding = Finding(
                             severity=Severity.LOW,
                             category="graphql",

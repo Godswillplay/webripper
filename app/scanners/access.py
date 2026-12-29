@@ -47,6 +47,12 @@ _LOGIN_MARKERS = (
     'type="password"', "type='password'", 'name="password"', "name='password'",
     "please log in", "please sign in", "login required", "sign in to continue",
 )
+_DENIAL_ERROR_MARKERS = (
+    "403 forbidden", "401 unauthorized", "404 not found",
+    "access denied", "not authorized", "permission denied",
+    "page not found", "does not exist", "request blocked",
+    "ip address is not authorized",
+)
 
 
 def _forwarding_headers(path: str) -> List[Tuple[str, str]]:
@@ -64,11 +70,23 @@ def _looks_like_login(body: str) -> bool:
     return any(marker in low for marker in _LOGIN_MARKERS)
 
 
+def _looks_like_denial_or_error(body: str) -> bool:
+    low = body.lower()
+    if re.search(r"<(?:title|h[12])[^>]*>[^<]*(?:403|401|404|forbidden|unauthorized|not found|access denied)", low):
+        return True
+    if len(low) < 1000 and (
+        any(marker in low for marker in _DENIAL_ERROR_MARKERS)
+        or low.strip() in ("forbidden", "unauthorized", "not found")
+    ):
+        return True
+    return False
+
+
 def _body_clearly_differs(baseline: str, retry: str) -> bool:
-    """True when retry body is not the baseline denial/login page."""
+    """True when retry body is not the baseline denial/login/error page."""
     if not retry.strip():
         return False
-    if _looks_like_login(retry):
+    if _looks_like_login(retry) or _looks_like_denial_or_error(retry):
         return False
     norm_base = re.sub(r"\s+", " ", baseline.strip().lower())
     norm_retry = re.sub(r"\s+", " ", retry.strip().lower())

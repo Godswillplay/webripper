@@ -232,8 +232,16 @@ class CookieScanner(BaseScanner):
                         },
                     ), seen_titles)
 
-        # Session entropy
-        if len(value) >= 8 and any(s in name.lower() for s in ("session", "sid", "sess", "phpsessid", "jsessionid", "asp.net_sessionid")):
+        # Session entropy (match session tokens on identifier boundaries, not substrings like "sidebar")
+        name_lower = name.lower()
+        is_session_cookie = bool(
+            re.search(
+                r"(?:^|[._\-])(?:session(?:id)?|sess(?:id)?|sid|phpsessid|jsessionid|aspsessionid\w*|asp\.net_sessionid)(?:$|[._\-])"
+                r"|(?:phpsessid|jsessionid|asp\.net_sessionid)",
+                name_lower,
+            )
+        )
+        if len(value) >= 8 and is_session_cookie:
             ent = _entropy(value)
             if ent < 3.0:
                 self._emit_unique(Finding(

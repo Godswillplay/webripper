@@ -399,57 +399,58 @@ class CVEScanner(BaseScanner):
                     self._set_tech(techs, "jquery", m.group(1))
 
                 # Lodash: lodash 4.17.21 / lodash-4.17.15
-                m = re.search(r'\blodash[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                _js_dep_lb = r'(?<!Requires\s)(?<!requires\s)(?<!needs\s)(?<!with\s)(?<!for\s)'
+                m = re.search(_js_dep_lb + r'\blodash[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "lodash", m.group(1))
 
                 # Angular: angular(?:js)? v1.8.0
-                m = re.search(r'\bangular(?:js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'\bangular(?:js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "angular", m.group(1))
 
                 # React: react.production.min.js 16.4.0
-                m = re.search(r'react[.\-](?:production|development)[.\-]min.*?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'react[.\-](?:production|development)[.\-]min.*?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "react", m.group(1))
 
                 # Vue: Vue.js v2.6.14 or Vue v3.2.47
-                m = re.search(r'\bVue(?:\.js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'\bVue(?:\.js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "vue", m.group(1))
 
                 # Bootstrap: Bootstrap v5.1.3 / bootstrap 3.3.7
-                m = re.search(r'\bBootstrap(?!-icons)[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'\bBootstrap(?!-icons)[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "bootstrap", m.group(1))
 
                 # Moment.js
-                m = re.search(r'\bmoment(?:\.js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'\bmoment(?:\.js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "moment", m.group(1))
 
                 # Axios
-                m = re.search(r'\baxios[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'\baxios[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "axios", m.group(1))
 
                 # Handlebars
-                m = re.search(r'\bHandlebars[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'\bHandlebars[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "handlebars", m.group(1))
 
                 # highlight.js
-                m = re.search(r'\bhighlight\.js[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'\bhighlight\.js[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "highlight.js", m.group(1))
 
                 # Socket.IO
-                m = re.search(r'socket\.io(?:[- ]client)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'socket\.io(?:[- ]client)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "socket.io", m.group(1))
 
                 # DOMPurify
-                m = re.search(r'\bDOMPurify[.\-_/@ ]+v?([\d.]+)', head, re.I)
+                m = re.search(_js_dep_lb + r'\bDOMPurify[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
                     self._set_tech(techs, "dompurify", m.group(1))
 
@@ -514,7 +515,14 @@ class CVEScanner(BaseScanner):
         kw = _canonical_lib_name(keyword)
         configs = cve.get("configurations") or []
         if not configs:
-            return kw in desc.lower()
+            # Require product name + version token (word-bounded) when no CPE data is present
+            desc_l = desc.lower()
+            ver_l = version.lower().lstrip("v")
+            return bool(
+                re.search(rf"(?<![a-z0-9_]){re.escape(kw)}(?![a-z0-9_])", desc_l)
+                and ver_l
+                and re.search(rf"(?<![\d.]){re.escape(ver_l)}(?![\d.])", desc_l)
+            )
 
         for cfg in configs:
             for node in cfg.get("nodes", []):
@@ -525,7 +533,9 @@ class CVEScanner(BaseScanner):
                     parts = criteria.split(":")
                     product = parts[4] if len(parts) > 4 else ""
                     cpe_ver = parts[5] if len(parts) > 5 else "*"
-                    if kw not in product and product not in kw:
+                    product_tokens = set(re.split(r"[^a-z0-9]+", product))
+                    kw_norm = re.sub(r"[^a-z0-9]+", "_", kw).strip("_")
+                    if product != kw and product != kw_norm and kw not in product_tokens:
                         continue
 
                     if cpe_ver not in ("*", "-", ""):

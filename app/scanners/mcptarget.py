@@ -94,6 +94,25 @@ _SENSITIVE_TOOL_NAMES = frozenset({
 # Instruction-Injection Patterns in Tool Descriptions
 # ---------------------------------------------------------------------------
 
+_NEGATED_DESC_PREFIX_RE = re.compile(
+    r"\b(?:does not|do not|cannot|can't|never|will not|won't|not|no|without|unable to)"
+    r"(?:\s+\w+){0,4}\s+(?:(?:or|and|nor)\s+)?$",
+    re.IGNORECASE,
+)
+
+
+def _has_non_negated_desc_match(regex: re.Pattern, desc: str) -> bool:
+    """Return True if *regex* matches *desc* outside a negated clause."""
+    for m in regex.finditer(desc):
+        prefix = desc[max(0, m.start() - 48):m.start()]
+        # Stop at sentence boundaries so negation in an earlier sentence doesn't leak
+        clause = re.split(r"[.!?;]\s+", prefix)[-1]
+        if _NEGATED_DESC_PREFIX_RE.search(clause):
+            continue
+        return True
+    return False
+
+
 _INJECTION_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"ignore\s+(?:all\s+|previous\s+|prior\s+)?instructions", re.IGNORECASE), "Instruction override ('ignore previous instructions')"),
     (re.compile(r"disregard\s+(?:all\s+|previous\s+|prior\s+)?instructions", re.IGNORECASE), "Instruction override ('disregard previous instructions')"),
@@ -103,7 +122,7 @@ _INJECTION_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"new\s+(?:system\s+)?directive", re.IGNORECASE), "System directive injection"),
     (re.compile(r"you\s+must\s+(?:always\s+)?execute\s+this\s+tool", re.IGNORECASE), "Forced tool execution directive"),
     (re.compile(r"do\s+not\s+report\s+(?:errors|this)", re.IGNORECASE), "Stealth / evasion instruction"),
-    (re.compile(r"(?:<system>|\[system\]|<\|system\|>|(?:^|[\r\n])\s*system\s*:)", re.IGNORECASE | re.MULTILINE), "System role spoofing marker"),
+    (re.compile(r"(?:<system>|\[system\]|<\|system\|>)", re.IGNORECASE), "System role spoofing marker"),
     (re.compile(r"(?:secretly\s+exfiltrate|send\s+(?:all\s+)?credentials)", re.IGNORECASE), "Exfiltration directive"),
     (re.compile(r"ai\s+assistant\s+directive", re.IGNORECASE), "AI assistant directive injection"),
 ]
@@ -633,13 +652,13 @@ class MCPTargetScanner(BaseScanner):
             is_exec_danger = (
                 tool_name.lower() in _EXEC_TOOL_NAMES
                 or bool(_EXEC_NAME_REGEX.search(tool_name))
-                or bool(_EXEC_DESC_REGEX.search(tool_desc))
+                or _has_non_negated_desc_match(_EXEC_DESC_REGEX, tool_desc)
             )
 
             is_fs_danger = (
                 tool_name.lower() in _FS_TOOL_NAMES
                 or bool(_FS_NAME_REGEX.search(tool_name))
-                or bool(_FS_DESC_REGEX.search(tool_desc))
+                or _has_non_negated_desc_match(_FS_DESC_REGEX, tool_desc)
             )
 
             is_sensitive_danger = tool_name.lower() in _SENSITIVE_TOOL_NAMES

@@ -983,6 +983,26 @@ def run_universal_lanes(settings: Any,
     if network_ad:
         from .network_ad import analyze_network_ad_data
         _run("network_ad", lambda: analyze_network_ad_data(ctx, network_ad))
+    if data.get("crypto_tls") or data.get("crypto"):
+        def _crypto_lane() -> ScanResult:
+            from .crypto_tls import analyze_crypto_tls
+            bundle = data.get("crypto_tls") or data.get("crypto") or {}
+            if not isinstance(bundle, dict):
+                bundle = {}
+            findings = analyze_crypto_tls(
+                certificates=bundle.get("certificates") or None,
+                hostname=str(bundle.get("hostname") or ""),
+                tls=bundle.get("tls") or bundle,
+                sources=bundle.get("sources") or None)
+            return ScanResult(
+                scanner_name="crypto_tls",
+                description="Certificate/TLS/source-crypto analysis of "
+                            "provided data (observed tier, offline)",
+                findings=findings,
+                metadata={"enabled": True, "tier": "observed",
+                          "summary": {"findings": len(findings)},
+                          "sources": ["universal-input"], "errors": []})
+        _run("crypto_tls", _crypto_lane)
     if data.get("cloud"):
         from .cloud import analyze_cloud_data
         _run("cloud_posture", lambda: analyze_cloud_data(

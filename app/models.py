@@ -289,6 +289,9 @@ class RipperSettings:
     web3_paths: List[str] = field(default_factory=list)      # Provided contract source/wallet config/RPC config for Web3 lane
     database_paths: List[str] = field(default_factory=list)  # Provided DB config/scan/query-log/backup data (offline)
     email_security_paths: List[str] = field(default_factory=list)  # Provided mail/chat config, DNS records, headers/messages for email/messaging lane
+    cloud_paths: List[str] = field(default_factory=list)     # Provided cloud posture JSON/YAML or snapshot/IaC dirs (offline)
+    network_ad_paths: List[str] = field(default_factory=list)  # Provided SMB/LDAP/Kerberos/AD/DNS exports (offline)
+    crypto_tls_paths: List[str] = field(default_factory=list)  # Provided certs/TLS posture/config/source (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -471,6 +474,9 @@ class RipperSettings:
             "web3_paths": list(self.web3_paths),
             "database_paths": list(self.database_paths),
             "email_security_paths": list(self.email_security_paths),
+            "cloud_paths": list(self.cloud_paths),
+            "network_ad_paths": list(self.network_ad_paths),
+            "crypto_tls_paths": list(self.crypto_tls_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,
@@ -1003,6 +1009,10 @@ class ReconReport:
     hypothesis_ledger: dict = field(default_factory=dict)
     candidate_queue: dict = field(default_factory=dict)
     whitebox: dict = field(default_factory=dict)
+    cloud: dict = field(default_factory=dict)          # provided cloud posture/snapshot analysis (observed)
+    mobile: dict = field(default_factory=dict)         # provided mobile artifact analysis (observed)
+    network_ad: dict = field(default_factory=dict)     # provided SMB/LDAP/Kerberos/AD/DNS analysis
+    crypto_tls: dict = field(default_factory=dict)     # provided cert/TLS/source-crypto analysis (observed)
     supply_chain: dict = field(default_factory=dict)
     container_k8s: dict = field(default_factory=dict)
     forensics: dict = field(default_factory=dict)      # provided-artifact IR analysis (observed)
@@ -1022,6 +1032,7 @@ class ReconReport:
     asset_graph: dict = field(default_factory=dict)   # asset + exploration graphs
     task_leases: dict = field(default_factory=dict)   # leased objective queue
     universal: dict = field(default_factory=dict)     # mode/redteam lanes + audit log
+    specialist_coverage: dict = field(default_factory=dict)  # per-lane ran/skipped/no-input (registry)
     mode: str = "scanner"
 
     @property
@@ -1107,6 +1118,10 @@ class ReconReport:
             "hypothesis_ledger": self.hypothesis_ledger,
             "candidate_queue": self.candidate_queue,
             "whitebox": self.whitebox,
+            "cloud": self.cloud,
+            "mobile": self.mobile,
+            "network_ad": self.network_ad,
+            "crypto_tls": self.crypto_tls,
             "supply_chain": self.supply_chain,
             "container_k8s": self.container_k8s,
             "forensics": self.forensics,
@@ -1128,6 +1143,14 @@ class ReconReport:
             "universal": self.universal,
             "mode": self.mode,
         }
+        coverage = self.specialist_coverage
+        if not coverage:
+            try:
+                from .specialist_registry import build_specialist_coverage
+                coverage = build_specialist_coverage(self)
+            except Exception:
+                coverage = {}
+        d["specialist_coverage"] = coverage
         if getattr(self, "unreachable", False):
             d["unreachable"] = True
         all_anom = self.all_anomalies

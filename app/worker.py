@@ -1097,6 +1097,34 @@ class RipperWorker(threading.Thread):
                     }
         except Exception as exc:
             _notice("universal lanes", exc)
+        # Specialist report sections + coverage from the unified registry:
+        # fill any lane section the hand-written blocks above did not
+        # populate (cloud/mobile/network_ad/crypto_tls/supply_chain were
+        # never populated in worker runs), then stamp ran/skipped/no-input
+        # coverage for every lane.
+        try:
+            from .specialist_registry import (
+                SPECIALIST_MODULES, build_specialist_coverage)
+            for _m in SPECIALIST_MODULES:
+                if getattr(recon, _m.report_field, None):
+                    continue
+                for _sr in recon.scan_results:
+                    if str(getattr(_sr, "scanner_name", "")).lower() \
+                            in _m.scanner_names:
+                        _meta = _sr.metadata if isinstance(
+                            _sr.metadata, dict) else {}
+                        if _meta.get("enabled") is False:
+                            break
+                        setattr(recon, _m.report_field, {
+                            k: v for k, v in _meta.items()
+                            if k not in ("enabled", "sbom_cyclonedx",
+                                         "sbom_spdx")
+                        } or {"summary": {"findings": len(_sr.findings)}})
+                        break
+            recon.specialist_coverage = build_specialist_coverage(
+                recon, settings=self.settings)
+        except Exception as exc:
+            _notice("specialist coverage", exc)
         try:
             from .candidates import build_candidate_queue
             recon.candidate_queue = build_candidate_queue(
@@ -1765,6 +1793,34 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in cloud / network-AD / crypto-TLS lanes: provided data only,
+        # offline (previously reachable only via --universal-input or not
+        # at all; now first-class like every other specialist lane).
+        if (getattr(cfg, "cloud_paths", None) or
+                active_set & {"cloud", "cloud_posture", "cloud-posture",
+                              "aws", "azure", "gcp"}):
+            try:
+                from .cloud import CloudScanner
+                scanners.append(CloudScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+        if (getattr(cfg, "network_ad_paths", None) or
+                active_set & {"network_ad", "network-ad", "ad",
+                              "kerberos", "ldap", "smb"}):
+            try:
+                from .network_ad import NetworkAdScanner
+                scanners.append(NetworkAdScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+        if (getattr(cfg, "crypto_tls_paths", None) or
+                active_set & {"crypto_tls", "crypto-tls", "crypto",
+                              "tls-posture"}):
+            try:
+                from .crypto_tls import CryptoTlsScanner
+                scanners.append(CryptoTlsScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -1824,6 +1880,10 @@ class RipperWorker(threading.Thread):
                 "bec": "email_security",
                 "mail": "email_security",
             }
+            from .specialist_registry import specialist_alias_map
+            _scanner_aliases.update(specialist_alias_map())
+            # CloudScanner.name is the lane id; its results are cloud_posture.
+            _scanner_aliases["cloud_posture"] = "cloud"
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [
                 s for s in scanners

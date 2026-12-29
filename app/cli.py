@@ -251,6 +251,10 @@ _VALID_SCANNERS = frozenset({
     "db", "sql", "nosql",
     "email-security", "messaging-security", "messaging", "bec", "mail",
 })
+# Specialist lanes (cloud/network_ad/crypto_tls included) come from the
+# unified registry so --scanners can never reject a real lane or alias.
+from .specialist_registry import valid_specialist_scanner_names as _valid_specialists
+_VALID_SCANNERS = _VALID_SCANNERS | _valid_specialists()
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
 _VALID_LANES = ("auth", "api", "injection", "client", "business", "infra")
@@ -659,6 +663,12 @@ def _validate_root_opts(opts: Any) -> List[str]:
     for epath in getattr(opts, "email_security_paths", []) or []:
         if not os.path.exists(str(epath)):
             errors.append(f"--email-security path does not exist: {epath}")
+    for _attr, _flag in (("cloud_paths", "--cloud"),
+                         ("network_ad_paths", "--network-ad"),
+                         ("crypto_tls_paths", "--crypto-tls")):
+        for _path in getattr(opts, _attr, []) or []:
+            if not os.path.exists(str(_path)):
+                errors.append(f"{_flag} path does not exist: {_path}")
     _check_input_file(errors, "--registry-catalog", getattr(opts, "supply_chain_registry_catalog", ""))
     _check_input_file(errors, "--advisory-feed", getattr(opts, "supply_chain_advisory_feed", ""))
     _check_output_file(errors, "--sbom-out", getattr(opts, "supply_chain_sbom_out", ""))
@@ -814,6 +824,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--web3", "--blockchain", dest="web3_paths", action="append", default=[], metavar="PATH", help="Opt-in provided smart-contract source, wallet/key config or node RPC config file or directory for offline blockchain/Web3 analysis (repeatable; target optional; no chain interaction)")
     p.add_argument("--database", dest="database_paths", action="append", default=[], metavar="PATH", help="Opt-in provided database config/scan/query-log/backup file or directory for offline analysis (MySQL/Postgres/Mongo/Redis/Elasticsearch/Cassandra posture, exposed DB indicators, query logs, backup exposure; repeatable; target optional; never connects to a DB)")
     p.add_argument("--email-security", "--messaging-security", dest="email_security_paths", action="append", default=[], metavar="PATH", help="Opt-in provided mail-server config, DNS records, raw headers/messages (.eml), or chat-platform config file or directory for offline email/messaging security analysis (repeatable; target optional; nothing sent)")
+    p.add_argument("--cloud", "--cloud-posture", dest="cloud_paths", action="append", default=[], metavar="PATH", help="Opt-in provided cloud posture JSON/YAML file or snapshot/IaC directory for offline AWS/Azure/GCP analysis (repeatable; target optional)")
+    p.add_argument("--network-ad", "--ad", dest="network_ad_paths", action="append", default=[], metavar="PATH", help="Opt-in provided SMB/LDAP/Kerberos/AD-graph/DNS export file or directory for offline network/AD analysis (repeatable; target optional)")
+    p.add_argument("--crypto-tls", "--crypto", dest="crypto_tls_paths", action="append", default=[], metavar="PATH", help="Opt-in provided certificate (PEM/DER), TLS posture JSON, config or source file/directory for offline crypto/TLS analysis (repeatable; target optional)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -1666,8 +1679,17 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     if opts.json_stream:
         opts.quiet = True
 
-    # 3.5 White-box-only mode: a local source tree needs no target URL.
+    # 3.5 Specialist-only modes: provided-data lanes need no target URL.
+    # Multiple specialist inputs (or white-box + specialist) run combined;
+    # previously only the first matching lane ran and the rest were
+    # silently ignored.
     primary_url = opts.target or opts.url or opts.target_flag or ""
+    if not primary_url and not opts.urls:
+        _lanes = _specialist_only_lanes(opts)
+        if len(_lanes) > 1 or (_lanes and getattr(opts, "whitebox_source_dir", "")):
+            return _execute_combined_specialists_only(opts, _lanes)
+        if len(_lanes) == 1 and _lanes[0] in ("cloud", "network_ad", "crypto_tls"):
+            return _execute_specialist_only(opts, _lanes[0])
     if getattr(opts, "whitebox_source_dir", "") and not primary_url and not opts.urls:
         return _execute_whitebox_only(opts)
 
@@ -2185,6 +2207,212 @@ def _handle_skills_subcommand(subargs: List[str]) -> int:
 
     print(_red(f"Error: Unknown skills subcommand '{subcmd}'. Expected: list, match"), file=sys.stderr)
     return 1
+
+
+def _specialist_only_lanes(opts) -> List[str]:
+    """Specialist lane ids with provided input on the CLI namespace.
+
+    Supply chain counts only with a directory: bare ``--supply-chain``
+    without a target has nothing to analyse and keeps the historical
+    "target required" behaviour.
+    """
+    from .specialist_registry import provided_specialists
+
+    lanes = []
+    for module in provided_specialists(opts):
+        if module.id == "supply_chain" and not (
+                getattr(opts, "supply_chain_dir", "") or "").strip():
+            continue
+        lanes.append(module.id)
+    return lanes
+
+
+def _specialist_settings(opts) -> RipperSettings:
+    """Settings carrying every specialist input from the CLI namespace."""
+    return RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
+        mobile_artifact=getattr(opts, "mobile_artifact", "") or "",
+        container_k8s_dir=getattr(opts, "container_k8s_dir", "") or "",
+        forensics_paths=list(getattr(opts, "forensics_paths", []) or []),
+        iot_ot_paths=list(getattr(opts, "iot_ot_paths", []) or []),
+        wireless_paths=list(getattr(opts, "wireless_paths", []) or []),
+        osint_defense_paths=list(getattr(opts, "osint_defense_paths", []) or []),
+        osint_owned_domains=list(getattr(opts, "osint_owned_domains", []) or []),
+        physical_paths=list(getattr(opts, "physical_paths", []) or []),
+        privacy_paths=list(getattr(opts, "privacy_paths", []) or []),
+        web3_paths=list(getattr(opts, "web3_paths", []) or []),
+        database_paths=list(getattr(opts, "database_paths", []) or []),
+        email_security_paths=list(
+            getattr(opts, "email_security_paths", []) or []),
+        cloud_paths=list(getattr(opts, "cloud_paths", []) or []),
+        network_ad_paths=list(getattr(opts, "network_ad_paths", []) or []),
+        crypto_tls_paths=list(getattr(opts, "crypto_tls_paths", []) or []),
+        scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False))
+        or bool((getattr(opts, "supply_chain_dir", "") or "").strip()),
+        supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
+        supply_chain_sbom_format=getattr(
+            opts, "supply_chain_sbom_format", "") or "",
+        supply_chain_sbom_out=getattr(opts, "supply_chain_sbom_out", "") or "",
+        supply_chain_registry_catalog=getattr(
+            opts, "supply_chain_registry_catalog", "") or "",
+        supply_chain_advisory_feed=getattr(
+            opts, "supply_chain_advisory_feed", "") or "",
+    )
+
+
+def _specialist_scanner(lane_id: str, rip_report, settings):
+    """Instantiate the scanner wrapper for a specialist lane id."""
+    if lane_id == "cloud":
+        from .cloud import CloudScanner
+        return CloudScanner(rip_report, settings)
+    if lane_id == "mobile":
+        from .mobile import MobileScanner
+        return MobileScanner(rip_report, settings)
+    if lane_id == "supply_chain":
+        from .scanners.supply_chain import SupplyChainScanner
+        return SupplyChainScanner(rip_report, settings)
+    if lane_id == "network_ad":
+        from .network_ad import NetworkAdScanner
+        return NetworkAdScanner(rip_report, settings)
+    if lane_id == "container_k8s":
+        from .container_k8s import ContainerK8sScanner
+        return ContainerK8sScanner(rip_report, settings)
+    if lane_id == "crypto_tls":
+        from .crypto_tls import CryptoTlsScanner
+        return CryptoTlsScanner(rip_report, settings)
+    if lane_id == "forensics":
+        from .forensics import ForensicsScanner
+        return ForensicsScanner(rip_report, settings)
+    if lane_id == "iot_ot":
+        from .iot_ot import IoTOtScanner
+        return IoTOtScanner(rip_report, settings)
+    if lane_id == "wireless":
+        from .wireless import WirelessScanner
+        return WirelessScanner(rip_report, settings)
+    if lane_id == "osint_defense":
+        from .osint_defense import OsintDefenseScanner
+        return OsintDefenseScanner(rip_report, settings)
+    if lane_id == "physical":
+        from .physical import PhysicalScanner
+        return PhysicalScanner(rip_report, settings)
+    if lane_id == "privacy":
+        from .privacy import PrivacyScanner
+        return PrivacyScanner(rip_report, settings)
+    if lane_id == "web3":
+        from .web3 import Web3Scanner
+        return Web3Scanner(rip_report, settings)
+    if lane_id == "database":
+        from .database import DatabaseScanner
+        return DatabaseScanner(rip_report, settings)
+    if lane_id == "email_security":
+        from .email_security import EmailSecurityScanner
+        return EmailSecurityScanner(rip_report, settings)
+    raise ValueError(f"unknown specialist lane: {lane_id}")
+
+
+def _write_specialist_report(opts, report) -> tuple:
+    """Write HTML/JSON for a specialist-only report; return (html, json)."""
+    from .report import generate_html_report, generate_json_report
+
+    out_html = opts.output if opts.output and opts.output.lower().endswith(
+        (".html", ".htm")) else None
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json")
+        else None)
+    if getattr(opts, "out_dir", ""):
+        os.makedirs(opts.out_dir, exist_ok=True)
+        out_html = out_html or os.path.join(opts.out_dir, "recon_report.html")
+        out_json = out_json or os.path.join(opts.out_dir, "recon_report.json")
+    if out_html:
+        os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
+        with open(out_html, "w", encoding="utf-8") as fh:
+            fh.write(generate_html_report(report))
+    if out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(generate_json_report(report))
+    return out_html, out_json
+
+
+def _run_specialist_lanes(opts, lane_ids: List[str]) -> int:
+    """Run the given specialist lanes (plus white-box if requested) into
+    one report, with per-lane sections and coverage accounting."""
+    from .models import ReconReport, RipReport, ScanResult, Severity
+    from .specialist_registry import build_specialist_coverage, get_specialist
+
+    settings = _specialist_settings(opts)
+    rip_report = RipReport(url="")
+    results = []
+    sections: Dict[str, Any] = {}
+    if (getattr(opts, "whitebox_source_dir", "") or "").strip():
+        try:
+            from .whitebox import WhiteBoxScanner
+            result = WhiteBoxScanner(rip_report, settings).scan()
+        except Exception as exc:
+            result = ScanResult(scanner_name="whitebox",
+                                metadata={"errors": [str(exc)]})
+        results.append(result)
+        meta = result.metadata if isinstance(result.metadata, dict) else {}
+        sections["whitebox"] = {
+            k: meta.get(k) for k in (
+                "source_dir", "files_scanned", "bytes_scanned",
+                "skipped_files", "truncated", "errors", "routes",
+                "candidates", "summary") if k in meta}
+    for lane_id in lane_ids:
+        module = get_specialist(lane_id)
+        try:
+            result = _specialist_scanner(lane_id, rip_report, settings).scan()
+        except Exception as exc:  # one lane must not sink the others
+            result = ScanResult(
+                scanner_name=(module.scanner_names[0] if module else lane_id),
+                metadata={"errors": [str(exc)]})
+        results.append(result)
+        meta = result.metadata if isinstance(result.metadata, dict) else {}
+        if module is not None:
+            sections[module.report_field] = {
+                k: v for k, v in meta.items()
+                if k not in ("enabled", "sbom_cyclonedx", "sbom_spdx")
+            } or {"summary": {"findings": len(result.findings)}}
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    report = ReconReport(
+        url="", start_time=now_iso, end_time=now_iso,
+        settings=settings.to_dict(), rip_report=rip_report,
+        scan_results=results,
+    )
+    for field_name, section in sections.items():
+        setattr(report, field_name, section)
+    report.specialist_coverage = build_specialist_coverage(
+        report, settings=settings)
+    out_html, out_json = _write_specialist_report(opts, report)
+    if not getattr(opts, "quiet", False):
+        for result in results:
+            print(f"{result.scanner_name} lane: "
+                  f"findings={len(result.findings)}")
+        cov = report.specialist_coverage.get("summary", {})
+        print(f"Specialist coverage: ran={cov.get('ran', 0)} "
+              f"skipped={cov.get('skipped', 0)} "
+              f"no-input={cov.get('no-input', 0)}")
+        if out_html:
+            print(f"  Report: {_green(os.path.abspath(out_html))}")
+        if out_json:
+            print(f"  JSON:   {_green(os.path.abspath(out_json))}")
+    has_severe = any(
+        f.severity in (Severity.CRITICAL, Severity.HIGH)
+        for result in results for f in result.findings)
+    return 2 if has_severe else 0
+
+
+def _execute_specialist_only(opts, lane_id: str) -> int:
+    """Run one provided-data specialist lane (cloud/network_ad/crypto_tls)."""
+    return _run_specialist_lanes(opts, [lane_id])
+
+
+def _execute_combined_specialists_only(opts, lane_ids: List[str]) -> int:
+    """Run every provided specialist lane into a single report."""
+    return _run_specialist_lanes(opts, lane_ids)
 
 
 def _execute_supply_chain_only(opts) -> int:
@@ -3204,6 +3432,9 @@ def _scan_target(
         web3_paths=list(getattr(opts, "web3_paths", []) or []),
         database_paths=list(getattr(opts, "database_paths", []) or []),
         email_security_paths=list(getattr(opts, "email_security_paths", []) or []),
+        cloud_paths=list(getattr(opts, "cloud_paths", []) or []),
+        network_ad_paths=list(getattr(opts, "network_ad_paths", []) or []),
+        crypto_tls_paths=list(getattr(opts, "crypto_tls_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
         supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",
@@ -3605,17 +3836,14 @@ def _scan_target(
                 data["scan_plan"] = report.scan_plan
             data["candidate_queue"] = getattr(report, "candidate_queue", {}) or {}
             data["whitebox"] = getattr(report, "whitebox", {}) or {}
-            data["supply_chain"] = getattr(report, "supply_chain", {}) or {}
-            data["container_k8s"] = getattr(report, "container_k8s", {}) or {}
-            data["iot_ot"] = getattr(report, "iot_ot", {}) or {}
-            data["forensics"] = getattr(report, "forensics", {}) or {}
-            data["wireless"] = getattr(report, "wireless", {}) or {}
-            data["physical"] = getattr(report, "physical", {}) or {}
-            data["privacy"] = getattr(report, "privacy", {}) or {}
-            data["web3"] = getattr(report, "web3", {}) or {}
-            data["database"] = getattr(report, "database", {}) or {}
-            data["email_security"] = getattr(report, "email_security", {}) or {}
-            data["forensics"] = getattr(report, "forensics", {}) or {}
+            from .specialist_registry import (
+                SPECIALIST_MODULES as _SPECIALISTS,
+                build_specialist_coverage as _coverage)
+            for _m in _SPECIALISTS:
+                data[_m.report_field] = getattr(report, _m.report_field, {}) or {}
+            data["specialist_coverage"] = (
+                getattr(report, "specialist_coverage", None)
+                or _coverage(report, settings=settings))
             data["hypothesis_ledger"] = getattr(report, "hypothesis_ledger", {}) or {}
             data["noise_profile"] = getattr(report, "noise_profile", {}) or {}
             data["approval_gates"] = getattr(report, "approval_gates", {}) or {}

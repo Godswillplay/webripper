@@ -1838,3 +1838,81 @@ def analyze_cloud_snapshot(ctx: Any, snapshot_dir: str) -> ScanResult:
         findings=findings,
         metadata={"tier": "observed", "files_examined": files_examined},
     )
+
+
+class CloudScanner:
+    """Scanner wrapper: provided posture files / snapshot dirs (offline).
+
+    Same shape as the other specialist lanes; reads ``cloud_paths`` from
+    settings.  A directory is treated as a cloud snapshot/IaC tree, a file
+    as structured posture JSON/YAML (a top-level ``cloud`` key is unwrapped,
+    matching --universal-input).
+    """
+
+    def __init__(self, rip_report: Any = None, settings: Any = None,
+                 progress_callback: Any = None, recon: Any = None) -> None:
+        self._report = rip_report
+        self._settings = settings
+        self._callback = progress_callback or (lambda e: None)
+        self._recon = recon
+
+    @property
+    def name(self) -> str:
+        return "cloud"
+
+    @property
+    def description(self) -> str:
+        return ("AWS/Azure/GCP posture analysis of provided snapshots "
+                "and IaC (observed tier, offline)")
+
+    def scan(self) -> ScanResult:
+        started = time.time()
+        paths = [str(p) for p in
+                 (getattr(self._settings, "cloud_paths", []) or [])]
+        if not paths:
+            return ScanResult(scanner_name="cloud_posture",
+                              description=self.description,
+                              scan_time=time.time() - started,
+                              metadata={"enabled": False})
+        findings: List[Finding] = []
+        providers: List[str] = []
+        sources: List[str] = []
+        errors: List[str] = []
+        files_examined = 0
+        for path in paths:
+            p = Path(path)
+            try:
+                if p.is_dir():
+                    result = analyze_cloud_snapshot(None, path)
+                    files_examined += int(
+                        result.metadata.get("files_examined", 0) or 0)
+                elif p.is_file():
+                    data = load_cloud_input(path)
+                    if isinstance(data.get("cloud"), dict):
+                        data = data["cloud"]
+                    result = analyze_cloud_data(None, data)
+                    files_examined += 1
+                    for prov in result.metadata.get("providers", []) or []:
+                        if prov not in providers:
+                            providers.append(prov)
+                else:
+                    errors.append(f"{path}: not found")
+                    continue
+            except Exception as exc:  # one bad input must not kill the lane
+                errors.append(f"{path}: {exc}")
+                continue
+            findings.extend(result.findings)
+            sources.append(path)
+        return ScanResult(
+            scanner_name="cloud_posture",
+            description=self.description,
+            scan_time=time.time() - started,
+            findings=findings,
+            metadata={
+                "enabled": True, "tier": "observed",
+                "summary": {"files": files_examined,
+                            "providers": providers,
+                            "findings": len(findings)},
+                "providers": providers, "sources": sources,
+                "files_examined": files_examined, "errors": errors,
+            })

@@ -253,7 +253,7 @@ def _split_shell_args(args: str) -> List[str]:
             parsed = json.loads(text)
             if isinstance(parsed, list):
                 return flags + [str(p) for p in parsed]
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             pass
     return flags + text.split()
 
@@ -1961,7 +1961,7 @@ class _Collector:
         if lower.endswith(".json"):
             try:
                 data = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 self.errors.append(f"{name}: invalid JSON (content not shown)")
                 return
             self._add_structured(data, name, text, 1)

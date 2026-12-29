@@ -175,7 +175,7 @@ def _looks_like_login_or_unauth(status: int, body: str, location: str = "") -> b
             err = str(parsed.get("error") or parsed.get("message") or "").lower()
             if err and any(tok in err for tok in ("unauth", "login", "sign in", "forbidden", "mfa", "2fa")):
                 return True
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         pass
     return False
 
@@ -211,8 +211,11 @@ def _redact_secrets_in_text(text: str, secrets_to_hide: List[str]) -> str:
     return out
 
 
-def _redact_json_keys(obj: Any, keys_lower: frozenset) -> Tuple[Any, List[str]]:
+def _redact_json_keys(obj: Any, keys_lower: frozenset,
+                      _depth: int = 0) -> Tuple[Any, List[str]]:
     """Deep-copy JSON-like structure redacting values for matching keys."""
+    if _depth > 32:
+        return "<truncated>", []
     found_keys: List[str] = []
     if isinstance(obj, dict):
         new_d: Dict[str, Any] = {}
@@ -222,14 +225,14 @@ def _redact_json_keys(obj: Any, keys_lower: frozenset) -> Tuple[Any, List[str]]:
                 found_keys.append(str(k))
                 new_d[k] = "<redacted>"
             else:
-                rv, sub = _redact_json_keys(v, keys_lower)
+                rv, sub = _redact_json_keys(v, keys_lower, _depth + 1)
                 new_d[k] = rv
                 found_keys.extend(sub)
         return new_d, found_keys
     if isinstance(obj, list):
         new_l = []
         for item in obj:
-            ri, sub = _redact_json_keys(item, keys_lower)
+            ri, sub = _redact_json_keys(item, keys_lower, _depth + 1)
             new_l.append(ri)
             found_keys.extend(sub)
         return new_l, found_keys
@@ -240,7 +243,7 @@ def _extract_reset_token(body: str) -> Tuple[Optional[str], Optional[str]]:
     """Extract (token_value, source_key) from a password reset response body."""
     try:
         data = json.loads(body)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None, None
     if not isinstance(data, dict):
         return None, None
@@ -1162,7 +1165,7 @@ class AuthSessionScanner(BaseScanner):
                     if isinstance(parsed, dict):
                         redacted_obj, leaked_keys = _redact_json_keys(parsed, _OTP_SECRET_KEYS)
                         safe_captured = json.dumps(redacted_obj, sort_keys=True)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     pass
                 for hk, hv in l_hdrs.items():
                     if hk.lower() in _OTP_DEBUG_HEADERS and hv and any(x.strip() for x in hv):
@@ -1263,7 +1266,7 @@ class AuthSessionScanner(BaseScanner):
                 cj = json.loads(ctrl_body)
                 if isinstance(cj, dict) and cj.get("verified") is False:
                     ctrl_rejected = True
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 pass
         if not ctrl_rejected:
             return
@@ -1286,7 +1289,7 @@ class AuthSessionScanner(BaseScanner):
                     pj = json.loads(body)
                     if isinstance(pj, dict) and (pj.get("verified") is True or pj.get("ok") is True):
                         accepted = True
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     pass
             elif st in (302, 303):
                 accepted = True

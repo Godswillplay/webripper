@@ -341,8 +341,13 @@ def _as_datetime(value: Any) -> Optional[datetime]:
         return None
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, bool):
+        return None
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, tz=timezone.utc)
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     text = str(value).strip()
     for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d %H:%M:%S%z", "%Y-%m-%d",
                 "%b %d %H:%M:%S %Y %Z", "%b %d %H:%M:%S %Y GMT"):
@@ -365,6 +370,8 @@ def _name_text(value: Any) -> str:
         return value.strip()
     if isinstance(value, dict):
         return ", ".join(f"{k}={v}" for k, v in value.items())
+    if not isinstance(value, (list, tuple)):
+        return str(value).strip()
     parts = []
     for rdn in value:  # stdlib getpeercert() shape: ((('commonName','x'),),)
         items = rdn if isinstance(rdn, (list, tuple)) else [rdn]
@@ -398,9 +405,19 @@ def _normalise_cert(raw: Any) -> Dict[str, Any]:
                                       raw.get("valid_from"))))
     cert["not_after"] = _as_datetime(raw.get("not_after", raw.get("notAfter",
                                      raw.get("valid_to", raw.get("expires")))))
-    san_dns = list(raw.get("san_dns") or raw.get("dns_names") or [])
-    san_ip = list(raw.get("san_ip") or raw.get("ip_addresses") or [])
-    for entry in raw.get("subjectAltName") or raw.get("san") or []:
+    def _str_list(v: Any) -> List[str]:
+        if isinstance(v, str):
+            return [v]
+        if isinstance(v, (list, tuple)):
+            return [str(x) for x in v if isinstance(x, (str, int, float))]
+        return []
+
+    san_dns = _str_list(raw.get("san_dns") or raw.get("dns_names"))
+    san_ip = _str_list(raw.get("san_ip") or raw.get("ip_addresses"))
+    san_entries = raw.get("subjectAltName") or raw.get("san") or []
+    if not isinstance(san_entries, (list, tuple)):
+        san_entries = [san_entries]
+    for entry in san_entries:
         if isinstance(entry, (list, tuple)) and len(entry) == 2:
             (san_ip if str(entry[0]).upper() in ("IP", "IP ADDRESS")
              else san_dns).append(str(entry[1]))
@@ -435,7 +452,9 @@ def _normalise_cert(raw: Any) -> Dict[str, Any]:
             value = value or raw.get(alias)
         if isinstance(value, str):
             value = [v.strip() for v in re.split(r"[,;]", value) if v.strip()]
-        cert[key] = [_normalise_usage(v) for v in (value or [])]
+        if not isinstance(value, (list, tuple)):
+            value = []
+        cert[key] = [_normalise_usage(v) for v in value]
     return cert
 
 

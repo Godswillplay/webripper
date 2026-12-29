@@ -32,6 +32,11 @@ _PEM_RE = re.compile(
 _AWS_SECRET_KEY_RE = re.compile(
     r"(?i)(aws_secret_access_key\s*[:=]\s*['\"]?)([A-Za-z0-9/+=]{20,})"
 )
+_SECRET_KV_RE = re.compile(
+    r"(?i)([\"']?[\w-]{0,32}?(?:password|passwd|pwd|secret|token|"
+    r"api[_-]?key|access[_-]?key|private[_-]?key|credential|"
+    r"session[_-]?key)[\"']?\s*[:=]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;\"\]}]+)")
 
 
 def _redact_value(value: str) -> str:
@@ -47,6 +52,7 @@ def _sanitize_evidence(text: str, limit: int = 400) -> str:
     clean = _PEM_RE.sub(lambda m: _redact_value(m.group(0)), clean)
     clean = _SENSITIVE_QUERY_RE.sub(lambda m: m.group(1) + _redact_value(m.group(2)), clean)
     clean = _AWS_SECRET_KEY_RE.sub(lambda m: m.group(1) + _redact_value(m.group(2)), clean)
+    clean = _SECRET_KV_RE.sub(lambda m: m.group(1) + _redact_value(m.group(2)), clean)
     return clean[:limit]
 
 
@@ -1776,7 +1782,7 @@ def analyze_cloud_data(ctx: Any, cloud_data: Dict[str, Any]) -> ScanResult:
     _check_kill_switch(ctx)
     started = time.time()
     findings: List[Finding] = []
-    data = cloud_data or {}
+    data = cloud_data if isinstance(cloud_data, dict) else {}
 
     providers_checked: List[str] = []
     if isinstance(data.get("aws"), dict):
@@ -1820,7 +1826,8 @@ def analyze_cloud_snapshot(ctx: Any, snapshot_dir: str) -> ScanResult:
             else:
                 doc = _load_structured(path)
                 _analyze_structured_doc(findings, doc, rel)
-        except (OSError, json.JSONDecodeError, YamlParseError, ValueError):
+        except (OSError, json.JSONDecodeError, YamlParseError, ValueError,
+                RecursionError):
             continue
 
     _audit(ctx, f"{len(findings)} finding(s) from {files_examined} cloud snapshot file(s)")

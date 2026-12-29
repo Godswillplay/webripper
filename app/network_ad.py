@@ -31,7 +31,9 @@ _SECRET_KEY = re.compile(
     r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|"
     r"ntlm|hash|credential|sas|signature_value|bind_pw)")
 _SECRET_VALUE = re.compile(
-    r"(?i)\b(password|passwd|pwd|secret|token)\s*[:=]\s*\S+")
+    r"(?i)([\"']?[\w-]{0,32}?(?:password|passwd|pwd|secret|token|"
+    r"api[_-]?key|access[_-]?key|private[_-]?key|credential)[\"']?)"
+    r"\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)")
 _HEX_HASH = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 
 

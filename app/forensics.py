@@ -59,10 +59,15 @@ CATEGORY = "forensics"
 # Redaction
 # --------------------------------------------------------------------------
 
+# Optional quote around the key: JSON log lines ("password": "...") must
+# redact too.  The bounded [\w-]{0,32}? prefix covers db_password /
+# client_secret style keys without quadratic backtracking on long
+# word-character runs.
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(password|passwd|pwd|passphrase|token|secret|api[_-]?key|apikey|"
-    r"access[_-]?key|auth|authorization|cookie|session(?:id)?|credential|"
-    r"private[_-]?key)\b(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
+    r"(?i)([\"']?[\w-]{0,32}?(?:password|passwd|pwd|passphrase|token|secret|"
+    r"api[_-]?key|apikey|access[_-]?key|auth|authorization|cookie|"
+    r"session(?:id)?|credential|private[_-]?key)[\"']?)"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 _BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b")
 _AWS_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
@@ -71,7 +76,8 @@ _URL_USERINFO_RE = re.compile(r"(://[^:/@\s]+):([^@/\s]+)@")
 _URL_SECRET_QS_RE = re.compile(
     r"(?i)([?&](?:token|api[_-]?key|secret|password|auth|sig|signature|key)=)"
     r"[^&\s\"']+")
-_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_EMAIL_RE = re.compile(
+    r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})\b")
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
 
 
@@ -422,7 +428,7 @@ def parse_log_lines(lines: Iterable[Any], *, source: str = "log",
         if stripped.startswith("{"):
             try:
                 doc = json.loads(stripped)
-            except ValueError:
+            except (ValueError, RecursionError):
                 doc = None
             if isinstance(doc, dict):
                 events.append(_event_from_dict(
@@ -1306,7 +1312,7 @@ def _artifact_entries(listing: Any) -> Tuple[List[Dict[str, Any]],
         if text.startswith(("{", "[")):
             try:
                 return _artifact_entries(json.loads(text))
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
         for line in text.splitlines():
             line = line.strip()
@@ -1694,7 +1700,7 @@ def analyze_forensics_paths(paths: Sequence[str], *,
         if lower.endswith(".json"):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 merged_logs[name] = text
                 continue
             if isinstance(doc, dict) and any(

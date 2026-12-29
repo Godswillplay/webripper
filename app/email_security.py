@@ -96,8 +96,8 @@ _INVITE_RE = re.compile(
     r"https?://(?:discord\.gg|discord\.com/invite|t\.me|telegram\.me|"
     r"join\.slack\.com)/[^\s\"'<>)\]]+", re.I)
 _SECRET_KV_RE = re.compile(
-    r"(?i)([\w-]*(?:password|passwd|pwd|passphrase|secret|token|api[_-]?key))"
-    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
+    r"(?i)([\"']?[\w-]{0,32}?(?:password|passwd|pwd|passphrase|secret|"
+    r"token|api[_-]?key)[\"']?)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 
 
 def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
@@ -189,7 +189,7 @@ def _to_lines(data: Any, source: str) -> List[Line]:
         if text[:1] in ("{", "["):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 doc = None
             if isinstance(doc, (dict, list)):
                 _flatten(doc, "", raw, [MAX_FLATTEN_NODES])
@@ -1339,7 +1339,7 @@ def analyze_email_security(data: Any, *,
         if text[:1] in ("{", "["):
             try:
                 parsed = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 parsed = None
             if isinstance(parsed, dict):
                 data = parsed
@@ -1520,7 +1520,7 @@ def analyze_email_security_paths(paths: Sequence[str], *,
         if lower.endswith(".json"):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 doc = None
             if isinstance(doc, dict):
                 _merge_bundle(bundle, doc)

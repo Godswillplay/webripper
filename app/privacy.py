@@ -154,8 +154,9 @@ _LABEL_VALUE_RE = re.compile(
 _COOKIE_VALUE_RE = re.compile(
     r"(?i)\b(set-cookie|cookie)(\s*:\s*)([A-Za-z0-9_\-\.]+)=([^;\s]+)")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(sessionid|session[_-]?id|auth[_-]?token|access[_-]?token|"
-    r"password|passwd|secret)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
+    r"(?i)([\"']?[\w-]{0,32}?(?:sessionid|session[_-]?id|auth[_-]?token|"
+    r"access[_-]?token|password|passwd|secret|api[_-]?key|token)[\"']?)"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 
 
 def mask_email(value: str) -> str:
@@ -255,7 +256,7 @@ def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
         if text[:1] in ("{", "["):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 doc = None
             if isinstance(doc, (dict, list)):
                 _flatten(doc, "", raw, [MAX_FLATTEN_NODES])

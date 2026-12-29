@@ -69,8 +69,8 @@ _REMEDIATION = {
 # --------------------------------------------------------------------------
 
 _PASSWORD_KV_RE = re.compile(
-    r"(?i)([\w-]*(?:password|passwd|pwd|passphrase|secret|token|"
-    r"requirepass))"
+    r"(?i)([\"']?[\w-]{0,32}?(?:password|passwd|pwd|passphrase|secret|"
+    r"token|api[_-]?key|requirepass)[\"']?)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 _REQUIREPASS_RE = re.compile(r"(?i)\b(requirepass)(\s+)(\S+)")
 _IDENTIFIED_BY_RE = re.compile(
@@ -152,7 +152,7 @@ def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
         if text[:1] in ("{", "["):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 doc = None
             if isinstance(doc, (dict, list)):
                 _flatten(doc, "", raw, [MAX_FLATTEN_NODES])

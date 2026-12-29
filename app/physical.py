@@ -73,10 +73,11 @@ _REMEDIATION = {
 _RECOVERY_KEY_RE = re.compile(r"\b(?:\d{6}-){7}\d{6}\b")
 _HEX_KEY_RE = re.compile(r"\b[0-9A-Fa-f]{12,64}\b")
 _PASSWORD_KV_RE = re.compile(
-    r"(?i)([\w-]*(?:password|passwd|pwd|passphrase|secret|token))"
-    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
+    r"(?i)([\"']?[\w-]{0,32}?(?:password|passwd|pwd|passphrase|secret|"
+    r"token|api[_-]?key)[\"']?)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 _PIN_KV_RE = re.compile(
-    r"(?i)\b(pin|facility[_ -]?code|card[_ -]?(?:number|no|id)|badge[_ -]?(?:number|no|id))"
+    r"(?i)([\"']?(?:pin|facility[_ -]?code|card[_ -]?(?:number|no|id)|"
+    r"badge[_ -]?(?:number|no|id))[\"']?)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 
 
@@ -140,7 +141,7 @@ def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
         if text[:1] in ("{", "["):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 doc = None
             if isinstance(doc, (dict, list)):
                 _flatten(doc, "", raw, [MAX_FLATTEN_NODES])

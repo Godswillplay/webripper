@@ -872,7 +872,7 @@ def _parse_package_json(
     """Return `(meta, {pkg_name: (spec, section, dev, optional)})`."""
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return {}, {}
     if not isinstance(data, dict):
         return {}, {}
@@ -914,7 +914,7 @@ def _parse_package_lock(
     registries: Set[str] = set()
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         issues.append(SupplyChainIssue(
             kind="lockfile-parse-error",
             title="Malformed package-lock.json",
@@ -1714,7 +1714,7 @@ def _parse_pipfile_lock(
     registries: Set[str] = set()
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return deps, registries
     if not isinstance(data, dict):
         return deps, registries
@@ -1969,7 +1969,7 @@ def _parse_composer_lock(
     registries: Set[str] = set()
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return deps, registries
     if not isinstance(data, dict):
         return deps, registries

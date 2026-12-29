@@ -45,13 +45,16 @@ CATEGORY = "wireless"
 # --------------------------------------------------------------------------
 
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b(wpa_passphrase|wpa_psk|sae_password|psk|passphrase|password|"
-    r"passwd|pwd|pin|passkey|pairing_pin|default_pin|link_key|network_key|"
-    r"trust_center_link_key|tc_link_key|shared_secret|auth_server_shared_"
-    r"secret|radius_secret|secret|token|private_key|wep_key\d*|key\d*|"
-    r"install_code|identity)\b(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"'\]}]+)")
+    r"(?i)([\"']?[\w-]{0,32}?(?:wpa_passphrase|wpa_psk|sae_password|psk|"
+    r"passphrase|password|passwd|pwd|pin|passkey|pairing_pin|default_pin|"
+    r"link_key|network_key|trust_center_link_key|tc_link_key|"
+    r"shared_secret|auth_server_shared_secret|radius_secret|secret|token|"
+    r"api[_-]?key|access[_-]?key|private_key|wep_key\d*|key\d*|"
+    r"install_code|identity)[\"']?)"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"\]}]+)")
 _HEX_KEY_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])")
-_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_EMAIL_RE = re.compile(
+    r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})\b")
 
 
 def _fingerprint(value: Any) -> str:
@@ -1709,7 +1712,7 @@ def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
         if name.lower().endswith(".json"):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 _sniff_text(text, name, aps, devices, findings)
                 continue
             sub = analyze_wireless(doc)

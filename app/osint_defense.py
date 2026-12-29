@@ -1277,7 +1277,8 @@ def _parse_mta_sts_policy(policy: Any) -> Dict[str, Any]:
 # Exposed employee / org data (aggregate, masked)
 # --------------------------------------------------------------------------
 
-_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_EMAIL_RE = re.compile(
+    r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})\b")
 _ROLE_WORDS = {
     "executive": ("chief executive", "ceo", "chief financial", "cfo",
                   "chief information", "cio", "chief technology", "cto",
@@ -1301,7 +1302,7 @@ _NAME_ROLE_RE = re.compile(
     r"\b([A-Z][a-z]{1,30}(?:\s+[A-Z][a-z]{1,30}){1,2})\s*"
     r"(?:—|–|-|,|\||:|\()\s*([A-Za-z][A-Za-z &/]{2,60})")
 _INTERNAL_HOST_RE = re.compile(
-    r"\b([a-z0-9][a-z0-9-]{0,40}(?:\.[a-z0-9-]+)*\."
+    r"\b([a-z0-9][a-z0-9-]{0,40}(?:\.[a-z0-9-]{1,63}){0,8}\."
     r"(?:local|corp|internal|intranet|lan|home|private))\b", re.I)
 _PRIVATE_IP_RE = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
@@ -1753,7 +1754,7 @@ def analyze_osint_defense_paths(paths: Sequence[str], *,
         if lower.endswith(".json"):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 bundle.setdefault("texts", []).append(text)
                 continue
             if isinstance(doc, dict):

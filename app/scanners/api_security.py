@@ -90,6 +90,12 @@ _MASKED_PLACEHOLDER_RE = re.compile(
 )
 
 
+_PLACEHOLDER_VALUE_RE = re.compile(
+    r"(?i)^(?:your[-_ ].*|.*[-_ ]here|change[-_ ]?me.*|example.*|"
+    r"placeholder.*|insert[-_ ].*|replace[-_ ].*|todo.*|tbd|"
+    r"\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|x{4,}|.*x{8,}.*)$")
+
+
 def _norm_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
@@ -105,6 +111,8 @@ def _is_masked_or_empty(val: Any) -> bool:
     if _MASKED_PLACEHOLDER_RE.match(s):
         return True
     if "redacted" in s.lower() and ("*" in s or "<" in s or "[" in s):
+        return True
+    if _PLACEHOLDER_VALUE_RE.search(s):
         return True
     return False
 
@@ -353,7 +361,7 @@ class APISecurityScanner(BaseScanner):
                     return
                 try:
                     data = json.loads(text)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     return
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return

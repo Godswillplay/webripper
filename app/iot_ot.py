@@ -92,8 +92,9 @@ def _fingerprint(value: str) -> str:
 
 
 _EXTRA_SECRET_KV_RE = re.compile(
-    r"(?i)\b([\w.-]*(?:psk|passphrase|community|shared[_-]?secret|"
-    r"remote[_-]?password|wpa[_-]?key|pre[_-]?shared[\w.-]*))"
+    r"(?i)([\"']?[\w.-]{0,32}?(?:psk|passphrase|community|"
+    r"shared[_-]?secret|remote[_-]?password|wpa[_-]?key|"
+    r"pre[_-]?shared[\w.-]{0,32}?)[\"']?)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 
 
@@ -1725,8 +1726,10 @@ def extract_strings(data: Any, *, min_len: int = 4,
     """Bounded ASCII + UTF-16LE printable-string extraction."""
     if isinstance(data, str):
         raw = data.encode("utf-8", errors="ignore")
+    elif isinstance(data, (bytes, bytearray, memoryview)):
+        raw = bytes(data)
     else:
-        raw = bytes(data or b"")
+        return []
     raw = raw[:MAX_BLOB_BYTES]
     seen = set()
     out: List[str] = []
@@ -2171,7 +2174,7 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
         if lower.endswith(".json"):
             try:
                 doc = json.loads(text)
-            except ValueError:
+            except (ValueError, RecursionError):
                 findings += analyze_text_artifact(name, text)
                 components += extract_components(text)
                 continue

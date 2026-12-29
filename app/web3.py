@@ -76,8 +76,8 @@ _KNOWN_TEST_MNEMONIC_FPS = {
 
 _HEX64_RE = re.compile(r"(?i)\b0x[0-9a-f]{64}\b|\b[0-9a-f]{64}\b")
 _SECRET_KV_RE = re.compile(
-    r"(?i)([\w.-]*(?:private[_-]?key|mnemonic|seed[_-]?phrase|"
-    r"recovery[_-]?phrase|secret|password|passwd))"
+    r"(?i)([\"']?[\w.-]{0,32}?(?:private[_-]?key|mnemonic|seed[_-]?phrase|"
+    r"recovery[_-]?phrase|secret|password|passwd|api[_-]?key|token)[\"']?)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 
 
@@ -187,7 +187,7 @@ def _collect(data: Any, source: str, hint: str, docs: List[_Doc],
         if stripped[:1] in ("{", "["):
             try:
                 parsed = json.loads(stripped)
-            except ValueError:
+            except (ValueError, RecursionError):
                 parsed = None
             if isinstance(parsed, (dict, list)):
                 _collect(parsed, source, hint, docs, errors, depth + 1)

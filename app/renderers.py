@@ -37,32 +37,143 @@ _SEVERITY_RATING = {
     "INFO": "None",
 }
 
-_SECRET_RE = re.compile(
-    r"(?i)([A-Za-z0-9_\-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|"
-    r"auth[_-]?token|private[_-]?key|client[_-]?secret|app[_-]?key))"
-    r"(\s*[:=]\s*)(\S+)"
+_SECRET_KEYS = (
+    r"password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|app[_-]?key|"
+    r"session[_-]?id|sessionid|jsessionid|token"
 )
+# key=value / key: value, with optional quotes around key and/or value
+# (JSON evidence: {"password": "hunter2"} must not slip through).
+# Match a whole name token first, then check it in Python: putting the
+# key alternation inside the regex backtracks catastrophically on long
+# alphanumeric evidence (seconds on a 5k-char run).
+_SECRET_KEY_SEARCH = re.compile(r"(?i)(?:" + _SECRET_KEYS + r")")
+_SECRET_NAME = r"(?<![A-Za-z0-9_\-\"'])([\"']?[A-Za-z0-9_\-]{1,128}[\"']?\s*[:=]\s*)"
+_SECRET_QUOTED_RE = re.compile(r"(?i)" + _SECRET_NAME + r"([\"'])(.{0,4096}?)\2")
+_SECRET_RE = re.compile(r"(?i)" + _SECRET_NAME + r"([^\s,;}\]\[\"']+)")
+
+
+def _secret_sub(match: "re.Match[str]", quoted: bool = False) -> str:
+    if not _SECRET_KEY_SEARCH.search(match.group(1)):
+        # e.g. "X-Custom: sessionid=abc" — the outer name is innocuous
+        # but its value is itself a secret assignment; don't let the
+        # outer match swallow it.
+        value = match.group(3) if quoted else match.group(2)
+        if "=" in value or ":" in value:
+            scrubbed = redact_text(value)
+            if quoted:
+                return f"{match.group(1)}{match.group(2)}{scrubbed}{match.group(2)}"
+            return f"{match.group(1)}{scrubbed}"
+        return match.group(0)
+    if quoted:
+        return f"{match.group(1)}{match.group(2)}[redacted]{match.group(2)}"
+    return f"{match.group(1)}[redacted]"
+
+
+_AUTH_RE = re.compile(
+    r"(?i)\b(Authorization|Proxy-Authorization)(\s*:\s*)[^\r\n,;]+")
 _BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._\-]{8,}")
 _COOKIE_RE = re.compile(r"(?i)\b(Cookie|Set-Cookie)(\s*:\s*)[^\r\n]+")
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:token|access_token|api_key|apikey|key|password|passwd|"
-    r"secret|session|auth|signature|sig)=)[^&\s'\"]+"
-)
+    r"(?i)([?&#;](?:token|access_token|refresh_token|api_key|apikey|key|"
+    r"password|passwd|secret|session|sessionid|jsessionid|auth|signature|sig)=)"
+    r"[^&\s'\"#]+")
+_USERINFO_RE = re.compile(r"(://)[^/\s@'\"<>]+@")
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+    re.DOTALL)
+_KNOWN_TOKEN_RES = [
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),                    # AWS key id
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),                   # GitHub
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_\-]{15,}\b"),                   # GitLab
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),               # Slack
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"),                      # Google API
+    re.compile(r"\bsk-(?:live|test|proj)-[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}\."
+               r"[A-Za-z0-9_\-]{5,}\b"),                             # JWT
+]
+
+
+def _clean(value: Any) -> str:
+    """UTF-8-safe str coercion (no lone surrogates from target bytes)."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    else:
+        try:
+            text = str(value)
+        except Exception:
+            text = "<unprintable>"
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+_REDACT_HINT_RE = re.compile(
+    r"(?i)password|passwd|pwd|secret|token|api[_-]?key|app[_-]?key|auth|"
+    r"cookie|bearer|session|private[_-]?key|://|eyJ|AKIA|ASIA|gh[pousr]_|"
+    r"github_pat|glpat|xox[baprs]-|AIza|sk-(?:live|test|proj)-|BEGIN|"
+    r"[?&#;](?:sig|signature|key)=")
 
 
 def redact_text(text: Any) -> str:
     """Scrub credential-looking values out of text headed for a draft."""
-    out = str(text or "")
-    out = _SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", out)
-    out = _BEARER_RE.sub(r"\1 [redacted]", out)
+    out = _clean(text)
+    if not _REDACT_HINT_RE.search(out):
+        return out
+    out = _PRIVATE_KEY_RE.sub("[redacted private key]", out)
+    out = _AUTH_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", out)
     out = _COOKIE_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", out)
+    out = _SECRET_QUOTED_RE.sub(lambda m: _secret_sub(m, quoted=True), out)
+    out = _SECRET_RE.sub(_secret_sub, out)
+    out = _BEARER_RE.sub(r"\1 [redacted]", out)
+    out = _USERINFO_RE.sub(r"\1[redacted]@", out)
     out = _QUERY_SECRET_RE.sub(r"\1[redacted]", out)
+    for pattern in _KNOWN_TOKEN_RES:
+        out = pattern.sub("[redacted]", out)
     return out
+
+
+def _single_line(text: Any) -> str:
+    """One-line, backtick-free text for headings/labels/code spans."""
+    return re.sub(r"\s+", " ", redact_text(text)).replace("`", "'").strip()
+
+
+def _md_prose(text: Any) -> str:
+    """Redacted prose that cannot inject markdown/HTML structure.
+
+    Target-controlled description/impact text must not be able to add
+    fake headings, tracking-pixel images, links, raw HTML or an
+    unbalanced code fence to a draft a human might paste into a tracker.
+    """
+    out = _clip(redact_text(_clean(text)[:5024]), 4000)
+    out = out.replace("<", "&lt;")
+    out = out.replace("![", "!\\[").replace("](", "]\\(")
+    out = re.sub(r"`{3,}", "``", out)
+    out = re.sub(r"(?m)^(#{1,6}\s)", r"\\\1", out)
+    out = re.sub(r"(?m)^(>\s)", r"\\\1", out)
+    out = re.sub(r"(?m)^(h[1-6]\.)", r"\\\1", out)
+    return out
+
+
+def _fence(content: str, lang: str = "") -> str:
+    """Code fence longer than any backtick run inside *content*."""
+    longest = max((len(m.group()) for m in re.finditer(r"`+", content)),
+                  default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}{lang}\n{content.rstrip()}\n{fence}"
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n… [truncated, {len(text)} chars total]"
 
 
 def _severity(finding: Finding) -> str:
     sev = getattr(finding, "severity", "INFO")
-    return (sev.value if hasattr(sev, "value") else str(sev)).upper()
+    val = (sev.value if hasattr(sev, "value") else _clean(sev)).upper()
+    return val if val in _SEVERITY_RATING else "INFO"
 
 
 def _meta(finding: Finding) -> Dict[str, Any]:
@@ -85,14 +196,19 @@ def _steps(finding: Finding) -> List[str]:
     meta = _meta(finding)
     raw = meta.get("steps") or meta.get("reproduction_steps") or meta.get("repro_steps")
     if isinstance(raw, (list, tuple)) and raw:
-        return [redact_text(s) for s in raw]
+        return [_md_prose(s) for s in raw]
     steps: List[str] = []
-    url = redact_url(getattr(finding, "url", "") or "")
-    poc = redact_text(getattr(finding, "poc_curl", "") or meta.get("poc_curl", ""))
+    url = _single_line(redact_url(_clean(getattr(finding, "url", ""))))
+    try:
+        poc_raw = getattr(finding, "poc_curl", "") or meta.get("poc_curl", "")
+    except Exception:
+        poc_raw = meta.get("poc_curl", "")
+    poc = redact_text(_clean(poc_raw)[:3024])
     if url:
         steps.append(f"Send a request to `{url}`.")
     if poc:
-        steps.append(f"Or run the proof-of-concept request:\n\n```bash\n{poc}\n```")
+        steps.append("Or run the proof-of-concept request:\n\n"
+                     + _fence(_clip(poc, 2000), "bash"))
     if not steps:
         steps.append("Reproduce using the evidence below against the affected asset.")
     steps.append("Observe the response quoted in the evidence section; "
@@ -103,28 +219,40 @@ def _steps(finding: Finding) -> List[str]:
 def _evidence_block(finding: Finding) -> str:
     meta = _meta(finding)
     parts: List[str] = []
-    evidence = redact_text(getattr(finding, "evidence", "") or "")
+    evidence = redact_text(_clean(getattr(finding, "evidence", ""))[:3024])
     if evidence:
-        parts.append("```\n" + evidence[:2000] + "\n```")
+        parts.append(_fence(_clip(evidence, 2000)))
     proof = meta.get("proof")
     if proof:
-        proof_text = proof if isinstance(proof, str) else json.dumps(proof, indent=2, default=str)
-        parts.append("Machine-checked proof:\n\n```\n" + redact_text(proof_text)[:2000] + "\n```")
+        if isinstance(proof, str):
+            proof_text = proof
+        else:
+            from .report import _json_safe
+            proof_text = json.dumps(_json_safe(proof), indent=2)
+        parts.append("Machine-checked proof:\n\n"
+                     + _fence(_clip(redact_text(proof_text[:3024]), 2000)))
     exchange_ids = meta.get("exchange_ids")
     if exchange_ids:
-        parts.append("Exchange ledger refs: " + ", ".join(str(x) for x in exchange_ids))
+        if isinstance(exchange_ids, (list, tuple, set)):
+            refs = ", ".join(_single_line(x) for x in exchange_ids)
+        else:
+            refs = _single_line(exchange_ids)
+        parts.append("Exchange ledger refs: " + refs)
     return "\n\n".join(parts) if parts else "_No evidence attached — do not file._"
 
 
 def _impact(finding: Finding) -> str:
     meta = _meta(finding)
-    text = (getattr(finding, "impact_info", "") or meta.get("impact", "")
-            or getattr(finding, "description", "") or "")
-    return redact_text(text) or "_Impact to be assessed by the reviewer._"
+    try:
+        text = (getattr(finding, "impact_info", "") or meta.get("impact", "")
+                or getattr(finding, "description", "") or "")
+    except Exception:
+        text = meta.get("impact", "") or getattr(finding, "description", "")
+    return _md_prose(text) or "_Impact to be assessed by the reviewer._"
 
 
 def _remediation(finding: Finding) -> str:
-    return redact_text(getattr(finding, "remediation", "") or "") or \
+    return _md_prose(getattr(finding, "remediation", "")) or \
         "_Remediation to be confirmed by the reviewer._"
 
 
@@ -132,26 +260,31 @@ def render_hackerone_draft(finding: Finding, target: str = "") -> str:
     """HackerOne-style markdown draft for one VERIFIED finding."""
     sev = _severity(finding)
     meta = _meta(finding)
-    asset = redact_url(getattr(finding, "url", "") or target or "")
+    asset = _single_line(redact_url(_clean(getattr(finding, "url", "")) or _clean(target)))
     lines = [
         WATERMARK,
         "",
-        f"# {redact_text(finding.title)}",
+        f"# {_single_line(getattr(finding, 'title', '')) or 'Finding'}",
         "",
         "## Summary",
         "",
-        redact_text(finding.description) or "_Summary to be written by the reviewer._",
+        _md_prose(getattr(finding, "description", "")) or "_Summary to be written by the reviewer._",
         "",
         f"- **Asset:** `{asset}`" if asset else "- **Asset:** _to be confirmed_",
         f"- **Severity:** {_SEVERITY_RATING.get(sev, 'None')} ({sev})",
         f"- **Confidence:** VERIFIED (proof + verbatim evidence gate passed)",
     ]
-    cwe = meta.get("cwe") or getattr(finding, "cwe", "")
+    try:
+        cwe = meta.get("cwe") or getattr(finding, "cwe", "")
+    except Exception:
+        cwe = meta.get("cwe", "")
     if cwe:
-        lines.append(f"- **Weakness:** {cwe}")
+        lines.append(f"- **Weakness:** {_single_line(cwe)}")
     if meta.get("cve_ids") or meta.get("cve"):
         cves = meta.get("cve_ids") or [meta.get("cve")]
-        lines.append("- **CVE:** " + ", ".join(str(c) for c in cves))
+        if not isinstance(cves, (list, tuple)):
+            cves = [cves]
+        lines.append("- **CVE:** " + ", ".join(_single_line(c) for c in cves))
     lines += ["", "## Steps to reproduce", ""]
     lines += [f"{i}. {step}" for i, step in enumerate(_steps(finding), 1)]
     lines += ["", "## Evidence", "", _evidence_block(finding),
@@ -162,7 +295,10 @@ def render_hackerone_draft(finding: Finding, target: str = "") -> str:
 
 def render_hackerone_drafts(findings: Iterable[Finding], target: str = "") -> str:
     """All VERIFIED drafts in one document, separated by rules."""
-    drafts = [render_hackerone_draft(f, target=target) for f in verified_findings(findings)]
+    from .report import _confidence_cache
+    with _confidence_cache():
+        drafts = [render_hackerone_draft(f, target=target)
+                  for f in verified_findings(findings)]
     if not drafts:
         return WATERMARK + "\n\n_No VERIFIED findings — nothing to draft._\n"
     return "\n\n---\n\n".join(drafts)
@@ -172,8 +308,8 @@ def render_issue_markdown(finding: Finding, target: str = "", tracker: str = "gi
     """Jira/GitHub issue markdown for one finding (any confidence, labelled)."""
     sev = _severity(finding)
     conf = effective_confidence(finding)
-    asset = redact_url(getattr(finding, "url", "") or target or "")
-    title = redact_text(finding.title)
+    asset = _single_line(redact_url(_clean(getattr(finding, "url", "")) or _clean(target)))
+    title = _single_line(getattr(finding, "title", "")) or "Finding"
     if tracker.lower() == "jira":
         head = f"h1. [{sev}] {title}"
         label_line = f"*Labels:* security, {sev.lower()}, {conf.lower()}"
@@ -185,9 +321,9 @@ def render_issue_markdown(finding: Finding, target: str = "", tracker: str = "gi
         f"- **Asset:** `{asset}`" if asset else "- **Asset:** _to be confirmed_",
         f"- **Severity:** {sev}",
         f"- **Confidence:** {conf}",
-        f"- **Category:** {redact_text(getattr(finding, 'category', ''))}",
+        f"- **Category:** {_single_line(getattr(finding, 'category', ''))}",
         "", "## Description", "",
-        redact_text(finding.description) or "_No description._",
+        _md_prose(getattr(finding, "description", "")) or "_No description._",
         "", "## Steps to reproduce", "",
     ]
     lines += [f"{i}. {step}" for i, step in enumerate(_steps(finding), 1)]
@@ -203,32 +339,52 @@ CSV_FIELDS = [
 ]
 
 
+def _csv_safe(value: Any) -> str:
+    """Neutralize spreadsheet formula injection in a CSV cell.
+
+    A target-controlled title/evidence starting with =, +, -, @, | or %
+    (optionally after whitespace) is executed as a formula by Excel /
+    Sheets when the export is opened; prefixing a quote keeps the text
+    visible but inert.
+    """
+    text = _clean(value)
+    if re.match(r"^[\s]*[=+\-@|%\t\r]", text):
+        return "'" + text
+    return text
+
+
 def render_csv(findings: Iterable[Finding]) -> str:
     """CSV export of findings with effective (post-gate) confidence."""
+    from .report import _confidence_cache, _effective_confidence
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=CSV_FIELDS)
     writer.writeheader()
-    for f in findings:
-        from .report import _effective_confidence
-        conf, proof_attached, _ = _effective_confidence(f)
-        meta = _meta(f)
-        writer.writerow({
-            "severity": _severity(f),
-            "confidence": conf,
-            "category": redact_text(getattr(f, "category", "")),
-            "title": redact_text(f.title),
-            "url": redact_url(getattr(f, "url", "") or ""),
-            "cwe": meta.get("cwe") or getattr(f, "cwe", "") or "",
-            "description": redact_text(f.description),
-            "evidence": redact_text(getattr(f, "evidence", "") or "")[:1000],
-            "remediation": redact_text(getattr(f, "remediation", "") or ""),
-            "proof_attached": str(bool(proof_attached)).lower(),
-        })
+    with _confidence_cache():
+        for f in findings:
+            conf, proof_attached, _ = _effective_confidence(f)
+            meta = _meta(f)
+            try:
+                cwe = meta.get("cwe") or getattr(f, "cwe", "") or ""
+            except Exception:
+                cwe = meta.get("cwe", "")
+            writer.writerow({
+                "severity": _csv_safe(_severity(f)),
+                "confidence": _csv_safe(conf),
+                "category": _csv_safe(redact_text(getattr(f, "category", ""))),
+                "title": _csv_safe(redact_text(getattr(f, "title", ""))),
+                "url": _csv_safe(redact_url(_clean(getattr(f, "url", "")))),
+                "cwe": _csv_safe(redact_text(cwe)),
+                "description": _csv_safe(redact_text(getattr(f, "description", ""))),
+                "evidence": _csv_safe(_clip(redact_text(
+                    _clean(getattr(f, "evidence", ""))[:2024]), 1000)),
+                "remediation": _csv_safe(redact_text(getattr(f, "remediation", ""))),
+                "proof_attached": str(bool(proof_attached)).lower(),
+            })
     return buf.getvalue()
 
 
 def _slug(text: str, fallback: str = "finding") -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", "-", _clean(text).lower()).strip("-")
     return (slug[:60] or fallback)
 
 
@@ -242,7 +398,7 @@ def write_renderers(report: ReconReport, out_dir: str,
     """
     wanted = {str(f).strip().lower() for f in (formats or ["hackerone", "csv", "github", "jira"])}
     findings = list(getattr(report, "all_findings", []) or [])
-    target = getattr(report, "url", "") or ""
+    target = _clean(getattr(report, "url", ""))
     written: Dict[str, List[str]] = {}
     os.makedirs(out_dir, exist_ok=True)
 
@@ -255,7 +411,7 @@ def write_renderers(report: ReconReport, out_dir: str,
     if "hackerone" in wanted:
         paths = []
         for i, f in enumerate(verified_findings(findings), 1):
-            path = os.path.join(out_dir, f"hackerone-draft-{i:02d}-{_slug(f.title)}.md")
+            path = os.path.join(out_dir, f"hackerone-draft-{i:02d}-{_slug(getattr(f, 'title', ''))}.md")
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(render_hackerone_draft(f, target=target))
             paths.append(path)
@@ -265,7 +421,7 @@ def write_renderers(report: ReconReport, out_dir: str,
         if tracker in wanted:
             paths = []
             for i, f in enumerate(findings, 1):
-                path = os.path.join(out_dir, f"{tracker}-issue-{i:02d}-{_slug(f.title)}.md")
+                path = os.path.join(out_dir, f"{tracker}-issue-{i:02d}-{_slug(getattr(f, 'title', ''))}.md")
                 with open(path, "w", encoding="utf-8") as fh:
                     fh.write(render_issue_markdown(f, target=target, tracker=tracker))
                 paths.append(path)

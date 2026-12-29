@@ -7,11 +7,15 @@ No redaction — all evidence shown in full for professional pentesting use.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
+import math
 import os
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+import re
+from datetime import date, datetime
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from .anomalies import build_anomaly_summary
 from .models import Finding, ReconReport, ScanResult, Severity, _format_size
@@ -44,6 +48,223 @@ _CONFIDENCE_COLORS = {
     "INFO": "#3b82f6",
 }
 
+_SEVERITY_WEIGHTS = {"CRITICAL": 40, "HIGH": 20, "MEDIUM": 10, "LOW": 3, "INFO": 0}
+
+
+def _clean_text(value: Any) -> str:
+    """Coerce to str that is safe to write as UTF-8 (no lone surrogates)."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace")
+    else:
+        try:
+            text = str(value)
+        except Exception:
+            text = "<unprintable>"
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        if isinstance(value, bool):
+            return int(value)
+        return int(float(value)) if isinstance(value, str) and "." in value else int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _meta_dict(finding: Any) -> Dict[str, Any]:
+    meta = getattr(finding, "metadata", None)
+    return meta if isinstance(meta, dict) else {}
+
+
+def _sev_value(finding_or_severity: Any) -> str:
+    sev = getattr(finding_or_severity, "severity", finding_or_severity)
+    val = sev.value if hasattr(sev, "value") else sev
+    val = _clean_text(val).upper()
+    return val if val in _SEVERITY_WEIGHTS else "INFO"
+
+
+def _sev_weight(finding: Any) -> int:
+    return _SEVERITY_WEIGHTS[_sev_value(finding)]
+
+
+def _clip(value: Any, limit: int) -> str:
+    """Truncate long evidence for display, saying so (full text in JSON)."""
+    text = _clean_text(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"… [truncated, {len(text)} chars total; full text in JSON report]"
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _join_clean(values: Any, sep: str = ", ") -> str:
+    if values is None:
+        return ""
+    if isinstance(values, (list, tuple, set)):
+        return sep.join(_clean_text(v) for v in values)
+    return _clean_text(values)
+
+
+def _json_safe(value: Any, _seen: Optional[set] = None, _depth: int = 0) -> Any:
+    """Recursively make *value* strictly-JSON-serializable.
+
+    Handles the shapes target/scanner data actually arrives in: NaN and
+    infinities (invalid strict JSON), bytes, sets, tuples, non-string
+    dict keys, enums, dates, circular references and pathological depth.
+    """
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, str):
+        return _clean_text(value)
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if hasattr(value, "value") and not isinstance(value, (dict, list)):
+        return _json_safe(value.value, _seen, _depth)
+    if _depth > 60:
+        return "[truncated: max depth]"
+    seen = _seen if _seen is not None else set()
+    if isinstance(value, dict):
+        if id(value) in seen:
+            return "[circular reference]"
+        seen.add(id(value))
+        try:
+            return {_clean_text(k): _json_safe(v, seen, _depth + 1)
+                    for k, v in value.items()}
+        finally:
+            seen.discard(id(value))
+    if isinstance(value, (list, tuple)):
+        if id(value) in seen:
+            return "[circular reference]"
+        seen.add(id(value))
+        try:
+            return [_json_safe(v, seen, _depth + 1) for v in value]
+        finally:
+            seen.discard(id(value))
+    if isinstance(value, (set, frozenset)):
+        return [_json_safe(v, seen, _depth + 1)
+                for v in sorted(value, key=repr)]
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        try:
+            return _json_safe(value.to_dict(), seen, _depth + 1)
+        except Exception:
+            pass
+    return _clean_text(value)
+
+
+_SENSITIVE_SETTING_RE = re.compile(
+    r"(?i)(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|"
+    r"auth[_-]?cookie|custom[_-]?cookies|private[_-]?key|authorization|"
+    r"identity_[ab]_(token|cookie)|session[_-]?cookie|bearer)")
+_SENSITIVE_HEADER_NAMES = {
+    "authorization", "cookie", "set-cookie", "x-api-key", "api-key",
+    "x-auth-token", "auth-token", "proxy-authorization",
+}
+
+
+def _strip_userinfo(url: Any) -> str:
+    """URL for display: operator credentials in userinfo never shown."""
+    text = _clean_text(url).strip()
+    try:
+        parts = urlsplit(text)
+        if not parts.netloc or "@" not in parts.netloc:
+            return text
+        host = parts.hostname or ""
+        netloc = f"[{host}]" if ":" in host else host
+        try:
+            if parts.port:
+                netloc = f"{netloc}:{parts.port}"
+        except ValueError:
+            pass
+        return urlunsplit((parts.scheme, netloc, parts.path,
+                           parts.query, parts.fragment))
+    except ValueError:
+        return text
+
+
+def _redact_settings(value: Any, key: str = "") -> Any:
+    """Redact operator credentials from a settings subtree.
+
+    Finding evidence is shown in full by design; the operator's own
+    auth tokens/cookies/proxy password are not evidence and must not
+    ride along in a shareable report.
+    """
+    if key and _SENSITIVE_SETTING_RE.search(key):
+        return "[redacted]" if value else value
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            name = _clean_text(k)
+            if key.lower() in ("custom_headers", "headers",
+                               "request_headers", "response_headers") and \
+                    name.lower() in _SENSITIVE_HEADER_NAMES:
+                out[name] = "[redacted]" if v else v
+            else:
+                out[name] = _redact_settings(v, name)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_redact_settings(v, key) for v in value]
+    if isinstance(value, str) and key.lower() in (
+            "proxy", "url", "multi_targets", "targets", "target"):
+        return _strip_userinfo(value)
+    return value
+
+
+def _dumps_strict(data: Any, indent: int = 2) -> str:
+    """Strict JSON; fast path when data is already serializable."""
+    try:
+        return json.dumps(data, indent=indent, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return json.dumps(_json_safe(data), indent=indent, allow_nan=False)
+
+
+# Per-report-generation cache for the receipt gate: a finding's effective
+# confidence is asked for by the summary, verified section, scanner
+# sections and badges, and re-verifying captured blobs each time is the
+# dominant cost on reports with thousands of VERIFIED findings. The
+# cache lives only for one generate_* call, so mutation between reports
+# is always re-evaluated.
+_CONFIDENCE_CACHE: contextvars.ContextVar = contextvars.ContextVar(
+    "webripper_confidence_cache", default=None)
+
+
+@contextlib.contextmanager
+def _confidence_cache() -> Iterator[None]:
+    if _CONFIDENCE_CACHE.get() is not None:
+        yield
+        return
+    token = _CONFIDENCE_CACHE.set({})
+    try:
+        yield
+    finally:
+        _CONFIDENCE_CACHE.reset(token)
+
 
 def _has_proof(finding: Finding) -> bool:
     """Return True when a finding carries a non-empty proof artifact in metadata."""
@@ -64,6 +285,16 @@ def _effective_confidence_with_reason(finding: Finding) -> Tuple[str, bool, bool
     Enforces both the proof mandate and the receipt-verbatim evidence gate
     without mutating the source ``Finding``.
     """
+    cache = _CONFIDENCE_CACHE.get()
+    if cache is not None and id(finding) in cache:
+        return cache[id(finding)]
+    result = _effective_confidence_uncached(finding)
+    if cache is not None:
+        cache[id(finding)] = result
+    return result
+
+
+def _effective_confidence_uncached(finding: Finding) -> Tuple[str, bool, bool, Optional[str], Optional[bool]]:
     raw = getattr(finding, "confidence", "POSSIBLE") or "POSSIBLE"
     conf = (raw.value if hasattr(raw, "value") else str(raw)).upper()
     if conf not in _CONFIDENCE_ORDER:
@@ -108,17 +339,17 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
     )
     meta = dict(finding.metadata or {}) if isinstance(getattr(finding, "metadata", None), dict) else {}
     proof = meta.get("proof")
-    sev_val = finding.severity.value if hasattr(finding.severity, "value") else str(finding.severity)
-    evidence_str = str(getattr(finding, "evidence", "") or "")
+    sev_val = _sev_value(finding)
+    evidence_str = _clean_text(getattr(finding, "evidence", ""))
 
     if eff_conf == "VERIFIED" and not evidence_str:
         delta = proof.get("observed_delta") if isinstance(proof, dict) else proof
         if isinstance(delta, (dict, list)):
-            evidence_str = json.dumps(delta, default=str)
+            evidence_str = json.dumps(_json_safe(delta))
         elif delta is not None and str(delta).strip():
-            evidence_str = str(delta)
+            evidence_str = _clean_text(delta)
         else:
-            evidence_str = json.dumps(proof, default=str)
+            evidence_str = json.dumps(_json_safe(proof))
 
     if evidence_max_len and evidence_max_len > 0 and len(evidence_str) > evidence_max_len:
         evidence_str = evidence_str[:evidence_max_len]
@@ -134,28 +365,35 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
         if receipt_verified is True:
             meta["receipt_verified"] = True
 
+    try:
+        poc_curl = _clean_text(getattr(finding, "poc_curl", ""))
+    except Exception:
+        poc_curl = _clean_text(_meta_dict(finding).get("poc_curl", ""))
     item: Dict[str, Any] = {
         "severity": sev_val,
-        "category": finding.category,
-        "title": finding.title,
-        "description": finding.description,
+        "category": _clean_text(getattr(finding, "category", "")),
+        "title": _clean_text(getattr(finding, "title", "")),
+        "description": _clean_text(getattr(finding, "description", "")),
         "confidence": eff_conf,
         "tier": str(getattr(finding, "tier", "") or meta.get("tier") or
                     ("proof-gated" if eff_conf == "VERIFIED" else "observed")),
         "proof_attached": proof_attached,
         "evidence": evidence_str,
-        "url": getattr(finding, "url", "") or "",
-        "file_path": getattr(finding, "file_path", "") or "",
-        "line_number": int(getattr(finding, "line_number", 0) or 0),
-        "remediation": getattr(finding, "remediation", "") or "",
-        "poc_curl": getattr(finding, "poc_curl", "") or "",
+        "url": _clean_text(getattr(finding, "url", "")),
+        "file_path": _clean_text(getattr(finding, "file_path", "")),
+        "line_number": max(0, _safe_int(getattr(finding, "line_number", 0))),
+        "remediation": _clean_text(getattr(finding, "remediation", "")),
+        "poc_curl": poc_curl,
         "metadata": meta,
     }
     if proof_attached:
         item["proof"] = proof
-    exchange_ids = meta.get("exchange_ids") if isinstance(meta, dict) else None
+    exchange_ids = meta.get("exchange_ids")
     if exchange_ids:
-        item["exchange_ids"] = list(exchange_ids)
+        if isinstance(exchange_ids, (list, tuple, set)):
+            item["exchange_ids"] = [_clean_text(x) for x in exchange_ids]
+        else:
+            item["exchange_ids"] = [_clean_text(exchange_ids)]
     if receipt_verified is not None:
         item["receipt_verified"] = receipt_verified
     if downgraded:
@@ -217,19 +455,20 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
 
 def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
     """Render top-level HTML findings summary grouped by confidence (VERIFIED first)."""
-    counts = summary.get("counts_by_confidence", {})
-    groups = summary.get("groups", {})
-    downgraded_count = int(summary.get("downgraded_count", 0) or 0)
-    total = int(summary.get("total", 0) or 0)
+    summary = _as_dict(summary)
+    counts = _as_dict(summary.get("counts_by_confidence"))
+    groups = _as_dict(summary.get("groups"))
+    downgraded_count = _safe_int(summary.get("downgraded_count", 0))
+    total = _safe_int(summary.get("total", 0))
 
     pills = "".join(
         f'<span class="badge" style="background:{_CONFIDENCE_COLORS.get(c, "#6b7280")}">'
-        f'{c}: {counts.get(c, 0)}</span>'
+        f'{c}: {_esc(counts.get(c, 0))}</span>'
         for c in _CONFIDENCE_ORDER
     )
     proof_pill = (
         f'<span class="badge" style="background:#0f766e">'
-        f'PROOF ATTACHED: {summary.get("proof_attached_count", 0)}/{total}</span>'
+        f'PROOF ATTACHED: {_esc(summary.get("proof_attached_count", 0))}/{total}</span>'
     )
 
     downgrade_note = ""
@@ -251,7 +490,7 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
         return out
 
     for conf in _CONFIDENCE_ORDER:
-        items = groups.get(conf) or []
+        items = [i for i in _as_list(groups.get(conf)) if isinstance(i, dict)]
         if not items:
             continue
         color = _CONFIDENCE_COLORS.get(conf, "#6b7280")
@@ -290,7 +529,8 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
                 f"<br><span class='mono dim' style='font-size:11px'>{_esc(item['url'])}</span>"
                 if item.get("url") else ""
             )
-            ev_preview = str(item.get("evidence") or "")[:160]
+            _ev = _clean_text(item.get("evidence"))
+            ev_preview = _ev[:160] + ("…" if len(_ev) > 160 else "")
             conf_label = f"✓ {conf}" if conf == "VERIFIED" else conf
             out += (
                 f"<tr>"
@@ -311,25 +551,25 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
 
 def _render_ledger_sections_html(report: ReconReport) -> str:
     """Render exchange-ledger summary and coverage outcomes (incl. negatives)."""
-    exchange = getattr(report, "exchange_ledger", None) or {}
-    coverage = getattr(report, "coverage_ledger", None) or {}
+    exchange = _as_dict(getattr(report, "exchange_ledger", None))
+    coverage = _as_dict(getattr(report, "coverage_ledger", None))
     if not exchange and not coverage:
         return ""
     out = '<section id="ledgers">\n<h2>Exchange &amp; Coverage Ledgers</h2>\n'
-    summary = exchange.get("summary") or {}
+    summary = _as_dict(exchange.get("summary"))
     if summary:
         by_source = ", ".join(
-            f"{_esc(k)}: {v}" for k, v in (summary.get("by_source") or {}).items())
+            f"{_esc(k)}: {_esc(v)}" for k, v in _as_dict(summary.get("by_source")).items())
         by_status = ", ".join(
-            f"{_esc(k)}: {v}" for k, v in (summary.get("by_status") or {}).items())
+            f"{_esc(k)}: {_esc(v)}" for k, v in _as_dict(summary.get("by_status")).items())
         out += (
-            f"<p>Recorded exchanges: <strong>{summary.get('total', 0)}</strong> "
-            f"(cap {summary.get('cap', 0)}, dropped {summary.get('dropped_over_cap', 0)}); "
-            f"request bytes {summary.get('request_bytes', 0)}, "
-            f"response bytes {summary.get('response_bytes', 0)}.</p>\n"
+            f"<p>Recorded exchanges: <strong>{_esc(summary.get('total', 0))}</strong> "
+            f"(cap {_esc(summary.get('cap', 0))}, dropped {_esc(summary.get('dropped_over_cap', 0))}); "
+            f"request bytes {_esc(summary.get('request_bytes', 0))}, "
+            f"response bytes {_esc(summary.get('response_bytes', 0))}.</p>\n"
             f"<p class='dim'>By source: {by_source or '—'}<br>By status: {by_status or '—'}</p>\n"
         )
-        rows = (exchange.get("exchanges") or [])[:100]
+        rows = [r for r in _as_list(exchange.get("exchanges")) if isinstance(r, dict)][:100]
         if rows:
             out += ('<table class="wide-table"><thead><tr><th>ID</th><th>Source</th>'
                     '<th>Method</th><th>URL</th><th>Status</th><th>Resp bytes</th>'
@@ -338,23 +578,23 @@ def _render_ledger_sections_html(report: ReconReport) -> str:
                 out += (
                     f"<tr><td class='mono'>{_esc(r.get('id', ''))}</td>"
                     f"<td>{_esc(r.get('source', ''))}</td><td>{_esc(r.get('method', ''))}</td>"
-                    f"<td class='mono'>{_esc(r.get('url', ''))}</td><td>{r.get('status', 0)}</td>"
-                    f"<td>{r.get('response_bytes', 0)}</td>"
+                    f"<td class='mono'>{_esc(r.get('url', ''))}</td><td>{_esc(r.get('status', 0))}</td>"
+                    f"<td>{_esc(r.get('response_bytes', 0))}</td>"
                     f"<td class='mono'>{_esc(str(r.get('body_sha256', ''))[:16])}</td></tr>\n")
             out += "</tbody></table>\n"
-    cov = coverage.get("summary") or {}
+    cov = _as_dict(coverage.get("summary"))
     if cov:
-        counts = cov.get("counts") or {}
+        counts = _as_dict(cov.get("counts"))
         pills = "".join(
-            f'<span class="badge" style="background:#334155">{_esc(k)}: {counts.get(k, 0)}</span>'
+            f'<span class="badge" style="background:#334155">{_esc(k)}: {_esc(counts.get(k, 0))}</span>'
             for k in ("tested-clean", "finding", "inconclusive", "skipped"))
         out += (
-            f"<h3>Coverage</h3><p>{cov.get('endpoints', 0)} endpoints × "
-            f"{len(cov.get('check_families') or [])} check families = "
-            f"{cov.get('total_pairs', 0)} pairs; tested {cov.get('tested_pairs', 0)} "
-            f"({cov.get('coverage_percent', 0)}%).</p>"
+            f"<h3>Coverage</h3><p>{_esc(cov.get('endpoints', 0))} endpoints × "
+            f"{len(_as_list(cov.get('check_families')))} check families = "
+            f"{_esc(cov.get('total_pairs', 0))} pairs; tested {_esc(cov.get('tested_pairs', 0))} "
+            f"({_esc(cov.get('coverage_percent', 0))}%).</p>"
             f'<div class="severity-badges">{pills}</div>\n')
-        outcomes = coverage.get("outcomes") or []
+        outcomes = [o for o in _as_list(coverage.get("outcomes")) if isinstance(o, dict)]
         negatives = [o for o in outcomes if o.get("outcome") == "tested-clean"][:100]
         if negatives:
             out += ("<h4>Negative results (tested, nothing found)</h4>"
@@ -365,7 +605,7 @@ def _render_ledger_sections_html(report: ReconReport) -> str:
                     f"<tr><td class='mono'>{_esc(o.get('endpoint', ''))}</td>"
                     f"<td>{_esc(o.get('check_family', ''))}</td>"
                     f"<td>{_esc(o.get('outcome', ''))}</td>"
-                    f"<td class='mono'>{_esc(', '.join(o.get('exchange_ids') or []))}</td></tr>\n")
+                    f"<td class='mono'>{_esc(_join_clean(o.get('exchange_ids')))}</td></tr>\n")
             out += "</tbody></table>\n"
     out += "</section>\n"
     return out
@@ -373,21 +613,21 @@ def _render_ledger_sections_html(report: ReconReport) -> str:
 
 def _render_hypothesis_section_html(report: ReconReport) -> str:
     """Render the hypothesis ledger: ranked expectations and outcomes."""
-    ledger = getattr(report, "hypothesis_ledger", None) or {}
-    summary = ledger.get("summary") or {}
-    hyps = ledger.get("hypotheses") or []
+    ledger = _as_dict(getattr(report, "hypothesis_ledger", None))
+    summary = _as_dict(ledger.get("summary"))
+    hyps = [h for h in _as_list(ledger.get("hypotheses")) if isinstance(h, dict)]
     if not summary or not hyps:
         return ""
-    counts = summary.get("counts") or {}
+    counts = _as_dict(summary.get("counts"))
     pills = "".join(
-        f'<span class="badge" style="background:#334155">{_esc(k)}: {counts.get(k, 0)}</span>'
+        f'<span class="badge" style="background:#334155">{_esc(k)}: {_esc(counts.get(k, 0))}</span>'
         for k in ("confirmed", "refuted", "inconclusive", "skipped", "pending"))
-    budget = summary.get("budget") or {}
+    budget = _as_dict(summary.get("budget"))
     budget_line = (
-        f"Planned requests: {summary.get('estimated_requests', 0)}"
+        f"Planned requests: {_esc(summary.get('estimated_requests', 0))}"
         + (f" / budget {budget['request_budget']}" if budget.get("request_budget") else "")
         + (f"; time budget {budget['time_budget_seconds']}s" if budget.get("time_budget_seconds") else "")
-        + f"; cap {summary.get('cap', 0)} (dropped {summary.get('dropped_over_cap', 0)}).")
+        + f"; cap {_esc(summary.get('cap', 0))} (dropped {_esc(summary.get('dropped_over_cap', 0))}).")
     out = (
         '<section id="hypotheses">\n<h2>Hypothesis Ledger</h2>\n'
         '<p class="section-note">Ranked, priced expectations generated from the '
@@ -402,11 +642,11 @@ def _render_hypothesis_section_html(report: ReconReport) -> str:
     for h in hyps[:100]:
         out += (
             f"<tr><td class='mono'>{_esc(h.get('id', ''))}</td>"
-            f"<td>{float(h.get('priority', 0)):.0f}</td>"
+            f"<td>{_safe_float(h.get('priority', 0)):.0f}</td>"
             f"<td>{_esc(h.get('check_family', ''))}</td>"
             f"<td class='mono'>{_esc(h.get('method', ''))} {_esc(h.get('endpoint', ''))}</td>"
-            f"<td>{_esc('; '.join(h.get('signals') or []))}</td>"
-            f"<td>{h.get('estimated_requests', 0)}</td>"
+            f"<td>{_esc(_join_clean(h.get('signals'), '; '))}</td>"
+            f"<td>{_esc(h.get('estimated_requests', 0))}</td>"
             f"<td>{_esc(h.get('state', ''))}</td>"
             f"<td>{_esc(h.get('outcome_reason', ''))}</td></tr>\n")
     out += "</tbody></table>\n</section>\n"
@@ -414,26 +654,26 @@ def _render_hypothesis_section_html(report: ReconReport) -> str:
 
 def _render_candidate_queue_html(report: ReconReport) -> str:
     """Render candidate reconciliation queue and white-box summary."""
-    queue = getattr(report, "candidate_queue", None) or {}
-    summary = queue.get("summary") or {}
-    candidates = queue.get("candidates") or []
-    whitebox = getattr(report, "whitebox", None) or {}
+    queue = _as_dict(getattr(report, "candidate_queue", None))
+    summary = _as_dict(queue.get("summary"))
+    candidates = [c for c in _as_list(queue.get("candidates")) if isinstance(c, dict)]
+    whitebox = _as_dict(getattr(report, "whitebox", None))
     if not summary and not whitebox:
         return ""
     out = '<section id="candidate-queue">\n<h2>Candidate Reconciliation Queue</h2>\n'
     if whitebox:
-        wb = whitebox.get("summary") or {}
+        wb = _as_dict(whitebox.get("summary"))
         out += (
-            f"<p>White-box lane: {whitebox.get('files_scanned', 0)} source file(s), "
-            f"{wb.get('routes', 0)} route(s) "
-            f"({wb.get('guarded_routes', 0)} guarded, {wb.get('unguarded_routes', 0)} "
-            f"without a visible guard), {wb.get('candidates', 0)} static candidate(s). "
+            f"<p>White-box lane: {_esc(whitebox.get('files_scanned', 0))} source file(s), "
+            f"{_esc(wb.get('routes', 0))} route(s) "
+            f"({_esc(wb.get('guarded_routes', 0))} guarded, {_esc(wb.get('unguarded_routes', 0))} "
+            f"without a visible guard), {_esc(wb.get('candidates', 0))} static candidate(s). "
             "Static evidence is capped at POSSIBLE until dynamically confirmed.</p>\n"
         )
     if summary:
-        counts = summary.get("counts") or {}
+        counts = _as_dict(summary.get("counts"))
         pills = "".join(
-            f'<span class="badge" style="background:#334155">{_esc(state)}: {counts.get(state, 0)}</span>'
+            f'<span class="badge" style="background:#334155">{_esc(state)}: {_esc(counts.get(state, 0))}</span>'
             for state in ("queued", "testing", "exploited-or-confirmed", "blocked", "discarded", "reported-unconfirmed"))
         status = "complete" if summary.get("complete") else "INCOMPLETE — not a clean result"
         out += (
@@ -441,8 +681,8 @@ def _render_candidate_queue_html(report: ReconReport) -> str:
             'reconciled into one queue. Incomplete candidates are not clean.</p>\n'
             f'<div class="severity-badges">{pills}</div>\n'
             f"<p>Queue status: <strong>{_esc(status)}</strong> "
-            f"({summary.get('incomplete', 0)} incomplete of {summary.get('total', 0)}; "
-            f"CI exit code {summary.get('ci_exit_code', 0)} when incomplete).</p>\n"
+            f"({_esc(summary.get('incomplete', 0))} incomplete of {_esc(summary.get('total', 0))}; "
+            f"CI exit code {_esc(summary.get('ci_exit_code', 0))} when incomplete).</p>\n"
         )
         if candidates:
             out += (
@@ -456,11 +696,11 @@ def _render_candidate_queue_html(report: ReconReport) -> str:
                     if item.get("file_path") else "")
                 out += (
                     f"<tr><td class='mono'>{_esc(item.get('id', ''))}</td>"
-                    f"<td>{float(item.get('priority', 0)):.0f}</td>"
+                    f"<td>{_safe_float(item.get('priority', 0)):.0f}</td>"
                     f"<td>{_esc(item.get('family', ''))}</td>"
                     f"<td><strong>{_esc(item.get('title', ''))}</strong></td>"
                     f"<td class='mono'>{_esc(location)}</td>"
-                    f"<td>{_esc(', '.join(item.get('sources') or []))}</td>"
+                    f"<td>{_esc(_join_clean(item.get('sources')))}</td>"
                     f"<td>{_esc(item.get('state', ''))}</td>"
                     f"<td>{_esc(item.get('reason', ''))}</td></tr>\n")
             out += "</tbody></table>\n"
@@ -470,14 +710,14 @@ def _render_candidate_queue_html(report: ReconReport) -> str:
 
 def _render_orchestration_html(report: ReconReport) -> str:
     """Specialist lanes, dual-graph coverage and leased objective queue."""
-    orch = getattr(report, "specialist_orchestration", None) or {}
-    graph = getattr(report, "asset_graph", None) or {}
-    leases = getattr(report, "task_leases", None) or {}
+    orch = _as_dict(getattr(report, "specialist_orchestration", None))
+    graph = _as_dict(getattr(report, "asset_graph", None))
+    leases = _as_dict(getattr(report, "task_leases", None))
     if not orch and not graph and not leases:
         return ""
     out = '<section id="orchestration">\n<h2>Specialist Orchestration &amp; Graphs</h2>\n'
-    summary = orch.get("summary") or {}
-    lanes = summary.get("lanes") or {}
+    summary = _as_dict(orch.get("summary"))
+    lanes = _as_dict(summary.get("lanes"))
     if lanes:
         out += (
             '<p class="section-note">Deterministic lane dispatch from the '
@@ -489,54 +729,54 @@ def _render_orchestration_html(report: ReconReport) -> str:
             '<th>Planned req</th><th>Budget</th><th>Actual req (attributed)</th>'
             '<th>Findings</th></tr></thead><tbody>\n')
         for name in ("auth", "api", "injection", "client", "business", "infra"):
-            lane = lanes.get(name)
+            lane = _as_dict(lanes.get(name))
             if not lane:
                 continue
             outcomes = ", ".join(
-                f"{_esc(k)}: {v}" for k, v in (lane.get("outcomes") or {}).items())
+                f"{_esc(k)}: {_esc(v)}" for k, v in _as_dict(lane.get("outcomes")).items())
             out += (
                 f"<tr><td><strong>{_esc(name)}</strong></td>"
-                f"<td>{_esc(', '.join(lane.get('families') or []))}</td>"
-                f"<td>{lane.get('objectives', 0)}</td>"
+                f"<td>{_esc(_join_clean(lane.get('families')))}</td>"
+                f"<td>{_esc(lane.get('objectives', 0))}</td>"
                 f"<td>{outcomes or '—'}</td>"
-                f"<td>{lane.get('planned_requests', 0)}</td>"
+                f"<td>{_esc(lane.get('planned_requests', 0))}</td>"
                 f"<td>{lane.get('request_budget') or '—'}</td>"
-                f"<td>{lane.get('actual_requests_attributed', 0)}</td>"
-                f"<td>{lane.get('findings', 0)}</td></tr>\n")
+                f"<td>{_esc(lane.get('actual_requests_attributed', 0))}</td>"
+                f"<td>{_esc(lane.get('findings', 0))}</td></tr>\n")
         out += "</tbody></table>\n"
         if summary.get("skipped_objectives"):
             reasons = ", ".join(
-                f"{_esc(k)} ({v})"
-                for k, v in (summary.get("skipped_reasons") or {}).items())
+                f"{_esc(k)} ({_esc(v)})"
+                for k, v in _as_dict(summary.get("skipped_reasons")).items())
             out += f"<p>Skipped objectives: {summary['skipped_objectives']} — {reasons}</p>\n"
-    gsummary = graph.get("summary") or {}
+    gsummary = _as_dict(graph.get("summary"))
     if gsummary:
-        coverage = gsummary.get("coverage") or {}
+        coverage = _as_dict(gsummary.get("coverage"))
         nodes = ", ".join(
-            f"{_esc(k)}: {v}" for k, v in (gsummary.get("nodes") or {}).items())
+            f"{_esc(k)}: {_esc(v)}" for k, v in _as_dict(gsummary.get("nodes")).items())
         edges = ", ".join(
-            f"{_esc(k)}: {v}" for k, v in (gsummary.get("edges") or {}).items())
+            f"{_esc(k)}: {_esc(v)}" for k, v in _as_dict(gsummary.get("edges")).items())
         out += (
             f"<h3>Asset &amp; Exploration Graphs</h3>"
-            f"<p>{gsummary.get('total_nodes', 0)} nodes ({nodes}); "
-            f"{gsummary.get('total_edges', 0)} edges ({edges}). "
-            f"Graph coverage: {coverage.get('endpoints_with_settled_objective', 0)}"
-            f"/{coverage.get('asset_endpoints', 0)} endpoints with a settled "
-            f"objective ({coverage.get('coverage_percent', 0)}%); "
-            f"{coverage.get('objectives', 0)} objectives, "
-            f"{coverage.get('anchors', 0)} anchors.</p>\n")
-    lsummary = leases.get("summary") or {}
+            f"<p>{_esc(gsummary.get('total_nodes', 0))} nodes ({nodes}); "
+            f"{_esc(gsummary.get('total_edges', 0))} edges ({edges}). "
+            f"Graph coverage: {_esc(coverage.get('endpoints_with_settled_objective', 0))}"
+            f"/{_esc(coverage.get('asset_endpoints', 0))} endpoints with a settled "
+            f"objective ({_esc(coverage.get('coverage_percent', 0))}%); "
+            f"{_esc(coverage.get('objectives', 0))} objectives, "
+            f"{_esc(coverage.get('anchors', 0))} anchors.</p>\n")
+    lsummary = _as_dict(leases.get("summary"))
     if lsummary:
-        counts = lsummary.get("counts") or {}
+        counts = _as_dict(lsummary.get("counts"))
         pills = "".join(
-            f'<span class="badge" style="background:#334155">{_esc(k)}: {counts.get(k, 0)}</span>'
+            f'<span class="badge" style="background:#334155">{_esc(k)}: {_esc(counts.get(k, 0))}</span>'
             for k in ("queued", "leased", "completed", "failed", "cancelled"))
         out += (
             f"<h3>Leased Objective Queue</h3>"
             f'<div class="severity-badges">{pills}</div>\n'
-            f"<p>{lsummary.get('total', 0)} work items, "
-            f"{lsummary.get('attempts', 0)} attempts, "
-            f"{lsummary.get('reclaims', 0)} expired-lease reclaims; "
+            f"<p>{_esc(lsummary.get('total', 0))} work items, "
+            f"{_esc(lsummary.get('attempts', 0))} attempts, "
+            f"{_esc(lsummary.get('reclaims', 0))} expired-lease reclaims; "
             f"queue {'complete' if lsummary.get('complete') else 'incomplete'}"
             f"{' (persisted, resumable)' if lsummary.get('persisted') else ''}.</p>\n")
     out += "</section>\n"
@@ -545,14 +785,15 @@ def _render_orchestration_html(report: ReconReport) -> str:
 
 def _render_anomalies_section_html(anomaly_summary: Dict[str, Any]) -> str:
     """Render operational anomalies section (separate from vulnerabilities)."""
-    total = int(anomaly_summary.get("total", 0) or 0)
+    anomaly_summary = _as_dict(anomaly_summary)
+    total = _safe_int(anomaly_summary.get("total", 0))
     if total == 0:
         return ""
-    by_kind = anomaly_summary.get("counts_by_kind") or {}
-    items = anomaly_summary.get("items") or []
+    by_kind = _as_dict(anomaly_summary.get("counts_by_kind"))
+    items = [i for i in _as_list(anomaly_summary.get("items")) if isinstance(i, dict)]
     pills = (
-        f'<span class="badge" style="background:#475569">5xx: {int(by_kind.get("http_5xx", 0))}</span>'
-        f'<span class="badge" style="background:#6d28d9">Stack Traces: {int(by_kind.get("stack_trace", 0))}</span>'
+        f'<span class="badge" style="background:#475569">5xx: {_safe_int(by_kind.get("http_5xx", 0))}</span>'
+        f'<span class="badge" style="background:#6d28d9">Stack Traces: {_safe_int(by_kind.get("stack_trace", 0))}</span>'
     )
     out = (
         '<section id="anomalies">\n'
@@ -563,7 +804,7 @@ def _render_anomalies_section_html(anomaly_summary: Dict[str, Any]) -> str:
         '<table class="wide-table">\n'
         '<thead><tr><th>Kind</th><th>Status</th><th>Scanner</th><th>Signature</th><th>URL</th><th>Snippet</th></tr></thead>\n<tbody>\n'
     )
-    for item in items:
+    for item in items[:200]:
         out += (
             f"<tr>"
             f"<td class='mono'>{_esc(item.get('kind', ''))}</td>"
@@ -574,7 +815,10 @@ def _render_anomalies_section_html(anomaly_summary: Dict[str, Any]) -> str:
             f"<td><code class='evidence'>{_esc(str(item.get('snippet', ''))[:200])}</code></td>"
             f"</tr>\n"
         )
-    out += "</tbody></table>\n</section>\n"
+    out += "</tbody></table>\n"
+    if len(items) > 200:
+        out += f"<p class='dim'>… and {len(items) - 200} more anomalies (full list in JSON report).</p>\n"
+    out += "</section>\n"
     return out
 
 
@@ -582,33 +826,33 @@ def _render_scan_plan_html(scan_plan: Dict[str, Any]) -> str:
     """Render compact Estimated vs Actual scan plan table per scanner family."""
     if not isinstance(scan_plan, dict) or not scan_plan:
         return ""
-    est = scan_plan.get("estimate") or {}
-    act = scan_plan.get("actual") or {}
-    est_fams = est.get("by_family") or {}
-    act_fams = act.get("by_family") or {}
+    est = _as_dict(scan_plan.get("estimate"))
+    act = _as_dict(scan_plan.get("actual"))
+    est_fams = _as_dict(est.get("by_family"))
+    act_fams = _as_dict(act.get("by_family"))
     if not est_fams and not act_fams:
         return ""
     families = list(dict.fromkeys(list(est_fams.keys()) + list(act_fams.keys())))
     rows = ""
     for fam in families:
-        e = est_fams.get(fam) or {}
-        a = act_fams.get(fam) or {}
+        e = _as_dict(est_fams.get(fam))
+        a = _as_dict(act_fams.get(fam))
         rows += (
             f"<tr>"
             f"<td class='mono'>{_esc(fam)}</td>"
-            f"<td>{int(e.get('estimated_requests', 0))}</td>"
-            f"<td>{float(e.get('estimated_time_seconds', 0.0)):.2f}s</td>"
-            f"<td>{int(a.get('actual_requests', 0))}</td>"
-            f"<td>{float(a.get('actual_time_seconds', 0.0)):.2f}s</td>"
+            f"<td>{_safe_int(e.get('estimated_requests', 0))}</td>"
+            f"<td>{_safe_float(e.get('estimated_time_seconds', 0.0)):.2f}s</td>"
+            f"<td>{_safe_int(a.get('actual_requests', 0))}</td>"
+            f"<td>{_safe_float(a.get('actual_time_seconds', 0.0)):.2f}s</td>"
             f"</tr>\n"
         )
     rows += (
         f"<tr>"
         f"<td><strong>TOTAL</strong></td>"
-        f"<td><strong>{int(est.get('total_requests', 0))}</strong></td>"
-        f"<td><strong>{float(est.get('total_time_seconds', 0.0)):.2f}s</strong></td>"
-        f"<td><strong>{int(act.get('total_requests', 0))}</strong></td>"
-        f"<td><strong>{float(act.get('total_time_seconds', 0.0)):.2f}s</strong></td>"
+        f"<td><strong>{_safe_int(est.get('total_requests', 0))}</strong></td>"
+        f"<td><strong>{_safe_float(est.get('total_time_seconds', 0.0)):.2f}s</strong></td>"
+        f"<td><strong>{_safe_int(act.get('total_requests', 0))}</strong></td>"
+        f"<td><strong>{_safe_float(act.get('total_time_seconds', 0.0)):.2f}s</strong></td>"
         f"</tr>\n"
     )
     return (
@@ -623,28 +867,28 @@ def _render_scan_plan_html(scan_plan: Dict[str, Any]) -> str:
 
 def _render_controls_html(report: ReconReport) -> str:
     """Noise profile, approval decisions, imported-surface summary."""
-    noise = getattr(report, "noise_profile", None) or {}
-    gates = getattr(report, "approval_gates", None) or {}
-    imported = getattr(report, "imported_surface", None) or {}
+    noise = _as_dict(getattr(report, "noise_profile", None))
+    gates = _as_dict(getattr(report, "approval_gates", None))
+    imported = _as_dict(getattr(report, "imported_surface", None))
     if not noise and not gates and not imported:
         return ""
     out = '<section id="controls">\n<h2>Run Controls</h2>\n'
     if noise:
         out += (
             f"<p>Noise profile: <strong>{_esc(noise.get('name', ''))}</strong> "
-            f"(effective delay {noise.get('effective_delay_seconds', 0)}s, "
-            f"workers {noise.get('effective_workers', 0)}, "
-            f"jitter ±{int(float(noise.get('jitter_fraction', 0)) * 100)}%, "
+            f"(effective delay {_esc(noise.get('effective_delay_seconds', 0))}s, "
+            f"workers {_esc(noise.get('effective_workers', 0))}, "
+            f"jitter ±{int(_safe_float(noise.get('jitter_fraction', 0)) * 100)}%, "
             f"UA rotation {'on' if noise.get('ua_rotation') else 'off'}).</p>\n")
     if gates:
-        policy = gates.get("policy") or {}
-        summary = gates.get("summary") or {}
+        policy = _as_dict(gates.get("policy"))
+        summary = _as_dict(gates.get("summary"))
         out += (
             "<p>Approval policy: "
             + _esc(", ".join(f"{k}={v}" for k, v in policy.items()))
-            + f" — {summary.get('approved', 0)} approved, "
-              f"{summary.get('denied', 0)} denied.</p>\n")
-        decisions = gates.get("decisions") or []
+            + f" — {_esc(summary.get('approved', 0))} approved, "
+              f"{_esc(summary.get('denied', 0))} denied.</p>\n")
+        decisions = [d for d in _as_list(gates.get("decisions")) if isinstance(d, dict)]
         if decisions:
             out += ('<table class="wide-table"><thead><tr><th>Action</th>'
                     '<th>Class</th><th>Policy</th><th>Decision</th>'
@@ -659,11 +903,11 @@ def _render_controls_html(report: ReconReport) -> str:
                     f"<td class='mono'>{_esc(d.get('at', ''))}</td></tr>\n")
             out += "</tbody></table>\n"
     if imported:
-        summary = imported.get("summary") or {}
+        summary = _as_dict(imported.get("summary"))
         out += (
-            f"<p>Imported traffic: {summary.get('exchanges', 0)} exchange(s), "
-            f"{summary.get('endpoints', 0)} endpoint(s), "
-            f"{summary.get('forms', 0)} form(s) "
+            f"<p>Imported traffic: {_esc(summary.get('exchanges', 0))} exchange(s), "
+            f"{_esc(summary.get('endpoints', 0))} endpoint(s), "
+            f"{_esc(summary.get('forms', 0))} form(s) "
             f"(credentials redacted, names only).</p>\n")
     out += "</section>\n"
     return out
@@ -671,11 +915,11 @@ def _render_controls_html(report: ReconReport) -> str:
 
 def _render_universal_html(report: ReconReport) -> str:
     """Per-mode universal toolkit section: tiers, denials, audit log."""
-    universal = getattr(report, "universal", None) or {}
+    universal = _as_dict(getattr(report, "universal", None))
     mode = getattr(report, "mode", "scanner") or "scanner"
     if not universal and mode == "scanner":
         return ""
-    tiers = universal.get("tiers") or {}
+    tiers = _as_dict(universal.get("tiers"))
     out = '<section id="universal">\n'
     out += f"<h2>Universal Toolkit — mode: {_esc(mode)}</h2>\n"
     out += ("<p>Proof is a feature, not a limiter: proof-gated findings "
@@ -683,15 +927,15 @@ def _render_universal_html(report: ReconReport) -> str:
             "operator-confirmed findings are reported as their tier.</p>\n")
     if tiers:
         out += "<p>" + _esc(", ".join(f"{k}: {v}" for k, v in tiers.items())) + "</p>\n"
-    for denied in universal.get("denied") or []:
+    for denied in _as_list(universal.get("denied")):
         out += f"<p>Denied: {_esc(denied)}</p>\n"
-    live = universal.get("live_redteam") or {}
+    live = _as_dict(universal.get("live_redteam"))
     if live:
         out += "<h3>Live-execution red-team core</h3>\n"
         out += (f"<p>{'EXECUTE' if live.get('execute') else 'DRY-RUN'} "
-                f"mode; {len(live.get('actions') or [])} action(s); "
-                f"cleanup: {_esc((live.get('cleanup') or {}).get('counts') or {})}</p>\n")
-        actions = live.get("actions") or []
+                f"mode; {len(_as_list(live.get('actions')))} action(s); "
+                f"cleanup: {_esc(_as_dict(live.get('cleanup')).get('counts') or {})}</p>\n")
+        actions = [a for a in _as_list(live.get("actions")) if isinstance(a, dict)]
         if actions:
             out += ('<table class="wide-table"><thead><tr><th>At</th>'
                     '<th>Action</th><th>Target</th><th>Status</th>'
@@ -704,7 +948,7 @@ def _render_universal_html(report: ReconReport) -> str:
                         f"<td>{_esc(a.get('detail', ''))}</td>"
                         f"<td class='mono'>{_esc(a.get('cleanup_id', ''))}</td></tr>\n")
             out += "</tbody></table>\n"
-    audit = (universal.get("audit_log") or {}).get("entries") or []
+    audit = [e for e in _as_list(_as_dict(universal.get("audit_log")).get("entries")) if isinstance(e, dict)]
     if audit:
         out += ('<table class="wide-table"><thead><tr><th>At</th><th>Action</th>'
                 '<th>Mode</th><th>Decision</th><th>Decider</th><th>Detail</th>'
@@ -727,6 +971,33 @@ def _render_universal_html(report: ReconReport) -> str:
 
 def generate_html_report(report: ReconReport) -> str:
     """Generate a complete, self-contained HTML recon report with full detail."""
+    with _confidence_cache():
+        return _generate_html_report(report)
+
+
+# Scanners with a bespoke detail section below; anything else (jwt,
+# oauth, access, business_logic, stored_xss, universal/live lanes, and
+# future scanners) gets the generic detail section so its findings'
+# description/remediation/evidence are never silently dropped.
+_BESPOKE_SCANNERS = {
+    "headers", "tech", "secrets", "paths", "endpoints", "bola", "graphql",
+    "llmapp", "mcptarget", "cors", "javascript", "forms", "tls", "cookies",
+    "subdomains", "portscan", "waf", "dns", "emails", "screenshots",
+    "github_dork", "zap", "nmap", "nikto", "nuclei", "gobuster", "sslscan",
+    "external_tools", "vulns", "cves", "scenarios",
+}
+
+
+def _fallback_scanners(scans: Dict[str, ScanResult]) -> List[Tuple[str, str, ScanResult]]:
+    out = []
+    for name, sr in scans.items():
+        if name not in _BESPOKE_SCANNERS and sr.findings:
+            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "scanner"
+            out.append((name, f"scanner-{len(out)}-{slug}", sr))
+    return out
+
+
+def _generate_html_report(report: ReconReport) -> str:
     findings = report.all_findings
     severity_counts = _count_severities(findings)
     findings_summary = build_findings_summary(findings)
@@ -737,25 +1008,37 @@ def generate_html_report(report: ReconReport) -> str:
     ]
 
     scans: Dict[str, ScanResult] = {}
-    for sr in report.scan_results:
-        if sr.scanner_name not in scans:
-            scans[sr.scanner_name] = ScanResult(
-                scanner_name=sr.scanner_name,
-                description=sr.description,
-                scan_time=sr.scan_time,
-                findings=list(sr.findings),
-                metadata=dict(sr.metadata),
+    for sr in report.scan_results or []:
+        name = _clean_text(getattr(sr, "scanner_name", "")) or "unknown"
+        sr_findings = list(getattr(sr, "findings", None) or [])
+        if name not in scans:
+            scans[name] = ScanResult(
+                scanner_name=name,
+                description=_clean_text(getattr(sr, "description", "")),
+                scan_time=_safe_float(getattr(sr, "scan_time", 0)),
+                findings=sr_findings,
+                metadata=dict(sr.metadata) if isinstance(
+                    getattr(sr, "metadata", None), dict) else {},
             )
         else:
-            scans[sr.scanner_name].findings.extend(sr.findings)
-            scans[sr.scanner_name].scan_time += sr.scan_time
+            scans[name].findings.extend(sr_findings)
+            scans[name].scan_time += _safe_float(getattr(sr, "scan_time", 0))
+    fallback = _fallback_scanners(scans)
+    fallback_nav = "".join(
+        f'<a href="#{section_id}">{_esc(name)} ({len(sr.findings)})</a>'
+        for name, section_id, sr in fallback)
+    display_url = _strip_userinfo(getattr(report, "url", ""))
+    try:
+        grade = _clean_text(report.risk_score) or "?"
+    except Exception:
+        grade = "?"
 
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>WebRipper Recon Report — {_esc(report.url)}</title>
+<title>WebRipper Recon Report — {_esc(display_url)}</title>
 <style>
 {_CSS}
 </style>
@@ -794,6 +1077,7 @@ def generate_html_report(report: ReconReport) -> str:
   {"<a href='#mcptarget'>🔌 MCP Surface</a>" if "mcptarget" in scans and scans["mcptarget"].findings else ""}
   {"<a href='#zap'>🛡️ OWASP ZAP</a>" if "zap" in scans and scans["zap"].findings else ""}
   {"<a href='#tools'>🔧 Tools</a>" if report.tool_status else ""}
+  {fallback_nav}
   <a href="#compliance">📋 OWASP Compliance</a>
   <a href="#attack-graph">🕸️ Attack Graph</a>
   <a href="#assets">Asset Inventory</a>
@@ -813,10 +1097,10 @@ def generate_html_report(report: ReconReport) -> str:
             R   E   C   O   N
 </pre>
 <div class="header-info">
-  <div class="target">Target: <span class="mono">{_esc(report.url)}</span></div>
+  <div class="target">Target: <span class="mono">{_esc(display_url)}</span></div>
   <div class="timestamp">Scan: {_esc(report.start_time)} → {_esc(report.end_time)}</div>
-  <div class="grade" style="background: {_GRADE_COLORS.get(report.risk_score, '#666')}">
-    {_esc(report.risk_score)}
+  <div class="grade" style="background: {_GRADE_COLORS.get(grade, '#666')}">
+    {_esc(grade)}
   </div>
 </div>
 </header>
@@ -832,12 +1116,12 @@ def generate_html_report(report: ReconReport) -> str:
   {_badge("INFO", severity_counts.get("INFO", 0))}
 </div>
 <div class="stats-grid">
-  <div class="stat"><div class="stat-num">{report.rip_report.pages_crawled if report.rip_report else 0}</div><div class="stat-label">Pages Crawled</div></div>
-  <div class="stat"><div class="stat-num">{report.rip_report.total_downloaded if report.rip_report else 0}</div><div class="stat-label">Files Downloaded</div></div>
-  <div class="stat"><div class="stat-num">{_format_size(report.rip_report.total_size) if report.rip_report else "0 B"}</div><div class="stat-label">Total Size</div></div>
-  <div class="stat"><div class="stat-num">{len(report.scan_results)}</div><div class="stat-label">Scans Run</div></div>
+  <div class="stat"><div class="stat-num">{_esc(report.rip_report.pages_crawled) if report.rip_report else 0}</div><div class="stat-label">Pages Crawled</div></div>
+  <div class="stat"><div class="stat-num">{_esc(report.rip_report.total_downloaded) if report.rip_report else 0}</div><div class="stat-label">Files Downloaded</div></div>
+  <div class="stat"><div class="stat-num">{_format_size(_safe_int(report.rip_report.total_size)) if report.rip_report else "0 B"}</div><div class="stat-label">Total Size</div></div>
+  <div class="stat"><div class="stat-num">{len(report.scan_results or [])}</div><div class="stat-label">Scans Run</div></div>
   <div class="stat"><div class="stat-num">{len(findings)}</div><div class="stat-label">Total Findings</div></div>
-  <div class="stat"><div class="stat-num">{len(report.attack_chains)}</div><div class="stat-label">Attack Chains</div></div>
+  <div class="stat"><div class="stat-num">{len(report.attack_chains or [])}</div><div class="stat-label">Attack Chains</div></div>
   <div class="stat"><div class="stat-num">{anomaly_summary["total"]}</div><div class="stat-label">Anomalies (Non-Vuln)</div></div>
 </div>
 {f'''
@@ -876,11 +1160,11 @@ def generate_html_report(report: ReconReport) -> str:
 <thead><tr><th>Severity</th><th>Confidence</th><th>Category</th><th>Finding / Target</th><th>Observed Delta & Proof Artifact</th><th>Remediation</th></tr></thead>
 <tbody>
 """
-        for f in sorted(all_verified, key=lambda x: x.severity.weight, reverse=True):
+        for f in sorted(all_verified, key=_sev_weight, reverse=True):
             proof_box = _render_proof_artifact(f)
             dedup_badges = _dedup_badges(f)
             url_line = f"<br><span class='mono dim' style='font-size:11px'>{_esc(f.url)}</span>" if f.url else ""
-            desc_str = str(f.description or "")[:200]
+            desc_str = _clip(f.description, 200)
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
@@ -888,7 +1172,7 @@ def generate_html_report(report: ReconReport) -> str:
                 f"<td class='mono'>{_esc(f.category)}</td>"
                 f"<td><strong>{_esc(f.title)}</strong>{dedup_badges}<br><span class='dim'>{_esc(desc_str)}</span>{url_line}</td>"
                 f"<td>{proof_box}</td>"
-                f"<td class='remediation'>{_esc(f.remediation)}</td>"
+                f"<td class='remediation'>{_esc(_clip(f.remediation, 1000))}</td>"
                 f"</tr>\n"
             )
         html += "</tbody></table></section>\n"
@@ -896,7 +1180,7 @@ def generate_html_report(report: ReconReport) -> str:
     # Security Headers section
     if "headers" in scans:
         sr = scans["headers"]
-        grade = sr.metadata.get("overall_grade", "N/A")
+        grade = _clean_text(_as_dict(sr.metadata).get("overall_grade", "N/A")) or "N/A"
         grade_str = _esc(grade)
         html += f"""
 <section id="headers">
@@ -905,8 +1189,8 @@ def generate_html_report(report: ReconReport) -> str:
 <thead><tr><th>Severity</th><th>Header / Issue</th><th>Details</th><th>Remediation</th></tr></thead>
 <tbody>
 """
-        for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            evidence_html = f"<code>{_esc(f.evidence)}</code>" if f.evidence else ""
+        for f in sorted(sr.findings, key=_sev_weight, reverse=True):
+            evidence_html = f"<code>{_esc(_clip(f.evidence, 2000))}</code>" if f.evidence else ""
             html += f"<tr><td>{_sev_badge(f.severity)}</td><td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}</td><td>{_esc(f.description)}{' — ' + evidence_html if evidence_html else ''}</td><td class='remediation'>{_esc(f.remediation)}</td></tr>\n"
         html += "</tbody></table></section>\n"
 
@@ -916,13 +1200,13 @@ def generate_html_report(report: ReconReport) -> str:
         html += '<section id="tech"><h2>Technology Stack</h2><div class="tech-grid">\n'
         by_cat: Dict[str, List[Finding]] = {}
         for f in sr.findings:
-            cat = f.metadata.get("category", "Other")
+            cat = _meta_dict(f).get("category", "Other")
             by_cat.setdefault(cat, []).append(f)
         for cat in sorted(by_cat.keys()):
             html += f'<div class="tech-category"><h3>{_esc(cat)}</h3><ul>'
             for f in by_cat[cat]:
-                icon = "⚠️ " if f.severity != Severity.INFO else ""
-                evidence_text = f.evidence if f.evidence else ""
+                icon = "⚠️ " if _sev_value(f) != "INFO" else ""
+                evidence_text = _clip(f.evidence, 1000)
                 html += f"<li>{icon}<strong>{_esc(f.title)}</strong><br><code class='evidence'>{_esc(evidence_text)}</code></li>"
             html += "</ul></div>"
         html += "</div></section>\n"
@@ -938,18 +1222,18 @@ def generate_html_report(report: ReconReport) -> str:
 <thead><tr><th>Severity</th><th>Type</th><th>File</th><th>Line</th><th>Evidence</th><th>Context</th><th>Remediation</th></tr></thead>
 <tbody>
 """
-        for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            fname = os.path.basename(f.file_path) if f.file_path else ""
-            full_path = f.file_path or ""
-            context = str((f.metadata or {}).get("context") or "")
+        for f in sorted(sr.findings, key=_sev_weight, reverse=True):
+            fname = os.path.basename(_clean_text(f.file_path)) if f.file_path else ""
+            full_path = _clean_text(f.file_path)
+            context = _clean_text(_meta_dict(f).get("context"))
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
                 f"<td>{_esc(f.title)}{_dedup_badges(f)}</td>"
                 f"<td class='mono' title='{_esc(full_path)}'>{_esc(fname)}</td>"
-                f"<td>{f.line_number}</td>"
-                f"<td><code class='evidence'>{_esc(f.evidence)}</code></td>"
-                f"<td class='mono context-cell'>{_esc(context[:200])}</td>"
+                f"<td>{_safe_int(f.line_number)}</td>"
+                f"<td><code class='evidence'>{_esc(_clip(f.evidence, 2000))}</code></td>"
+                f"<td class='mono context-cell'>{_esc(_clip(context, 200))}</td>"
                 f"<td class='remediation'>{_esc(f.remediation)}</td>"
                 f"</tr>\n"
             )
@@ -965,8 +1249,8 @@ def generate_html_report(report: ReconReport) -> str:
 <thead><tr><th>Severity</th><th>Path</th><th>Full URL</th><th>Status</th><th>Content-Type</th><th>Size</th><th>Description</th><th>Remediation</th></tr></thead>
 <tbody>
 """
-        for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            meta = f.metadata or {}
+        for f in sorted(sr.findings, key=_sev_weight, reverse=True):
+            meta = _meta_dict(f)
             status = meta.get("status_code", "")
             ct = meta.get("content_type", "")
             cl = meta.get("content_length", 0)
@@ -977,7 +1261,7 @@ def generate_html_report(report: ReconReport) -> str:
                 cl_int = 0
             size_str = _format_size(cl_int) if cl_int > 0 else ""
             redir = meta.get("response_url", "")
-            desc = str(f.description or "")
+            desc = _clean_text(f.description)
             if redir:
                 desc += f" → Redirects to: {redir}"
             html += (
@@ -988,7 +1272,7 @@ def generate_html_report(report: ReconReport) -> str:
                 f"<td class='status-{_esc(status)}'>{_esc(status)}</td>"
                 f"<td class='mono'>{_esc(ct)}</td>"
                 f"<td>{size_str}</td>"
-                f"<td>{_esc(desc)}</td>"
+                f"<td>{_esc(_clip(desc, 1000))}</td>"
                 f"<td class='remediation'>{_esc(f.remediation)}</td>"
                 f"</tr>\n"
             )
@@ -1005,20 +1289,25 @@ def generate_html_report(report: ReconReport) -> str:
 <tbody>
 """
         for f in sr.findings:
-            meta = f.metadata or {}
+            meta = _meta_dict(f)
             method = str(meta.get("method") or "UNKNOWN")
-            sources = meta.get("source_files") or []
-            sources_str = ", ".join(os.path.basename(str(s)) for s in sources[:5])
+            sources = meta.get("source_files")
+            if isinstance(sources, str):
+                sources = [sources]
+            elif not isinstance(sources, (list, tuple)):
+                sources = []
+            sources_str = ", ".join(
+                os.path.basename(_clean_text(src)) for src in sources[:5])
             if len(sources) > 5:
                 sources_str += f" +{len(sources) - 5} more"
             method_class = f"method-{method.lower()}" if method in ("GET", "POST", "PUT", "DELETE", "PATCH") else ""
-            evidence = str(f.evidence or "")
+            evidence = _clip(f.evidence, 150)
             html += (
                 f"<tr>"
                 f"<td><span class='method {method_class}'>{_esc(method)}</span></td>"
                 f"<td class='mono'><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}</td>"
                 f"<td class='mono'>{_esc(sources_str)}</td>"
-                f"<td class='mono evidence-cell'><code>{_esc(evidence[:150])}</code></td>"
+                f"<td class='mono evidence-cell'><code>{_esc(evidence)}</code></td>"
                 f"</tr>\n"
             )
         html += "</tbody></table></section>\n"
@@ -1027,9 +1316,11 @@ def generate_html_report(report: ReconReport) -> str:
     if report.rip_report and report.rip_report.files:
         by_type: Dict[str, List] = {}
         for f in report.rip_report.files:
-            if f.error:
+            if getattr(f, "error", ""):
                 continue
-            ext = os.path.splitext(f.local_path or f.url)[1].lower() or ".other"
+            ext = os.path.splitext(
+                _clean_text(getattr(f, "local_path", ""))
+                or _clean_text(getattr(f, "url", "")))[1].lower() or ".other"
             by_type.setdefault(ext, []).append(f)
 
         html += """
@@ -1038,18 +1329,20 @@ def generate_html_report(report: ReconReport) -> str:
 """
         for ext in sorted(by_type.keys()):
             files = by_type[ext]
-            total = sum(f.size for f in files)
+            total = sum(_safe_int(getattr(f, "size", 0)) for f in files)
             html += f"""<details><summary>{_esc(ext)} — {len(files)} files ({_format_size(total)})</summary><table class="asset-table">
 <thead><tr><th>File</th><th>URL</th><th>Size</th><th>Content-Type</th></tr></thead><tbody>"""
             for f in files[:100]:
-                fname = os.path.basename(f.local_path or f.url or "")
-                f_url = str(f.url or "")
-                f_ct = str(f.content_type or "")
+                fname = os.path.basename(
+                    _clean_text(getattr(f, "local_path", ""))
+                    or _clean_text(getattr(f, "url", "")))
+                f_url = _clean_text(getattr(f, "url", ""))
+                f_ct = _clean_text(getattr(f, "content_type", ""))
                 html += (
                     f"<tr>"
                     f"<td class='mono'>{_esc(fname)}</td>"
                     f"<td class='mono'><a href='{_safe_href(f_url)}' target='_blank' rel='noopener noreferrer'>{_esc(f_url[:80])}</a></td>"
-                    f"<td>{_format_size(f.size)}</td>"
+                    f"<td>{_format_size(_safe_int(getattr(f, 'size', 0)))}</td>"
                     f"<td class='mono'>{_esc(f_ct[:40])}</td>"
                     f"</tr>\n"
                 )
@@ -1090,14 +1383,14 @@ def generate_html_report(report: ReconReport) -> str:
                 continue
             html += f'<section id="{section_id}"><h2>{_esc(section_title)} ({len(sr.findings)})</h2>\n'
             html += '<table class="wide-table"><thead><tr><th>Severity</th><th>Finding</th><th>Evidence</th><th>How an Attacker Exploits This</th><th>Impact</th><th>Remediation</th><th>Ref</th></tr></thead><tbody>\n'
-            for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-                meta = f.metadata or {}
-                exploit_text = str(meta.get("exploit") or "")
-                impact_text = str(meta.get("impact") or "")
+            for f in sorted(sr.findings, key=_sev_weight, reverse=True):
+                meta = _meta_dict(f)
+                exploit_text = _clip(meta.get("exploit"), 400)
+                impact_text = _clip(meta.get("impact"), 200)
                 cwe = meta.get("cwe", "")
                 owasp = meta.get("owasp", "")
-                desc_str = str(f.description or "")[:200]
-                ev_str = str(f.evidence or "")[:300]
+                desc_str = _clip(f.description, 200)
+                ev_str = _clip(f.evidence, 300)
                 ref_parts = []
                 if cwe:
                     ref_parts.append(_esc(cwe))
@@ -1109,8 +1402,8 @@ def generate_html_report(report: ReconReport) -> str:
                     f"<td>{_sev_badge(f.severity)}</td>"
                     f"<td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}<br><span class='dim'>{_esc(desc_str)}</span></td>"
                     f"<td><code class='evidence'>{_esc(ev_str)}</code></td>"
-                    f"<td class='exploit-cell'>{_esc(exploit_text[:400])}</td>"
-                    f"<td class='impact-cell'>{_esc(impact_text[:200])}</td>"
+                    f"<td class='exploit-cell'>{_esc(exploit_text)}</td>"
+                    f"<td class='impact-cell'>{_esc(impact_text)}</td>"
                     f"<td class='remediation'>{_esc(f.remediation)}</td>"
                     f"<td class='dim mono' style='font-size:10px'>{ref_str}</td>"
                     f"</tr>\n"
@@ -1120,8 +1413,9 @@ def generate_html_report(report: ReconReport) -> str:
     # Verified Vulnerabilities — special highlighted section
     if "vulns" in scans and scans["vulns"].findings:
         sr = scans["vulns"]
-        verified_count = sum(1 for f in sr.findings if _effective_confidence(f)[0] == 'VERIFIED')
-        likely_count = sum(1 for f in sr.findings if _effective_confidence(f)[0] == 'LIKELY')
+        _confs = [_effective_confidence(f)[0] for f in sr.findings]
+        verified_count = _confs.count('VERIFIED')
+        likely_count = _confs.count('LIKELY')
         html += f"""
 <section id="vulns" style="border:2px solid #dc2626;border-radius:8px;padding:16px;margin:20px 0">
 <h2 style="color:#dc2626">⚡ Active Vulnerability Testing ({len(sr.findings)} found: {verified_count} verified, {likely_count} likely)</h2>
@@ -1130,12 +1424,12 @@ def generate_html_report(report: ReconReport) -> str:
 <thead><tr><th>Severity</th><th>Confidence</th><th>CVSS</th><th>Vulnerability</th><th>Parameter</th><th>Evidence</th><th>Exploit Steps</th><th>Remediation</th></tr></thead>
 <tbody>
 """
-        for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            meta = f.metadata or {}
+        for f in sorted(sr.findings, key=_sev_weight, reverse=True):
+            meta = _meta_dict(f)
             param = str(meta.get("parameter") or "")
-            exploit_text = str(meta.get("exploit") or "")
-            desc_str = str(f.description or "")[:200]
-            ev_str = str(f.evidence or "")[:300]
+            exploit_text = _clip(meta.get("exploit"), 400)
+            desc_str = _clip(f.description, 200)
+            ev_str = _clip(f.evidence, 300)
             proof_box = _render_proof_artifact(f) if _effective_confidence(f)[0] == "VERIFIED" else ""
             html += (
                 f"<tr>"
@@ -1145,7 +1439,7 @@ def generate_html_report(report: ReconReport) -> str:
                 f"<td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}<br><span class='dim'>{_esc(desc_str)}</span></td>"
                 f"<td class='mono'>{_esc(param)}</td>"
                 f"<td><code class='evidence'>{_esc(ev_str)}</code>{proof_box}</td>"
-                f"<td class='exploit-cell'>{_esc(exploit_text[:400])}</td>"
+                f"<td class='exploit-cell'>{_esc(exploit_text)}</td>"
                 f"<td class='remediation'>{_esc(f.remediation)}</td>"
                 f"</tr>\n"
             )
@@ -1162,14 +1456,14 @@ def generate_html_report(report: ReconReport) -> str:
 <thead><tr><th>Severity</th><th>CVSS</th><th>CVE ID</th><th>Library</th><th>Description</th><th>Fix</th></tr></thead>
 <tbody>
 """
-        for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            meta = f.metadata or {}
+        for f in sorted(sr.findings, key=_sev_weight, reverse=True):
+            meta = _meta_dict(f)
             fix_ver = meta.get("fix_version", "")
             lib = meta.get("library", "")
             det_ver = meta.get("detected_version", "")
             cve_id = str(f.title or "").split(":")[0] if ":" in str(f.title or "") else str(f.title or "")
             cve_href = quote(cve_id.strip(), safe="")
-            desc_str = str(f.description or "")[:200]
+            desc_str = _clip(f.description, 200)
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
@@ -1193,12 +1487,15 @@ def generate_html_report(report: ReconReport) -> str:
 <thead><tr><th>Severity</th><th>CVSS</th><th>Scenario / ID</th><th>Precedent & Payout</th><th>Target Probe</th><th>Author Insight</th><th>Remediation</th><th>PoC cURL</th></tr></thead>
 <tbody>
 """
-        for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            meta = f.metadata or {}
+        for f in sorted(sr.findings, key=_sev_weight, reverse=True):
+            meta = _meta_dict(f)
             bounty_ref = meta.get("bounty_reference", "")
             sc_id = meta.get("scenario_id", "")
-            insight = str(meta.get("author_insight") or f.description or "")
-            poc_curl = f.poc_curl
+            insight = _clip(meta.get("author_insight") or f.description, 300)
+            try:
+                poc_curl = _clip(getattr(f, "poc_curl", ""), 2000)
+            except Exception:
+                poc_curl = _clip(_meta_dict(f).get("poc_curl", ""), 2000)
             curl_cell = f"<details><summary style='cursor:pointer;color:#a78bfa'>PoC Command</summary><pre class='cmd-block' style='font-size:11px;margin-top:4px'>{_esc(poc_curl)}</pre></details>" if poc_curl else ""
             sc_badge = f"<br><span class='dim mono' style='font-size:10px'>{_esc(sc_id)}</span>" if sc_id else ""
             html += (
@@ -1208,11 +1505,31 @@ def generate_html_report(report: ReconReport) -> str:
                 f"<td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}{sc_badge}</td>"
                 f"<td><span style='color:#38bdf8'>{_esc(bounty_ref)}</span></td>"
                 f"<td class='mono'><a href='{_safe_href(f.url)}' target='_blank' rel='noopener noreferrer'>{_esc(f.url)}</a></td>"
-                f"<td class='exploit-cell'>{_esc(insight[:300])}</td>"
+                f"<td class='exploit-cell'>{_esc(insight)}</td>"
                 f"<td class='remediation'>{_esc(f.remediation)}</td>"
                 f"<td>{curl_cell}</td>"
                 f"</tr>\n"
             )
+        html += '</tbody></table></section>\n'
+
+    # Generic detail sections for scanners without a bespoke section
+    for scanner_name, section_id, sr in fallback:
+        html += f'<section id="{section_id}"><h2>{_esc(scanner_name)} ({len(sr.findings)})</h2>\n'
+        if sr.description:
+            html += f'<p class="dim">{_esc(_clip(sr.description, 500))}</p>\n'
+        html += ('<table class="wide-table"><thead><tr><th>Severity</th>'
+                 '<th>Confidence</th><th>Finding</th><th>URL</th><th>Evidence</th>'
+                 '<th>Remediation</th></tr></thead><tbody>\n')
+        for f in sorted(sr.findings, key=_sev_weight, reverse=True):
+            html += (
+                f"<tr><td>{_sev_badge(f.severity)}</td>"
+                f"<td>{_conf_badge(f)}</td>"
+                f"<td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}"
+                f"<br><span class='dim'>{_esc(_clip(f.description, 1000))}</span></td>"
+                f"<td class='mono'><a href='{_safe_href(f.url)}' target='_blank' "
+                f"rel='noopener noreferrer'>{_esc(_clip(f.url, 300))}</a></td>"
+                f"<td><code class='evidence'>{_esc(_clip(f.evidence, 1000))}</code></td>"
+                f"<td class='remediation'>{_esc(_clip(f.remediation, 1000))}</td></tr>\n")
         html += '</tbody></table></section>\n'
 
     # Attack Chains section
@@ -1222,11 +1539,11 @@ def generate_html_report(report: ReconReport) -> str:
         for i, chain in enumerate(report.attack_chains, 1):
             conf_str = getattr(chain, "confidence", None)
             conf_val = conf_str.value if hasattr(conf_str, "value") else str(conf_str or "")
-            hypo = chain.metadata.get("hypothetical", True) if getattr(chain, "metadata", None) else True
+            hypo = _meta_dict(chain).get("hypothetical", True)
             badge = "<span style='background:#16a34a;color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:bold'>✓ VERIFIED CHAIN</span>" if not hypo and conf_val == "VERIFIED" else "<span style='background:#ca8a04;color:#fff;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:bold'>⚠ HYPOTHETICAL CHAIN</span>"
             html += f'<div class="chain-card"><div class="chain-header"><span class="chain-num">CHAIN #{i}</span> {_sev_badge(chain.severity)} {badge} <strong>{_esc(chain.name)}</strong></div>\n'
             html += '<div class="chain-steps">\n'
-            for j, step in enumerate(chain.steps, 1):
+            for j, step in enumerate(getattr(chain, "steps", None) or [], 1):
                 source_tag = f" <span class='dim'>[{_esc(step.source)}]</span>" if step.source else ""
                 html += f'<div class="chain-step"><span class="step-num">{j}</span> {_esc(step.description)}{source_tag}</div>\n'
                 if step.command:
@@ -1246,14 +1563,14 @@ def generate_html_report(report: ReconReport) -> str:
             t_reason = getattr(t, "reason", "") or ""
             reason_html = f" <span class='dim'>({_esc(t_reason)})</span>" if (not t.installed and t_reason) else ""
             status_str = f"<span style='color:#44aa44'>● INSTALLED</span>" if t.installed else f"<span style='color:#ff6600'>○ Not installed</span>{reason_html}{' (downloadable)' if t.installable else ''}"
-            t_path = str(t.path or "")[:80]
+            t_path = _clip(getattr(t, "path", ""), 80)
             html += f"<tr><td><strong>{_esc(t.name)}</strong></td><td>{status_str}</td><td class='mono'>{_esc(t.version)}</td><td class='mono dim'>{_esc(t_path)}</td></tr>\n"
         html += '</tbody></table>\n'
 
         if report.tool_commands:
             html += '<h3 style="margin-top:20px">Manual Commands (copy & paste)</h3>\n'
             html += '<p class="dim">These commands are auto-generated based on scan findings. Run them manually for deeper analysis.</p>\n'
-            for tool_name, cmd in report.tool_commands.items():
+            for tool_name, cmd in _as_dict(report.tool_commands).items():
                 html += f'<details><summary>{_esc(tool_name)}</summary><pre class="cmd-block">{_esc(cmd)}</pre></details>\n'
         html += '</section>\n'
 
@@ -1289,25 +1606,48 @@ def generate_html_report(report: ReconReport) -> str:
 
 def generate_json_report(report: ReconReport) -> str:
     """Generate JSON report with confidence-grouped summary, proof enforcement, and anomalies."""
+    with _confidence_cache():
+        return _generate_json_report(report)
+
+
+def _generate_json_report(report: ReconReport) -> str:
     findings_summary = build_findings_summary(report.all_findings)
     anomaly_summary = build_anomaly_summary(getattr(report, "all_anomalies", []) or [])
-    raw = report.to_dict()
+    try:
+        raw = report.to_dict()
+        if not isinstance(raw, dict):
+            raw = {}
+    except Exception:
+        raw = {}
     normalized_scans = []
-    for sr in report.scan_results:
-        sr_dict = sr.to_dict()
-        sr_dict["findings"] = [_normalize_finding_for_report(f) for f in sr.findings]
+    for sr in report.scan_results or []:
+        try:
+            sr_dict = sr.to_dict()
+            if not isinstance(sr_dict, dict):
+                sr_dict = {}
+        except Exception:
+            sr_dict = {}
+        sr_dict["scanner_name"] = _clean_text(
+            sr_dict.get("scanner_name") or getattr(sr, "scanner_name", ""))
+        sr_dict["scan_time"] = round(_safe_float(sr_dict.get("scan_time")), 2)
+        sr_dict["findings"] = [
+            _normalize_finding_for_report(f)
+            for f in (getattr(sr, "findings", None) or [])]
         normalized_scans.append(sr_dict)
+    # Operator traffic/settings inside the crawl record get the same
+    # credential scrub as top-level settings.
+    crawl = _redact_settings(_as_dict(raw.get("crawl")))
 
     data = {
-        "url": raw.get("url", ""),
+        "url": _strip_userinfo(raw.get("url") or getattr(report, "url", "")),
         "start_time": raw.get("start_time", ""),
         "end_time": raw.get("end_time", ""),
         "risk_score": raw.get("risk_score", "A"),
         "findings_summary": findings_summary,
         "anomaly_summary": anomaly_summary,
         "anomalies": anomaly_summary["items"],
-        "settings": raw.get("settings", {}),
-        "crawl": raw.get("crawl", {}),
+        "settings": _redact_settings(raw.get("settings", {})),
+        "crawl": crawl,
         "scans": normalized_scans,
         "attack_chains": raw.get("attack_chains", []),
         "tool_status": raw.get("tool_status", []),
@@ -1318,6 +1658,7 @@ def generate_json_report(report: ReconReport) -> str:
         "hypothesis_ledger": raw.get("hypothesis_ledger", {}),
         "candidate_queue": raw.get("candidate_queue", {}),
         "whitebox": raw.get("whitebox", {}),
+        "engagement": raw.get("engagement", getattr(report, "engagement", {})),
         "noise_profile": raw.get("noise_profile", {}),
         "approval_gates": raw.get("approval_gates", {}),
         "imported_surface": raw.get("imported_surface", {}),
@@ -1331,7 +1672,7 @@ def generate_json_report(report: ReconReport) -> str:
         data["unreachable"] = True
     if raw.get("scan_plan"):
         data["scan_plan"] = raw["scan_plan"]
-    return json.dumps(data, indent=2, default=str)
+    return _dumps_strict(data, indent=2)
 
 
 # ---------------------------------------------------------------------------
@@ -1348,11 +1689,12 @@ def save_report(report: ReconReport, output_dir: str) -> Tuple[str, str]:
         html_path = "recon_report.html"
         json_path = "recon_report.json"
 
+    html_text = generate_html_report(report)
+    json_text = generate_json_report(report)
     with open(html_path, "w", encoding="utf-8") as f:
-        f.write(generate_html_report(report))
-
+        f.write(html_text)
     with open(json_path, "w", encoding="utf-8") as f:
-        f.write(generate_json_report(report))
+        f.write(json_text)
 
     return html_path, json_path
 
@@ -1366,16 +1708,19 @@ import html
 
 def _esc(text: Any) -> str:
     """HTML-escape a string, escaping quotes for attribute safety."""
-    if text is None:
-        return ""
-    return html.escape(str(text), quote=True)
+    return html.escape(_clean_text(text), quote=True)
 
 
 def _safe_href(url: Optional[str]) -> str:
-    """Ensure URL uses http/https scheme before placing in an href attribute."""
+    """Ensure URL uses http/https scheme before placing in an href attribute.
+
+    Browsers strip tabs/newlines while parsing URLs, so controls and
+    spaces are removed/encoded rather than left to reinterpretation.
+    """
     if not url:
         return "#"
-    clean = str(url).strip()
+    clean = re.sub(r"[\x00-\x20\x7f]", lambda m: "%20" if m.group() == " " else "",
+                   _clean_text(url).strip())
     if clean.lower().startswith(("http://", "https://")):
         return _esc(clean)
     return "#"
@@ -1384,7 +1729,8 @@ def _safe_href(url: Optional[str]) -> str:
 def _count_severities(findings: List[Finding]) -> Dict[str, int]:
     counts: Dict[str, int] = {}
     for f in findings:
-        counts[f.severity.value] = counts.get(f.severity.value, 0) + 1
+        sev = _sev_value(f)
+        counts[sev] = counts.get(sev, 0) + 1
     return counts
 
 
@@ -1393,15 +1739,20 @@ def _badge(severity: str, count: int) -> str:
     return f'<span class="badge" style="background:{color}">{severity}: {count}</span>'
 
 
-def _sev_badge(severity: Severity) -> str:
-    sev_val = severity.value if hasattr(severity, "value") else str(severity)
+def _sev_badge(severity: Any) -> str:
+    sev_val = _sev_value(severity)
     color = _SEVERITY_COLORS.get(sev_val, "#666")
     return f'<span class="sev-tag" style="background:{color}">{_esc(sev_val)}</span>'
 
 
 def _cvss_badge(finding: Finding) -> str:
     """Generate a CVSS score badge for a finding."""
-    cs = score_finding(finding)
+    try:
+        cs = score_finding(finding)
+        score = _safe_float(getattr(cs, "score", 0))
+    except Exception:
+        return ""
+    cs = type("S", (), {"score": score})()
     if cs.score >= 9.0:
         cls = "cvss-critical"
     elif cs.score >= 7.0:
@@ -1442,8 +1793,12 @@ def _dedup_badges(finding: Finding) -> str:
     elif isinstance(grouped, list) and len(grouped) > 1:
         loc_count = len(grouped)
     if meta.get("systemic"):
-        affected = meta.get("affected_urls") or []
-        aff_count = int(meta.get("affected_count") or len(affected))
+        affected = meta.get("affected_urls")
+        if isinstance(affected, str):
+            affected = [affected]
+        elif not isinstance(affected, (list, tuple)):
+            affected = []
+        aff_count = _safe_int(meta.get("affected_count"), len(affected)) or len(affected)
         aff_preview = ", ".join(str(u) for u in affected[:10])
         title_attr = f" title='{_esc(aff_preview)}'" if aff_preview else ""
         badges.append(
@@ -1495,20 +1850,20 @@ def _dedup_badges(finding: Finding) -> str:
 
 def _render_proof_artifact(finding: Finding) -> str:
     """Render machine-checkable proof artifact HTML for verified findings."""
-    proof = (finding.metadata or {}).get("proof")
+    proof = _meta_dict(finding).get("proof")
     if not proof or not isinstance(proof, dict):
         return ""
 
     validator = _esc(str(proof.get("validator", "validator")))
     timestamp = _esc(str(proof.get("verified_at", "")))
-    delta = proof.get("observed_delta", "")
-    delta_str = json.dumps(delta, indent=2) if isinstance(delta, (dict, list)) else str(delta)
+    def _dump(value: Any) -> str:
+        if isinstance(value, (dict, list)):
+            return _clip(json.dumps(_json_safe(value), indent=2), 4000)
+        return _clip(value, 4000)
 
-    req = proof.get("request", {})
-    req_str = json.dumps(req, indent=2) if isinstance(req, (dict, list)) else str(req)
-
-    resp = proof.get("response", {})
-    resp_str = json.dumps(resp, indent=2) if isinstance(resp, (dict, list)) else str(resp)
+    delta_str = _dump(proof.get("observed_delta", ""))
+    req_str = _dump(proof.get("request", {}))
+    resp_str = _dump(proof.get("response", {}))
 
     return f"""
 <div class="proof-card" style="margin-top:8px;padding:8px 10px;background:#0f172a;border:1px solid #22c55e;border-radius:6px;font-size:11px">
@@ -1551,7 +1906,7 @@ def _build_owasp_compliance(findings: List[Finding]) -> str:
         "A10:2021": {"name": "SSRF", "findings": [], "rec": "Validate URLs server-side, use allowlists, segment network access"},
     }
     for f in findings:
-        owasp = (f.metadata or {}).get("owasp", "")
+        owasp = _meta_dict(f).get("owasp", "")
         for code in owasp_map:
             if code in str(owasp):
                 owasp_map[code]["findings"].append(f)
@@ -1567,7 +1922,7 @@ def _build_owasp_compliance(findings: List[Finding]) -> str:
             worst = "-"
             pass_count += 1
         else:
-            worst_sev = max(info["findings"], key=lambda x: x.severity.weight).severity.value
+            worst_sev = _sev_value(max(info["findings"], key=_sev_weight))
             if worst_sev in ("CRITICAL", "HIGH"):
                 status = '<span class="compliance-status status-fail">FAIL</span>'
             else:
@@ -1604,7 +1959,7 @@ def _build_owasp_compliance(findings: List[Finding]) -> str:
             worst = "-"
             pci_pass += 1
         else:
-            ws = max(matched, key=lambda x: x.severity.weight).severity.value
+            ws = _sev_value(max(matched, key=_sev_weight))
             status = '<span class="compliance-status status-fail">FAIL</span>' if ws in ("CRITICAL","HIGH") else '<span class="compliance-status status-warn">WARN</span>'
             worst = f'<span class="sev-tag" style="background:{_SEVERITY_COLORS.get(ws,"#666")};font-size:11px">{_esc(ws)}</span>'
         html += f'<tr><td><strong>Req {req}</strong> {_esc(info["name"])}</td><td>{status}</td>'
@@ -1629,18 +1984,21 @@ def _build_attack_graph(findings: List[Finding], attack_chains: list) -> str:
     node_map = {}
 
     for i, f in enumerate(findings):
-        clean_cat = _re.sub(r'[^a-zA-Z0-9_]', '_', str(f.category or 'finding'))
+        title = _clean_text(getattr(f, "title", ""))
+        category = _clean_text(getattr(f, "category", "")) or "finding"
+        clean_cat = _re.sub(r'[^a-zA-Z0-9_]', '_', category)
         nid = f"n_{i}_{clean_cat}"
         node_map[id(f)] = nid
         node_ids.add(nid)
+        sev = _sev_value(f)
         nodes.append({
             "id": nid,
-            "label": f.title[:40],
-            "severity": f.severity.value if hasattr(f.severity, "value") else str(f.severity),
-            "color": sev_colors.get(f.severity.value if hasattr(f.severity, "value") else str(f.severity), "#666"),
-            "size": f.severity.weight if hasattr(f.severity, "weight") else 10,
-            "title": f.title,
-            "category": f.category
+            "label": title[:40],
+            "severity": sev,
+            "color": sev_colors.get(sev, "#666"),
+            "size": _sev_weight(f) or 10,
+            "title": _clip(title, 300),
+            "category": category,
         })
 
     links = []
@@ -1670,10 +2028,14 @@ def _build_attack_graph(findings: List[Finding], attack_chains: list) -> str:
     valid_ids = {n["id"] for n in nodes}
     links = [l for l in links if l["source"] in valid_ids and l["target"] in valid_ids and l["source"] != l["target"]]
 
-    gd = _json.dumps({"nodes": nodes, "links": links})
-    # Safe JSON-in-script escaping: escape </ to <\/ (prevents HTML tag closing), and line/paragraph separators
+    gd = _json.dumps(_json_safe({"nodes": nodes, "links": links}))
+    # Safe JSON-in-script escaping: unicode-escape <, > and & so a title
+    # like "<!--<script>" can neither close the element nor push the
+    # parser into script-data-escaped states that swallow the page.
     gd_safe = (
-        gd.replace("</", "<\\/")
+        gd.replace("<", "\\u003c")
+          .replace(">", "\\u003e")
+          .replace("&", "\\u0026")
           .replace("\u2028", "\\u2028")
           .replace("\u2029", "\\u2029")
     )

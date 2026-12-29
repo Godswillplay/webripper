@@ -1644,12 +1644,13 @@ def _scan_target(
         intel_warning_printed = False
         try:
             from .intelligence.updater import check_intel_freshness
+            from .report import _strip_userinfo
             freshness = check_intel_freshness()
             if freshness.get("stale") and freshness.get("warning"):
                 intel_warn_msg = freshness["warning"]
                 emit_stream({
                     "event": "intel_stale",
-                    "target": url,
+                    "target": _strip_userinfo(url),
                     "age_days": freshness.get("age_days"),
                     "max_age_days": freshness.get("max_age_days"),
                     "kev_version": freshness.get("kev_version"),
@@ -1892,7 +1893,8 @@ def _scan_target(
         # Generate JSON report
         if out_json:
             import json as json_mod
-            from .report import _normalize_finding_for_report, build_findings_summary
+            from .report import (_dumps_strict, _normalize_finding_for_report,
+                                 _strip_userinfo, build_findings_summary)
             os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
             risk_score_val = getattr(report, "risk_score", "N/A")
             if not isinstance(risk_score_val, (str, int, float, bool)):
@@ -1926,7 +1928,7 @@ def _scan_target(
             from .anomalies import build_anomaly_summary
             anomaly_summary = build_anomaly_summary(getattr(report, "all_anomalies", []) or [])
             data = {
-                "target": url,
+                "target": _strip_userinfo(url),
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "elapsed_seconds": round(elapsed, 1),
                 "risk_score": risk_score_val,
@@ -1950,7 +1952,7 @@ def _scan_target(
             data["asset_graph"] = getattr(report, "asset_graph", {}) or {}
             data["task_leases"] = getattr(report, "task_leases", {}) or {}
             with open(out_json, "w", encoding="utf-8") as f:
-                json_mod.dump(data, f, indent=2, default=str)
+                f.write(_dumps_strict(data, indent=2))
             if not opts.quiet:
                 print(f"  JSON:   {_green(os.path.abspath(out_json))}")
 

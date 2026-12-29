@@ -45,7 +45,9 @@ def test_report_script_escaping_and_d3():
     # HTML structure closing tags must be valid </script>
     assert "</script>\n</section>" in html
     # The JSON string literal inside script must escape the closing tags to prevent breakout
-    assert r"<\/script>" in html
+    # (unicode-escaped <, which also neutralizes <!--<script> sequences)
+    assert r"\u003c/script\u003e" in html
+    assert "</script><script>alert(1)" not in html
     assert "d3.v7.min.js\"></script>" in html
 
 

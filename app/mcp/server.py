@@ -106,6 +106,16 @@ TOOLS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "Enable GraphQL schema & authorization auditor"
                 },
+                "scan_jwt": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Enable JWT checks (alg=none replay requires authorized)"
+                },
+                "scan_oauth": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Enable OAuth/OIDC checks (redirect probe requires authorized)"
+                },
                 "scan_llmapp": {
                     "type": "boolean",
                     "default": False,
@@ -331,6 +341,8 @@ def _handle_scan(args: Dict[str, Any]) -> str:
     scan_access = bool(args.get("scan_access", True))
     scan_business_logic = bool(args.get("scan_business_logic", False))
     scan_graphql = bool(args.get("scan_graphql", False))
+    scan_jwt = bool(args.get("scan_jwt", True))
+    scan_oauth = bool(args.get("scan_oauth", True))
     scan_llmapp = bool(args.get("scan_llmapp", False))
     scan_mcptarget = bool(args.get("scan_mcptarget", False))
     auth_cookie = str(args.get("cookie") or args.get("auth_cookie") or "")
@@ -378,6 +390,9 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             scan_access=scan_access,
             scan_business_logic=scan_business_logic,
             scan_graphql=scan_graphql,
+            scan_jwt=scan_jwt,
+            scan_oauth=scan_oauth,
+            engagement_memory=False,
             scan_llmapp=scan_llmapp,
             scan_mcptarget=scan_mcptarget,
             scan_scenarios=True,

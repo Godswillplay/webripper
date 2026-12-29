@@ -950,6 +950,23 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # JWT inspection (passive decode + offline weak-secret; alg=none
+        # replay only when authorized)
+        if getattr(cfg, "scan_jwt", True) or "jwt" in active_set:
+            try:
+                from .scanners.jwt import JWTScanner
+                scanners.append(JWTScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
+        # OAuth/OIDC configuration checks (redirect probe only when authorized)
+        if getattr(cfg, "scan_oauth", True) or "oauth" in active_set or "oidc" in active_set:
+            try:
+                from .scanners.oauth import OAuthScanner
+                scanners.append(OAuthScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # LLM Application Prompt Injection Canary Scanner
         if getattr(cfg, "scan_llmapp", False) or "llmapp" in active_set or "llm" in active_set:
             try:
@@ -982,6 +999,7 @@ class RipperWorker(threading.Thread):
                 "mcp-target": "mcptarget",
                 "ports": "portscan",
                 "business": "business_logic",
+                "oidc": "oauth",
                 "logic": "business_logic",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}

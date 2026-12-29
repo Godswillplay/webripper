@@ -116,6 +116,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=float, default=0.0, help="Planner time budget in seconds; active checks wrap up when spent (0 = unlimited)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
+    p.add_argument("--jwt", dest="scan_jwt", action="store_true", default=True, help="Enable JWT checks (default: on; alg=none replay needs --authorized)")
+    p.add_argument("--no-jwt", dest="scan_jwt", action="store_false", help="Disable JWT checks")
+    p.add_argument("--oauth", dest="scan_oauth", action="store_true", default=True, help="Enable OAuth/OIDC checks (default: on; redirect probe needs --authorized)")
+    p.add_argument("--no-oauth", dest="scan_oauth", action="store_false", help="Disable OAuth/OIDC checks")
+    p.add_argument("--engagement-db", dest="engagement_db_path", default="", help="Engagement-memory SQLite path (default: history dir)")
+    p.add_argument("--no-engagement-memory", dest="engagement_memory", action="store_false", default=True, help="Do not record this run in per-target engagement memory")
     p.add_argument("--llm", "--llmapp", dest="llmapp", action="store_true", help="Enable AI/LLM prompt injection canary scanner")
     p.add_argument("--mcp-target", dest="mcptarget", action="store_true", help="Enable MCP target auditor")
     p.add_argument("--authorized", action="store_true", help="Explicit target authorization scope for active modules")
@@ -504,6 +510,48 @@ def _execute_retest(report_path: str, opts: Any) -> int:
     return 2 if summary["still_present"] > 0 else 0
 
 
+
+
+def _execute_history(args: List[str]) -> int:
+    """Show per-target engagement-memory history and latest diff."""
+    import json as json_mod
+    hp = ReconArgumentParser(prog="WebRipperRecon history",
+                             description="Show engagement-memory run history")
+    hp.add_argument("target", nargs="?", default="", help="Target URL (omit for all targets)")
+    hp.add_argument("--limit", type=int, default=20, help="Max runs to show")
+    hp.add_argument("--engagement-db", dest="engagement_db_path", default="",
+                    help="Engagement-memory SQLite path")
+    hp.add_argument("--json", dest="json_output", action="store_true",
+                    help="Print JSON instead of text")
+    opts = hp.parse_args(args)
+    from .engagement import EngagementStore
+    store = EngagementStore(opts.engagement_db_path or None)
+    runs = store.history(opts.target, limit=opts.limit)
+    latest = store.diff_latest(opts.target) if opts.target else None
+    if opts.json_output:
+        print(json_mod.dumps({"runs": runs, "latest_diff": latest},
+                             indent=2, default=str))
+        return 0
+    if not runs:
+        print("No engagement-memory runs recorded"
+              + (f" for {opts.target}" if opts.target else "") + ".")
+        return 0
+    print(_bold(_cyan("=== Engagement Memory ===")))
+    for run in runs:
+        print(f"  #{run['id']}  {run['recorded_at']}  {run['target_url']}  "
+              f"findings={run['finding_count']} surface={run['surface_count']} "
+              f"hypotheses={run['hypothesis_count']}")
+    if latest:
+        d = latest["diff"]["summary"]
+        print(f"  Latest diff: {d['new']} new, {d['fixed']} fixed, "
+              f"{d['persisting']} persisting, {d['new_surface']} new surface, "
+              f"{d['hypothesis_outcome_changes']} hypothesis outcome change(s)")
+        for f in latest["diff"]["new_findings"]:
+            print(f"    {_red('[NEW]')} {f.get('title')} ({f.get('url')})")
+        for f in latest["diff"]["fixed_findings"]:
+            print(f"    {_green('[FIXED]')} {f.get('title')} ({f.get('url')})")
+    return 0
+
 def run_cli(args: Optional[List[str]] = None) -> int:
     """
     Run CLI scan. Returns semantic exit code:
@@ -522,6 +570,9 @@ def run_cli(args: Optional[List[str]] = None) -> int:
 
     if raw_args and raw_args[0] == "intel":
         return _handle_intel_subcommand(raw_args[1:])
+
+    if raw_args and raw_args[0] == "history":
+        return _execute_history(raw_args[1:])
 
     if raw_args and raw_args[0] == "retest":
         rp = _build_retest_parser()
@@ -981,6 +1032,10 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         hypothesis_request_budget=max(0, int(getattr(opts, "hypothesis_request_budget", 0) or 0)),
         hypothesis_time_budget_seconds=max(0.0, float(getattr(opts, "hypothesis_time_budget_seconds", 0.0) or 0.0)),
         scan_graphql=bool(getattr(opts, "graphql", False)),
+        scan_jwt=bool(getattr(opts, "scan_jwt", True)),
+        scan_oauth=bool(getattr(opts, "scan_oauth", True)),
+        engagement_memory=bool(getattr(opts, "engagement_memory", True)),
+        engagement_db_path=getattr(opts, "engagement_db_path", "") or "",
         scan_llmapp=bool(getattr(opts, "llmapp", False)),
         scan_mcptarget=bool(getattr(opts, "mcptarget", False)),
         template_dir=getattr(opts, "template_dir", "") or "",
@@ -1173,6 +1228,26 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
             history.save_scan(all_findings, url, attack_chains=attack_chains)
         except Exception:
             pass
+
+        # Engagement memory: record run + diff vs previous run for target
+        if getattr(settings, "engagement_memory", True):
+            try:
+                from .engagement import EngagementStore
+                store = EngagementStore(
+                    getattr(settings, "engagement_db_path", "") or None)
+                report.engagement = store.record_run(report, url)
+                if not opts.quiet:
+                    d = report.engagement.get("diff", {}).get("summary", {})
+                    if d.get("first_run"):
+                        print(f"  Engagement memory: first recorded run for this target "
+                              f"(run #{report.engagement.get('run_id')})")
+                    else:
+                        print(f"  Engagement diff vs previous run: "
+                              f"{d.get('new', 0)} new, {d.get('fixed', 0)} fixed, "
+                              f"{d.get('persisting', 0)} persisting")
+            except Exception as exc:
+                if not opts.quiet:
+                    print(_yellow(f"  Engagement memory notice: {exc}"), file=sys.stderr)
 
         # Print summary
         crit = sum(1 for f in all_findings if f.severity.value == "CRITICAL")

@@ -1,0 +1,403 @@
+"""JWT inspection checks.
+
+Passive analysis decodes tokens already present in operator-supplied auth
+material, captured requests, response headers, and downloaded response bodies.
+The only active probe is an authorized alg=none replay against a small set of
+same-origin endpoints, graded VERIFIED only against rejected baselines.
+Weak-secret checking is offline against a small built-in dictionary; this
+module never brute-forces a server.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import aiohttp
+
+from ..ledger import aiohttp_trace_configs
+from ..models import Finding, ScanResult, Severity
+from .base import BaseScanner
+
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*\b")
+_MAX_TOKENS = 20
+_MAX_ENDPOINTS = 5
+_MAX_FILE_BYTES = 512_000
+_SENSITIVE_CLAIMS = frozenset({
+    "password", "passwd", "pwd", "secret", "api_key", "apikey", "access_token",
+    "refresh_token", "ssn", "social_security", "credit_card", "card_number",
+    "cvv", "private_key", "session_secret",
+})
+# Small, public, commonly-seen development defaults. Offline use only.
+_WEAK_SECRETS = (
+    "secret", "password", "123456", "12345678", "changeme", "default",
+    "jwtsecret", "jwt-secret", "your-secret", "your_secret", "supersecret",
+    "super-secret", "mysecret", "my-secret", "test", "testing", "dev",
+    "development", "admin", "letmein", "qwerty", "abc123", "password123",
+    "secret123", "jwt", "token", "auth", "key", "private", "s3cr3t",
+    "P@ssw0rd", "secretkey", "secret-key", "signing-key", "signingkey",
+    "hmac-secret", "shared-secret", "keyboard cat", "shhhhh", "hunter2",
+)
+
+
+def _b64url_decode(segment: str) -> bytes:
+    segment += "=" * (-len(segment) % 4)
+    return base64.urlsafe_b64decode(segment.encode("ascii"))
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def decode_jwt(token: str) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], str]]:
+    """Return (header, payload, signature_segment) or None if not a JWT."""
+    parts = (token or "").strip().split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        header = json.loads(_b64url_decode(parts[0]))
+        payload = json.loads(_b64url_decode(parts[1]))
+    except Exception:
+        return None
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        return None
+    if "alg" not in header:
+        return None
+    return header, payload, parts[2]
+
+
+def token_fingerprint(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def _redacted_claims(payload: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in payload.items():
+        if key.lower() in _SENSITIVE_CLAIMS:
+            out[key] = "<redacted>"
+        elif isinstance(value, str) and len(value) > 80:
+            out[key] = value[:40] + "…<truncated>"
+        else:
+            out[key] = value
+    return out
+
+
+def weak_secret_match(token: str, header: Dict[str, Any]) -> Optional[str]:
+    """Offline dictionary verification for HMAC-signed tokens."""
+    alg = str(header.get("alg") or "").upper()
+    digestmod = {"HS256": hashlib.sha256, "HS384": hashlib.sha384,
+                 "HS512": hashlib.sha512}.get(alg)
+    if digestmod is None:
+        return None
+    signing_input, _, signature = token.rpartition(".")
+    if not signature:
+        return None
+    try:
+        expected = _b64url_decode(signature)
+    except Exception:
+        return None
+    for candidate in _WEAK_SECRETS:
+        mac = hmac.new(candidate.encode(), signing_input.encode(), digestmod).digest()
+        if hmac.compare_digest(mac, expected):
+            return candidate
+    return None
+
+
+def _proof(request: Dict[str, Any], response: Dict[str, Any], delta: str,
+           quote: str = "", captured: str = "") -> Dict[str, Any]:
+    proof: Dict[str, Any] = {
+        "validator": "jwt",
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+        "request": request,
+        "response": response,
+        "observed_delta": delta,
+    }
+    if quote:
+        proof["evidence_quote"] = quote
+    if captured:
+        proof["captured_response"] = {"body": captured[:4000]}
+    return proof
+
+
+class JWTScanner(BaseScanner):
+    """Passive JWT analysis plus authorized alg=none replay."""
+
+    @property
+    def name(self) -> str:
+        return "jwt"
+
+    @property
+    def description(self) -> str:
+        return "Decodes captured JWTs; checks alg, expiry, sensitive claims, weak HMAC secrets offline, and authorized alg=none acceptance"
+
+    def scan(self) -> ScanResult:
+        start = time.time()
+        tokens = self._collect_tokens()
+        self._log(f"Inspecting {len(tokens)} distinct JWT(s)")
+        for token, source, url in tokens:
+            self._inspect(token, source, url)
+        if tokens and getattr(self._settings, "authorized", False):
+            try:
+                self._run_coro_sync(self._probe_alg_none(tokens[0][0]))
+            except Exception as exc:
+                self._log(f"alg=none probe error: {exc}")
+        elif tokens:
+            self._log("alg=none replay skipped: authorized flag not set")
+        return self._build_result(
+            start, target=self._settings.url, tokens_inspected=len(tokens),
+            authorized=bool(getattr(self._settings, "authorized", False)),
+        )
+
+    # -- collection -------------------------------------------------------
+    def _collect_tokens(self) -> List[Tuple[str, str, str]]:
+        found: Dict[str, Tuple[str, str, str]] = {}
+
+        def add(text: Any, source: str, url: str = "") -> None:
+            if not isinstance(text, str) or not text:
+                return
+            for match in _JWT_RE.findall(text):
+                if match not in found and decode_jwt(match):
+                    found[match] = (match, source, url or self._settings.url)
+                if len(found) >= _MAX_TOKENS:
+                    return
+
+        s = self._settings
+        for value, source in (
+            (getattr(s, "auth_token", ""), "configured auth token"),
+            (getattr(s, "identity_a_token", ""), "identity A token"),
+            (getattr(s, "identity_b_token", ""), "identity B token"),
+            (getattr(s, "auth_cookie", ""), "configured auth cookie"),
+            (getattr(s, "custom_cookies", ""), "configured cookies"),
+        ):
+            add(value, source)
+        for key, value in (getattr(s, "custom_headers", {}) or {}).items():
+            add(value, f"configured header {key}")
+        for req in getattr(self._report, "captured_requests", None) or []:
+            if isinstance(req, dict):
+                url = str(req.get("url") or "")
+                add(url, "captured request URL", url)
+                for key, value in (req.get("headers") or {}).items():
+                    add(str(value), f"captured request header {key}", url)
+                add(str(req.get("body") or ""), "captured request body", url)
+        for f in getattr(self._report, "files", None) or []:
+            url = getattr(f, "url", "") or ""
+            for key, value in (getattr(f, "response_headers", {}) or {}).items():
+                add(str(value), f"response header {key}", url)
+            path = getattr(f, "local_path", "") or ""
+            if path and os.path.isfile(path):
+                try:
+                    with open(path, "rb") as fh:
+                        add(fh.read(_MAX_FILE_BYTES).decode("utf-8", "ignore"),
+                            "response body", url)
+                except OSError:
+                    pass
+            if len(found) >= _MAX_TOKENS:
+                break
+        return list(found.values())[:_MAX_TOKENS]
+
+    # -- passive inspection ----------------------------------------------
+    def _inspect(self, token: str, source: str, url: str) -> None:
+        decoded = decode_jwt(token)
+        if not decoded:
+            return
+        header, payload, signature = decoded
+        fp = token_fingerprint(token)
+        alg = str(header.get("alg") or "")
+        captured = json.dumps(
+            {"header": header, "payload": _redacted_claims(payload)},
+            sort_keys=True,
+        )
+        base_meta = {
+            "token_fingerprint": fp, "source": source, "alg": alg,
+            "claims": sorted(payload.keys()),
+        }
+
+        def finding(sev, title, desc, confidence, quote, extra=None):
+            meta = dict(base_meta)
+            meta.update(extra or {})
+            meta["proof"] = _proof(
+                {"source": source, "token_fingerprint": fp},
+                {"header": header, "claim_names": sorted(payload.keys())},
+                desc, quote=quote, captured=captured,
+            )
+            meta["proof_attached"] = True
+            meta["evidence_quote"] = quote
+            self._add_finding(Finding(
+                severity=sev, category="jwt", title=title, description=desc,
+                evidence=quote, url=url, confidence=confidence,
+                remediation="Use a strong asymmetric or long random HMAC key, short expiry, and keep secrets out of token claims.",
+                metadata=meta,
+            ))
+
+        if alg.lower() == "none":
+            finding(Severity.HIGH, "JWT Uses alg=none",
+                    f"Captured token from {source} declares alg=none and carries no signature.",
+                    "LIKELY", '"alg": "none"' if '"alg": "none"' in captured else alg)
+        elif not signature:
+            finding(Severity.HIGH, "JWT Missing Signature",
+                    f"Captured token from {source} has an empty signature segment.",
+                    "LIKELY", alg)
+
+        weak = weak_secret_match(token, header)
+        if weak is not None:
+            finding(
+                Severity.CRITICAL, "JWT Signed With Weak Dictionary Secret",
+                "Offline dictionary verification reproduced the token signature; "
+                "anyone can forge tokens with the same well-known secret.",
+                "VERIFIED", alg,
+                {"weak_secret_dictionary_entry": weak,
+                 "offline_dictionary_size": len(_WEAK_SECRETS)},
+            )
+
+        if "exp" not in payload:
+            finding(Severity.MEDIUM, "JWT Missing Expiry (exp)",
+                    f"Captured token from {source} has no exp claim, so it may never expire.",
+                    "LIKELY", alg)
+        else:
+            try:
+                exp = float(payload["exp"])
+                iat = float(payload.get("iat") or 0)
+                if exp < time.time():
+                    finding(Severity.LOW, "JWT Already Expired",
+                            "Captured token exp is in the past; if the server still accepts it, expiry is not enforced.",
+                            "POSSIBLE", '"exp"')
+                elif iat and exp - iat > 30 * 86400:
+                    finding(Severity.LOW, "JWT Long-Lived Token",
+                            f"Token lifetime is {(exp - iat) / 86400:.0f} days, widening the replay window if leaked.",
+                            "POSSIBLE", '"exp"')
+            except (TypeError, ValueError):
+                finding(Severity.LOW, "JWT Malformed exp Claim",
+                        "exp claim is not a numeric timestamp.", "POSSIBLE", '"exp"')
+
+        sensitive = sorted(k for k in payload if k.lower() in _SENSITIVE_CLAIMS)
+        if sensitive:
+            finding(Severity.HIGH, "JWT Contains Sensitive Claims",
+                    "Token payload carries sensitive claim names (values redacted): "
+                    + ", ".join(sensitive) + ". JWT payloads are only base64-encoded.",
+                    "LIKELY", f'"{sensitive[0]}"',
+                    {"sensitive_claims": sensitive})
+
+        if "://" in url and _JWT_RE.search(url.split("?", 1)[-1] if "?" in url else ""):
+            finding(Severity.MEDIUM, "JWT Transmitted In URL",
+                    "Token appears in a URL query string, where it leaks via logs, history, and referrers.",
+                    "LIKELY", alg)
+
+    # -- active alg=none replay ------------------------------------------
+    def _candidate_endpoints(self) -> List[str]:
+        target = self._settings.url or ""
+        parsed = urlparse(target)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return []
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        candidates: List[str] = []
+        seen = set()
+
+        def add(url: str) -> None:
+            p = urlparse(url or "")
+            if p.scheme in ("http", "https") and p.netloc == parsed.netloc:
+                clean = url.split("#")[0]
+                if clean not in seen:
+                    seen.add(clean)
+                    candidates.append(clean)
+
+        for req in getattr(self._report, "captured_requests", None) or []:
+            if isinstance(req, dict):
+                add(str(req.get("url") or ""))
+        for page in getattr(self._report, "pages", None) or []:
+            if any(k in page.lower() for k in ("api", "admin", "profile", "account", "/me")):
+                add(page)
+        for path in ("/api/me", "/api/profile", "/api/account", "/api/admin"):
+            add(origin + path)
+        add(target)
+        return candidates[:_MAX_ENDPOINTS]
+
+    async def _probe_alg_none(self, token: str) -> None:
+        decoded = decode_jwt(token)
+        if not decoded:
+            return
+        _header, payload, _sig = decoded
+        forged = (
+            _b64url_encode(json.dumps({"alg": "none", "typ": "JWT"},
+                                      separators=(",", ":")).encode())
+            + "." + _b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
+            + "."
+        )
+        # Negative control: well-formed HS256 token with a bogus signature.
+        # (An alg=none token with junk appended would also be accepted by a
+        # vulnerable server, so it cannot serve as the control.)
+        garbage = (
+            _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"},
+                                      separators=(",", ":")).encode())
+            + "." + _b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
+            + "." + _b64url_encode(b"invalid-signature-bytes-000000")
+        )
+        delay = float(getattr(self._settings, "delay", 0) or 0)
+        timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
+        base_headers = {k: v for k, v in self._build_headers().items()
+                        if k.lower() not in ("authorization", "cookie")}
+        async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(), timeout=timeout,
+            connector=aiohttp.TCPConnector(ssl=False),
+            cookie_jar=aiohttp.DummyCookieJar(),
+        ) as session:
+            for endpoint in self._candidate_endpoints():
+                results: Dict[str, Tuple[int, str]] = {}
+                for label, auth in (("baseline", None), ("garbage", garbage),
+                                    ("forged", forged)):
+                    headers = dict(base_headers)
+                    if auth:
+                        headers["Authorization"] = f"Bearer {auth}"
+                    try:
+                        if delay:
+                            await asyncio.sleep(delay)
+                        async with session.get(
+                            endpoint, headers=headers, proxy=self._get_proxy(),
+                            allow_redirects=False,
+                        ) as resp:
+                            results[label] = (resp.status, (await resp.text())[:4000])
+                    except Exception:
+                        results[label] = (0, "")
+                base_status, _ = results["baseline"]
+                garb_status, _ = results["garbage"]
+                forged_status, forged_body = results["forged"]
+                # VERIFIED only: protected endpoint rejects no-token and
+                # garbage-token controls but accepts the unsigned token.
+                if (base_status in (401, 403) and garb_status in (401, 403)
+                        and forged_status == 200 and forged_body.strip()):
+                    quote = forged_body.strip().splitlines()[0][:200]
+                    self._add_finding(Finding(
+                        severity=Severity.CRITICAL, category="jwt",
+                        title="JWT alg=none Token Accepted",
+                        description=(
+                            f"{endpoint} rejected unauthenticated and garbage-token "
+                            "requests but accepted an unsigned alg=none token carrying "
+                            "the captured claims."
+                        ),
+                        evidence=quote, url=endpoint, confidence="VERIFIED",
+                        remediation="Reject alg=none, pin the expected algorithm server-side, and verify signatures on every request.",
+                        metadata={
+                            "proof": _proof(
+                                {"method": "GET", "url": endpoint,
+                                 "authorization": "Bearer <alg=none token, redacted>"},
+                                {"status": forged_status, "body": forged_body[:2000]},
+                                f"baseline={base_status} garbage={garb_status} forged=200",
+                                quote=quote, captured=forged_body,
+                            ),
+                            "proof_attached": True,
+                            "evidence_quote": quote,
+                            "negative_controls": {
+                                "no_token_status": base_status,
+                                "garbage_token_status": garb_status,
+                            },
+                        },
+                    ))
+                    return

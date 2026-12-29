@@ -180,6 +180,10 @@ class RipperSettings:
     scan_llmapp: bool = False     # AI/LLM prompt injection canary scanner (active module)
     scan_mcptarget: bool = False  # Model Context Protocol target auditor (requires opt-in)
     scan_graphql: bool = False    # GraphQL schema & authorization auditor (active module)
+    scan_jwt: bool = True         # JWT decode/weak-secret offline; alg=none replay needs authorized
+    scan_oauth: bool = True       # OAuth/OIDC config checks; redirect probe needs authorized
+    engagement_memory: bool = True  # per-target SQLite run memory + diff (CLI)
+    engagement_db_path: str = ""    # override engagement DB path
     template_dir: str = ""        # Directory of YAML HTTP check templates
     template_tags: str = ""       # Comma-separated template tag filter
     template_severity: str = ""   # Comma-separated template severity filter
@@ -260,6 +264,9 @@ class RipperSettings:
             "scan_llmapp": self.scan_llmapp,
             "scan_mcptarget": self.scan_mcptarget,
             "scan_graphql": self.scan_graphql,
+            "scan_jwt": self.scan_jwt,
+            "scan_oauth": self.scan_oauth,
+            "engagement_memory": self.engagement_memory,
             "template_dir": self.template_dir,
             "template_tags": self.template_tags,
             "template_severity": self.template_severity,
@@ -731,6 +738,7 @@ class ReconReport:
     exchange_ledger: dict = field(default_factory=dict)
     coverage_ledger: dict = field(default_factory=dict)
     hypothesis_ledger: dict = field(default_factory=dict)
+    engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
 
     @property
     def scans(self) -> List[ScanResult]:
@@ -813,6 +821,7 @@ class ReconReport:
             "exchange_ledger": self.exchange_ledger,
             "coverage_ledger": self.coverage_ledger,
             "hypothesis_ledger": self.hypothesis_ledger,
+            "engagement": self.engagement,
         }
         if getattr(self, "unreachable", False):
             d["unreachable"] = True

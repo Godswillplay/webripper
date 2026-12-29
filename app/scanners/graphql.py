@@ -332,6 +332,9 @@ class GraphQLScanner(BaseScanner):
         # Audit 4: Query batching verification
         await self._audit_batching(session, endpoint, proxy)
 
+        # Audit 4b: Alias amplification (bounded) with single-alias control
+        await self._audit_alias_amplification(session, endpoint, proxy)
+
         # Audit 5: Object-level authorization validation
         await self._audit_object_authorization(session, endpoint, proxy, types_info, discovered_fields)
 
@@ -709,6 +712,89 @@ class GraphQLScanner(BaseScanner):
                         self._add_finding(finding)
         except Exception as exc:
             self._log(f"Batching probe error: {exc}")
+
+
+    # -----------------------------------------------------------------------
+    # Audit 4b: Alias Amplification
+    # -----------------------------------------------------------------------
+
+    async def _audit_alias_amplification(
+        self, session: aiohttp.ClientSession, endpoint: str, proxy: Optional[str]
+    ) -> None:
+        """Bounded alias probe: 20 aliases of __typename in one operation.
+
+        VERIFIED only when every alias resolves while the single-alias
+        negative control returns exactly one field, proving one HTTP request
+        can fan out into many resolver executions (rate-limit / cost abuse).
+        """
+        alias_count = 20
+        req_headers = {"Content-Type": "application/json"}
+        control_payload = {"query": "{ control0: __typename }"}
+        aliases = " ".join(f"a{i}: __typename" for i in range(alias_count))
+        probe_payload = {"query": "{ " + aliases + " }"}
+
+        async def _post(payload):
+            await self._pace()
+            async with session.post(endpoint, json=payload, headers=req_headers,
+                                    proxy=proxy) as resp:
+                text = await resp.text()
+                try:
+                    return resp.status, json.loads(text), text
+                except Exception:
+                    return resp.status, None, text
+
+        try:
+            c_status, c_data, _c_text = await _post(control_payload)
+            control_fields = 0
+            if isinstance(c_data, dict) and isinstance(c_data.get("data"), dict):
+                control_fields = len(c_data["data"])
+            status, data, text = await _post(probe_payload)
+        except Exception as exc:
+            self._log(f"Alias amplification probe error: {exc}")
+            return
+
+        resolved = 0
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            resolved = sum(1 for i in range(alias_count)
+                           if data["data"].get(f"a{i}"))
+        if status == 200 and resolved == alias_count and control_fields == 1:
+            quote = '"a0"' if '"a0"' in text else text.strip()[:120]
+            finding = Finding(
+                severity=Severity.LOW,
+                category="graphql",
+                title="GraphQL Alias Amplification Allowed",
+                description=(
+                    f"The GraphQL endpoint at {endpoint} resolved {alias_count} aliased "
+                    "fields in a single operation with no alias/cost limit, allowing "
+                    "one request to fan out into many resolver executions."
+                ),
+                url=endpoint,
+                evidence=quote,
+                confidence="VERIFIED",
+                remediation="Enforce alias and query-cost limits per operation in addition to depth limits.",
+                metadata={
+                    "alias_count": alias_count,
+                    "aliases_resolved": resolved,
+                    "proof": _build_proof(
+                        request_info={"method": "POST", "url": endpoint,
+                                      "body": probe_payload},
+                        response_info={"status": status, "body": text[:2000]},
+                        observed_delta=(
+                            f"control aliases resolved=1 (status {c_status}); "
+                            f"probe aliases resolved={resolved}/{alias_count}"
+                        ),
+                        extra={"negative_control": {
+                            "request": control_payload, "status": c_status,
+                            "fields_resolved": control_fields}},
+                    ),
+                    "proof_attached": True,
+                    "evidence_quote": quote,
+                },
+            )
+            # Receipt gate: quote must be verbatim in captured material.
+            finding.metadata["proof"]["evidence_quote"] = quote
+            finding.metadata["proof"]["captured_response"] = {"body": text[:4000]}
+            self._add_finding(finding)
 
     # -----------------------------------------------------------------------
     # Audit 5: Object-Level Authorization Validation

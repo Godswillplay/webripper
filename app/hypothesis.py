@@ -108,7 +108,7 @@ _LATE_TIER = {"scenarios": 3, "cves": 2}
 # Active families the planner may skip when a budget is exhausted.
 ACTIVE_SCANNERS = frozenset({
     "vulns", "access", "business_logic", "bola", "cors", "scenarios",
-    "graphql", "llmapp", "mcptarget", "portscan", "subdomains",
+    "graphql", "llmapp", "mcptarget", "portscan", "subdomains", "jwt", "oauth",
     "github_dork", "screenshots",
 })
 

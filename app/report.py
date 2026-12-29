@@ -1673,6 +1673,7 @@ def _generate_json_report(report: ReconReport) -> str:
         "iot_ot": raw.get("iot_ot", {}),
         "wireless": raw.get("wireless", {}),
         "osint_defense": raw.get("osint_defense", {}),
+        "physical": raw.get("physical", {}),
         "mode": raw.get("mode", "scanner"),
     }
     if raw.get("unreachable"):

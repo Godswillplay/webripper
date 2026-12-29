@@ -931,6 +931,13 @@ def run_universal_lanes(settings: Any,
             from .wireless import analyze_wireless
             return analyze_wireless(data.get("wireless") or {}).to_scan_result()
         _run("wireless", _wireless_lane)
+    if data.get("physical"):
+        # Provided-path analysis runs as the worker/CLI physical scanner;
+        # the universal lane handles the inline bundle only.
+        def _physical_lane() -> ScanResult:
+            from .physical import analyze_physical
+            return analyze_physical(data.get("physical") or {}).to_scan_result()
+        _run("physical", _physical_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

@@ -984,6 +984,19 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("osint defense lane", exc)
+        try:
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "physical":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    if meta.get("summary"):
+                        recon.physical = {
+                            "summary": meta.get("summary", {}),
+                            "sources": meta.get("sources", []),
+                            "errors": meta.get("errors", []),
+                        }
+                    break
+        except Exception as exc:
+            _notice("physical lane", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1651,6 +1664,15 @@ class RipperWorker(threading.Thread):
                 scanners.append(OsintDefenseScanner(rip_report, cfg, self._on_progress))
             except ImportError:
                 pass
+        # Opt-in physical/hardware lane: provided exports only, offline.
+        if (getattr(cfg, "physical_paths", None) or
+                active_set & {"physical", "hardware", "badge",
+                              "access-control", "bios", "usb"}):
+            try:
+                from .physical import PhysicalScanner
+                scanners.append(PhysicalScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
 
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
@@ -1689,6 +1711,11 @@ class RipperWorker(threading.Thread):
                 "bluetooth": "wireless",
                 "ble": "wireless",
                 "rf": "wireless",
+                "hardware": "physical",
+                "badge": "physical",
+                "access-control": "physical",
+                "bios": "physical",
+                "usb": "physical",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

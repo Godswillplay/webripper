@@ -29,7 +29,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "secrets": "passive", "headers": "passive", "tech": "passive",
     "javascript": "passive", "client_discovery": "passive",
     "forms": "passive", "cookies": "passive", "emails": "passive",
-    "cves": "passive", "whitebox": "passive", "zap": "passive",
+    "cves": "passive", "whitebox": "passive", "mobile": "passive", "zap": "passive",
     # Network requests without intended mutation.
     "crawler": "active-probe", "endpoints": "active-probe",
     "paths": "active-probe", "cors": "active-probe",

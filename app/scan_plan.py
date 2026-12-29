@@ -35,6 +35,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "cves": "passive",
     "whitebox": "passive",
     "cloud_posture": "passive",
+    "mobile": "passive",
     # Surface discovery
     "endpoints": "discovery",
     "paths": "discovery",

@@ -271,6 +271,7 @@ class RipperSettings:
     template_clustering: bool = True   # Dedupe identical safe template requests
     template_calibration: bool = True  # Random-path host baseline vs soft-404s
     whitebox_source_dir: str = ""  # Opt-in local source tree for white-box lane
+    mobile_artifact: str = ""      # Opt-in Android/iOS app package, dir, or config file
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -435,6 +436,7 @@ class RipperSettings:
             "template_clustering": self.template_clustering,
             "template_calibration": self.template_calibration,
             "whitebox_source_dir": self.whitebox_source_dir,
+            "mobile_artifact": self.mobile_artifact,
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,

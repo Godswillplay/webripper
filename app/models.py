@@ -222,6 +222,11 @@ class RipperSettings:
     hypothesis_request_budget: int = 0        # 0 = unlimited planned requests
     hypothesis_time_budget_seconds: float = 0.0  # 0 = unlimited planner time
     enable_llm_hypothesis_proposer: bool = False  # model may propose, never judge
+    specialist_orchestration_enabled: bool = True  # lane dispatch from hypotheses
+    specialist_lane_budgets: str = ""  # e.g. "auth=100,api=50" planned requests
+    graph_db_path: str = ""       # SQLite asset/exploration graph (empty = in-memory)
+    lease_db_path: str = ""       # SQLite leased work queue (empty = in-memory)
+    lease_seconds: float = 300.0  # objective lease duration / heartbeat window
     active_scanners: List[str] = field(default_factory=list)  # explicit scanner whitelist
     wordlist_path: str = ""     # custom wordlist override
 
@@ -332,6 +337,11 @@ class RipperSettings:
             "hypothesis_request_budget": self.hypothesis_request_budget,
             "hypothesis_time_budget_seconds": self.hypothesis_time_budget_seconds,
             "enable_llm_hypothesis_proposer": self.enable_llm_hypothesis_proposer,
+            "specialist_orchestration_enabled": self.specialist_orchestration_enabled,
+            "specialist_lane_budgets": self.specialist_lane_budgets,
+            "graph_db_path": self.graph_db_path,
+            "lease_db_path": self.lease_db_path,
+            "lease_seconds": self.lease_seconds,
             "identity_a_cookie": self.identity_a_cookie,
             "identity_a_token": self.identity_a_token,
             "identity_b_cookie": self.identity_b_cookie,
@@ -796,6 +806,9 @@ class ReconReport:
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
     imported_surface: dict = field(default_factory=dict)  # HAR/raw import summary
+    specialist_orchestration: dict = field(default_factory=dict)  # lane dispatch + budgets
+    asset_graph: dict = field(default_factory=dict)   # asset + exploration graphs
+    task_leases: dict = field(default_factory=dict)   # leased objective queue
 
     @property
     def scans(self) -> List[ScanResult]:
@@ -884,6 +897,9 @@ class ReconReport:
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,
             "imported_surface": self.imported_surface,
+            "specialist_orchestration": self.specialist_orchestration,
+            "asset_graph": self.asset_graph,
+            "task_leases": self.task_leases,
         }
         if getattr(self, "unreachable", False):
             d["unreachable"] = True

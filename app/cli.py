@@ -133,6 +133,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--budget-requests", dest="hypothesis_request_budget", type=int, default=0, help="Planner request budget; active checks wrap up when spent (0 = unlimited)")
     p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=float, default=0.0, help="Planner time budget in seconds; active checks wrap up when spent (0 = unlimited)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
+    p.add_argument("--no-specialists", dest="no_specialists", action="store_true", help="Disable specialist lane dispatch")
+    p.add_argument("--lane-budgets", dest="specialist_lane_budgets", default="", help="Per-lane planned-request budgets, e.g. auth=100,api=50")
+    p.add_argument("--graph-db", dest="graph_db_path", default="", help="Persist asset/exploration graph to this SQLite path")
+    p.add_argument("--lease-db", dest="lease_db_path", default="", help="Persist leased objective queue to this SQLite path (resumable)")
+    p.add_argument("--lease-seconds", dest="lease_seconds", type=float, default=300.0, help="Objective lease duration in seconds (default: 300)")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
     p.add_argument("--jwt", dest="scan_jwt", action="store_true", default=True, help="Enable JWT checks (default: on; alg=none replay needs --authorized)")
     p.add_argument("--no-jwt", dest="scan_jwt", action="store_false", help="Disable JWT checks")
@@ -1450,6 +1455,11 @@ def _scan_target(
         hypothesis_max=max(1, int(getattr(opts, "hypothesis_max", 250) or 250)),
         hypothesis_request_budget=max(0, int(getattr(opts, "hypothesis_request_budget", 0) or 0)),
         hypothesis_time_budget_seconds=max(0.0, float(getattr(opts, "hypothesis_time_budget_seconds", 0.0) or 0.0)),
+        specialist_orchestration_enabled=not bool(getattr(opts, "no_specialists", False)),
+        specialist_lane_budgets=getattr(opts, "specialist_lane_budgets", "") or "",
+        graph_db_path=getattr(opts, "graph_db_path", "") or "",
+        lease_db_path=getattr(opts, "lease_db_path", "") or "",
+        lease_seconds=max(1.0, float(getattr(opts, "lease_seconds", 300.0) or 300.0)),
         scan_graphql=bool(getattr(opts, "graphql", False)),
         scan_jwt=bool(getattr(opts, "scan_jwt", True)),
         scan_oauth=bool(getattr(opts, "scan_oauth", True)),
@@ -1829,6 +1839,9 @@ def _scan_target(
             data["noise_profile"] = getattr(report, "noise_profile", {}) or {}
             data["approval_gates"] = getattr(report, "approval_gates", {}) or {}
             data["imported_surface"] = getattr(report, "imported_surface", {}) or {}
+            data["specialist_orchestration"] = getattr(report, "specialist_orchestration", {}) or {}
+            data["asset_graph"] = getattr(report, "asset_graph", {}) or {}
+            data["task_leases"] = getattr(report, "task_leases", {}) or {}
             with open(out_json, "w", encoding="utf-8") as f:
                 json_mod.dump(data, f, indent=2, default=str)
             if not opts.quiet:

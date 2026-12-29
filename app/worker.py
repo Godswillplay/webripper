@@ -113,6 +113,9 @@ class RipperWorker(threading.Thread):
         self._approval_prompt = approval_prompt
         self._approval_gate = None
         self._imported_surface = None
+        self._orchestrator = None
+        self._graph_store = None
+        self._lease_store = None
 
     def pause(self):
         """Pause worker thread execution."""
@@ -232,6 +235,32 @@ class RipperWorker(threading.Thread):
             self._outcome_matrix = OutcomeMatrix()
             from .hypothesis import IntentPlanner
             self._planner = IntentPlanner(settings=self.settings)
+            # Specialist lanes + leased objectives + dual graph.  Each is
+            # independent: a store failure must not break scanning.
+            try:
+                from .graphs import DualGraphStore
+                self._graph_store = DualGraphStore(
+                    getattr(self.settings, "graph_db_path", "") or ":memory:")
+            except Exception as exc:
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Graph store notice: {exc}"))
+            try:
+                from .task_leases import TaskLeaseStore
+                self._lease_store = TaskLeaseStore(
+                    getattr(self.settings, "lease_db_path", "") or ":memory:")
+            except Exception as exc:
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Lease store notice: {exc}"))
+            try:
+                from .specialists import SpecialistOrchestrator
+                self._orchestrator = SpecialistOrchestrator(
+                    settings=self.settings, lease_store=self._lease_store)
+            except Exception as exc:
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Specialist orchestrator notice: {exc}"))
 
             for i, target_url in enumerate(targets):
                 if self._is_cancelled:
@@ -913,6 +942,42 @@ class RipperWorker(threading.Thread):
                 recon.imported_surface = imported.to_dict()
         except Exception as exc:
             _notice("imported surface", exc)
+        # Specialist orchestration + leases: cancel objectives that never
+        # ran so the queue reaches a terminal, resumable state, then
+        # record lane budgets/outcomes and the lease ledger.
+        orchestrator = getattr(self, "_orchestrator", None)
+        if orchestrator is not None and orchestrator.enabled:
+            try:
+                if planner is not None and planner.enabled:
+                    orchestrator.dispatch(
+                        planner.ledger.hypotheses, target_url=recon.url)
+                orchestrator.cancel_unfinished(
+                    "cancelled" if self._is_cancelled else "scan complete")
+            except Exception as exc:
+                _notice("specialist wrap-up", exc)
+            try:
+                recon.specialist_orchestration = orchestrator.to_dict(
+                    getattr(ledger, "rows", []) or [])
+            except Exception as exc:
+                _notice("specialist orchestration", exc)
+        lease_store = getattr(self, "_lease_store", None)
+        if lease_store is not None:
+            try:
+                recon.task_leases = lease_store.to_dict()
+            except Exception as exc:
+                _notice("task leases", exc)
+        # Dual graph: assets + exploration objectives anchored to them,
+        # coverage computed from the graph itself.
+        graph_store = getattr(self, "_graph_store", None)
+        if graph_store is not None:
+            try:
+                hypotheses = planner.ledger.hypotheses \
+                    if planner is not None and planner.enabled else []
+                graph_store.ingest_recon(
+                    recon, traffic_ledger=ledger, hypotheses=hypotheses)
+                recon.asset_graph = graph_store.to_dict()
+            except Exception as exc:
+                _notice("asset graph", exc)
 
     def _on_progress(self, event: ProgressEvent):
         """Forward progress events from the ripper to callback signals."""
@@ -1427,6 +1492,25 @@ class RipperWorker(threading.Thread):
                     event_type=EventType.LOG,
                     message=f"Hypothesis planner notice: {exc}",
                 ))
+        orchestrator = getattr(self, "_orchestrator", None)
+        if orchestrator is not None and orchestrator.enabled \
+                and planner.enabled:
+            try:
+                dispatched = orchestrator.dispatch(
+                    planner.ledger.hypotheses, target_url=cfg.url)
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=(
+                        f"Specialist dispatch: {dispatched['total_assigned']} "
+                        f"objective(s) across lanes, "
+                        f"{dispatched['total_skipped']} lane-budget skipped"),
+                    phase="Specialist Orchestration",
+                ))
+            except Exception as exc:
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Specialist dispatch notice: {exc}",
+                ))
 
         from .scan_plan import get_scanner_family
 
@@ -1491,6 +1575,30 @@ class RipperWorker(threading.Thread):
                     continue
                 planner.mark_testing(scanner.name.lower())
 
+            # Specialist lane budget: a scanner whose every objective was
+            # lane-budget-skipped does not run (discovery/passive scanners
+            # with no objectives are never blocked by this).
+            orchestrator = getattr(self, "_orchestrator", None)
+            lane_contexts = []
+            if orchestrator is not None and orchestrator.enabled:
+                blocked = orchestrator.scanner_blocked(scanner.name.lower())
+                if blocked:
+                    if planner.enabled:
+                        planner.skip_scanner(scanner.name.lower(), blocked)
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=f"Specialist lane budget: skipping "
+                                f"{scanner.name} ({blocked})",
+                        phase="Specialist Orchestration",
+                    ))
+                    continue
+                try:
+                    lane_contexts = orchestrator.claim_scanner_objectives(
+                        scanner.name.lower())
+                except Exception:
+                    lane_contexts = []
+            scanner._lane_contexts = lane_contexts
+
             # Approval gate: deny blocks the whole action class
             if getattr(self, "_approval_gate", None) is not None and \
                     not self._approval_gate.check(scanner.name):
@@ -1499,6 +1607,12 @@ class RipperWorker(threading.Thread):
                     message=f"Approval gate denied {scanner.name}; skipping."))
                 if planner.enabled:
                     planner.skip_scanner(scanner.name.lower(), "approval denied")
+                if orchestrator is not None and orchestrator.enabled:
+                    try:
+                        orchestrator.cancel_scanner_objectives(
+                            scanner.name.lower(), reason="approval denied")
+                    except Exception:
+                        pass
                 continue
 
             # Mid-scan session validity probe + auto re-auth hook
@@ -1524,6 +1638,14 @@ class RipperWorker(threading.Thread):
                         if f.metadata is None:
                             f.metadata = {}
                         f.metadata.setdefault("auth_context", auth_ctx_name)
+                if orchestrator is not None and orchestrator.enabled:
+                    try:
+                        orchestrator.merge_result(scanner.name.lower(), result)
+                        orchestrator.complete_scanner_objectives(
+                            scanner.name.lower(),
+                            findings=len(result.findings))
+                    except Exception:
+                        pass
                 recon.scan_results.append(result)
                 count = len(result.findings)
                 self._on_progress(ProgressEvent(
@@ -1555,6 +1677,12 @@ class RipperWorker(threading.Thread):
                             message=f"Session checkpoint notice ({scanner.name}): {sess_err}",
                         ))
             except Exception as exc:
+                if orchestrator is not None and orchestrator.enabled:
+                    try:
+                        orchestrator.fail_scanner_objectives(
+                            scanner.name.lower(), error=str(exc))
+                    except Exception:
+                        pass
                 self._on_progress(ProgressEvent(
                     event_type=EventType.LOG,
                     message=f"Scanner error ({scanner.name}): {exc}",
@@ -1566,6 +1694,9 @@ class RipperWorker(threading.Thread):
                 try:
                     planner.ingest(recon, rip_report, cfg.url)
                     planner.resolve(recon, getattr(self, "_traffic_ledger", None))
+                    if orchestrator is not None and orchestrator.enabled:
+                        orchestrator.dispatch(
+                            planner.ledger.hypotheses, target_url=cfg.url)
                     recon.hypothesis_ledger = planner.ledger.to_dict()
                 except Exception:
                     pass

@@ -459,6 +459,81 @@ def _render_candidate_queue_html(report: ReconReport) -> str:
     return out
 
 
+def _render_orchestration_html(report: ReconReport) -> str:
+    """Specialist lanes, dual-graph coverage and leased objective queue."""
+    orch = getattr(report, "specialist_orchestration", None) or {}
+    graph = getattr(report, "asset_graph", None) or {}
+    leases = getattr(report, "task_leases", None) or {}
+    if not orch and not graph and not leases:
+        return ""
+    out = '<section id="orchestration">\n<h2>Specialist Orchestration &amp; Graphs</h2>\n'
+    summary = orch.get("summary") or {}
+    lanes = summary.get("lanes") or {}
+    if lanes:
+        out += (
+            '<p class="section-note">Deterministic lane dispatch from the '
+            'hypothesis ledger. Each check family is owned by exactly one '
+            'lane; over-budget objectives are skipped with the reason '
+            'recorded. Results merge through the proof gate.</p>\n'
+            '<table class="wide-table"><thead><tr><th>Lane</th>'
+            '<th>Families</th><th>Objectives</th><th>Outcomes</th>'
+            '<th>Planned req</th><th>Budget</th><th>Actual req (attributed)</th>'
+            '<th>Findings</th></tr></thead><tbody>\n')
+        for name in ("auth", "api", "injection", "client", "business", "infra"):
+            lane = lanes.get(name)
+            if not lane:
+                continue
+            outcomes = ", ".join(
+                f"{_esc(k)}: {v}" for k, v in (lane.get("outcomes") or {}).items())
+            out += (
+                f"<tr><td><strong>{_esc(name)}</strong></td>"
+                f"<td>{_esc(', '.join(lane.get('families') or []))}</td>"
+                f"<td>{lane.get('objectives', 0)}</td>"
+                f"<td>{outcomes or '—'}</td>"
+                f"<td>{lane.get('planned_requests', 0)}</td>"
+                f"<td>{lane.get('request_budget') or '—'}</td>"
+                f"<td>{lane.get('actual_requests_attributed', 0)}</td>"
+                f"<td>{lane.get('findings', 0)}</td></tr>\n")
+        out += "</tbody></table>\n"
+        if summary.get("skipped_objectives"):
+            reasons = ", ".join(
+                f"{_esc(k)} ({v})"
+                for k, v in (summary.get("skipped_reasons") or {}).items())
+            out += f"<p>Skipped objectives: {summary['skipped_objectives']} — {reasons}</p>\n"
+    gsummary = graph.get("summary") or {}
+    if gsummary:
+        coverage = gsummary.get("coverage") or {}
+        nodes = ", ".join(
+            f"{_esc(k)}: {v}" for k, v in (gsummary.get("nodes") or {}).items())
+        edges = ", ".join(
+            f"{_esc(k)}: {v}" for k, v in (gsummary.get("edges") or {}).items())
+        out += (
+            f"<h3>Asset &amp; Exploration Graphs</h3>"
+            f"<p>{gsummary.get('total_nodes', 0)} nodes ({nodes}); "
+            f"{gsummary.get('total_edges', 0)} edges ({edges}). "
+            f"Graph coverage: {coverage.get('endpoints_with_settled_objective', 0)}"
+            f"/{coverage.get('asset_endpoints', 0)} endpoints with a settled "
+            f"objective ({coverage.get('coverage_percent', 0)}%); "
+            f"{coverage.get('objectives', 0)} objectives, "
+            f"{coverage.get('anchors', 0)} anchors.</p>\n")
+    lsummary = leases.get("summary") or {}
+    if lsummary:
+        counts = lsummary.get("counts") or {}
+        pills = "".join(
+            f'<span class="badge" style="background:#334155">{_esc(k)}: {counts.get(k, 0)}</span>'
+            for k in ("queued", "leased", "completed", "failed", "cancelled"))
+        out += (
+            f"<h3>Leased Objective Queue</h3>"
+            f'<div class="severity-badges">{pills}</div>\n'
+            f"<p>{lsummary.get('total', 0)} work items, "
+            f"{lsummary.get('attempts', 0)} attempts, "
+            f"{lsummary.get('reclaims', 0)} expired-lease reclaims; "
+            f"queue {'complete' if lsummary.get('complete') else 'incomplete'}"
+            f"{' (persisted, resumable)' if lsummary.get('persisted') else ''}.</p>\n")
+    out += "</section>\n"
+    return out
+
+
 def _render_anomalies_section_html(anomaly_summary: Dict[str, Any]) -> str:
     """Render operational anomalies section (separate from vulnerabilities)."""
     total = int(anomaly_summary.get("total", 0) or 0)
@@ -720,6 +795,7 @@ def generate_html_report(report: ReconReport) -> str:
     # Findings Summary grouped by confidence (VERIFIED first) with proof attached indicator
     html += _render_findings_summary_html(findings_summary)
     html += _render_hypothesis_section_html(report)
+    html += _render_orchestration_html(report)
     html += _render_candidate_queue_html(report)
     html += _render_controls_html(report)
     html += _render_ledger_sections_html(report)
@@ -1183,6 +1259,9 @@ def generate_json_report(report: ReconReport) -> str:
         "noise_profile": raw.get("noise_profile", {}),
         "approval_gates": raw.get("approval_gates", {}),
         "imported_surface": raw.get("imported_surface", {}),
+        "specialist_orchestration": raw.get("specialist_orchestration", {}),
+        "asset_graph": raw.get("asset_graph", {}),
+        "task_leases": raw.get("task_leases", {}),
     }
     if raw.get("unreachable"):
         data["unreachable"] = True

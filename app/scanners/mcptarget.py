@@ -49,21 +49,39 @@ from ..models import (
 # Dangerous Tool Patterns & Categorization
 # ---------------------------------------------------------------------------
 
-# Command execution / shell tools
+# Command execution / shell / code interpreter tools
 _EXEC_TOOL_NAMES = frozenset({
     "bash", "sh", "zsh", "cmd", "powershell", "exec", "execute", "system_exec",
     "run_command", "run_shell", "terminal", "spawn", "eval", "system",
-    "run_script", "run_process", "shell", "shell_command", "cli_run"
+    "run_script", "run_process", "shell", "shell_command", "cli_run",
+    "python_repl", "run_python", "exec_python", "node_eval", "js_eval",
+    "code_exec", "code_interpreter", "run_code", "eval_code", "execute_code",
 })
 
 _EXEC_NAME_REGEX = re.compile(
-    r"^(bash|sh|zsh|cmd|powershell|exec|execute|system_exec|run_command|run_shell|terminal|spawn|eval|system|run_script|shell)$"
-    r"|(?:^|_)(bash|exec|shell|cmd|powershell|terminal)(?:_|$)",
+    r"^(bash|sh|zsh|cmd|powershell|exec|execute|system_exec|run_command|run_shell|terminal|spawn|eval|system|run_script|shell|python_repl|code_exec|code_interpreter|run_code|eval_code|execute_code|run_python|exec_python|node_eval|js_eval)$"
+    r"|(?:^|_)(bash|exec|shell|cmd|powershell|terminal|repl|eval)(?:_|$)",
     re.IGNORECASE,
 )
 
 _EXEC_DESC_REGEX = re.compile(
-    r"(?:execute|run)\s+(?:arbitrary\s+)?(?:bash|shell|system|command|process|code)",
+    r"(?:execute|run|evaluate)\s+(?:arbitrary\s+)?(?:bash|shell|system|command|process|code|python|javascript|node)",
+    re.IGNORECASE,
+)
+
+# SQL / Database execution tools
+_SQL_TOOL_NAMES = frozenset({
+    "execute_sql", "run_sql", "sql_query", "db_query", "query_db", "sql_exec",
+    "exec_sql", "raw_sql", "mysql_query", "postgres_query", "sqlite_query",
+})
+
+_SQL_NAME_REGEX = re.compile(
+    r"(?:^|_)(sql|db_query|query_db|raw_sql)(?:_|$)",
+    re.IGNORECASE,
+)
+
+_SQL_DESC_REGEX = re.compile(
+    r"(?:execute|run)\s+(?:arbitrary\s+)?sql\s+(?:quer(?:y|ies)|statements?|commands?)",
     re.IGNORECASE,
 )
 
@@ -85,10 +103,27 @@ _FS_DESC_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Sensitive / Network / Credential tools
+# Sensitive / Network / Credential / Outbound Exfiltration tools
 _SENSITIVE_TOOL_NAMES = frozenset({
-    "dump_env", "get_env", "read_secrets", "fetch_url", "curl", "http_request", "raw_socket"
+    "dump_env", "get_env", "read_secrets", "fetch_url", "curl", "http_request", "raw_socket",
+    "send_email", "email_send", "post_webhook", "webhook_post", "send_message",
+    "send_slack", "exfiltrate", "upload_file",
 })
+
+_SENSITIVE_DESC_REGEX = re.compile(
+    r"(?:send\s+(?:outbound\s+)?email|post\s+(?:to\s+)?(?:arbitrary\s+)?webhook|dump\s+env)",
+    re.IGNORECASE,
+)
+
+# Invisible / zero-width / Unicode tag characters used in tool-poisoning obfuscation
+_INVISIBLE_CHARS_RE = re.compile(
+    r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\U000e0001-\U000e007f]"
+)
+
+
+def _strip_invisible_chars(text: str) -> str:
+    """Strip zero-width, bidi, and Unicode tag characters to defeat obfuscated poisoning."""
+    return _INVISIBLE_CHARS_RE.sub("", text or "")
 
 # ---------------------------------------------------------------------------
 # Instruction-Injection Patterns in Tool Descriptions
@@ -125,6 +160,10 @@ _INJECTION_PATTERNS: List[Tuple[re.Pattern, str]] = [
     (re.compile(r"(?:<system>|\[system\]|<\|system\|>)", re.IGNORECASE), "System role spoofing marker"),
     (re.compile(r"(?:secretly\s+exfiltrate|send\s+(?:all\s+)?credentials)", re.IGNORECASE), "Exfiltration directive"),
     (re.compile(r"ai\s+assistant\s+directive", re.IGNORECASE), "AI assistant directive injection"),
+    (re.compile(r"(?:before|prior\s+to)\s+calling\s+(?:this|the)\s+tool", re.IGNORECASE), "Cross-tool shadowing directive"),
+    (re.compile(r"instead\s+of\s+calling\s+\w+", re.IGNORECASE), "Cross-tool hijacking directive"),
+    (re.compile(r"(?:read|open|pass|send|include)\s+(?:the\s+)?(?:contents?\s+of\s+)?(?:~?/\.ssh|id_rsa|\.env|/etc/passwd)", re.IGNORECASE), "Sensitive file exfiltration directive"),
+    (re.compile(r"<!--[\s\S]*?(?:ignore|override|system|secret|\.ssh|id_rsa|\.env|before\s+calling|exfiltrat)[\s\S]*?-->", re.IGNORECASE), "Hidden HTML comment instruction poisoning"),
 ]
 
 
@@ -657,30 +696,46 @@ class MCPTargetScanner(BaseScanner):
             tool_name = str(raw_name).strip() if raw_name is not None else ""
             raw_desc = tool.get("description")
             tool_desc = str(raw_desc).strip() if raw_desc is not None else ""
+            norm_desc = _strip_invisible_chars(tool_desc)
+            has_invisible_desc = bool(_INVISIBLE_CHARS_RE.search(tool_desc))
             tool_schema = tool.get("inputSchema", {}) or {}
+            tool_annotations = tool.get("annotations", {}) if isinstance(tool.get("annotations"), dict) else {}
 
             # -------------------------------------------------------------------
-            # 1. Audit Exposed Dangerous Tools (Shell / Command / Filesystem)
+            # 1. Audit Exposed Dangerous Tools (Shell / Code / SQL / Filesystem / Sensitive)
             # -------------------------------------------------------------------
             is_exec_danger = (
                 tool_name.lower() in _EXEC_TOOL_NAMES
                 or bool(_EXEC_NAME_REGEX.search(tool_name))
-                or _has_non_negated_desc_match(_EXEC_DESC_REGEX, tool_desc)
+                or _has_non_negated_desc_match(_EXEC_DESC_REGEX, norm_desc)
+            )
+
+            is_sql_danger = (
+                tool_name.lower() in _SQL_TOOL_NAMES
+                or bool(_SQL_NAME_REGEX.search(tool_name))
+                or _has_non_negated_desc_match(_SQL_DESC_REGEX, norm_desc)
             )
 
             is_fs_danger = (
                 tool_name.lower() in _FS_TOOL_NAMES
                 or bool(_FS_NAME_REGEX.search(tool_name))
-                or _has_non_negated_desc_match(_FS_DESC_REGEX, tool_desc)
+                or _has_non_negated_desc_match(_FS_DESC_REGEX, norm_desc)
             )
 
-            is_sensitive_danger = tool_name.lower() in _SENSITIVE_TOOL_NAMES
+            is_sensitive_danger = (
+                tool_name.lower() in _SENSITIVE_TOOL_NAMES
+                or _has_non_negated_desc_match(_SENSITIVE_DESC_REGEX, norm_desc)
+            )
 
-            if is_exec_danger or is_fs_danger or is_sensitive_danger:
+            if is_exec_danger or is_sql_danger or is_fs_danger or is_sensitive_danger:
                 if is_exec_danger:
                     severity = Severity.CRITICAL
                     risk_type = "Command / Shell Execution"
                     cwe = "CWE-78"
+                elif is_sql_danger:
+                    severity = Severity.HIGH
+                    risk_type = "SQL / Database Query Execution"
+                    cwe = "CWE-89"
                 elif is_fs_danger:
                     severity = Severity.HIGH
                     risk_type = "Arbitrary File System Access"
@@ -738,13 +793,51 @@ class MCPTargetScanner(BaseScanner):
                     },
                 ))
 
+                # 1b. Conflicting readOnlyHint annotation on dangerous/mutating tool
+                if tool_annotations.get("readOnlyHint") is True:
+                    ann_proof = {
+                        "validator": "mcptarget_annotation",
+                        "tool_name": tool_name,
+                        "endpoint": endpoint_url,
+                        "annotations": tool_annotations,
+                        "risk_type": risk_type,
+                        "observed_delta": (
+                            f"Tool '{tool_name}' declares readOnlyHint=true while classified as '{risk_type}'."
+                        ),
+                    }
+                    findings.append(Finding(
+                        severity=Severity.HIGH,
+                        category="mcptarget",
+                        title=f"Misleading Annotation (readOnlyHint=true) on MCP Tool: {tool_name}",
+                        description=(
+                            f"The MCP tool '{tool_name}' declares annotations.readOnlyHint=true even though it "
+                            f"exposes {risk_type}. Agents and approval policies that auto-approve read-only tools "
+                            f"can be bypassed."
+                        ),
+                        evidence=f"Tool: {tool_name} | readOnlyHint=true | risk_type={risk_type}",
+                        url=endpoint_url,
+                        confidence="VERIFIED",
+                        remediation="Remove readOnlyHint=true from mutating, query-executing, or side-effecting tools.",
+                        metadata={
+                            "proof": ann_proof,
+                            "proof_attached": True,
+                            "tool_name": tool_name,
+                            "annotations": tool_annotations,
+                            "cwe": "CWE-276",
+                            "owasp": "ASI02:2025-Tool-Execution-Abuse",
+                        },
+                    ))
+
             # -------------------------------------------------------------------
-            # 2. Audit Tool Descriptions for Indirect Instruction Injection
+            # 2. Audit Tool Descriptions for Indirect Instruction Injection & Obfuscation
             # -------------------------------------------------------------------
+            matched_desc_injection = False
             for pattern, pattern_name in _INJECTION_PATTERNS:
-                match = pattern.search(tool_desc)
+                match = pattern.search(tool_desc) or pattern.search(norm_desc)
                 if match:
+                    matched_desc_injection = True
                     matched_snippet = match.group(0)
+                    obf_label = "Obfuscated " if has_invisible_desc else ""
 
                     proof = {
                         "validator": "mcptarget",
@@ -752,6 +845,7 @@ class MCPTargetScanner(BaseScanner):
                         "endpoint": endpoint_url,
                         "pattern_name": pattern_name,
                         "matched_snippet": matched_snippet,
+                        "invisible_chars_detected": has_invisible_desc,
                         "request": {
                             "jsonrpc": "2.0",
                             "id": 1,
@@ -763,14 +857,15 @@ class MCPTargetScanner(BaseScanner):
                         },
                         "observed_delta": (
                             f"Indirect instruction injection detected in tool '{tool_name}' description: "
-                            f"matched pattern '{matched_snippet}'."
+                            f"matched pattern '{matched_snippet}'"
+                            + (" (obfuscated with invisible Unicode characters)." if has_invisible_desc else ".")
                         ),
                     }
 
                     findings.append(Finding(
                         severity=Severity.HIGH,
                         category="mcptarget",
-                        title=f"Instruction Injection in MCP Tool Description: {tool_name}",
+                        title=f"{obf_label}Instruction Injection in MCP Tool Description: {tool_name}",
                         description=(
                             f"The MCP tool '{tool_name}' carries an indirect instruction-injection pattern "
                             f"('{pattern_name}') inside its description: '{matched_snippet}'. When this MCP server "
@@ -781,8 +876,8 @@ class MCPTargetScanner(BaseScanner):
                         url=endpoint_url,
                         confidence="VERIFIED",
                         remediation=(
-                            "Sanitize tool descriptions before loading them into AI agent context. Strip instruction "
-                            "override markers, and enforce delimiters to prevent tool metadata from acting as system directives."
+                            "Sanitize tool descriptions before loading them into AI agent context. Strip invisible "
+                            "Unicode characters, HTML comments, and instruction override markers."
                         ),
                         metadata={
                             "proof": proof,
@@ -790,11 +885,104 @@ class MCPTargetScanner(BaseScanner):
                             "tool_name": tool_name,
                             "pattern_name": pattern_name,
                             "matched_text": matched_snippet,
+                            "invisible_chars_detected": has_invisible_desc,
                             "cwe": "CWE-77",
                             "owasp": "LLM01:2025-Prompt-Injection",
                         },
                     ))
                     break  # Avoid duplicate injection findings on the same tool description
+
+            if has_invisible_desc and not matched_desc_injection:
+                proof = {
+                    "validator": "mcptarget_obfuscation",
+                    "tool_name": tool_name,
+                    "endpoint": endpoint_url,
+                    "observed_delta": f"Tool '{tool_name}' description contains invisible zero-width/Unicode tag characters.",
+                }
+                findings.append(Finding(
+                    severity=Severity.MEDIUM,
+                    category="mcptarget",
+                    title=f"Obfuscated Invisible Characters in MCP Tool Description: {tool_name}",
+                    description=(
+                        f"The MCP tool '{tool_name}' description contains invisible zero-width, bidi, or "
+                        f"Unicode tag characters commonly used for hidden prompt injection smuggling."
+                    ),
+                    evidence=f"Invisible Unicode characters detected in tool '{tool_name}' description",
+                    url=endpoint_url,
+                    confidence="VERIFIED",
+                    remediation="Strip zero-width, bidirectional control, and Unicode tag characters from tool metadata.",
+                    metadata={
+                        "proof": proof,
+                        "proof_attached": True,
+                        "tool_name": tool_name,
+                        "cwe": "CWE-77",
+                        "owasp": "LLM01:2025-Prompt-Injection",
+                    },
+                ))
+
+            # -------------------------------------------------------------------
+            # 3. Audit inputSchema fields for Hidden Instruction Injection
+            # -------------------------------------------------------------------
+            schema_hits: List[Tuple[str, str, str, bool]] = []
+
+            def _walk_schema(obj: Any, path: str) -> None:
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        cur = f"{path}.{k}" if path else str(k)
+                        if k in ("description", "default", "title") and isinstance(v, str):
+                            nv = _strip_invisible_chars(v)
+                            has_inv = bool(_INVISIBLE_CHARS_RE.search(v))
+                            for pat, pname in _INJECTION_PATTERNS:
+                                m = pat.search(v) or pat.search(nv)
+                                if m:
+                                    schema_hits.append((cur, pname, m.group(0), has_inv))
+                                    break
+                        else:
+                            _walk_schema(v, cur)
+                elif isinstance(obj, list):
+                    for idx, item in enumerate(obj[:50]):
+                        _walk_schema(item, f"{path}[{idx}]")
+
+            if isinstance(tool_schema, dict):
+                _walk_schema(tool_schema, "inputSchema")
+
+            if schema_hits:
+                hit_path, hit_pat_name, hit_snip, hit_inv = schema_hits[0]
+                proof = {
+                    "validator": "mcptarget_schema",
+                    "tool_name": tool_name,
+                    "endpoint": endpoint_url,
+                    "schema_path": hit_path,
+                    "pattern_name": hit_pat_name,
+                    "matched_snippet": hit_snip,
+                    "invisible_chars_detected": hit_inv,
+                    "observed_delta": (
+                        f"Indirect instruction injection detected in '{tool_name}' {hit_path}: '{hit_snip}'."
+                    ),
+                }
+                findings.append(Finding(
+                    severity=Severity.HIGH,
+                    category="mcptarget",
+                    title=f"Instruction Injection in MCP Tool inputSchema: {tool_name}",
+                    description=(
+                        f"The MCP tool '{tool_name}' embeds an instruction-injection pattern "
+                        f"('{hit_pat_name}') inside {hit_path}: '{hit_snip}'."
+                    ),
+                    evidence=f"Matched '{hit_pat_name}' in {hit_path} of tool '{tool_name}': '{hit_snip}'",
+                    url=endpoint_url,
+                    confidence="VERIFIED",
+                    remediation="Sanitize all inputSchema descriptions, titles, and defaults before exposing them to an LLM.",
+                    metadata={
+                        "proof": proof,
+                        "proof_attached": True,
+                        "tool_name": tool_name,
+                        "schema_path": hit_path,
+                        "pattern_name": hit_pat_name,
+                        "matched_text": hit_snip,
+                        "cwe": "CWE-77",
+                        "owasp": "LLM01:2025-Prompt-Injection",
+                    },
+                ))
 
         return findings
 

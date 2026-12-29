@@ -26,6 +26,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
+from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
 from .discovery import input_params, iter_discovered
@@ -247,6 +248,7 @@ class AccessScanner(BaseScanner):
         timeout = aiohttp.ClientTimeout(total=float(getattr(self._settings, "timeout", 30) or 30))
         connector = aiohttp.TCPConnector(ssl=False)
         async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,
             headers=self._build_headers(),

@@ -16,6 +16,7 @@ from typing import Callable, Coroutine, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
+from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
 from .endpoints import infer_params_for_path, parse_endpoint_response
@@ -858,6 +859,7 @@ class PathScanner(BaseScanner):
         headers = self._build_headers()
 
         async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,
             headers=headers,

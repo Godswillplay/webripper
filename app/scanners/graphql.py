@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
+from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -145,6 +146,7 @@ class GraphQLScanner(BaseScanner):
         self._log(f"Probing {len(candidate_urls)} candidate GraphQL endpoints")
 
         async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,
             headers=base_headers,
@@ -759,6 +761,7 @@ class GraphQLScanner(BaseScanner):
         iso_timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
         iso_connector = aiohttp.TCPConnector(ssl=False)
         async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
             timeout=iso_timeout,
             connector=iso_connector,
             headers=clean_headers,

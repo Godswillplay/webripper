@@ -27,6 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, parse_qs, urlencode, urljoin, urlparse
 
 from .base import BaseScanner
+from ..ledger import record_exchange
 from ..models import (
     Confidence,
     EventType,
@@ -1068,6 +1069,12 @@ class BOLAScanner(BaseScanner):
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         body_hash = hashlib.sha256(body.encode("utf-8", errors="ignore")).hexdigest()
+        record_exchange(
+            method=method, url=url, status=status_code,
+            request_body=body_bytes, response_body=body,
+            request_headers=req_headers, response_headers=resp_headers,
+            elapsed_ms=elapsed_ms, error=error_msg,
+        )
 
         return ReplayResponse(
             status=status_code,

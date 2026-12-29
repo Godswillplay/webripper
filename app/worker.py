@@ -17,6 +17,8 @@ from .models import (
     RipperSettings, ProgressEvent, EventType,
     RipReport, ReconReport, Severity,
 )
+from .ledger import (OutcomeMatrix, TrafficLedger, bind_finding_exchanges,
+                     build_outcome_matrix, ledger_context, source_context)
 from .ripper import WebRipper
 
 
@@ -177,6 +179,8 @@ class RipperWorker(threading.Thread):
             )
             reachable_count = 0
             any_http_block = False
+            self._traffic_ledger = TrafficLedger()
+            self._outcome_matrix = OutcomeMatrix()
 
             for i, target_url in enumerate(targets):
                 if self._is_cancelled:
@@ -266,7 +270,8 @@ class RipperWorker(threading.Thread):
                             self._emit_cancelled()
                             return
 
-                    rip_report = loop.run_until_complete(self._ripper.run())
+                    with ledger_context(self._traffic_ledger, "crawler"):
+                        rip_report = loop.run_until_complete(self._ripper.run())
 
                     if self._is_cancelled:
                         self._emit_cancelled()
@@ -384,6 +389,7 @@ class RipperWorker(threading.Thread):
                 recon.unreachable = not any_http_block
                 if recon.rip_report:
                     recon.rip_report.unreachable = not any_http_block
+                self._finalize_ledgers(recon)
                 self.report = recon
                 self.finished.emit(recon)
                 return
@@ -429,7 +435,8 @@ class RipperWorker(threading.Thread):
                     settings=self.settings,
                     progress_callback=self._on_progress,
                 )
-                val_engine.validate_report(recon)
+                with ledger_context(getattr(self, "_traffic_ledger", None), "validator"):
+                    val_engine.validate_report(recon)
             except Exception as exc:
                 self._on_progress(ProgressEvent(
                     event_type=EventType.LOG,
@@ -599,6 +606,8 @@ class RipperWorker(threading.Thread):
 
             self._pause_event.wait()
 
+            self._finalize_ledgers(recon)
+
             # Phase 5: Generate HTML/JSON reports
             self._on_progress(ProgressEvent(
                 event_type=EventType.PHASE_CHANGE,
@@ -641,6 +650,23 @@ class RipperWorker(threading.Thread):
                 except Exception:
                     pass
                 self._loop = None
+
+    def _finalize_ledgers(self, recon: ReconReport) -> None:
+        """Bind findings to recorded exchanges and build coverage outcomes."""
+        try:
+            ledger = getattr(self, "_traffic_ledger", None)
+            if ledger is None:
+                return
+            bind_finding_exchanges(recon, ledger)
+            matrix = build_outcome_matrix(
+                recon, ledger, getattr(self, "_outcome_matrix", None))
+            recon.exchange_ledger = ledger.to_dict()
+            recon.coverage_ledger = matrix.to_dict()
+        except Exception as exc:
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=f"Ledger finalization notice: {exc}",
+            ))
 
     def _on_progress(self, event: ProgressEvent):
         """Forward progress events from the ripper to callback signals."""
@@ -920,7 +946,8 @@ class RipperWorker(threading.Thread):
                 phase=f"Scanning: {scanner.name}",
             ))
             try:
-                result = scanner.scan()
+                with ledger_context(getattr(self, "_traffic_ledger", None), scanner.name):
+                    result = scanner.scan()
                 recon.scan_results.append(result)
                 count = len(result.findings)
                 self._on_progress(ProgressEvent(

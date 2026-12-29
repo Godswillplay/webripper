@@ -42,6 +42,7 @@ from urllib.parse import (
 )
 
 import aiohttp
+from .ledger import aiohttp_trace_configs
 from bs4 import BeautifulSoup
 
 from .models import (
@@ -365,6 +366,7 @@ class WebRipper:
             self._merge_auth_headers(headers)
 
             async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,
                 connector=connector,
                 headers=headers,
@@ -648,6 +650,7 @@ class WebRipper:
             timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
             connector = aiohttp.TCPConnector(ssl=False)
             async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,
                 connector=connector,
                 headers=headers,

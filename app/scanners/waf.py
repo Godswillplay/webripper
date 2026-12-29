@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlencode, urlparse, urlunparse
 
 import aiohttp
+from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -244,6 +245,7 @@ class WAFScanner(BaseScanner):
             headers = self._build_headers()
             proxy = self._get_proxy()
             async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,
                 headers=headers,
                 max_line_size=131072,

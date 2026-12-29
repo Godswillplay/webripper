@@ -122,6 +122,9 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
     }
     if proof_attached:
         item["proof"] = proof
+    exchange_ids = meta.get("exchange_ids") if isinstance(meta, dict) else None
+    if exchange_ids:
+        item["exchange_ids"] = list(exchange_ids)
     if downgraded:
         item["downgraded_from"] = "VERIFIED"
         item["downgrade_reason"] = "missing_proof"
@@ -152,6 +155,8 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
         }
         if "proof" in norm:
             entry["proof"] = norm["proof"]
+        if norm.get("exchange_ids"):
+            entry["exchange_ids"] = norm["exchange_ids"]
         if norm.get("downgraded_from"):
             entry["downgraded_from"] = norm["downgraded_from"]
             entry["downgrade_reason"] = norm["downgrade_reason"]
@@ -259,6 +264,69 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
             )
         out += "</tbody></table>\n"
 
+    out += "</section>\n"
+    return out
+
+
+
+def _render_ledger_sections_html(report: ReconReport) -> str:
+    """Render exchange-ledger summary and coverage outcomes (incl. negatives)."""
+    exchange = getattr(report, "exchange_ledger", None) or {}
+    coverage = getattr(report, "coverage_ledger", None) or {}
+    if not exchange and not coverage:
+        return ""
+    out = '<section id="ledgers">\n<h2>Exchange &amp; Coverage Ledgers</h2>\n'
+    summary = exchange.get("summary") or {}
+    if summary:
+        by_source = ", ".join(
+            f"{_esc(k)}: {v}" for k, v in (summary.get("by_source") or {}).items())
+        by_status = ", ".join(
+            f"{_esc(k)}: {v}" for k, v in (summary.get("by_status") or {}).items())
+        out += (
+            f"<p>Recorded exchanges: <strong>{summary.get('total', 0)}</strong> "
+            f"(cap {summary.get('cap', 0)}, dropped {summary.get('dropped_over_cap', 0)}); "
+            f"request bytes {summary.get('request_bytes', 0)}, "
+            f"response bytes {summary.get('response_bytes', 0)}.</p>\n"
+            f"<p class='dim'>By source: {by_source or '—'}<br>By status: {by_status or '—'}</p>\n"
+        )
+        rows = (exchange.get("exchanges") or [])[:100]
+        if rows:
+            out += ('<table class="wide-table"><thead><tr><th>ID</th><th>Source</th>'
+                    '<th>Method</th><th>URL</th><th>Status</th><th>Resp bytes</th>'
+                    '<th>Body SHA-256</th></tr></thead><tbody>\n')
+            for r in rows:
+                out += (
+                    f"<tr><td class='mono'>{_esc(r.get('id', ''))}</td>"
+                    f"<td>{_esc(r.get('source', ''))}</td><td>{_esc(r.get('method', ''))}</td>"
+                    f"<td class='mono'>{_esc(r.get('url', ''))}</td><td>{r.get('status', 0)}</td>"
+                    f"<td>{r.get('response_bytes', 0)}</td>"
+                    f"<td class='mono'>{_esc(str(r.get('body_sha256', ''))[:16])}</td></tr>\n")
+            out += "</tbody></table>\n"
+    cov = coverage.get("summary") or {}
+    if cov:
+        counts = cov.get("counts") or {}
+        pills = "".join(
+            f'<span class="badge" style="background:#334155">{_esc(k)}: {counts.get(k, 0)}</span>'
+            for k in ("tested-clean", "finding", "inconclusive", "skipped"))
+        out += (
+            f"<h3>Coverage</h3><p>{cov.get('endpoints', 0)} endpoints × "
+            f"{len(cov.get('check_families') or [])} check families = "
+            f"{cov.get('total_pairs', 0)} pairs; tested {cov.get('tested_pairs', 0)} "
+            f"({cov.get('coverage_percent', 0)}%).</p>"
+            f'<div class="severity-badges">{pills}</div>\n')
+        outcomes = coverage.get("outcomes") or []
+        negatives = [o for o in outcomes if o.get("outcome") == "tested-clean"][:100]
+        if negatives:
+            out += ("<h4>Negative results (tested, nothing found)</h4>"
+                    '<table class="wide-table"><thead><tr><th>Endpoint</th>'
+                    '<th>Check family</th><th>Outcome</th><th>Exchanges</th></tr></thead><tbody>\n')
+            for o in negatives:
+                out += (
+                    f"<tr><td class='mono'>{_esc(o.get('endpoint', ''))}</td>"
+                    f"<td>{_esc(o.get('check_family', ''))}</td>"
+                    f"<td>{_esc(o.get('outcome', ''))}</td>"
+                    f"<td class='mono'>{_esc(', '.join(o.get('exchange_ids') or []))}</td></tr>\n")
+            out += "</tbody></table>\n"
     out += "</section>\n"
     return out
 
@@ -394,6 +462,7 @@ def generate_html_report(report: ReconReport) -> str:
 
     # Findings Summary grouped by confidence (VERIFIED first) with proof attached indicator
     html += _render_findings_summary_html(findings_summary)
+    html += _render_ledger_sections_html(report)
 
     # Verified Findings & Machine-Checkable Proofs Section
     if all_verified:
@@ -836,6 +905,8 @@ def generate_json_report(report: ReconReport) -> str:
         "tool_status": raw.get("tool_status", []),
         "tool_commands": raw.get("tool_commands", {}),
         "ai_summary": raw.get("ai_summary", ""),
+        "exchange_ledger": raw.get("exchange_ledger", {}),
+        "coverage_ledger": raw.get("coverage_ledger", {}),
     }
     if raw.get("unreachable"):
         data["unreachable"] = True

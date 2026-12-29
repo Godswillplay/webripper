@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode
 
 import aiohttp
+from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -578,6 +579,7 @@ class VulnScanner(BaseScanner):
         proxy = self._get_proxy()
 
         async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,
             headers=headers,

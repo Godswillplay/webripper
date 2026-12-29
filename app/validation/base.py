@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.error import HTTPError, URLError
 
+from ..ledger import record_exchange
 from ..models import Finding, RipperSettings
 
 
@@ -287,6 +288,12 @@ class BaseValidator:
             error_msg = str(e)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        record_exchange(
+            method=method, url=url, status=status_code,
+            request_body=body_bytes, response_body=body,
+            request_headers=req_headers, response_headers=raw_headers,
+            elapsed_ms=elapsed_ms, error=error_msg,
+        )
 
         return HTTPResponse(
             status=status_code,

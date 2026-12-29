@@ -471,6 +471,8 @@ class Finding:
             d["poc_curl"] = self.poc_curl
         if self.metadata:
             d["metadata"] = self.metadata
+            if self.metadata.get("exchange_ids"):
+                d["exchange_ids"] = list(self.metadata["exchange_ids"])
         if self.confidence:
             d["confidence"] = self.confidence.value if hasattr(self.confidence, "value") else str(self.confidence)
         return d
@@ -666,6 +668,8 @@ class ReconReport:
     tool_commands: Dict[str, str] = field(default_factory=dict)  # tool -> manual command
     ai_summary: str = ""                                         # AI-generated threat narrative
     unreachable: bool = False
+    exchange_ledger: dict = field(default_factory=dict)
+    coverage_ledger: dict = field(default_factory=dict)
 
     @property
     def scans(self) -> List[ScanResult]:
@@ -727,6 +731,8 @@ class ReconReport:
             "tool_status": [t.to_dict() for t in self.tool_status],
             "tool_commands": self.tool_commands,
             "ai_summary": self.ai_summary,
+            "exchange_ledger": self.exchange_ledger,
+            "coverage_ledger": self.coverage_ledger,
         }
         if getattr(self, "unreachable", False):
             d["unreachable"] = True

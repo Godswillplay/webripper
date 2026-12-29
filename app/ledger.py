@@ -1,0 +1,517 @@
+"""Bounded traffic and outcome bookkeeping for a scan run.
+
+Two small in-memory ledgers live here:
+
+* :class:`TrafficLedger` keeps one compact row per HTTP exchange the
+  scanner/validator layer makes (never full bodies, never credentials).
+* :class:`OutcomeMatrix` keeps one row per (endpoint, check family) pair
+  describing what that family concluded about that endpoint, including
+  the negative results ("tested, nothing found") that reports usually drop.
+
+Both are deliberately plain data structures with hard caps so a long scan
+cannot grow them without bound.  A context variable carries the active
+traffic ledger plus a source label (scanner name, "crawler", "validator")
+so HTTP helpers can record without threading extra parameters through
+every call site.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+MAX_TRAFFIC_ROWS = 5000
+MAX_SNIPPET_CHARS = 512
+MAX_OUTCOME_ROWS = 10000
+
+_SENSITIVE_HEADERS = {
+    "authorization", "cookie", "set-cookie", "x-api-key", "api-key",
+    "x-auth-token", "auth-token", "proxy-authorization",
+}
+_SENSITIVE_QUERY_KEYS = {
+    "token", "access_token", "api_key", "apikey", "key", "password",
+    "passwd", "secret", "session", "auth", "signature", "sig",
+}
+_SECRET_SNIPPET_RE = re.compile(
+    r"(?i)\b(authorization|cookie|set-cookie|x-api-key|api[_-]?key|"
+    r"access[_-]?token|password|secret)\b\s*[:=]\s*[^\s,;\"']+"
+)
+
+OUTCOMES = ("tested-clean", "finding", "inconclusive", "skipped")
+_OUTCOME_RANK = {"skipped": 0, "tested-clean": 1, "inconclusive": 2, "finding": 3}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def redact_headers(headers: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Copy headers with credential-bearing values replaced."""
+    out: Dict[str, str] = {}
+    for key, value in (headers or {}).items():
+        name = str(key)
+        out[name] = "[redacted]" if name.lower() in _SENSITIVE_HEADERS else str(value)[:256]
+    return out
+
+
+def redact_url(url: str) -> str:
+    """Strip userinfo and credential-looking query values from a URL."""
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return str(url or "")[:512]
+    netloc = parts.hostname or ""
+    if parts.port:
+        netloc = f"{netloc}:{parts.port}"
+    query = urlencode([
+        (k, "[redacted]" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+    ])
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))[:1024]
+
+
+def _snippet(body: Any) -> str:
+    if body is None:
+        return ""
+    if isinstance(body, bytes):
+        text = body[:MAX_SNIPPET_CHARS * 2].decode("utf-8", errors="ignore")
+    else:
+        text = str(body)
+    text = _SECRET_SNIPPET_RE.sub(lambda m: f"{m.group(1)}=[redacted]", text)
+    return text[:MAX_SNIPPET_CHARS]
+
+
+def _body_bytes(body: Any) -> bytes:
+    if body is None:
+        return b""
+    if isinstance(body, bytes):
+        return body
+    return str(body).encode("utf-8", errors="ignore")
+
+
+@dataclass
+class TrafficRow:
+    row_id: str
+    at: str
+    source: str
+    method: str
+    url: str
+    status: int
+    request_bytes: int
+    response_bytes: int
+    body_sha256: str
+    elapsed_ms: float = 0.0
+    error: str = ""
+    request_headers: Dict[str, str] = field(default_factory=dict)
+    response_headers: Dict[str, str] = field(default_factory=dict)
+    body_snippet: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.row_id, "at": self.at, "source": self.source,
+            "method": self.method, "url": self.url, "status": self.status,
+            "request_bytes": self.request_bytes,
+            "response_bytes": self.response_bytes,
+            "body_sha256": self.body_sha256,
+            "elapsed_ms": round(self.elapsed_ms, 2),
+            "error": self.error,
+            "request_headers": self.request_headers,
+            "response_headers": self.response_headers,
+            "body_snippet": self.body_snippet,
+        }
+
+
+class TrafficLedger:
+    """Capped, thread-safe list of compact HTTP exchange rows."""
+
+    def __init__(self, max_rows: int = MAX_TRAFFIC_ROWS) -> None:
+        self.max_rows = max(1, int(max_rows))
+        self._rows: List[TrafficRow] = []
+        self._seq = 0
+        self.dropped = 0
+        self._lock = threading.Lock()
+
+    def record(
+        self,
+        *,
+        method: str,
+        url: str,
+        status: int = 0,
+        source: str = "",
+        request_body: Any = None,
+        request_bytes: Optional[int] = None,
+        response_body: Any = None,
+        response_bytes: Optional[int] = None,
+        body_sha256: str = "",
+        elapsed_ms: float = 0.0,
+        error: str = "",
+        request_headers: Optional[Dict[str, Any]] = None,
+        response_headers: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        resp = _body_bytes(response_body)
+        digest = body_sha256 or (hashlib.sha256(resp).hexdigest() if resp else "")
+        with self._lock:
+            self._seq += 1
+            row_id = f"tx-{self._seq:06d}"
+            if len(self._rows) >= self.max_rows:
+                self.dropped += 1
+                return None
+            self._rows.append(TrafficRow(
+                row_id=row_id, at=_now_iso(), source=source or current_source(),
+                method=(method or "GET").upper(), url=redact_url(url),
+                status=int(status or 0),
+                request_bytes=int(request_bytes if request_bytes is not None
+                                   else len(_body_bytes(request_body))),
+                response_bytes=int(response_bytes if response_bytes is not None else len(resp)),
+                body_sha256=digest, elapsed_ms=float(elapsed_ms or 0.0),
+                error=str(error or "")[:256],
+                request_headers=redact_headers(request_headers),
+                response_headers=redact_headers(response_headers),
+                body_snippet=_snippet(response_body),
+            ))
+            return row_id
+
+    def amend_body(self, row_id: str, *, response_bytes: int,
+                   body_sha256: str, snippet: bytes) -> None:
+        """Fill in body facts learned after a row was first recorded."""
+        with self._lock:
+            for row in self._rows:
+                if row.row_id == row_id:
+                    row.response_bytes = int(response_bytes)
+                    row.body_sha256 = body_sha256
+                    row.body_snippet = _snippet(snippet)
+                    return
+
+    @property
+    def rows(self) -> List[TrafficRow]:
+        with self._lock:
+            return list(self._rows)
+
+    def ids_for_url(self, url: str, *, source: str = "", limit: int = 5) -> List[str]:
+        """Most recent row ids whose URL matches ``url`` (fragment-insensitive)."""
+        wanted = redact_url(url)
+        if not wanted:
+            return []
+        hits = [r for r in self.rows if r.url == wanted]
+        if source:
+            same = [r for r in hits if r.source == source]
+            if same:
+                hits = same
+        return [r.row_id for r in hits[-max(1, limit):]]
+
+    def summary(self) -> Dict[str, Any]:
+        rows = self.rows
+        by_source: Dict[str, int] = {}
+        by_status: Dict[str, int] = {}
+        for row in rows:
+            by_source[row.source or "unknown"] = by_source.get(row.source or "unknown", 0) + 1
+            bucket = f"{row.status // 100}xx" if row.status else "error"
+            by_status[bucket] = by_status.get(bucket, 0) + 1
+        return {
+            "total": len(rows), "dropped_over_cap": self.dropped,
+            "cap": self.max_rows,
+            "request_bytes": sum(r.request_bytes for r in rows),
+            "response_bytes": sum(r.response_bytes for r in rows),
+            "by_source": dict(sorted(by_source.items())),
+            "by_status": dict(sorted(by_status.items())),
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"summary": self.summary(),
+                "exchanges": [r.to_dict() for r in self.rows]}
+
+
+@dataclass
+class OutcomeRow:
+    endpoint: str
+    family: str
+    outcome: str
+    reason: str = ""
+    exchange_ids: List[str] = field(default_factory=list)
+    finding_titles: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "endpoint": self.endpoint, "check_family": self.family,
+            "outcome": self.outcome, "reason": self.reason,
+            "exchange_ids": list(self.exchange_ids),
+            "finding_titles": list(self.finding_titles),
+        }
+
+
+class OutcomeMatrix:
+    """Capped (endpoint, check family) -> outcome table.
+
+    When a pair is recorded twice the stronger outcome wins
+    (finding > inconclusive > tested-clean > skipped), so a later clean
+    re-check never erases an earlier finding.
+    """
+
+    def __init__(self, max_rows: int = MAX_OUTCOME_ROWS) -> None:
+        self.max_rows = max(1, int(max_rows))
+        self._rows: Dict[Tuple[str, str], OutcomeRow] = {}
+        self.dropped = 0
+        self._lock = threading.Lock()
+
+    def record(
+        self, endpoint: str, family: str, outcome: str, *,
+        reason: str = "", exchange_ids: Sequence[str] = (),
+        finding_title: str = "",
+    ) -> None:
+        if outcome not in _OUTCOME_RANK or not endpoint or not family:
+            return
+        key = (redact_url(endpoint), str(family))
+        with self._lock:
+            row = self._rows.get(key)
+            if row is None:
+                if len(self._rows) >= self.max_rows:
+                    self.dropped += 1
+                    return
+                row = OutcomeRow(endpoint=key[0], family=key[1], outcome=outcome)
+                self._rows[key] = row
+            if _OUTCOME_RANK[outcome] >= _OUTCOME_RANK[row.outcome]:
+                row.outcome = outcome
+                if reason:
+                    row.reason = str(reason)[:256]
+            for tx in exchange_ids:
+                if tx and tx not in row.exchange_ids and len(row.exchange_ids) < 5:
+                    row.exchange_ids.append(tx)
+            if finding_title and finding_title not in row.finding_titles:
+                row.finding_titles.append(str(finding_title)[:200])
+
+    @property
+    def rows(self) -> List[OutcomeRow]:
+        with self._lock:
+            return sorted(self._rows.values(), key=lambda r: (r.endpoint, r.family))
+
+    def summary(self) -> Dict[str, Any]:
+        rows = self.rows
+        counts = {name: 0 for name in OUTCOMES}
+        endpoints = set()
+        families = set()
+        for row in rows:
+            counts[row.outcome] += 1
+            endpoints.add(row.endpoint)
+            families.add(row.family)
+        tested = counts["tested-clean"] + counts["finding"] + counts["inconclusive"]
+        return {
+            "total_pairs": len(rows), "endpoints": len(endpoints),
+            "check_families": sorted(families), "counts": counts,
+            "tested_pairs": tested,
+            "coverage_percent": round(100.0 * tested / len(rows), 1) if rows else 0.0,
+            "dropped_over_cap": self.dropped, "cap": self.max_rows,
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"summary": self.summary(),
+                "outcomes": [r.to_dict() for r in self.rows]}
+
+
+# ---------------------------------------------------------------------------
+# Active-ledger context
+# ---------------------------------------------------------------------------
+
+_active_ledger: ContextVar[Optional[TrafficLedger]] = ContextVar(
+    "webripper_traffic_ledger", default=None)
+_active_source: ContextVar[str] = ContextVar("webripper_traffic_source", default="")
+
+
+def current_ledger() -> Optional[TrafficLedger]:
+    return _active_ledger.get()
+
+
+def current_source() -> str:
+    return _active_source.get()
+
+
+@contextmanager
+def ledger_context(ledger: Optional[TrafficLedger], source: str = "") -> Iterator[None]:
+    token_l = _active_ledger.set(ledger)
+    token_s = _active_source.set(source or _active_source.get())
+    try:
+        yield
+    finally:
+        _active_ledger.reset(token_l)
+        _active_source.reset(token_s)
+
+
+@contextmanager
+def source_context(source: str) -> Iterator[None]:
+    token = _active_source.set(source)
+    try:
+        yield
+    finally:
+        _active_source.reset(token)
+
+
+def record_exchange(**kwargs: Any) -> Optional[str]:
+    """Record into the active ledger if one is installed; else no-op."""
+    ledger = current_ledger()
+    if ledger is None:
+        return None
+    try:
+        return ledger.record(**kwargs)
+    except Exception:
+        return None
+
+
+def aiohttp_trace_configs() -> list:
+    """Trace configs that feed every aiohttp exchange into the ledger.
+
+    Response bytes are hashed/snippeted from the chunk callback so the
+    body is never re-read or consumed by bookkeeping.
+    """
+    try:
+        import aiohttp
+    except Exception:
+        return []
+
+    async def _start(session, ctx, params):  # noqa: ANN001
+        ctx.wr_started = time.perf_counter()
+        ctx.wr_hash = hashlib.sha256()
+        ctx.wr_snippet = bytearray()
+        ctx.wr_resp_bytes = 0
+
+    async def _chunk(session, ctx, params):  # noqa: ANN001
+        # aiohttp fires this after on_request_end, so amend the row then.
+        chunk = params.chunk or b""
+        ctx.wr_hash.update(chunk)
+        ctx.wr_resp_bytes += len(chunk)
+        if len(ctx.wr_snippet) < MAX_SNIPPET_CHARS:
+            ctx.wr_snippet += chunk[: MAX_SNIPPET_CHARS - len(ctx.wr_snippet)]
+        ledger = current_ledger()
+        row_id = getattr(ctx, "wr_row_id", None)
+        if ledger is not None and row_id:
+            ledger.amend_body(row_id, response_bytes=ctx.wr_resp_bytes,
+                              body_sha256=ctx.wr_hash.hexdigest(),
+                              snippet=bytes(ctx.wr_snippet))
+
+    def _finish(ctx, method, url, status, req_headers, resp_headers, error=""):
+        ctx.wr_row_id = record_exchange(
+            method=method, url=str(url), status=status,
+            request_headers=dict(req_headers or {}),
+            response_headers=dict(resp_headers or {}),
+            response_body=bytes(getattr(ctx, "wr_snippet", b"")),
+            response_bytes=int(getattr(ctx, "wr_resp_bytes", 0)),
+            body_sha256=ctx.wr_hash.hexdigest() if getattr(ctx, "wr_resp_bytes", 0) else "",
+            elapsed_ms=(time.perf_counter() - getattr(ctx, "wr_started", time.perf_counter())) * 1000.0,
+            error=error,
+        )
+
+    async def _end(session, ctx, params):  # noqa: ANN001
+        _finish(ctx, params.method, params.url, params.response.status,
+                params.headers, params.response.headers)
+
+    async def _exc(session, ctx, params):  # noqa: ANN001
+        _finish(ctx, params.method, params.url, 0,
+                params.headers, {}, error=str(params.exception)[:256])
+
+    cfg = aiohttp.TraceConfig()
+    cfg.on_request_start.append(_start)
+    cfg.on_response_chunk_received.append(_chunk)
+    cfg.on_request_end.append(_end)
+    cfg.on_request_exception.append(_exc)
+    return [cfg]
+
+
+# ---------------------------------------------------------------------------
+# Deriving coverage + finding references from a finished report
+# ---------------------------------------------------------------------------
+
+def bind_finding_exchanges(recon: Any, ledger: TrafficLedger) -> int:
+    """Attach ``metadata['exchange_ids']`` to findings by URL match."""
+    bound = 0
+    for result in getattr(recon, "scan_results", []) or []:
+        source = getattr(result, "scanner_name", "") or ""
+        for finding in getattr(result, "findings", []) or []:
+            if not isinstance(getattr(finding, "metadata", None), dict):
+                finding.metadata = {}
+            if finding.metadata.get("exchange_ids"):
+                bound += 1
+                continue
+            ids = ledger.ids_for_url(getattr(finding, "url", "") or "", source=source)
+            if ids:
+                finding.metadata["exchange_ids"] = ids
+                bound += 1
+    return bound
+
+
+def build_outcome_matrix(recon: Any, ledger: TrafficLedger,
+                         matrix: Optional[OutcomeMatrix] = None) -> OutcomeMatrix:
+    """Derive per-endpoint outcomes from scan results + recorded traffic.
+
+    For each check family (scanner) and each known endpoint:
+    a finding on that endpoint wins; else traffic from that family to the
+    endpoint means tested-clean (or inconclusive on 5xx/transport error);
+    else the pair is recorded as skipped with the reason, which is what
+    makes the coverage denominator honest.
+    """
+    matrix = matrix or OutcomeMatrix()
+    endpoints: List[str] = []
+    seen = set()
+
+    def _add(url: Any) -> None:
+        clean = redact_url(str(url or ""))
+        if clean.startswith(("http://", "https://")) and clean not in seen:
+            seen.add(clean)
+            endpoints.append(clean)
+
+    rip = getattr(recon, "rip_report", None)
+    if rip is not None:
+        for page in getattr(rip, "pages", []) or []:
+            _add(page)
+        for f in getattr(rip, "files", []) or []:
+            _add(getattr(f, "url", ""))
+        for req in getattr(rip, "captured_requests", []) or []:
+            if isinstance(req, dict):
+                _add(req.get("url", ""))
+    _add(getattr(recon, "url", ""))
+    for row in ledger.rows:
+        _add(row.url)
+    for result in getattr(recon, "scan_results", []) or []:
+        for finding in getattr(result, "findings", []) or []:
+            _add(getattr(finding, "url", ""))
+    endpoints = endpoints[:1000]
+
+    traffic_by_source: Dict[str, Dict[str, List[TrafficRow]]] = {}
+    for row in ledger.rows:
+        traffic_by_source.setdefault(row.source, {}).setdefault(row.url, []).append(row)
+
+    for result in getattr(recon, "scan_results", []) or []:
+        family = getattr(result, "scanner_name", "") or "unknown"
+        finding_urls: Dict[str, List[str]] = {}
+        for finding in getattr(result, "findings", []) or []:
+            clean = redact_url(getattr(finding, "url", "") or "")
+            if clean:
+                finding_urls.setdefault(clean, []).append(getattr(finding, "title", ""))
+        family_traffic = traffic_by_source.get(family, {})
+        for endpoint in endpoints:
+            rows = family_traffic.get(endpoint, [])
+            ids = [r.row_id for r in rows[-5:]]
+            if endpoint in finding_urls:
+                matrix.record(endpoint, family, "finding",
+                              reason="check produced a finding on this endpoint",
+                              exchange_ids=ids,
+                              finding_title=finding_urls[endpoint][0])
+            elif rows:
+                bad = [r for r in rows if r.status >= 500 or r.error]
+                if bad and len(bad) == len(rows):
+                    matrix.record(endpoint, family, "inconclusive",
+                                  reason="only server/transport errors observed",
+                                  exchange_ids=ids)
+                else:
+                    matrix.record(endpoint, family, "tested-clean",
+                                  reason="check ran, no finding on this endpoint",
+                                  exchange_ids=ids)
+            else:
+                matrix.record(endpoint, family, "skipped",
+                              reason="no request from this check family to this endpoint")
+    return matrix

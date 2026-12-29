@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
+from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
 from .endpoints import (
@@ -277,6 +278,7 @@ class CORSScanner(BaseScanner):
         urls_to_test = self._collect_urls_to_test(base_url, target_url)
 
         async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,
             headers=headers,

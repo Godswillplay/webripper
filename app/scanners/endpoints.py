@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from .base import BaseScanner
+from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
 
 
@@ -1206,6 +1207,7 @@ class EndpointScanner(BaseScanner):
         delay = self._effective_delay()
 
         async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,
             headers=headers,

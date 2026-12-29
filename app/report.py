@@ -13,7 +13,7 @@ import json
 import math
 import os
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -452,6 +452,614 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
         "downgraded_count": downgraded_count,
         "groups": groups,
     }
+
+
+# ---------------------------------------------------------------------------
+# Prioritization / risk scoring, executive summary, trend (round 9)
+#
+# One deterministic 0-100 priority score per finding, comparable across
+# every lane (web scanners, specialist modules, external tools, live
+# lanes): CVSS base, effective (post-gate) confidence, tier, known-
+# exploited / EPSS / public-exploit signals, attack-chain membership,
+# exposure, breadth and age. Every point is explained by a named factor
+# so a human can audit the ranking; factor details are fixed strings and
+# numbers only, never raw metadata values, so scoring cannot leak a
+# credential that happened to ride in finding metadata.
+# ---------------------------------------------------------------------------
+
+_PRIORITY_BANDS = (  # (band, min score, remediation SLA days or None)
+    ("P1", 75.0, 7), ("P2", 55.0, 30), ("P3", 35.0, 90),
+    ("P4", 15.0, 180), ("P5", 0.0, None),
+)
+_CONFIDENCE_POINTS = {"VERIFIED": 15.0, "LIKELY": 8.0, "POSSIBLE": 2.0,
+                      "INFO": 0.0}
+_TIER_POINTS = {"proof-gated": 3.0, "operator-confirmed": 5.0,
+                "observed": 0.0, "simulated": -5.0}
+_SEVERITY_CVSS_FALLBACK = {"CRITICAL": 9.5, "HIGH": 7.5, "MEDIUM": 5.0,
+                           "LOW": 3.0, "INFO": 0.0}
+
+
+def _truthy_signal(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return math.isfinite(value) and value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in (
+            "true", "yes", "y", "1", "listed", "known-exploited",
+            "known_exploited", "kev", "public", "available", "functional",
+            "weaponized", "high")
+    if isinstance(value, (dict, list, tuple, set)):
+        return bool(value)
+    return False
+
+
+def _signal(meta: Dict[str, Any], *keys: str) -> bool:
+    return any(_truthy_signal(meta.get(k)) for k in keys if k in meta)
+
+
+def _parse_moment(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = _clean_text(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = datetime.combine(date.fromisoformat(text[:10]),
+                                      datetime.min.time())
+        except ValueError:
+            return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _finding_age_days(finding: Finding,
+                      reference_time: Any = None) -> Optional[float]:
+    meta = _meta_dict(finding)
+    age = _safe_float(meta.get("age_days"), -1.0)
+    if age >= 0:
+        return age
+    first_seen = _parse_moment(meta.get("first_seen"))
+    if first_seen is None:
+        return None
+    ref = _parse_moment(reference_time) or datetime.now(timezone.utc)
+    return max(0.0, (ref - first_seen).total_seconds() / 86400.0)
+
+
+def score_finding_priority(finding: Finding, in_chain: bool = False,
+                           reference_time: Any = None) -> Dict[str, Any]:
+    """Deterministic cross-lane priority score (0-100) with rationale.
+
+    Confidence is the *effective* confidence after the proof/receipt
+    gate, so a finding claiming VERIFIED without proof scores exactly
+    like the POSSIBLE finding it is reported as. Tier stays orthogonal:
+    operator-confirmed adds, simulated subtracts.
+    """
+    meta = _meta_dict(finding)
+    severity = _sev_value(finding)
+    conf, _proof, downgraded = _effective_confidence(finding)
+    tier = _clean_text(getattr(finding, "tier", "") or
+                       meta.get("tier") or "observed").lower()
+    if tier not in _TIER_POINTS or downgraded:
+        tier = "observed" if downgraded else (
+            "proof-gated" if conf == "VERIFIED" else "observed")
+    try:
+        cvss = float(score_finding(finding).score)
+    except Exception:
+        cvss = _SEVERITY_CVSS_FALLBACK[severity]
+    if not math.isfinite(cvss) or not 0.0 <= cvss <= 10.0:
+        cvss = _SEVERITY_CVSS_FALLBACK[severity]
+
+    factors: List[Dict[str, Any]] = []
+
+    def add(name: str, points: float, detail: str) -> None:
+        if points:
+            factors.append({"name": name, "points": round(points, 1),
+                            "detail": detail})
+
+    add("cvss", cvss * 6.0, f"CVSS {cvss:.1f} x 6")
+    add("confidence", _CONFIDENCE_POINTS.get(conf, 0.0),
+        f"effective confidence {conf}")
+    add("tier", _TIER_POINTS.get(tier, 0.0), f"tier {tier}")
+    if _signal(meta, "kev", "known_exploited", "cisa_kev", "in_kev",
+               "kev_listed"):
+        add("known_exploited", 15.0, "listed as known-exploited (KEV)")
+    epss = _safe_float(meta.get("epss", meta.get("epss_score")), 0.0)
+    if epss > 1.0:
+        epss = epss / 100.0 if epss <= 100.0 else 0.0
+    if epss > 0:
+        add("epss", min(1.0, epss) * 10.0,
+            f"EPSS {min(1.0, epss):.2f} x 10")
+    if _signal(meta, "exploit_available", "public_exploit") or \
+            _clean_text(meta.get("exploit_maturity")).lower() in (
+                "functional", "weaponized", "high"):
+        add("public_exploit", 8.0, "public/functional exploit signal")
+    if in_chain:
+        add("attack_chain", 8.0, "member of a correlated attack chain")
+    exposure = _clean_text(meta.get("exposure")).lower()
+    if exposure in ("internet", "internet-facing", "internet_facing",
+                    "public", "external", "unauthenticated") or _signal(
+            meta, "internet_facing", "publicly_exposed"):
+        add("exposure", 5.0, "internet-facing / publicly exposed")
+    if _signal(meta, "requires_auth", "authenticated_only", "auth_required"):
+        add("auth_required", -3.0, "requires authentication")
+    breadth = 0.0
+    for key in ("affected_count", "affected_assets", "instance_count",
+                "instances", "occurrences", "duplicate_count"):
+        breadth = max(breadth, _safe_float(meta.get(key), 0.0))
+    if breadth > 1:
+        add("breadth", min(5.0, math.log2(breadth + 1)),
+            f"{int(breadth)} affected instance(s)/asset(s)")
+    age = _finding_age_days(finding, reference_time)
+    if age is not None and age >= 7:
+        add("age", min(5.0, age / 30.0),
+            f"open for {int(age)} day(s)")
+
+    score = round(max(0.0, min(100.0,
+                                sum(f["points"] for f in factors))), 1)
+    band, sla = "P5", None
+    for name, floor, days in _PRIORITY_BANDS:
+        if score >= floor:
+            band, sla = name, days
+            break
+    return {"score": score, "band": band, "sla_days": sla,
+            "cvss": round(cvss, 1), "severity": severity,
+            "confidence": conf, "tier": tier,
+            "age_days": (round(age, 1) if age is not None else None),
+            "sla_breached": bool(sla is not None and age is not None
+                                 and age > sla),
+            "factors": factors}
+
+
+def _redacted_text(value: Any, limit: int = 200) -> str:
+    from .renderers import redact_text
+    return _clip(redact_text(_clean_text(value)), limit)
+
+
+def _chain_member_keys(report: Any) -> Tuple[set, set]:
+    ids, keys = set(), set()
+    for chain in getattr(report, "attack_chains", None) or []:
+        for step in getattr(chain, "steps", None) or []:
+            member = getattr(step, "finding", None)
+            if member is None:
+                continue
+            ids.add(id(member))
+            keys.add((_clean_text(getattr(member, "category", "")).lower(),
+                      _clean_text(getattr(member, "title", "")).lower(),
+                      _clean_text(getattr(member, "url", "") or
+                                  getattr(member, "file_path", ""))))
+    return ids, keys
+
+
+def _lane_findings(report_or_findings: Any) -> List[Tuple[str, Finding]]:
+    """(lane, finding) pairs for a ReconReport or a bare finding list."""
+    scans = getattr(report_or_findings, "scan_results", None)
+    if scans is None:
+        return [(_clean_text(getattr(f, "category", "")) or "unknown", f)
+                for f in (report_or_findings or [])]
+    pairs = []
+    for sr in scans or []:
+        lane = _clean_text(getattr(sr, "scanner_name", "")) or "unknown"
+        pairs.extend((lane, f) for f in (getattr(sr, "findings", None)
+                                         or []))
+    return pairs
+
+
+def build_priority_queue(report_or_findings: Any,
+                         limit: int = 100) -> Dict[str, Any]:
+    """All findings from all lanes in one ranked remediation queue."""
+    with _confidence_cache():
+        return _build_priority_queue(report_or_findings, limit)
+
+
+def _build_priority_queue(report_or_findings: Any,
+                          limit: int = 100) -> Dict[str, Any]:
+    reference = (getattr(report_or_findings, "end_time", "") or
+                 getattr(report_or_findings, "start_time", ""))
+    chain_ids, chain_keys = _chain_member_keys(report_or_findings)
+    entries = []
+    for lane, finding in _lane_findings(report_or_findings):
+        key = (_clean_text(getattr(finding, "category", "")).lower(),
+               _clean_text(getattr(finding, "title", "")).lower(),
+               _clean_text(getattr(finding, "url", "") or
+                           getattr(finding, "file_path", "")))
+        in_chain = id(finding) in chain_ids or key in chain_keys
+        scored = score_finding_priority(finding, in_chain=in_chain,
+                                        reference_time=reference)
+        meta = _meta_dict(finding)
+        entries.append({
+            "lane": lane,
+            "category": _redacted_text(getattr(finding, "category", ""), 80),
+            "title": _redacted_text(getattr(finding, "title", ""), 200),
+            "url": redact_url(_strip_userinfo(
+                getattr(finding, "url", ""))),
+            "file_path": _redacted_text(
+                getattr(finding, "file_path", ""), 200),
+            "cwe": _redacted_text(meta.get("cwe", ""), 40),
+            "remediation": _redacted_text(
+                getattr(finding, "remediation", ""), 300),
+            "in_attack_chain": in_chain,
+            **scored,
+        })
+    # Deterministic total order: score, then severity/CVSS, then identity.
+    entries.sort(key=lambda e: (-e["score"], -_SEVERITY_WEIGHTS[e["severity"]],
+                                -e["cvss"], e["lane"], e["category"],
+                                e["title"], e["url"], e["file_path"]))
+    counts = {band: 0 for band, _floor, _days in _PRIORITY_BANDS}
+    for entry in entries:
+        counts[entry["band"]] += 1
+    total = len(entries)
+    capped = entries[:max(0, limit)] if limit else entries
+    for rank, entry in enumerate(capped, 1):
+        entry["rank"] = rank
+    return {"total": total, "shown": len(capped),
+            "truncated": len(capped) < total,
+            "counts_by_band": counts,
+            "sla_breached": sum(1 for e in entries if e["sla_breached"]),
+            "entries": capped}
+
+
+def _trend_finding_rows(rows: Any, limit: int = 20) -> List[Dict[str, Any]]:
+    out = []
+    for row in _as_list(rows)[:limit]:
+        if not isinstance(row, dict):
+            continue
+        out.append({
+            "title": _redacted_text(row.get("title", ""), 200),
+            "severity": (_clean_text(row.get("severity", "")).upper()
+                         if _clean_text(row.get("severity", "")).upper()
+                         in _SEVERITY_WEIGHTS else "INFO"),
+            "url": redact_url(_strip_userinfo(row.get("url", ""))),
+        })
+    return out
+
+
+def build_trend_summary(engagement: Any) -> Dict[str, Any]:
+    """Normalize an engagement record/diff into a report-ready trend.
+
+    Direction weighs severity transitions as well as new/fixed counts:
+    a persisting finding that escalated is a regression even when the
+    finding count is flat.
+    """
+    engagement = _as_dict(engagement)
+    diff = _as_dict(engagement.get("diff"))
+    if not diff:
+        return {"available": False, "direction": "unknown",
+                "new": 0, "fixed": 0, "persisting": 0,
+                "escalated": 0, "deescalated": 0,
+                "new_findings": [], "fixed_findings": [],
+                "severity_transitions": []}
+    summary = _as_dict(diff.get("summary"))
+    transitions = []
+    escalated = deescalated = 0
+    for row in _as_list(diff.get("severity_transitions")):
+        if not isinstance(row, dict):
+            continue
+        frm = _clean_text(row.get("from", "")).upper()
+        to = _clean_text(row.get("to", "")).upper()
+        if frm not in _SEVERITY_WEIGHTS or to not in _SEVERITY_WEIGHTS:
+            continue
+        if _SEVERITY_WEIGHTS[to] > _SEVERITY_WEIGHTS[frm]:
+            escalated += 1
+        elif _SEVERITY_WEIGHTS[to] < _SEVERITY_WEIGHTS[frm]:
+            deescalated += 1
+        if len(transitions) < 20:
+            transitions.append({
+                "title": _redacted_text(row.get("title", ""), 200),
+                "from": frm, "to": to,
+                "url": redact_url(_strip_userinfo(row.get("url", "")))})
+    new = _safe_int(summary.get("new", len(_as_list(diff.get("new_findings")))))
+    fixed = _safe_int(summary.get(
+        "fixed", len(_as_list(diff.get("fixed_findings")))))
+    persisting = _safe_int(summary.get(
+        "persisting", len(_as_list(diff.get("persisting_findings")))))
+    if summary.get("first_run") or engagement.get("previous_run_id") is None \
+            and "previous_run_id" in engagement:
+        direction = "first-run"
+    else:
+        worse = new + escalated
+        better = fixed + deescalated
+        if worse and better:
+            direction = "mixed"
+        elif worse:
+            direction = "worsening"
+        elif better:
+            direction = "improving"
+        else:
+            direction = "stable"
+    trend = _as_dict(engagement.get("trend"))
+    runs = [r for r in _as_list(trend.get("runs")) if isinstance(r, dict)]
+    return {
+        "available": True, "direction": direction,
+        "run_id": engagement.get("run_id"),
+        "previous_run_id": engagement.get("previous_run_id"),
+        "new": new, "fixed": fixed, "persisting": persisting,
+        "net_change": new - fixed,
+        "escalated": escalated, "deescalated": deescalated,
+        "new_surface": _safe_int(summary.get("new_surface", 0)),
+        "removed_surface": _safe_int(summary.get("removed_surface", 0)),
+        "new_findings": _trend_finding_rows(diff.get("new_findings")),
+        "fixed_findings": _trend_finding_rows(diff.get("fixed_findings")),
+        "severity_transitions": transitions,
+        "runs": [_json_safe(r) for r in runs[-20:]],
+    }
+
+
+def build_executive_summary(report: ReconReport) -> Dict[str, Any]:
+    """Deterministic executive summary: posture, narrative, top risks,
+    remediation roadmap, coverage caveats and trend. No AI required;
+    the optional AI narrative remains a separate, labelled section."""
+    with _confidence_cache():
+        return _build_executive_summary(report)
+
+
+def _build_executive_summary(report: ReconReport,
+                             queue: Optional[Dict[str, Any]] = None
+                             ) -> Dict[str, Any]:
+    pairs = _lane_findings(report)
+    findings = [f for _lane, f in pairs]
+    if queue is None:
+        queue = _build_priority_queue(report, limit=0)
+    entries = queue["entries"]
+    severity_counts = _count_severities(findings)
+    confidence_counts = {c: 0 for c in _CONFIDENCE_ORDER}
+    downgraded = 0
+    for finding in findings:
+        conf, _proof, was_downgraded = _effective_confidence(finding)
+        confidence_counts[conf] = confidence_counts.get(conf, 0) + 1
+        downgraded += 1 if was_downgraded else 0
+    lane_counts: Dict[str, int] = {}
+    for lane, _finding in pairs:
+        lane_counts[lane] = lane_counts.get(lane, 0) + 1
+    lane_counts = dict(sorted(lane_counts.items(),
+                              key=lambda kv: (-kv[1], kv[0])))
+    bands = queue["counts_by_band"]
+    unreachable = bool(getattr(report, "unreachable", False))
+    if unreachable and not findings:
+        posture = "inconclusive"
+    elif bands["P1"]:
+        posture = "critical"
+    elif bands["P2"]:
+        posture = "elevated"
+    elif bands["P3"]:
+        posture = "moderate"
+    elif findings:
+        posture = "low"
+    else:
+        posture = "no-findings"
+
+    caveats: List[str] = []
+    if unreachable:
+        caveats.append("Target was unreachable; absence of findings is "
+                       "not evidence of a clean result.")
+    candidate = _as_dict(_as_dict(
+        getattr(report, "candidate_queue", None)).get("summary"))
+    if candidate and not candidate.get("complete", True):
+        caveats.append(
+            f"Candidate queue incomplete: "
+            f"{_safe_int(candidate.get('incomplete', 0))} unresolved "
+            f"lead(s); the result is not clean.")
+    coverage = _as_dict(getattr(report, "specialist_coverage", None))
+    if not coverage:
+        try:
+            from .specialist_registry import build_specialist_coverage
+            coverage = build_specialist_coverage(report)
+        except Exception:
+            coverage = {}
+    cov_summary = _as_dict(coverage.get("summary"))
+    if _safe_int(cov_summary.get("skipped", 0)):
+        caveats.append(
+            f"{_safe_int(cov_summary.get('skipped', 0))} specialist "
+            f"lane(s) were skipped; those areas were not assessed.")
+    if downgraded:
+        caveats.append(
+            f"{downgraded} finding(s) claimed VERIFIED without valid "
+            f"proof and were downgraded to POSSIBLE; they are scored "
+            f"and counted as POSSIBLE.")
+    anomaly_count = len(getattr(report, "all_anomalies", []) or [])
+    if anomaly_count:
+        caveats.append(
+            f"{anomaly_count} operational anomaly(ies) recorded "
+            f"separately; anomalies are never counted as findings.")
+    coverage_complete = not (unreachable or
+                             (candidate and
+                              not candidate.get("complete", True)) or
+                             _safe_int(cov_summary.get("skipped", 0)))
+
+    target = redact_url(_strip_userinfo(getattr(report, "url", "")))
+    total = len(findings)
+    if posture == "inconclusive":
+        headline = (f"Inconclusive: target unreachable, no findings "
+                    f"could be recorded for {target or 'the target'}.")
+    elif total == 0:
+        headline = ("No findings recorded"
+                    + ("" if coverage_complete else
+                       ", but coverage was incomplete")
+                    + f" for {target or 'the target'}.")
+    else:
+        headline = (f"{posture.capitalize()} posture: {total} finding(s) "
+                    f"({severity_counts.get('CRITICAL', 0)} critical, "
+                    f"{severity_counts.get('HIGH', 0)} high) across "
+                    f"{len(lane_counts)} lane(s); {bands['P1']} require "
+                    f"P1 remediation within 7 days.")
+    sentences = [headline]
+    if total:
+        sentences.append(
+            f"Confidence: {confidence_counts['VERIFIED']} verified, "
+            f"{confidence_counts['LIKELY']} likely, "
+            f"{confidence_counts['POSSIBLE']} possible. "
+            f"Priority bands: " + ", ".join(
+                f"{band}={bands[band]}" for band in bands) + ".")
+        if entries:
+            top = entries[0]
+            sentences.append(
+                f"Top risk: \"{top['title']}\" ({top['severity']}, "
+                f"{top['confidence']}, priority {top['score']:.0f}/100 "
+                f"{top['band']}, lane {top['lane']}).")
+        chains = getattr(report, "attack_chains", None) or []
+        if chains:
+            sentences.append(
+                f"{len(chains)} attack chain(s) correlate individual "
+                f"findings into multi-step paths; chain members are "
+                f"boosted in the priority queue.")
+        if queue["sla_breached"]:
+            sentences.append(
+                f"{queue['sla_breached']} finding(s) are past their "
+                f"remediation SLA based on first-seen age.")
+    trend = build_trend_summary(getattr(report, "engagement", None))
+    if trend["available"] and trend["direction"] != "first-run":
+        sentences.append(
+            f"Versus the previous run: {trend['new']} new, "
+            f"{trend['fixed']} fixed, {trend['persisting']} persisting, "
+            f"{trend['escalated']} escalated ({trend['direction']}).")
+    elif trend["available"]:
+        sentences.append("First recorded run for this target; no "
+                         "previous run to trend against.")
+    roadmap = []
+    for band, _floor, sla in _PRIORITY_BANDS:
+        band_entries = [e for e in entries if e["band"] == band]
+        roadmap.append({
+            "band": band, "count": len(band_entries), "sla_days": sla,
+            "action": (f"Remediate within {sla} day(s)" if sla else
+                       "Review next cycle"),
+            "examples": [e["title"] for e in band_entries[:3]],
+        })
+    try:
+        grade = _clean_text(report.risk_score) or "?"
+    except Exception:
+        grade = "?"
+    return {
+        "target": target, "posture": posture, "grade": grade,
+        "headline": headline, "narrative": " ".join(sentences),
+        "total_findings": total,
+        "counts_by_severity": severity_counts,
+        "counts_by_confidence": confidence_counts,
+        "counts_by_lane": lane_counts,
+        "counts_by_band": bands,
+        "top_risks": entries[:5],
+        "remediation_roadmap": roadmap,
+        "attack_chains": len(getattr(report, "attack_chains", None) or []),
+        "downgraded_count": downgraded,
+        "anomaly_count": anomaly_count,
+        "sla_breached": queue["sla_breached"],
+        "coverage_complete": coverage_complete,
+        "caveats": caveats,
+        "trend": trend,
+    }
+
+
+def _render_priority_queue_html(queue: Dict[str, Any]) -> str:
+    queue = _as_dict(queue)
+    entries = [e for e in _as_list(queue.get("entries"))
+               if isinstance(e, dict)]
+    if not entries:
+        return ""
+    rows = ""
+    for e in entries:
+        factors = "; ".join(
+            f"{_esc(f.get('name', ''))} {float(f.get('points', 0)):+.0f}"
+            for f in _as_list(e.get("factors")) if isinstance(f, dict))
+        sla = (f"{_esc(e.get('sla_days'))}d" if e.get("sla_days")
+               else "next cycle")
+        if e.get("sla_breached"):
+            sla += " (BREACHED)"
+        rows += (
+            f"<tr><td>{_esc(e.get('rank', ''))}</td>"
+            f"<td><strong>{_esc(e.get('band', ''))}</strong> "
+            f"{_safe_float(e.get('score')):.0f}/100</td>"
+            f"<td>{_esc(e.get('severity', ''))}</td>"
+            f"<td>{_esc(e.get('confidence', ''))}</td>"
+            f"<td class='mono'>{_esc(e.get('lane', ''))}</td>"
+            f"<td><strong>{_esc(e.get('title', ''))}</strong>"
+            f"<br><span class='mono dim' style='font-size:11px'>"
+            f"{_esc(e.get('url') or e.get('file_path', ''))}</span></td>"
+            f"<td>{sla}</td><td class='dim'>{factors}</td></tr>\n")
+    truncated = (f"<p class='dim'>Showing {len(entries)} of "
+                 f"{_safe_int(queue.get('total', 0))} findings; full "
+                 f"queue in the JSON report.</p>"
+                 if queue.get("truncated") else "")
+    return (
+        '<section id="priority-queue">\n<h2>Remediation Priority Queue</h2>\n'
+        '<p class="section-note">Every finding from every lane in one '
+        'ranked queue. Score = CVSS, effective confidence, tier, '
+        'known-exploited/EPSS/exploit signals, attack-chain membership, '
+        'exposure, breadth and age; each factor is shown.</p>\n'
+        '<table class="wide-table"><thead><tr><th>#</th><th>Priority</th>'
+        '<th>Severity</th><th>Confidence</th><th>Lane</th><th>Finding</th>'
+        '<th>SLA</th><th>Score factors</th></tr></thead><tbody>\n'
+        f"{rows}</tbody></table>\n{truncated}</section>\n")
+
+
+def _render_trend_html(trend: Dict[str, Any]) -> str:
+    trend = _as_dict(trend)
+    if not trend.get("available"):
+        return ""
+    out = ('<section id="trend">\n<h2>Trend vs Previous Run</h2>\n'
+           f"<p>Direction: <strong>{_esc(trend.get('direction', ''))}</strong> "
+           f"— {_esc(trend.get('new', 0))} new, "
+           f"{_esc(trend.get('fixed', 0))} fixed, "
+           f"{_esc(trend.get('persisting', 0))} persisting, "
+           f"{_esc(trend.get('escalated', 0))} escalated, "
+           f"{_esc(trend.get('deescalated', 0))} de-escalated; surface "
+           f"+{_esc(trend.get('new_surface', 0))}/"
+           f"-{_esc(trend.get('removed_surface', 0))}.</p>\n")
+    for label, key in (("New findings", "new_findings"),
+                       ("Fixed findings", "fixed_findings")):
+        rows = [r for r in _as_list(trend.get(key)) if isinstance(r, dict)]
+        if rows:
+            out += f"<h3>{label}</h3><ul>\n" + "".join(
+                f"<li>[{_esc(r.get('severity', ''))}] "
+                f"<strong>{_esc(r.get('title', ''))}</strong> "
+                f"<span class='mono dim'>{_esc(r.get('url', ''))}</span></li>\n"
+                for r in rows) + "</ul>\n"
+    transitions = [t for t in _as_list(trend.get("severity_transitions"))
+                   if isinstance(t, dict)]
+    if transitions:
+        out += "<h3>Severity transitions</h3><ul>\n" + "".join(
+            f"<li><strong>{_esc(t.get('title', ''))}</strong>: "
+            f"{_esc(t.get('from', ''))} → {_esc(t.get('to', ''))}</li>\n"
+            for t in transitions) + "</ul>\n"
+    runs = [r for r in _as_list(trend.get("runs")) if isinstance(r, dict)]
+    if len(runs) > 1:
+        out += ('<table class="wide-table"><thead><tr><th>Run</th>'
+                '<th>Recorded</th><th>Findings</th><th>Risk weight</th>'
+                '</tr></thead><tbody>\n' + "".join(
+                    f"<tr><td>{_esc(r.get('run_id', ''))}</td>"
+                    f"<td class='mono'>{_esc(r.get('recorded_at', ''))}</td>"
+                    f"<td>{_esc(r.get('finding_count', 0))}</td>"
+                    f"<td>{_esc(r.get('risk_weight', 0))}</td></tr>\n"
+                    for r in runs) + "</tbody></table>\n")
+    return out + "</section>\n"
+
+
+def _render_executive_summary_html(executive: Dict[str, Any]) -> str:
+    executive = _as_dict(executive)
+    if not executive:
+        return ""
+    out = (f"<p><strong>{_esc(executive.get('headline', ''))}</strong></p>\n"
+           f"<p>{_esc(executive.get('narrative', ''))}</p>\n")
+    roadmap = [r for r in _as_list(executive.get("remediation_roadmap"))
+               if isinstance(r, dict) and _safe_int(r.get("count", 0))]
+    if roadmap:
+        out += ('<table class="wide-table"><thead><tr><th>Band</th>'
+                '<th>Findings</th><th>Action</th><th>Examples</th></tr>'
+                '</thead><tbody>\n' + "".join(
+                    f"<tr><td><strong>{_esc(r.get('band', ''))}</strong></td>"
+                    f"<td>{_esc(r.get('count', 0))}</td>"
+                    f"<td>{_esc(r.get('action', ''))}</td>"
+                    "<td>" + _esc("; ".join(
+                        _clean_text(x)
+                        for x in _as_list(r.get("examples"))))
+                    + "</td></tr>\n"
+                    for r in roadmap) + "</tbody></table>\n")
+    caveats = _as_list(executive.get("caveats"))
+    if caveats:
+        out += ('<p class="section-note">Coverage caveats:</p><ul>\n'
+                + "".join(f"<li>{_esc(c)}</li>\n" for c in caveats)
+                + "</ul>\n")
+    return out
 
 
 def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
@@ -1030,6 +1638,8 @@ def _generate_html_report(report: ReconReport) -> str:
     findings = report.all_findings
     severity_counts = _count_severities(findings)
     findings_summary = build_findings_summary(findings)
+    priority_queue = _build_priority_queue(report)
+    executive = _build_executive_summary(report, queue=priority_queue)
     anomaly_summary = build_anomaly_summary(getattr(report, "all_anomalies", []) or [])
     all_verified = [
         f for f in findings
@@ -1079,6 +1689,8 @@ def _generate_html_report(report: ReconReport) -> str:
   <div class="nav-title">SECTIONS</div>
   <a href="#summary">Executive Summary</a>
   <a href="#findings-summary">Findings Summary</a>
+  {"<a href='#priority-queue'>Priority Queue</a>" if priority_queue["entries"] else ""}
+  {"<a href='#trend'>Trend vs Previous Run</a>" if executive["trend"]["available"] else ""}
   {"<a href='#anomalies' style='color:#94a3b8'>⚠️ Anomalies (" + str(anomaly_summary["total"]) + ")</a>" if anomaly_summary["total"] else ""}
   {"<a href='#verified-proofs' style='color:#22c55e;font-weight:bold'>🛡️ Verified Proofs</a>" if all_verified else ""}
   {"<a href='#chains'>⚡ Attack Chains</a>" if report.attack_chains else ""}
@@ -1155,6 +1767,7 @@ def _generate_html_report(report: ReconReport) -> str:
   <div class="stat"><div class="stat-num">{len(report.attack_chains or [])}</div><div class="stat-label">Attack Chains</div></div>
   <div class="stat"><div class="stat-num">{anomaly_summary["total"]}</div><div class="stat-label">Anomalies (Non-Vuln)</div></div>
 </div>
+{_render_executive_summary_html(executive)}
 {f'''
 <div class="ai-summary-card" style="margin-top: 1.5rem; padding: 1.2rem; background: rgba(0, 255, 170, 0.05); border-left: 4px solid #00ffaa; border-radius: 4px;">
   <h3 style="color: #00ffaa; margin-top: 0; display: flex; align-items: center; gap: 8px;">
@@ -1169,6 +1782,8 @@ def _generate_html_report(report: ReconReport) -> str:
 """
 
     # Findings Summary grouped by confidence (VERIFIED first) with proof attached indicator
+    html += _render_priority_queue_html(priority_queue)
+    html += _render_trend_html(executive["trend"])
     html += _render_findings_summary_html(findings_summary)
     html += _render_hypothesis_section_html(report)
     html += _render_orchestration_html(report)
@@ -1643,6 +2258,8 @@ def generate_json_report(report: ReconReport) -> str:
 
 def _generate_json_report(report: ReconReport) -> str:
     findings_summary = build_findings_summary(report.all_findings)
+    priority_queue = _build_priority_queue(report)
+    executive = _build_executive_summary(report, queue=priority_queue)
     anomaly_summary = build_anomaly_summary(getattr(report, "all_anomalies", []) or [])
     try:
         raw = report.to_dict()
@@ -1674,6 +2291,9 @@ def _generate_json_report(report: ReconReport) -> str:
         "start_time": raw.get("start_time", ""),
         "end_time": raw.get("end_time", ""),
         "risk_score": raw.get("risk_score", "A"),
+        "executive_summary": executive,
+        "priority_queue": priority_queue,
+        "trend": executive["trend"],
         "findings_summary": findings_summary,
         "anomaly_summary": anomaly_summary,
         "anomalies": anomaly_summary["items"],

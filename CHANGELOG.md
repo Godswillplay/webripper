@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to WebRipper are recorded here. The version below is
+`app.__version__`, the single source of truth for the package version,
+`webripper --version`, and the distribution metadata.
+
+## Unreleased
+
+- Release readiness (improvement round 10): `pyproject.toml` packaging with
+  a `webripper` console script, `python -m app` entry point, package data
+  (template corpus, offline intel DB/data, skill packs, example plan, icon)
+  included in wheel and sdist, `packaging`/`yarl` declared as direct
+  dependencies, and this changelog.
+
+## 5.0.0
+
+Current release line. Includes improvement rounds 1–9 on top of the
+universal-toolkit build:
+
+- Round 9: EPSS/KEV intel prioritization, stale-intel handling and DB
+  integrity verification; authorized live checks for cloud/mobile/container
+  lanes; template corpus expanded 44 → 154 original checks; reporting depth
+  (executive summary, cross-lane priority queue, trend vs previous run).
+- Round 8: unified specialist registry and coverage accounting, combined
+  multi-lane runs, measured ground-truth detection harness, hardening
+  (redaction leaks, ReDoS, deep-JSON recursion, wrong-type crashes,
+  placeholder false positives), and specialist-module performance bounds.
+- Round 7: offline specialist lanes for privacy/compliance, blockchain/Web3,
+  database, and email/messaging security over provided data.
+- Round 6: offline specialist lanes for IoT/OT, OSINT/social-engineering
+  defense, physical/hardware, and wireless/RF.
+- Round 5: offline specialist lanes for forensics/IR, container/Kubernetes,
+  crypto/TLS, and network/Active Directory.
+- Round 4: AI/LLM, cloud, mobile, and supply-chain depth lanes.
+- Round 3: detection depth (SSTI, CRLF, modern JWT/OAuth, ACL path
+  normalization), API depth (gRPC/GraphQL, mass assignment, BOPLA/BFLA),
+  auth/session depth, and resilience (cancellable backoff, memory bounds,
+  checkpoint fixes).
+- Round 2: documentation/CLI reconciliation, report-generation hardening
+  (escaping, strict JSON, SARIF validity, redaction), self-security
+  (credential redaction, flag/SSRF/formula injection blocks), CLI UX
+  validation.
+- Round 1: core bug fixes, false-positive tightening with negative tests,
+  edge-case hardening (IPv6, malformed responses, redirects, huge bodies,
+  unicode, timeouts), and scan-path performance work.
+- Universal toolkit: finding tiers and modes, live-execution red-team core
+  behind allowlist/authorization/approval/audit/kill-switch/dry-run rails,
+  native YAML template-check engine and original template corpus, exchange
+  and coverage ledgers, SARIF 2.1.0 export, MCP server, watch mode,
+  benchmark/ground-truth harness, and the offline scenario-intelligence DB.

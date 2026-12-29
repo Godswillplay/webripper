@@ -121,6 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json-stream", action="store_true", help="Stream real-time NDJSON events to stdout (agent-native)")
     p.add_argument("--stream-file", help="Write real-time NDJSON telemetry stream to file")
     p.add_argument("--diff", help="Compare current audit against previous recon_report.json baseline")
+    p.add_argument("--retest", dest="retest_report", default="", help="Retest VERIFIED/LIKELY findings from a previous report JSON")
+    p.add_argument("--allow-state-changing", dest="allow_state_changing", action="store_true", help="Explicitly opt in to retesting state-changing business-logic findings")
     p.add_argument("-q", "--quiet", action="store_true", help="Minimal output (agent/pipeline friendly)")
     p.add_argument("-v", "--verbose", action="store_true", help="Verbose real-time progress logging")
     return p
@@ -383,6 +385,113 @@ def _handle_intel_subcommand(subargs: List[str]) -> int:
     return 1
 
 
+def _build_retest_parser() -> argparse.ArgumentParser:
+    rp = ReconArgumentParser(
+        prog="WebRipperRecon retest",
+        description="Retest VERIFIED/LIKELY findings from a previous report JSON",
+    )
+    rp.add_argument("report", help="Path to previous recon/CLI report JSON")
+    rp.add_argument("--url", default="", help="Optional target URL (must match report origin unless --include-external)")
+    rp.add_argument("-o", "--output", default="", help="Output path for retest JSON report")
+    rp.add_argument("--json", dest="json_output", default="", help="Output path for retest JSON report")
+    rp.add_argument("--out-dir", dest="out_dir", default="", help="Output directory for retest_report.json")
+    rp.add_argument("--delay", type=float, default=0.0, help="Polite delay between requests in seconds (default: 0.0)")
+    rp.add_argument("--timeout", type=int, default=30, help="Per-request timeout in seconds (default: 30)")
+    rp.add_argument("--proxy", default="", help="HTTP/HTTPS proxy URL")
+    rp.add_argument("--user-agent", dest="user_agent", default="", help="Custom User-Agent header string")
+    rp.add_argument("--cookie", default="", help="Cookie header value")
+    rp.add_argument("--custom-cookies", dest="custom_cookies", default="", help="Additional custom cookies string")
+    rp.add_argument("--token", default="", help="Bearer authorization token")
+    rp.add_argument("--header", action="append", help="Custom request header (Format: 'Key: Value')")
+    rp.add_argument("--include-external", dest="include_external", action="store_true", help="Allow cross-origin target or finding URLs")
+    rp.add_argument("--allow-state-changing", dest="allow_state_changing", action="store_true", help="Explicitly opt in to retesting state-changing business-logic findings")
+    rp.add_argument("-q", "--quiet", action="store_true", help="Minimal output")
+    rp.add_argument("-v", "--verbose", action="store_true", help="Verbose progress logging")
+    return rp
+
+
+def _execute_retest(report_path: str, opts: Any) -> int:
+    """Execute per-finding retest and print/save results.
+
+    Exit codes: 0 = no still-present findings, 1 = error, 2 = still-present findings remain.
+    """
+    import json as json_mod
+    from .retest import retest_report
+
+    settings_kwargs: Dict[str, Any] = dict(
+        url=getattr(opts, "url", "") or getattr(opts, "target", "") or getattr(opts, "target_flag", "") or "",
+        timeout=getattr(opts, "timeout", 30) or 30,
+        delay=float(getattr(opts, "delay", 0.0) or 0.0),
+        proxy=getattr(opts, "proxy", "") or "",
+        include_external=bool(getattr(opts, "include_external", False)),
+        same_origin_only=not bool(getattr(opts, "include_external", False)),
+        auth_cookie=getattr(opts, "cookie", "") or "",
+        custom_cookies=getattr(opts, "custom_cookies", "") or "",
+        auth_token=getattr(opts, "token", "") or "",
+        custom_headers=_parse_headers(getattr(opts, "header", None)),
+    )
+    if getattr(opts, "user_agent", ""):
+        settings_kwargs["user_agent"] = opts.user_agent
+    settings = RipperSettings(**settings_kwargs)
+    quiet = bool(getattr(opts, "quiet", False))
+    verbose = bool(getattr(opts, "verbose", False))
+
+    def _on_prog(ev: Any) -> None:
+        if quiet:
+            return
+        if ev.event_type == EventType.PHASE_CHANGE:
+            print(f"\n{_bold(_cyan(f'[{ev.phase}]'))} {ev.message}")
+        elif verbose and ev.event_type == EventType.LOG:
+            print(f"  {_dim(ev.message)}")
+
+    try:
+        retest_data = retest_report(
+            report_path,
+            settings=settings,
+            allow_state_changing=bool(getattr(opts, "allow_state_changing", False)),
+            progress_callback=_on_prog,
+        )
+    except (FileNotFoundError, ValueError, json_mod.JSONDecodeError) as exc:
+        print(_red(f"Retest error: {exc}"), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(_red(f"Retest error: {exc}"), file=sys.stderr)
+        return 1
+
+    out_path = getattr(opts, "json_output", "") or getattr(opts, "output", "") or ""
+    if not out_path:
+        out_dir = getattr(opts, "out_dir", "") or os.path.dirname(os.path.abspath(report_path)) or os.getcwd()
+        out_path = os.path.join(out_dir, "retest_report.json")
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json_mod.dump(retest_data, fh, indent=2, default=str)
+    except OSError as exc:
+        print(_red(f"Could not write retest report to {out_path}: {exc}"), file=sys.stderr)
+        return 1
+
+    summary = retest_data["summary"]
+    if not quiet:
+        print(_bold(_cyan("\n=== Retest Summary ===")))
+        print(f"  Source:       {retest_data['source_report']}")
+        print(f"  Target:       {retest_data['target']}")
+        print(f"  Eligible:     {summary['eligible']} (skipped {summary['skipped_low_confidence']} low-confidence)")
+        if summary["skipped_state_changing"]:
+            print(f"  Skipped SC:   {summary['skipped_state_changing']} state-changing (use --allow-state-changing to opt in)")
+        if summary["skipped_out_of_scope"]:
+            print(f"  Out of scope: {summary['skipped_out_of_scope']}")
+        print(f"  {_red('Still-present: ' + str(summary['still_present']))}  "
+              f"{_green('Fixed: ' + str(summary['fixed']))}  "
+              f"{_yellow('Inconclusive: ' + str(summary['inconclusive']))}")
+        for r in retest_data["results"]:
+            st = r["status"]
+            color_fn = _red if st == "still-present" else (_green if st == "fixed" else _yellow)
+            print(f"    {color_fn(f'[{st.upper()}]')} {r['title']} ({r['reason']})")
+        print(f"  Report:       {_green(os.path.abspath(out_path))}")
+
+    return 2 if summary["still_present"] > 0 else 0
+
+
 def run_cli(args: Optional[List[str]] = None) -> int:
     """
     Run CLI scan. Returns semantic exit code:
@@ -402,8 +511,17 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     if raw_args and raw_args[0] == "intel":
         return _handle_intel_subcommand(raw_args[1:])
 
+    if raw_args and raw_args[0] == "retest":
+        rp = _build_retest_parser()
+        r_opts = rp.parse_args(raw_args[1:])
+        return _execute_retest(r_opts.report, r_opts)
+
     parser = build_parser()
     opts = parser.parse_args(args)
+
+    # 0.05 --retest flag on root parser
+    if getattr(opts, "retest_report", ""):
+        return _execute_retest(opts.retest_report, opts)
 
     # 0.1 MCP server mode requested
     if getattr(opts, "mcp", False):
@@ -970,8 +1088,11 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
             if event.event_type == EventType.PHASE_CHANGE:
                 print(f"\n{_bold(_cyan(f'[{event.phase}]'))}")
             elif event.event_type == EventType.LOG:
-                if opts.verbose and not (intel_warning_printed and "intel data is stale" in (event.message or "").lower()):
-                    print(f"  {_dim(event.message)}")
+                msg_text = event.message or ""
+                if msg_text.startswith(("Scan Plan Estimate", "Scan Plan Actuals")):
+                    print(f"\n{_cyan(msg_text)}")
+                elif opts.verbose and not (intel_warning_printed and "intel data is stale" in msg_text.lower()):
+                    print(f"  {_dim(msg_text)}")
             elif event.event_type == EventType.SCAN_FINDING:
                 f = event.finding
                 if f:
@@ -1163,6 +1284,8 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                 "attack_chains": chains_export,
                 "findings": exported_findings,
             }
+            if getattr(report, "scan_plan", None):
+                data["scan_plan"] = report.scan_plan
             with open(out_json, "w", encoding="utf-8") as f:
                 json_mod.dump(data, f, indent=2, default=str)
             if not opts.quiet:

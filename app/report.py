@@ -330,6 +330,49 @@ def _render_anomalies_section_html(anomaly_summary: Dict[str, Any]) -> str:
     return out
 
 
+def _render_scan_plan_html(scan_plan: Dict[str, Any]) -> str:
+    """Render compact Estimated vs Actual scan plan table per scanner family."""
+    if not isinstance(scan_plan, dict) or not scan_plan:
+        return ""
+    est = scan_plan.get("estimate") or {}
+    act = scan_plan.get("actual") or {}
+    est_fams = est.get("by_family") or {}
+    act_fams = act.get("by_family") or {}
+    if not est_fams and not act_fams:
+        return ""
+    families = list(dict.fromkeys(list(est_fams.keys()) + list(act_fams.keys())))
+    rows = ""
+    for fam in families:
+        e = est_fams.get(fam) or {}
+        a = act_fams.get(fam) or {}
+        rows += (
+            f"<tr>"
+            f"<td class='mono'>{_esc(fam)}</td>"
+            f"<td>{int(e.get('estimated_requests', 0))}</td>"
+            f"<td>{float(e.get('estimated_time_seconds', 0.0)):.2f}s</td>"
+            f"<td>{int(a.get('actual_requests', 0))}</td>"
+            f"<td>{float(a.get('actual_time_seconds', 0.0)):.2f}s</td>"
+            f"</tr>\n"
+        )
+    rows += (
+        f"<tr>"
+        f"<td><strong>TOTAL</strong></td>"
+        f"<td><strong>{int(est.get('total_requests', 0))}</strong></td>"
+        f"<td><strong>{float(est.get('total_time_seconds', 0.0)):.2f}s</strong></td>"
+        f"<td><strong>{int(act.get('total_requests', 0))}</strong></td>"
+        f"<td><strong>{float(act.get('total_time_seconds', 0.0)):.2f}s</strong></td>"
+        f"</tr>\n"
+    )
+    return (
+        '<section id="scan-plan">\n'
+        '<h2>Scan Plan (Estimated vs Actual)</h2>\n'
+        '<table class="wide-table">\n'
+        '<thead><tr><th>Scanner Family</th><th>Est. Requests</th><th>Est. Time</th>'
+        '<th>Actual Requests</th><th>Actual Time</th></tr></thead>\n'
+        f'<tbody>\n{rows}</tbody></table>\n</section>\n'
+    )
+
+
 # ---------------------------------------------------------------------------
 # HTML report
 # ---------------------------------------------------------------------------
@@ -464,6 +507,10 @@ def generate_html_report(report: ReconReport) -> str:
 
     # Findings Summary grouped by confidence (VERIFIED first) with proof attached indicator
     html += _render_findings_summary_html(findings_summary)
+
+    # Scan Plan (Estimated vs Actual) when recorded
+    if getattr(report, "scan_plan", None):
+        html += _render_scan_plan_html(report.scan_plan)
 
     # Verified Findings & Machine-Checkable Proofs Section
     if all_verified:
@@ -915,6 +962,8 @@ def generate_json_report(report: ReconReport) -> str:
     }
     if raw.get("unreachable"):
         data["unreachable"] = True
+    if raw.get("scan_plan"):
+        data["scan_plan"] = raw["scan_plan"]
     return json.dumps(data, indent=2, default=str)
 
 

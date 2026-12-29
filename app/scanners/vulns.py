@@ -15,6 +15,7 @@ import difflib
 import html as html_module
 import json
 import re
+import secrets
 import time
 import urllib.parse
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -156,6 +157,8 @@ class VulnScanner(BaseScanner):
 
     def scan(self) -> ScanResult:
         start = time.time()
+        self._requests_sent = 0
+        self._stored_probes: List[Dict[str, Any]] = []
         authorized = bool(getattr(self._settings, "authorized", False))
         if not authorized:
             self._log("Active vulnerability scan running without explicit authorized=True flag.")
@@ -164,7 +167,7 @@ class VulnScanner(BaseScanner):
         targets = self._collect_targets()
         if not targets:
             self._log("No parameterized URLs found to test")
-            return self._build_result(start, tested=0, authorized=authorized)
+            return self._build_result(start, tested=0, authorized=authorized, requests_sent=0)
 
         self._log(f"Active vuln testing: {len(targets)} parameterized endpoints")
 
@@ -178,13 +181,16 @@ class VulnScanner(BaseScanner):
         self._log(f"Vuln scan complete: {likely} likely, {possible} possible, "
                   f"{len(self._findings)} total candidate findings")
 
-        return self._build_result(
-            start,
-            tested=len(targets),
-            likely=likely,
-            possible=possible,
-            authorized=authorized,
-        )
+        meta_out: Dict[str, Any] = {
+            "tested": len(targets),
+            "likely": likely,
+            "possible": possible,
+            "authorized": authorized,
+            "requests_sent": self._requests_sent,
+        }
+        if self._stored_probes:
+            meta_out["stored_probes"] = list(self._stored_probes)
+        return self._build_result(start, **meta_out)
 
     def _collect_targets(self) -> List[Dict]:
         """Collect parameterized URLs and forms from crawled files, captured requests, and endpoint scanner."""
@@ -629,6 +635,7 @@ class VulnScanner(BaseScanner):
             effective_url = _inject_param(base_url, target.get("all_params") or {}, target["param"], payload)
             cm = session.get(effective_url, allow_redirects=allow_redirects, proxy=proxy)
 
+        self._requests_sent = getattr(self, "_requests_sent", 0) + 1
         async with cm as resp:
             body = await resp.text(errors="ignore")
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -645,13 +652,46 @@ class VulnScanner(BaseScanner):
     # ------------------------------------------------------------------
 
     async def _test_xss(self, session, sem, target, proxy) -> None:
-        """Test for reflected XSS by injecting payloads and checking reflection."""
+        """Test for reflected XSS by injecting payloads and checking reflection.
+
+        For non-GET (stored-content candidate) targets, also sends and records a
+        unique canary probe for subsequent permanent-XSS rescanning.
+        """
+        method = str(target.get("method", "GET") or "GET").upper()
+        is_stored_candidate = method in ("POST", "PUT", "PATCH")
+        stored_canary = f"wrsxss{secrets.token_hex(6)}" if is_stored_candidate else ""
+        stored_recorded = False
+
         async with sem:
-            for payload in _XSS_PAYLOADS:
+            for idx, payload in enumerate(_XSS_PAYLOADS):
+                probe_canary = _XSS_CANARY
+                probe_payload = payload
+                if is_stored_candidate and idx == 0:
+                    probe_canary = stored_canary
+                    probe_payload = payload.replace(_XSS_CANARY, stored_canary)
                 try:
                     status, resp_headers, body, url = await self._dispatch_target_probe(
-                        session, target, payload, proxy, allow_redirects=True,
+                        session, target, probe_payload, proxy, allow_redirects=True,
                     )
+                    if is_stored_candidate and idx == 0 and not stored_recorded:
+                        stored_recorded = True
+                        loc = resp_headers.get("location", "")
+                        redirect_url = urljoin(target["base_url"], loc) if loc else ""
+                        if not hasattr(self, "_stored_probes"):
+                            self._stored_probes = []
+                        self._stored_probes.append({
+                            "canary": stored_canary,
+                            "payload": probe_payload,
+                            "submit_url": target["base_url"],
+                            "method": method,
+                            "parameter": target.get("param", ""),
+                            "content_type": target.get("content_type", "form"),
+                            "redirect_url": redirect_url,
+                            "submit_status": status,
+                            "submit_body_had_canary": stored_canary in body,
+                            "submitted_at": time.time(),
+                        })
+
                     if 300 <= status < 400:
                         continue
                     ct = resp_headers.get("content-type", "").lower()
@@ -659,19 +699,19 @@ class VulnScanner(BaseScanner):
                         continue
 
                     # Check if our canary appears in response body
-                    if _XSS_CANARY in body:
-                        prefix_slice = body.split(_XSS_CANARY)[0][-80:].lower()
+                    if probe_canary in body:
+                        prefix_slice = body.split(probe_canary)[0][-80:].lower()
                         is_encoded = any(
                             enc in prefix_slice
                             for enc in ("&lt;", "&#60;", "&#x3c;", "\\u003c", "\\x3c")
                         )
                         reflected_dangerous = not is_encoded and (
-                            f"<img src=x onerror={_XSS_CANARY}>" in body or
-                            f"<svg onload={_XSS_CANARY}>" in body or
-                            f"<script>{_XSS_CANARY}</script>" in body or
-                            f"javascript:{_XSS_CANARY}" in body or
-                            f'onmouseover="{_XSS_CANARY}' in body or
-                            f"onerror={_XSS_CANARY}" in body
+                            f"<img src=x onerror={probe_canary}>" in body or
+                            f"<svg onload={probe_canary}>" in body or
+                            f"<script>{probe_canary}</script>" in body or
+                            f"javascript:{probe_canary}" in body or
+                            f'onmouseover="{probe_canary}' in body or
+                            f"onerror={probe_canary}" in body
                         )
 
                         if reflected_dangerous:
@@ -688,7 +728,7 @@ class VulnScanner(BaseScanner):
                             category="vulns",
                             title=f"XSS: {target['param']} @ {urlparse(target['base_url']).path}",
                             description=desc,
-                            evidence=f"Payload: {payload}\nURL: {url[:200]}\nReflection found in response body",
+                            evidence=f"Payload: {probe_payload}\nURL: {url[:200]}\nReflection found in response body",
                             url=url[:2000],
                             confidence=confidence,
                             remediation="Sanitize all user input on output. Use Content-Security-Policy header. "
@@ -696,10 +736,10 @@ class VulnScanner(BaseScanner):
                             metadata={
                                 "vuln_type": "Reflected XSS",
                                 "parameter": target["param"],
-                                "payload": payload,
+                                "payload": probe_payload,
                                 "method": target.get("method", "GET"),
                                 "original": target.get("original", ""),
-                                "exploit": f"Inject {payload} into '{target['param']}' parameter. "
+                                "exploit": f"Inject {probe_payload} into '{target['param']}' parameter. "
                                            f"Payload executes JavaScript in victim's browser when they visit the crafted URL. "
                                            f"Attacker can steal session cookies, redirect to phishing, or perform actions as the victim.",
                                 "impact": "Session hijacking, credential theft, defacement, phishing",

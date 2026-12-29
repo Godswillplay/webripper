@@ -893,6 +893,26 @@ class RipperWorker(threading.Thread):
                 if s.name.lower() in normalized_active
             ]
 
+        # Build and emit pre-scan plan estimate based on discovered surface & profile
+        try:
+            from .scan_plan import estimate_scan_plan, format_scan_plan_estimate
+            plan = estimate_scan_plan(
+                rip_report,
+                cfg,
+                [s.name for s in scanners],
+            )
+            recon.scan_plan = plan
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=format_scan_plan_estimate(plan),
+                phase="Scan Plan",
+            ))
+        except Exception as exc:
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=f"Scan plan estimate notice: {exc}",
+            ))
+
         for scanner in scanners:
             scanner._recon = recon
             self._pause_event.wait()
@@ -921,6 +941,60 @@ class RipperWorker(threading.Thread):
                     event_type=EventType.LOG,
                     message=f"Scanner error ({scanner.name}): {exc}",
                 ))
+
+        # Permanent / Stored XSS rescan: revisit render pages if stored-content probes were submitted
+        if not self._is_cancelled:
+            try:
+                from .scanners.stored_xss import (
+                    StoredXSSRescanner,
+                    collect_stored_probes_from_results,
+                )
+                stored_probes = collect_stored_probes_from_results(recon.scan_results)
+                if stored_probes:
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.PHASE_CHANGE,
+                        message=f"Rescanning render pages for {len(stored_probes)} stored-XSS canary probe(s)",
+                        phase="Scanning: stored_xss",
+                    ))
+                    rescanner = StoredXSSRescanner(
+                        rip_report,
+                        cfg,
+                        self._on_progress,
+                        probes=stored_probes,
+                        recon=recon,
+                    )
+                    rescan_result = rescanner.scan()
+                    recon.scan_results.append(rescan_result)
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.SCAN_COMPLETE,
+                        message=(
+                            f"stored_xss: {len(rescan_result.findings)} findings "
+                            f"({rescan_result.metadata.get('pages_revisited', 0)} pages revisited)"
+                        ),
+                    ))
+            except Exception as exc:
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Stored-XSS rescan notice: {exc}",
+                ))
+
+        # Finalize scan plan with actual requests/time per scanner family
+        try:
+            from .scan_plan import finalize_scan_plan, format_scan_plan_actual
+            recon.scan_plan = finalize_scan_plan(
+                getattr(recon, "scan_plan", None),
+                recon.scan_results,
+            )
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=format_scan_plan_actual(recon.scan_plan),
+                phase="Scan Plan Complete",
+            ))
+        except Exception as exc:
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=f"Scan plan actuals notice: {exc}",
+            ))
 
     def _run_external_tools(self, recon: ReconReport) -> None:
         """Detect and run external security tools."""

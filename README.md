@@ -109,9 +109,9 @@ flowchart TD
 
 ---
 
-## 3. The Scanner Matrix (32 modules)
+## 3. The Scanner Matrix (32 scanners)
 
-`app/scanners/` contains 32 scanner modules (plus `base.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`); external CLI tool orchestration runs on top unless `--no-tools`:
+`app/scanners/` contains 32 scanner modules plus the `discovery.py` helper and `base.py` (33 module files besides `__init__.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`); external CLI tool orchestration runs on top unless `--no-tools`:
 
 | | Module | Category | Capabilities & Detection Logic |
 | :--- | :--- | :--- | :--- |

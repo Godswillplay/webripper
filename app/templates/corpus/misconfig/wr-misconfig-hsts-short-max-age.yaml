@@ -1,0 +1,33 @@
+id: wr-misconfig-hsts-short-max-age
+
+info:
+  name: 'HSTS max-age is very short'
+  author: webripper
+  severity: low
+  description: 'Strict-Transport-Security is present but with a max-age under roughly eleven days, leaving long downgrade windows.'
+  tags:
+    - misconfig
+    - headers
+    - tls
+  classification:
+    cwe-id: CWE-319
+  remediation: 'Raise HSTS max-age to at least 31536000 once HTTPS is enforced.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'strict-transport-security:.*max-age=[0-9]{1,6}\b'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-hsts-short-max-age"

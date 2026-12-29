@@ -1,0 +1,34 @@
+id: wr-debug-go-expvar
+
+info:
+  name: 'Go expvar endpoint open'
+  author: webripper
+  severity: medium
+  description: 'The Go expvar endpoint publishes runtime variables including command line and memory statistics.'
+  tags:
+    - debug
+    - golang
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Bind expvar to localhost or an admin-only listener.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/debug/vars"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"memstats"'
+          - '"cmdline"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-go-expvar"

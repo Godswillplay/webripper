@@ -1,0 +1,35 @@
+id: wr-debug-go-pprof
+
+info:
+  name: 'Go pprof profiling index open'
+  author: webripper
+  severity: high
+  description: 'The Go pprof index is reachable; heap and goroutine profiles disclose memory contents and internals.'
+  tags:
+    - debug
+    - golang
+    - profiling
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Bind pprof to localhost or an admin-only listener.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/debug/pprof/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'goroutine'
+          - 'threadcreate'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-go-pprof"

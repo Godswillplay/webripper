@@ -1,0 +1,35 @@
+id: wr-api-metrics-open
+
+info:
+  name: 'API metrics endpoint open'
+  author: webripper
+  severity: medium
+  description: 'An API metrics endpoint is public, leaking internal service names and traffic shape.'
+  tags:
+    - api
+    - monitoring
+    - metrics
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict metrics to the monitoring network or require authentication.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/metrics"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '# HELP'
+          - '"process_"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-metrics-open"

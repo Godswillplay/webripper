@@ -1,0 +1,35 @@
+id: wr-api-docs-springfox-v2
+
+info:
+  name: 'Springfox API docs downloadable'
+  author: webripper
+  severity: low
+  description: 'A Springfox-generated Swagger document is downloadable, mapping every operation.'
+  tags:
+    - api
+    - docs
+    - spring
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable springfox documentation in production.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v2/api-docs"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"swagger"'
+          - '"paths"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-docs-springfox-v2"

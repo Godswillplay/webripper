@@ -1,0 +1,35 @@
+id: wr-debug-prometheus-metrics
+
+info:
+  name: 'Prometheus metrics endpoint open'
+  author: webripper
+  severity: medium
+  description: 'A Prometheus exposition endpoint is public, leaking internal service names, labels and traffic shape.'
+  tags:
+    - debug
+    - monitoring
+    - metrics
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict metrics scraping to the monitoring network or require authentication.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/metrics"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '# HELP'
+          - '# TYPE'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-prometheus-metrics"

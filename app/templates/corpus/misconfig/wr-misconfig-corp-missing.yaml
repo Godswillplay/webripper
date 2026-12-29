@@ -1,0 +1,33 @@
+id: wr-misconfig-corp-missing
+
+info:
+  name: 'Cross-Origin-Resource-Policy header absent'
+  author: webripper
+  severity: low
+  description: 'No Cross-Origin-Resource-Policy header was observed, so other origins may embed these resources.'
+  tags:
+    - misconfig
+    - headers
+    - isolation
+  classification:
+    cwe-id: CWE-693
+  remediation: 'Send Cross-Origin-Resource-Policy: same-origin or same-site as appropriate.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Cross-Origin-Resource-Policy'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-corp-missing"

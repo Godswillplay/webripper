@@ -1,0 +1,35 @@
+id: wr-exposed-appsettings-json
+
+info:
+  name: 'ASP.NET appsettings readable'
+  author: webripper
+  severity: high
+  description: 'An ASP.NET appsettings file is downloadable, exposing connection strings and application secrets.'
+  tags:
+    - exposure
+    - config
+    - dotnet
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Keep appsettings outside static file serving and rotate exposed secrets.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/appsettings.json"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'ConnectionStrings'
+          - 'AppSettings'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-appsettings-json"

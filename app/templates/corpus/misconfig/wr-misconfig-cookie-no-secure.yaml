@@ -1,0 +1,39 @@
+id: wr-misconfig-cookie-no-secure
+
+info:
+  name: 'Cookie set without Secure flag'
+  author: webripper
+  severity: medium
+  description: 'A cookie is set without the Secure attribute, so it can travel over plaintext HTTP.'
+  tags:
+    - misconfig
+    - cookie
+    - auth
+  classification:
+    cwe-id: CWE-614
+  remediation: 'Set Secure on all cookies, especially session cookies.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'set-cookie:'
+        case-insensitive: true
+      - type: regex
+        part: header
+        regex:
+          - 'set-cookie:.*;\s*secure\b'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-cookie-no-secure"

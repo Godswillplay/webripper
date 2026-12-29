@@ -1,0 +1,37 @@
+id: wr-cloud-azure-metadata-proxy
+
+info:
+  name: 'Cloud metadata path proxied (Azure style)'
+  author: webripper
+  severity: critical
+  description: 'An Azure-style instance metadata path answers through this host, suggesting a proxy or SSRF route to cloud data.'
+  tags:
+    - cloud
+    - azure
+    - ssrf-surface
+  classification:
+    cwe-id: CWE-918
+  remediation: 'Block metadata addresses at the proxy and validate outbound requests.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/metadata/instance?api-version=2021-02-01"
+    headers:
+      Metadata: 'true'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"compute"'
+          - '"network"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-azure-metadata-proxy"

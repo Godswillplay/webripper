@@ -1,0 +1,33 @@
+id: wr-cloud-kubernetes-namespaces
+
+info:
+  name: 'Kubernetes namespace list open'
+  author: webripper
+  severity: critical
+  description: 'The Kubernetes API lists namespaces unauthenticated, indicating anonymous access is enabled.'
+  tags:
+    - cloud
+    - kubernetes
+    - api
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Disable anonymous authentication and audit RBAC bindings.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/v1/namespaces"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"kind"\s*:\s*"NamespaceList"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-kubernetes-namespaces"

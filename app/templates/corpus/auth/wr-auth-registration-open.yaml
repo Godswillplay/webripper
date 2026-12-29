@@ -1,0 +1,39 @@
+id: wr-auth-registration-open
+
+info:
+  name: 'Public registration page reachable'
+  author: webripper
+  severity: low
+  description: 'A public account-registration form is reachable; confirm self-signup is intended for this surface.'
+  tags:
+    - auth
+    - registration
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable self-registration or gate it behind invitation/approval if not intended.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/register"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - 'type\s*=\s*["\'']password'
+        case-insensitive: true
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Create account'
+          - 'Sign up'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-registration-open"

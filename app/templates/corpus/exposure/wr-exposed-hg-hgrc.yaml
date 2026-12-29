@@ -1,0 +1,35 @@
+id: wr-exposed-hg-hgrc
+
+info:
+  name: 'Mercurial config readable'
+  author: webripper
+  severity: high
+  description: 'A Mercurial repository config is downloadable and may contain remote URLs with embedded credentials.'
+  tags:
+    - exposure
+    - vcs
+    - config
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Block access to the .hg directory and rotate any embedded credentials.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.hg/hgrc"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '[paths]'
+          - '[auth]'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-hg-hgrc"

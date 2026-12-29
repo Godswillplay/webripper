@@ -1,0 +1,33 @@
+id: wr-api-jsonp-callback
+
+info:
+  name: 'JSONP callback honoured'
+  author: webripper
+  severity: medium
+  description: 'The API wraps responses in a caller-supplied JSONP callback, allowing any site to read the data cross-origin.'
+  tags:
+    - api
+    - jsonp
+    - cors
+  classification:
+    cwe-id: CWE-942
+  remediation: 'Remove JSONP support and use CORS with an origin allow-list.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/?callback=wrprobe"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '^\s*wrprobe\('
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-jsonp-callback"

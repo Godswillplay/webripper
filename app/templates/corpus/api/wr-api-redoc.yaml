@@ -1,0 +1,35 @@
+id: wr-api-redoc
+
+info:
+  name: 'ReDoc API documentation reachable'
+  author: webripper
+  severity: low
+  description: 'A ReDoc documentation page is public, mapping the API surface for attackers.'
+  tags:
+    - api
+    - docs
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for API documentation in production.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/redoc"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'ReDoc'
+          - 'redoc'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-redoc"

@@ -1,0 +1,36 @@
+id: wr-auth-saml-metadata
+
+info:
+  name: 'SAML metadata published'
+  author: webripper
+  severity: low
+  description: 'SAML federation metadata is published, fingerprinting the identity provider and its endpoints.'
+  tags:
+    - auth
+    - saml
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Confirm the metadata is intended to be public and assertions are signed and validated.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/saml/metadata"
+      - "{{BaseURL}}/federationmetadata/2007-06/federationmetadata.xml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'EntityDescriptor'
+          - '<md:EntityDescriptor'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-saml-metadata"

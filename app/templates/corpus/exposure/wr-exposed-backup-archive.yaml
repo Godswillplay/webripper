@@ -1,0 +1,31 @@
+id: wr-exposed-backup-archive
+
+info:
+  name: 'Backup archive downloadable'
+  author: webripper
+  severity: high
+  description: 'A backup archive answers with an archive content type and can be downloaded in full.'
+  tags:
+    - exposure
+    - backup
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Move backups outside the web root and require authentication for any download route.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/backup.zip"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Content-Type: application/zip'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-backup-archive"

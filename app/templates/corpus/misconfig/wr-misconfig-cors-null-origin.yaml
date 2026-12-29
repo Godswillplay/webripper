@@ -1,0 +1,34 @@
+id: wr-misconfig-cors-null-origin
+
+info:
+  name: 'CORS allows null origin'
+  author: webripper
+  severity: high
+  description: 'The response allows the null origin, which sandboxed frames and local files can present.'
+  tags:
+    - misconfig
+    - cors
+    - api
+  classification:
+    cwe-id: CWE-942
+  remediation: 'Never allow-list the null origin, especially with credentials.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    headers:
+      Origin: 'null'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Access-Control-Allow-Origin: null'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-cors-null-origin"

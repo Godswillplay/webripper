@@ -1,0 +1,38 @@
+id: wr-exposed-config-php-backup
+
+info:
+  name: 'PHP config backup readable'
+  author: webripper
+  severity: critical
+  description: 'A backup copy of a PHP configuration file is served as plain text, potentially including database credentials.'
+  tags:
+    - exposure
+    - php
+    - config
+    - secrets
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Remove editor and backup copies from the web root and rotate exposed credentials.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/config.php.bak"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'DB_PASSWORD'
+          - 'mysqli_connect'
+          - 'PDO('
+          - 'define('
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-config-php-backup"

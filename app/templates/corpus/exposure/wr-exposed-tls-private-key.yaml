@@ -1,0 +1,35 @@
+id: wr-exposed-tls-private-key
+
+info:
+  name: 'TLS private key readable'
+  author: webripper
+  severity: critical
+  description: 'A TLS or server private key file is downloadable, allowing impersonation of the service.'
+  tags:
+    - exposure
+    - secrets
+    - tls
+  classification:
+    cwe-id: CWE-798
+  remediation: 'Remove the key from web content and reissue the certificate with a fresh key.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/private.key"
+      - "{{BaseURL}}/server.key"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'PRIVATE KEY'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-tls-private-key"

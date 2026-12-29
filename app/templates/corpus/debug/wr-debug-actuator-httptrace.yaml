@@ -1,0 +1,36 @@
+id: wr-debug-actuator-httptrace
+
+info:
+  name: 'Spring actuator HTTP trace open'
+  author: webripper
+  severity: high
+  description: 'Actuator HTTP trace/exchanges exposes recent request metadata, potentially including headers from other users.'
+  tags:
+    - debug
+    - spring
+    - actuator
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable the trace endpoint or require administrator authentication.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/httptrace"
+      - "{{BaseURL}}/actuator/httpexchanges"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '"traces"'
+          - '"exchanges"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-actuator-httptrace"

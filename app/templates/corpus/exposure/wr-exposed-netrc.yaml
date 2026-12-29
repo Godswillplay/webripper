@@ -1,0 +1,32 @@
+id: wr-exposed-netrc
+
+info:
+  name: 'netrc credentials file readable'
+  author: webripper
+  severity: critical
+  description: 'A .netrc file is downloadable and appears to contain a machine login and password.'
+  tags:
+    - exposure
+    - secrets
+  classification:
+    cwe-id: CWE-522
+  remediation: 'Remove the file from web content and rotate the listed passwords.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.netrc"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - 'machine\s+\S+\s+login\s+\S+\s+password'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-netrc"

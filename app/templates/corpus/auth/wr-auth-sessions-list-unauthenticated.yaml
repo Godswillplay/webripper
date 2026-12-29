@@ -1,0 +1,34 @@
+id: wr-auth-sessions-list-unauthenticated
+
+info:
+  name: 'Session list API answers unauthenticated'
+  author: webripper
+  severity: high
+  description: 'A session-listing API returns device or network detail without authentication.'
+  tags:
+    - auth
+    - api
+    - privacy
+    - session
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Require authentication and scope session listing to the owning account.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/sessions"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"(user_agent|ip_address|last_seen)"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-sessions-list-unauthenticated"

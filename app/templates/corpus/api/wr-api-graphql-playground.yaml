@@ -1,0 +1,35 @@
+id: wr-api-graphql-playground
+
+info:
+  name: 'GraphQL playground reachable'
+  author: webripper
+  severity: medium
+  description: 'A GraphQL playground IDE is public, inviting schema exploration and query crafting.'
+  tags:
+    - api
+    - graphql
+    - docs
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable playground IDEs in production.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/graphql"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'GraphQL Playground'
+          - 'graphql-playground'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-graphql-playground"

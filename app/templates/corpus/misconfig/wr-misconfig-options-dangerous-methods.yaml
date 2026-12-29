@@ -1,0 +1,32 @@
+id: wr-misconfig-options-dangerous-methods
+
+info:
+  name: 'OPTIONS advertises dangerous methods'
+  author: webripper
+  severity: medium
+  description: 'An OPTIONS response advertises PUT, DELETE or TRACE among allowed methods.'
+  tags:
+    - misconfig
+    - http
+  classification:
+    cwe-id: CWE-693
+  remediation: 'Disable unused HTTP methods at the server or framework.'
+
+http:
+  - method: OPTIONS
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'allow:.*\b(PUT|DELETE|TRACE)\b'
+        case-insensitive: true
+    negative-control:
+      method: OPTIONS
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-options-dangerous-methods"

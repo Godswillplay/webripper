@@ -1,0 +1,35 @@
+id: wr-misconfig-cors-reflected-origin
+
+info:
+  name: 'CORS reflects arbitrary origin'
+  author: webripper
+  severity: high
+  description: 'The response reflected an untrusted probe Origin in Access-Control-Allow-Origin; with credentials this enables cross-origin data theft.'
+  tags:
+    - misconfig
+    - cors
+    - api
+  classification:
+    cwe-id: CWE-942
+  remediation: 'Reflect only allow-listed origins.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    headers:
+      Origin: 'https://wr-probe.example'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'access-control-allow-origin:\s*https://wr-probe\.example'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-cors-reflected-origin"

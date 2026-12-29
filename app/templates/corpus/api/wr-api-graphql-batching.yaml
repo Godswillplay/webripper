@@ -1,0 +1,36 @@
+id: wr-api-graphql-batching
+
+info:
+  name: 'GraphQL batching accepted'
+  author: webripper
+  severity: medium
+  description: 'The GraphQL endpoint executed a batched array of operations, which can bypass per-request rate limits.'
+  tags:
+    - api
+    - graphql
+  classification:
+    cwe-id: CWE-770
+  remediation: 'Disable batching or count each batched operation against rate limits.'
+
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/graphql"
+    headers:
+      Content-Type: 'application/json'
+    body: '[{"query":"{__typename}"}]'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '__typename'
+        case-insensitive: true
+    negative-control:
+      method: POST
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-graphql-batching"

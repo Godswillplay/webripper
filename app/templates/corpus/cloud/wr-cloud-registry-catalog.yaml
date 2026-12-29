@@ -1,0 +1,34 @@
+id: wr-cloud-registry-catalog
+
+info:
+  name: 'Container registry catalog open'
+  author: webripper
+  severity: high
+  description: 'A container registry catalog lists repositories unauthenticated, exposing image names for pulling.'
+  tags:
+    - cloud
+    - registry
+    - docker
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Require authentication for registry catalog and pull operations.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v2/_catalog"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '"repositories"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-registry-catalog"

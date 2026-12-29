@@ -1,0 +1,37 @@
+id: wr-exposed-env-local
+
+info:
+  name: 'Local environment file readable'
+  author: webripper
+  severity: critical
+  description: 'A local override environment file answers over HTTP, which usually means application secrets are downloadable.'
+  tags:
+    - exposure
+    - config
+    - secrets
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Move the file outside the web root and rotate every secret it contained.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.env.local"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'APP_KEY'
+          - 'DB_PASSWORD'
+          - 'DATABASE_URL'
+          - 'SECRET_KEY'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-env-local"

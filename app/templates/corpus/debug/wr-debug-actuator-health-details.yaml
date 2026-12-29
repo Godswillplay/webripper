@@ -1,0 +1,35 @@
+id: wr-debug-actuator-health-details
+
+info:
+  name: 'Spring actuator health details open'
+  author: webripper
+  severity: medium
+  description: 'Actuator health returns component details such as disk space, which should be restricted to operators.'
+  tags:
+    - debug
+    - spring
+    - actuator
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Set health show-details to when-authorized or never for public traffic.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/health"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"details"'
+          - '"diskSpace"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-actuator-health-details"

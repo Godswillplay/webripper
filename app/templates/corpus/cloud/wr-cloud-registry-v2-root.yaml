@@ -1,0 +1,32 @@
+id: wr-cloud-registry-v2-root
+
+info:
+  name: 'Container registry API reachable'
+  author: webripper
+  severity: medium
+  description: 'A Docker Registry v2 API answers on this host; confirm pull access requires authentication.'
+  tags:
+    - cloud
+    - registry
+    - docker
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for registry operations and restrict network exposure.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v2/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Docker-Distribution-Api-Version'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-registry-v2-root"

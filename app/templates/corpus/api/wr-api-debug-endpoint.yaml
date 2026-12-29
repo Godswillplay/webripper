@@ -1,0 +1,32 @@
+id: wr-api-debug-endpoint
+
+info:
+  name: 'API debug endpoint open'
+  author: webripper
+  severity: high
+  description: 'An API debug endpoint answers unauthenticated with debug state or stack detail.'
+  tags:
+    - api
+    - debug
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Remove debug endpoints from production builds.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/debug"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"(debug|traceback|stack)"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-debug-endpoint"

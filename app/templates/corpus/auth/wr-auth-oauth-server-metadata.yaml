@@ -1,0 +1,35 @@
+id: wr-auth-oauth-server-metadata
+
+info:
+  name: 'OAuth authorization server metadata published'
+  author: webripper
+  severity: info
+  description: 'OAuth authorization-server metadata is published, fingerprinting the identity provider and its endpoints.'
+  tags:
+    - auth
+    - oauth
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Confirm the metadata is intended to be public and endpoints enforce current OAuth security practice.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.well-known/oauth-authorization-server"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"issuer"'
+          - '"authorization_endpoint"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-oauth-server-metadata"

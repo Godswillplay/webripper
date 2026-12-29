@@ -1,0 +1,35 @@
+id: wr-auth-jwks-published
+
+info:
+  name: 'JWKS document published'
+  author: webripper
+  severity: low
+  description: 'A JWKS document is published; verify only public keys are present and rotation is in place.'
+  tags:
+    - auth
+    - jwt
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Publish public keys only and rotate signing keys on a schedule.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.well-known/jwks.json"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"keys"'
+          - '"kty"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-jwks-published"

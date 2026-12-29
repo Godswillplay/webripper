@@ -1,0 +1,33 @@
+id: wr-auth-api-keys-page
+
+info:
+  name: 'API keys page reachable'
+  author: webripper
+  severity: high
+  description: 'An API-key management page answers without an obvious authentication challenge; verify it requires a signed-in session.'
+  tags:
+    - auth
+    - secrets
+    - api
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Require an authenticated, recently verified session for API-key management.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/account/api-keys"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '(?i)api[ _-]?keys?'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-api-keys-page"

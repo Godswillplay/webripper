@@ -1,0 +1,34 @@
+id: wr-exposed-terraform-vars
+
+info:
+  name: 'Terraform variables file readable'
+  author: webripper
+  severity: critical
+  description: 'A Terraform variables file is downloadable and appears to assign a password, secret or access key.'
+  tags:
+    - exposure
+    - cloud
+    - iac
+    - secrets
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Remove tfvars files from web content and rotate the assigned secrets.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/terraform.tfvars"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '(?i)(password|secret|access_key)\s*='
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-terraform-vars"

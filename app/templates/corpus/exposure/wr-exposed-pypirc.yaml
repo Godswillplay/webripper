@@ -1,0 +1,35 @@
+id: wr-exposed-pypirc
+
+info:
+  name: 'PyPI upload config readable'
+  author: webripper
+  severity: high
+  description: 'A .pypirc file is downloadable, exposing package-index upload credentials.'
+  tags:
+    - exposure
+    - secrets
+    - supply-chain
+  classification:
+    cwe-id: CWE-522
+  remediation: 'Remove the file from web content and rotate the upload credential or token.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.pypirc"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '[pypi]'
+          - 'password'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-pypirc"

@@ -1,0 +1,35 @@
+id: wr-exposed-web-config
+
+info:
+  name: 'IIS web.config readable'
+  author: webripper
+  severity: high
+  description: 'An IIS web.config file is downloadable, exposing connection strings and application settings.'
+  tags:
+    - exposure
+    - config
+    - iis
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Ensure web.config is never served as static content and rotate exposed secrets.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/web.config"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '<configuration'
+          - 'connectionStrings'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-web-config"

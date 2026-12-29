@@ -1,0 +1,33 @@
+id: wr-cloud-consul-kv-open
+
+info:
+  name: 'Consul key/value store open'
+  author: webripper
+  severity: critical
+  description: 'The Consul KV API returns keys unauthenticated; KV stores routinely hold application secrets.'
+  tags:
+    - cloud
+    - consul
+    - secrets
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Enable Consul ACLs with a default-deny policy.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v1/kv/?recurse"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"Key"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-consul-kv-open"

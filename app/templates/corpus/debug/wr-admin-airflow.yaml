@@ -1,0 +1,34 @@
+id: wr-admin-airflow
+
+info:
+  name: 'Airflow web UI reachable'
+  author: webripper
+  severity: medium
+  description: 'The Apache Airflow web UI is reachable from this surface; confirm it is intended to be public.'
+  tags:
+    - admin
+    - workflow
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Put Airflow behind SSO and restrict it to operators.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/admin/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Airflow'
+          - 'DAGs'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-airflow"

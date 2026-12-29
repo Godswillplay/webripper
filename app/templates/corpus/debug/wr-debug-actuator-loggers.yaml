@@ -1,0 +1,35 @@
+id: wr-debug-actuator-loggers
+
+info:
+  name: 'Spring actuator loggers open'
+  author: webripper
+  severity: high
+  description: 'Actuator loggers is reachable unauthenticated; the same surface usually accepts log-level changes.'
+  tags:
+    - debug
+    - spring
+    - actuator
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require administrator authentication for the loggers endpoint.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/loggers"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"levels"'
+          - '"loggers"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-actuator-loggers"

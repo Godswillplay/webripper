@@ -1,0 +1,35 @@
+id: wr-admin-solr-system
+
+info:
+  name: 'Solr system info open'
+  author: webripper
+  severity: high
+  description: 'Solr system information answers unauthenticated, exposing paths, versions and JVM details.'
+  tags:
+    - admin
+    - search
+    - api
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Enable Solr authentication and restrict admin handlers to operators.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/solr/admin/info/system?wt=json"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"solr_home"'
+          - '"lucene"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-solr-system"

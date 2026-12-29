@@ -1,0 +1,33 @@
+id: wr-api-config-unauthenticated
+
+info:
+  name: 'API config answers unauthenticated'
+  author: webripper
+  severity: medium
+  description: 'An API config endpoint discloses environment, debug or feature-flag state without authentication.'
+  tags:
+    - api
+    - config
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for configuration endpoints or return only public settings.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/config"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"(debug|environment|features)"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-config-unauthenticated"

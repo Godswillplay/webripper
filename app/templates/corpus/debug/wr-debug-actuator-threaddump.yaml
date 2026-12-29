@@ -1,0 +1,35 @@
+id: wr-debug-actuator-threaddump
+
+info:
+  name: 'Spring actuator thread dump open'
+  author: webripper
+  severity: medium
+  description: 'Actuator threaddump returns a full thread dump, revealing internals and aiding denial-of-service tuning.'
+  tags:
+    - debug
+    - spring
+    - actuator
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for actuator endpoints beyond health and info.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/threaddump"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"threads"'
+          - '"threadName"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-actuator-threaddump"

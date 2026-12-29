@@ -1,0 +1,32 @@
+id: wr-misconfig-csp-missing
+
+info:
+  name: 'Content-Security-Policy header absent'
+  author: webripper
+  severity: medium
+  description: 'No Content-Security-Policy header was observed, removing a key mitigation against script injection.'
+  tags:
+    - misconfig
+    - headers
+  classification:
+    cwe-id: CWE-693
+  remediation: 'Add a restrictive CSP, starting in report-only mode if needed.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Content-Security-Policy'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-csp-missing"

@@ -1,0 +1,34 @@
+id: wr-misconfig-aspnet-version-header
+
+info:
+  name: 'ASP.NET version header disclosed'
+  author: webripper
+  severity: low
+  description: 'An ASP.NET version header advertises the exact framework version.'
+  tags:
+    - misconfig
+    - headers
+    - exposure
+    - dotnet
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Set enableVersionHeader to false and remove X-AspNetMvc-Version.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'X-AspNet-Version'
+          - 'X-AspNetMvc-Version'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-aspnet-version-header"

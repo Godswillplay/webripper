@@ -1,0 +1,31 @@
+id: wr-auth-basic-auth-challenge
+
+info:
+  name: 'HTTP Basic authentication in use'
+  author: webripper
+  severity: low
+  description: 'The surface challenges with HTTP Basic authentication, which sends reusable credentials on every request.'
+  tags:
+    - auth
+    - headers
+  classification:
+    cwe-id: CWE-798
+  remediation: 'Prefer token or SSO-based authentication; if Basic remains, enforce HTTPS and strong passwords.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/login"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'WWW-Authenticate: Basic'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-basic-auth-challenge"

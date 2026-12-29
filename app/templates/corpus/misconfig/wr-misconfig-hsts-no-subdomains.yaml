@@ -1,0 +1,39 @@
+id: wr-misconfig-hsts-no-subdomains
+
+info:
+  name: 'HSTS lacks includeSubDomains'
+  author: webripper
+  severity: low
+  description: 'Strict-Transport-Security is present without includeSubDomains, leaving subdomains downgradeable.'
+  tags:
+    - misconfig
+    - headers
+    - tls
+  classification:
+    cwe-id: CWE-319
+  remediation: 'Add includeSubDomains after confirming every subdomain serves HTTPS.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'strict-transport-security:'
+        case-insensitive: true
+      - type: regex
+        part: header
+        regex:
+          - 'strict-transport-security:.*includesubdomains'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-hsts-no-subdomains"

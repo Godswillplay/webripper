@@ -1,0 +1,32 @@
+id: wr-exposed-git-logs
+
+info:
+  name: 'Git reflog readable'
+  author: webripper
+  severity: medium
+  description: 'The Git reflog is web-readable, leaking commit hashes, author identities and branch history.'
+  tags:
+    - exposure
+    - vcs
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Block access to the .git directory at the web server.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.git/logs/HEAD"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '[0-9a-f]{40} [0-9a-f]{40}'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-git-logs"

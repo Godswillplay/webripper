@@ -427,13 +427,16 @@ class RipperWorker(threading.Thread):
             # Phase 2.7: Deduplication & Submission Quality Guard
             if getattr(self.settings, "enable_dedup", True):
                 try:
-                    from .dedup import cluster_findings, DuplicateRiskScorer
+                    from .dedup import cluster_findings, deduplicate_scan_results, DuplicateRiskScorer
                     scorer = DuplicateRiskScorer()
                     for sr in recon.scan_results:
                         if sr.findings:
                             sr.findings = cluster_findings(sr.findings)
-                            for f in sr.findings:
-                                scorer.score_finding(f, tech_stack=recon.technologies)
+                    # Cross-scanner deduplication for security-header/cookie findings (same URL+issue)
+                    deduplicate_scan_results(recon.scan_results)
+                    for sr in recon.scan_results:
+                        for f in sr.findings:
+                            scorer.score_finding(f, tech_stack=recon.technologies)
                 except Exception as exc:
                     self._on_progress(ProgressEvent(
                         event_type=EventType.LOG,
@@ -684,7 +687,14 @@ class RipperWorker(threading.Thread):
         if cfg.scan_endpoints:
             try:
                 from .scanners.endpoints import EndpointScanner
-                scanners.append(EndpointScanner(rip_report, cfg, self._on_progress))
+                scanners.append(
+                    EndpointScanner(
+                        rip_report,
+                        cfg,
+                        self._on_progress,
+                        fetch_discovered=bool(getattr(cfg, "scan_paths", False) and profile != "quick"),
+                    )
+                )
             except ImportError:
                 pass
 

@@ -197,22 +197,75 @@ class VulnScanner(BaseScanner):
             p = urlparse(u)
             return p.scheme in ("http", "https") and bool(p.netloc)
 
+        def _is_in_scope(u: str) -> bool:
+            if not _is_valid_http_url(u):
+                return False
+            if getattr(self._settings, "include_external", False):
+                return True
+            target_url = self._get_target_url() or ""
+            allowed = [target_url] + list(getattr(self._settings, "multi_targets", []) or [])
+            allowed = [a for a in allowed if a]
+            if not allowed:
+                return True
+            p = urlparse(u)
+            same_origin = bool(getattr(self._settings, "same_origin_only", True))
+            req_netloc = p.netloc.lower()
+            req_host = (p.hostname or "").lower()
+            for base in allowed:
+                bp = urlparse(base)
+                if not bp.netloc:
+                    continue
+                if same_origin:
+                    if req_netloc == bp.netloc.lower():
+                        return True
+                else:
+                    bh = (bp.hostname or "").lower()
+                    if bh and (req_host == bh or req_host.endswith("." + bh)):
+                        return True
+            return False
+
+        inferred_targets: List[Dict] = []
+        inferred_by_key: Dict[str, Dict] = {}
+
         def _add_target(base_url: str, param: str, original: str, all_params: Dict[str, str],
-                        source: str, method: str = "GET", content_type: str = "query") -> None:
+                        source: str, method: str = "GET", content_type: str = "query",
+                        inferred: bool = False) -> None:
             if not _is_valid_http_url(base_url) or not param:
                 return
             key = f"{method.upper()}:{content_type}:{base_url}|{param}"
-            if key not in seen:
-                seen.add(key)
-                targets.append({
-                    "base_url": base_url,
-                    "param": param,
-                    "original": original,
-                    "all_params": dict(all_params),
-                    "source": source,
-                    "method": method.upper(),
-                    "content_type": content_type,
-                })
+            if key in seen:
+                # Upgrade an earlier inferred candidate when an explicit observation arrives
+                if not inferred and key in inferred_by_key:
+                    old_entry = inferred_by_key.pop(key)
+                    if old_entry in inferred_targets:
+                        inferred_targets.remove(old_entry)
+                    targets.append({
+                        "base_url": base_url,
+                        "param": param,
+                        "original": original,
+                        "all_params": dict(all_params),
+                        "source": source,
+                        "method": method.upper(),
+                        "content_type": content_type,
+                        "inferred": False,
+                    })
+                return
+            seen.add(key)
+            entry = {
+                "base_url": base_url,
+                "param": param,
+                "original": original,
+                "all_params": dict(all_params),
+                "source": source,
+                "method": method.upper(),
+                "content_type": content_type,
+                "inferred": bool(inferred),
+            }
+            if inferred:
+                inferred_targets.append(entry)
+                inferred_by_key[key] = entry
+            else:
+                targets.append(entry)
 
         files = getattr(self._report, "files", None) or getattr(self._report, "downloaded_files", None) or []
 
@@ -385,31 +438,140 @@ class VulnScanner(BaseScanner):
                         continue
                     full_base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
                     source_tag = "endpoints_scanner" if f.category == "endpoints" else "paths_scanner"
+                    raw_method = str(meta.get("method", "GET") or "GET").upper()
+                    req_method = "POST" if raw_method == "POST" else "GET"
+                    req_ctype = "form" if req_method == "POST" else "query"
+
                     if parsed.query:
                         params = parse_qs(parsed.query, keep_blank_values=True)
                         all_p = {k: v[0] if v else "" for k, v in params.items()}
                         for param_name in params:
                             _add_target(full_base, param_name, all_p[param_name], all_p, source_tag)
-                    elif f.category == "endpoints":
-                        meta_params = meta.get("params") or []
-                        if isinstance(meta_params, list) and meta_params:
-                            raw_method = str(meta.get("method", "GET") or "GET").upper()
-                            req_method = "POST" if raw_method == "POST" else "GET"
-                            req_ctype = "form" if req_method == "POST" else "query"
-                            clean_names = [p for p in meta_params if isinstance(p, str) and p.strip()]
-                            all_p = {p: "test" for p in clean_names}
-                            for param_name in clean_names:
+
+                    # Wire discovered HTML forms (exact action, method, fields, defaults)
+                    for frm in (meta.get("forms") or []):
+                        if not isinstance(frm, dict):
+                            continue
+                        f_action = str(frm.get("action", "") or full_base).strip()
+                        if f_action.startswith("/") and _is_valid_http_url(self._settings.url):
+                            f_action = urljoin(self._settings.url, f_action)
+                        if not _is_in_scope(f_action):
+                            continue
+                        p_fa = urlparse(f_action)
+                        fa_base = f"{p_fa.scheme}://{p_fa.netloc}{p_fa.path}"
+                        fa_method = str(frm.get("method", "GET") or "GET").upper()
+                        if fa_method not in ("GET", "POST"):
+                            fa_method = "POST" if fa_method in ("PUT", "PATCH") else "GET"
+                        fa_ctype = "form" if fa_method == "POST" else "query"
+                        fa_params = {
+                            k: v[0] if v else ""
+                            for k, v in parse_qs(p_fa.query, keep_blank_values=True).items()
+                        }
+                        testable_fields: List[str] = []
+                        for fld in (frm.get("fields") or []):
+                            if not isinstance(fld, dict):
+                                continue
+                            fname = str(fld.get("name", "") or "").strip()
+                            if not fname:
+                                continue
+                            ftype = str(fld.get("type", "text") or "text").lower()
+                            if ftype in ("submit", "button", "reset", "image", "file"):
+                                continue
+                            fa_params.setdefault(fname, str(fld.get("value") or ""))
+                            is_csrf = ftype == "hidden" and any(
+                                ck in fname.lower()
+                                for ck in ("csrf", "xsrf", "__requestverificationtoken", "authenticity_token")
+                            )
+                            if not is_csrf and fname not in testable_fields:
+                                testable_fields.append(fname)
+                        for fname in testable_fields:
+                            _add_target(
+                                fa_base,
+                                fname,
+                                fa_params.get(fname, ""),
+                                fa_params,
+                                f"{source_tag}_form",
+                                method=fa_method,
+                                content_type=fa_ctype,
+                            )
+
+                    # Wire discovered link query parameters
+                    for lp in (meta.get("link_params") or []):
+                        if not isinstance(lp, dict):
+                            continue
+                        lp_url = str(lp.get("url", "") or "").strip()
+                        if lp_url.startswith("/") and _is_valid_http_url(self._settings.url):
+                            lp_url = urljoin(self._settings.url, lp_url)
+                        if not _is_in_scope(lp_url):
+                            continue
+                        p_lp = urlparse(lp_url)
+                        lp_base = f"{p_lp.scheme}://{p_lp.netloc}{p_lp.path}"
+                        lp_map = lp.get("params") if isinstance(lp.get("params"), dict) else {}
+                        if not lp_map and p_lp.query:
+                            lp_map = {k: v[0] if v else "" for k, v in parse_qs(p_lp.query, keep_blank_values=True).items()}
+                        for qname, qval in lp_map.items():
+                            if qname:
+                                _add_target(
+                                    lp_base,
+                                    str(qname),
+                                    str(qval or ""),
+                                    {str(k): str(v or "") for k, v in lp_map.items() if k},
+                                    f"{source_tag}_link",
+                                )
+
+                    # Wire metadata params (observed + inferred) from BOTH endpoints and paths
+                    inferred_set = {
+                        str(ip) for ip in (meta.get("inferred_params") or []) if isinstance(ip, str) and ip.strip()
+                    }
+                    meta_params = meta.get("params") or []
+                    if isinstance(meta_params, list) and meta_params:
+                        clean_names = [p for p in meta_params if isinstance(p, str) and p.strip()]
+                        all_p = {p: "test" for p in clean_names}
+                        for param_name in clean_names:
+                            is_inf = param_name in inferred_set
+                            _add_target(
+                                full_base,
+                                param_name,
+                                "test",
+                                all_p,
+                                "inferred" if is_inf else source_tag,
+                                method=req_method,
+                                content_type=req_ctype,
+                                inferred=is_inf,
+                            )
+                    elif inferred_set:
+                        all_p = {p: "test" for p in sorted(inferred_set)}
+                        for param_name in sorted(inferred_set):
+                            _add_target(
+                                full_base,
+                                param_name,
+                                "test",
+                                all_p,
+                                "inferred",
+                                method="GET",
+                                content_type="query",
+                                inferred=True,
+                            )
+
+                    # Wire JSON response keys from API responses as candidates
+                    json_keys = meta.get("json_keys") or []
+                    if isinstance(json_keys, list) and json_keys:
+                        clean_jkeys = [k for k in json_keys[:25] if isinstance(k, str) and k.strip()]
+                        if clean_jkeys:
+                            all_jp = {k: "test" for k in clean_jkeys}
+                            for jk in clean_jkeys:
                                 _add_target(
                                     full_base,
-                                    param_name,
+                                    jk,
                                     "test",
-                                    all_p,
-                                    source_tag,
+                                    all_jp,
+                                    f"{source_tag}_json",
                                     method=req_method,
                                     content_type=req_ctype,
                                 )
 
-        return targets[:100]  # Cap to prevent excessive testing
+        combined = targets + inferred_targets
+        return combined[:100]  # Cap to prevent excessive testing
 
     async def _run_tests(self, targets: List[Dict]) -> None:
         """Run all vulnerability tests against collected targets."""

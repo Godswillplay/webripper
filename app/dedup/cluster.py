@@ -9,7 +9,9 @@ metadata["grouped_locations"] with details of all clustered instances.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 from .simhash import (
     compute_finding_simhash,
     extract_endpoint_shape,
@@ -181,3 +183,252 @@ def cluster_findings(
         deduplicated.append(rep)
 
     return deduplicated
+
+
+# ---------------------------------------------------------------------------
+# Cross-scanner security-header & cookie deduplication
+# ---------------------------------------------------------------------------
+
+_RE_COOKIE_NAME_QUOTED = re.compile(r"""cookie\s+['"]([^'"]+)['"]""", re.IGNORECASE)
+_RE_COOKIE_NAME_EV = re.compile(r"""^\s*(?:set-cookie\s*:\s*)?([A-Za-z0-9_.\-$]+)\s*=""", re.IGNORECASE)
+
+
+def _normalize_dedup_url(url: str) -> str:
+    """Normalize a URL for exact same-URL cross-scanner deduplication."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return raw.rstrip("/").lower() or "/"
+    path = parsed.path or "/"
+    if path != "/":
+        path = path.rstrip("/")
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}{query}"
+
+
+def _extract_cookie_name_for_dedup(f: Any) -> str:
+    """Extract the cookie name from a cookie-related finding's title or evidence."""
+    meta = getattr(f, "metadata", None)
+    if isinstance(meta, dict):
+        cn = meta.get("cookie_name")
+        if isinstance(cn, str) and cn.strip():
+            return cn.strip().lower()
+    title = str(getattr(f, "title", "") or "")
+    m = _RE_COOKIE_NAME_QUOTED.search(title)
+    if m:
+        return m.group(1).strip().lower()
+    evidence = str(getattr(f, "evidence", "") or "")
+    m_ev = _RE_COOKIE_NAME_EV.match(evidence)
+    if m_ev:
+        return m_ev.group(1).strip().lower()
+    return ""
+
+
+def _canonical_header_cookie_issue(f: Any) -> Optional[str]:
+    """Return a canonical issue key for security-header / cookie findings, or None."""
+    cat = str(getattr(f, "category", "") or "").strip().lower()
+    title = str(getattr(f, "title", "") or "").strip().lower()
+    if not title:
+        return None
+
+    # Cookie flag issues (emitted by headers, cookies, zap, etc.)
+    if "cookie" in title or cat == "cookies":
+        cname = _extract_cookie_name_for_dedup(f)
+        if "samesite=none" in title and "without secure" in title:
+            return f"cookie_samesite_none_insecure:{cname}"
+        if ("missing secure" in title or "without secure" in title) and "samesite" not in title:
+            return f"cookie_missing_secure:{cname}"
+        if "missing httponly" in title or "without httponly" in title or "no httponly" in title:
+            return f"cookie_missing_httponly:{cname}"
+        if "missing samesite" in title or "without samesite" in title or "no samesite" in title:
+            return f"cookie_missing_samesite:{cname}"
+        if "broad domain" in title or "domain scope" in title:
+            return f"cookie_broad_domain:{cname}"
+
+    # Security header & CORS wildcard issues (emitted by headers, cors, zap, etc.)
+    if cat in ("headers", "cors", "zap", "tls", "security_headers"):
+        is_missing = ("missing" in title) or ("not set" in title) or ("absent" in title)
+        if is_missing and ("strict-transport-security" in title or "hsts" in title):
+            return "header_missing_hsts"
+        if "weak" in title and "hsts" in title:
+            return "header_weak_hsts"
+        if "hsts" in title and "includesubdomains" in title:
+            return "header_hsts_subdomains"
+        if is_missing and ("content-security-policy" in title or re.search(r"\bcsp\b", title)):
+            return "header_missing_csp"
+        if "csp" in title and "unsafe-inline" in title:
+            return "header_csp_unsafe_inline"
+        if "csp" in title and "unsafe-eval" in title:
+            return "header_csp_unsafe_eval"
+        if "csp" in title and "wildcard" in title:
+            return "header_csp_wildcard"
+        if is_missing and ("x-frame-options" in title or "anti-clickjacking" in title or "clickjacking" in title):
+            return "header_missing_xfo"
+        if "weak" in title and "x-frame-options" in title:
+            return "header_weak_xfo"
+        if is_missing and ("x-content-type-options" in title or "nosniff" in title):
+            return "header_missing_xcto"
+        if is_missing and "referrer-policy" in title:
+            return "header_missing_referrer_policy"
+        if is_missing and "permissions-policy" in title:
+            return "header_missing_permissions_policy"
+        if "server" in title and ("version" in title or "disclosure" in title or "leaks" in title):
+            return "header_server_disclosure"
+        if "x-powered-by" in title and ("disclosure" in title or "leaks" in title):
+            return "header_x_powered_by_disclosure"
+        if "x-generator" in title and ("disclosure" in title or "leaks" in title):
+            return "header_x_generator_disclosure"
+        if "wildcard cors" in title or "cors wildcard" in title:
+            return "header_wildcard_cors"
+
+    return None
+
+
+def _header_cookie_rep_rank(f: Any, issue_key: str) -> Tuple[int, int, int, int, int]:
+    """Rank representative for merged header/cookie findings."""
+    base = _rep_rank(f)
+    cat = str(getattr(f, "category", "") or "").strip().lower()
+    if issue_key.startswith("cookie_"):
+        pref = 2 if cat == "cookies" else (1 if cat == "headers" else 0)
+    else:
+        pref = 2 if cat == "headers" else (1 if cat == "cors" else 0)
+    return (*base, pref)
+
+
+def _merge_header_cookie_group(members: List[Any], issue_key: str) -> Any:
+    """Merge duplicate security-header/cookie findings into one with combined evidence."""
+    rep = max(members, key=lambda m: _header_cookie_rep_rank(m, issue_key))
+    if not hasattr(rep, "metadata") or not isinstance(rep.metadata, dict):
+        rep.metadata = {}
+
+    if len(members) == 1:
+        return rep
+
+    combined_ev_entries: List[Tuple[str, str, List[str]]] = []  # (ev_norm, raw_ev, [sources])
+    ev_index: Dict[str, int] = {}
+    sources: List[str] = []
+    seen_sources: Set[str] = set()
+    merged_titles: List[str] = []
+    seen_titles: Set[str] = set()
+
+    for m in members:
+        cat = str(getattr(m, "category", "") or "").strip().lower()
+        if cat and cat not in seen_sources:
+            seen_sources.add(cat)
+            sources.append(cat)
+        m_meta = getattr(m, "metadata", None)
+        if isinstance(m_meta, dict):
+            for ds in (m_meta.get("dedup_sources") or []):
+                dsl = str(ds).strip().lower()
+                if dsl and dsl not in seen_sources:
+                    seen_sources.add(dsl)
+                    sources.append(dsl)
+        title = str(getattr(m, "title", "") or "").strip()
+        if title and title not in seen_titles:
+            seen_titles.add(title)
+            merged_titles.append(title)
+        ev = str(getattr(m, "evidence", "") or "").strip()
+        if ev:
+            ev_norm = re.sub(r"\s+", " ", ev).lower()
+            if ev_norm not in ev_index:
+                ev_index[ev_norm] = len(combined_ev_entries)
+                combined_ev_entries.append((ev_norm, ev, [cat] if cat else []))
+            else:
+                entry_srcs = combined_ev_entries[ev_index[ev_norm]][2]
+                if cat and cat not in entry_srcs:
+                    entry_srcs.append(cat)
+
+    if combined_ev_entries:
+        rendered: List[str] = []
+        for _norm, raw_ev, entry_srcs in combined_ev_entries:
+            if raw_ev.startswith("[") or not entry_srcs:
+                rendered.append(raw_ev)
+            else:
+                rendered.append(f"[{', '.join(entry_srcs)}] {raw_ev}")
+        rep.evidence = "\n".join(rendered)
+    if sources:
+        rep.metadata["dedup_sources"] = sorted(sources)
+    rep.metadata["dedup_count"] = len(members)
+    rep.metadata["canonical_issue"] = issue_key
+    if len(merged_titles) > 1:
+        rep.metadata["merged_titles"] = merged_titles
+    return rep
+
+
+def deduplicate_header_cookie_findings(findings: List[Any]) -> List[Any]:
+    """
+    Deduplicate security-header and cookie findings emitted for the same URL+issue
+    into a single finding with combined evidence.
+
+    Non-header/non-cookie findings pass through untouched in their original order.
+    """
+    if not findings:
+        return []
+
+    output: List[Any] = []
+    group_index: Dict[Tuple[str, str], int] = {}
+    group_members: Dict[Tuple[str, str], List[Any]] = {}
+
+    for f in findings:
+        issue_key = _canonical_header_cookie_issue(f)
+        if not issue_key:
+            output.append(f)
+            continue
+        norm_url = _normalize_dedup_url(str(getattr(f, "url", "") or ""))
+        dedup_key = (norm_url, issue_key)
+        if dedup_key not in group_index:
+            group_index[dedup_key] = len(output)
+            group_members[dedup_key] = [f]
+            output.append(f)
+        else:
+            group_members[dedup_key].append(f)
+
+    for dedup_key, members in group_members.items():
+        if len(members) > 1:
+            output[group_index[dedup_key]] = _merge_header_cookie_group(members, dedup_key[1])
+
+    return output
+
+
+def deduplicate_scan_results(scan_results: List[Any]) -> int:
+    """
+    Deduplicate security-header/cookie findings across ScanResult objects in place.
+
+    The merged representative stays in its originating ScanResult; absorbed
+    duplicates are removed from the other ScanResult.findings lists.
+    Returns the number of duplicate findings removed.
+    """
+    if not scan_results:
+        return 0
+
+    # Gather (sr_idx, finding_idx, finding) for every security-header/cookie finding
+    groups: Dict[Tuple[str, str], List[Tuple[int, int, Any]]] = {}
+    for sr_idx, sr in enumerate(scan_results):
+        findings = getattr(sr, "findings", None) or []
+        for f_idx, f in enumerate(findings):
+            issue_key = _canonical_header_cookie_issue(f)
+            if not issue_key:
+                continue
+            norm_url = _normalize_dedup_url(str(getattr(f, "url", "") or ""))
+            groups.setdefault((norm_url, issue_key), []).append((sr_idx, f_idx, f))
+
+    remove_map: Dict[int, Set[int]] = {}
+    removed_count = 0
+
+    for (_norm_url, issue_key), entries in groups.items():
+        if len(entries) <= 1:
+            continue
+        members = [e[2] for e in entries]
+        rep = _merge_header_cookie_group(members, issue_key)
+        for sr_idx, f_idx, finding in entries:
+            if finding is not rep:
+                remove_map.setdefault(sr_idx, set()).add(f_idx)
+                removed_count += 1
+
+    for sr_idx, idxs in remove_map.items():
+        sr = scan_results[sr_idx]
+        sr.findings = [f for i, f in enumerate(sr.findings) if i not in idxs]
+
+    return removed_count

@@ -7,12 +7,13 @@ definitions from JavaScript files.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urljoin, urlparse
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qs, urljoin, urlparse
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -137,6 +138,397 @@ _RE_ROUTE_COMPONENT = re.compile(
 
 # URL template parameters
 _RE_URL_PARAMS = re.compile(r":([a-zA-Z_][a-zA-Z0-9_]*)|{([a-zA-Z_][a-zA-Z0-9_]*)}")
+
+# Standard HTTP verbs recognized in Allow / Access-Control-Allow-Methods headers
+_VALID_HTTP_VERBS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+_WRITE_HTTP_VERBS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# Endpoint-name -> strongly implied parameter inference rules
+_INFERRED_PARAM_RULES: Tuple[Tuple[frozenset, Tuple[str, ...]], ...] = (
+    (frozenset({"fetch", "proxy", "redirect", "callback"}), ("url",)),
+    (frozenset({"search"}), ("q",)),
+    (frozenset({"item", "items", "product", "products"}), ("id",)),
+)
+
+_RE_SEGMENT_SPLIT = re.compile(r"[/_\-]+")
+_RE_VALID_PARAM_KEY = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_\-.]{0,63}$")
+_NO_VALUE_INPUT_TYPES = frozenset({"submit", "button", "reset", "image"})
+_MAX_DISCOVERED_FETCH_BYTES = 262_144  # 256 KB per fetched endpoint response
+
+_UPDATE_VERB_PROBE_HINTS = (
+    "profile", "account", "settings", "user", "users", "member", "order", "item", "product",
+)
+
+
+def infer_params_for_path(path: str) -> List[str]:
+    """Infer strongly implied parameter names from an endpoint path.
+
+    Examples:
+        /fetch, /api/proxy, /redirect, /oauth/callback -> ['url']
+        /search, /api/search -> ['q']
+        /item, /items, /product, /products -> ['id']
+    """
+    if not path:
+        return []
+    path_only = urlparse(path).path if "://" in path else path.split("?", 1)[0].split("#", 1)[0]
+    raw_segments = [s.strip().lower() for s in path_only.split("/") if s.strip()]
+    if not raw_segments:
+        return []
+    tokens: List[str] = []
+    for seg in raw_segments:
+        if seg.startswith(("{", ":")) or seg.isdigit():
+            continue
+        for tok in _RE_SEGMENT_SPLIT.split(seg):
+            if tok:
+                tokens.append(tok)
+    tok_set = set(tokens)
+    inferred: List[str] = []
+    for keywords, params in _INFERRED_PARAM_RULES:
+        if tok_set & keywords:
+            for p in params:
+                if p not in inferred:
+                    inferred.append(p)
+    return inferred
+
+
+def extract_allowed_methods(headers: Optional[Dict[str, Any]]) -> List[str]:
+    """Extract normalized HTTP verbs from Allow / Access-Control-Allow-Methods headers."""
+    if not headers or not isinstance(headers, dict):
+        return []
+    found: List[str] = []
+    for k, v in headers.items():
+        kl = str(k).lower()
+        if kl not in ("allow", "access-control-allow-methods"):
+            continue
+        raw_vals = v if isinstance(v, list) else [v]
+        for rv in raw_vals:
+            if not isinstance(rv, str):
+                continue
+            for part in rv.split(","):
+                verb = part.strip().upper()
+                if verb in _VALID_HTTP_VERBS and verb not in found:
+                    found.append(verb)
+    return found
+
+
+def extract_json_keys(
+    payload: Any,
+    max_depth: int = 4,
+    max_keys: int = 60,
+) -> List[str]:
+    """Extract unique object key names from a JSON API response (bounded depth/count)."""
+    data = payload
+    if isinstance(payload, (bytes, bytearray)):
+        try:
+            data = json.loads(payload[:_MAX_DISCOVERED_FETCH_BYTES].decode("utf-8", errors="ignore"))
+        except (ValueError, json.JSONDecodeError):
+            return []
+    elif isinstance(payload, str):
+        stripped = payload.lstrip()
+        if not stripped.startswith(("{", "[")):
+            return []
+        try:
+            data = json.loads(stripped)
+        except (ValueError, json.JSONDecodeError):
+            return []
+
+    keys: List[str] = []
+    seen: Set[str] = set()
+
+    def _walk(node: Any, depth: int) -> None:
+        if depth > max_depth or len(keys) >= max_keys:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if len(keys) >= max_keys:
+                    return
+                if isinstance(k, str):
+                    ks = k.strip()
+                    if ks and _RE_VALID_PARAM_KEY.match(ks) and ks not in seen:
+                        seen.add(ks)
+                        keys.append(ks)
+                if isinstance(v, (dict, list)):
+                    _walk(v, depth + 1)
+        elif isinstance(node, list):
+            for item in node[:10]:
+                if len(keys) >= max_keys:
+                    return
+                if isinstance(item, (dict, list)):
+                    _walk(item, depth + 1)
+
+    _walk(data, 0)
+    return keys
+
+
+def extract_forms_from_html(
+    html_content: str,
+    page_url: str = "",
+    is_in_scope_fn: Optional[Callable[[str], bool]] = None,
+) -> List[Dict[str, Any]]:
+    """Extract structured form metadata (action, method, fields) from HTML.
+
+    Each returned dict has:
+        {
+            "action": str,          # resolved absolute URL when page_url is provided, else raw
+            "path": str,            # normalized path (+ query if present)
+            "method": str,          # uppercase HTTP verb (GET/POST/PUT/PATCH/DELETE)
+            "fields": [
+                {"name": str, "type": str, "value": str, "readonly": bool, "disabled": bool},
+                ...
+            ],
+        }
+    """
+    if not html_content or "<form" not in html_content.lower():
+        return []
+
+    def _in_scope(url: str) -> bool:
+        if not url:
+            return False
+        if url.startswith(("http://", "https://")) and is_in_scope_fn is not None:
+            return bool(is_in_scope_fn(url))
+        return True
+
+    def _build_entry(raw_action: str, method: str, fields: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        act = (raw_action or "").strip()
+        if act.lower().startswith(("javascript:", "mailto:", "data:", "#")):
+            act = ""
+        resolved = urljoin(page_url, act) if (act and page_url) else (act or page_url)
+        if not resolved or not _in_scope(resolved):
+            return None
+        parsed_act = urlparse(resolved)
+        if parsed_act.scheme in ("http", "https"):
+            path_key = parsed_act.path or "/"
+            if parsed_act.query:
+                path_key = f"{path_key}?{parsed_act.query}"
+        else:
+            path_key = resolved
+        m_upper = (method or "GET").strip().upper() or "GET"
+        return {
+            "action": resolved,
+            "path": path_key,
+            "method": m_upper,
+            "fields": list(fields),
+        }
+
+    forms: List[Dict[str, Any]] = []
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html_content, "html.parser")
+    except Exception:
+        soup = None
+
+    if soup is not None:
+        for form_tag in soup.find_all("form"):
+            raw_action = str(form_tag.get("action") or "").strip()
+            method = str(form_tag.get("method") or "GET").strip().upper() or "GET"
+
+            fields: List[Dict[str, Any]] = []
+            seen_fields: Set[Tuple[str, str]] = set()
+            for inp in form_tag.find_all(["input", "select", "textarea"]):
+                fname = str(inp.get("name") or "").strip()
+                if not fname:
+                    continue
+                if inp.name == "input":
+                    itype = str(inp.get("type") or "text").strip().lower() or "text"
+                    if itype in _NO_VALUE_INPUT_TYPES:
+                        continue
+                    fval = str(inp.get("value") or "")
+                elif inp.name == "textarea":
+                    itype = "textarea"
+                    fval = inp.get_text() or ""
+                else:
+                    itype = "select"
+                    sel_opt = inp.find("option", selected=True) or inp.find("option")
+                    if sel_opt is not None:
+                        raw_ov = sel_opt.get("value")
+                        fval = str(raw_ov if raw_ov is not None else (sel_opt.get_text() or ""))
+                    else:
+                        fval = ""
+                readonly = inp.has_attr("readonly")
+                disabled = inp.has_attr("disabled")
+                fkey = (fname, itype)
+                if fkey not in seen_fields:
+                    seen_fields.add(fkey)
+                    fields.append({
+                        "name": fname,
+                        "type": itype,
+                        "value": fval,
+                        "readonly": readonly,
+                        "disabled": disabled,
+                    })
+
+            entry = _build_entry(raw_action, method, fields)
+            if entry is not None:
+                forms.append(entry)
+
+            for btn in form_tag.find_all(["button", "input"], attrs={"formaction": True}):
+                fa = str(btn.get("formaction") or "").strip()
+                if not fa or fa.lower().startswith(("javascript:", "mailto:", "data:", "#")):
+                    continue
+                fm = str(btn.get("formmethod") or method).strip().upper() or method
+                btn_entry = _build_entry(fa, fm, fields)
+                if btn_entry is not None:
+                    forms.append(btn_entry)
+        return forms
+
+    # Regex fallback when BeautifulSoup is unavailable
+    _attr = lambda pat, s, d="": (next((g for g in m.groups() if g is not None), d) if (m := pat.search(s)) else d)
+    re_action = re.compile(r"""(?<![\w-])action\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+    re_method = re.compile(r"""(?<![\w-])method\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+    re_name = re.compile(r"""(?<![\w-])name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+    re_type = re.compile(r"""(?<![\w-])type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+    re_value = re.compile(r"""(?<![\w-])value\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+    re_ro = re.compile(r"""(?<![\w-])readonly(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?(?=[\s/>]|$)""", re.IGNORECASE)
+    re_dis = re.compile(r"""(?<![\w-])disabled(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?(?=[\s/>]|$)""", re.IGNORECASE)
+
+    for fm in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html_content, re.IGNORECASE | re.DOTALL):
+        f_attrs, f_body = fm.group(1), fm.group(2)
+        raw_action = _attr(re_action, f_attrs, "")
+        method = (_attr(re_method, f_attrs, "GET") or "GET").upper()
+        fields = []
+        for tag_m in re.finditer(r"<(input|select|textarea)\b([^>]*)>", f_body, re.IGNORECASE):
+            tag_name = tag_m.group(1).lower()
+            t_attrs = tag_m.group(2)
+            fname = _attr(re_name, t_attrs, "").strip()
+            if not fname:
+                continue
+            itype = _attr(re_type, t_attrs, "text").lower() if tag_name == "input" else tag_name
+            if tag_name == "input" and itype in _NO_VALUE_INPUT_TYPES:
+                continue
+            fields.append({
+                "name": fname,
+                "type": itype,
+                "value": _attr(re_value, t_attrs, ""),
+                "readonly": re_ro.search(t_attrs) is not None,
+                "disabled": re_dis.search(t_attrs) is not None,
+            })
+        entry = _build_entry(raw_action, method, fields)
+        if entry is not None:
+            forms.append(entry)
+    return forms
+
+
+def extract_link_query_params(
+    html_content: str,
+    page_url: str = "",
+    is_in_scope_fn: Optional[Callable[[str], bool]] = None,
+) -> List[Dict[str, Any]]:
+    """Extract same-origin HTML link URLs carrying query parameters."""
+    if not html_content or "?" not in html_content:
+        return []
+
+    raw_hrefs: List[str] = []
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html_content, "html.parser")
+        for tag in soup.find_all(["a", "area"], href=True):
+            href = str(tag.get("href") or "").strip()
+            if href and "?" in href:
+                raw_hrefs.append(href)
+    except Exception:
+        for m in re.finditer(r"""<(?:a|area)\b[^>]*\bhref\s*=\s*(?:"([^"]*\?[^"]*)"|'([^']*\?[^']*)'|([^\s>]*\?[^\s>]*))""", html_content, re.IGNORECASE):
+            href = next((g for g in m.groups() if g is not None), "").strip()
+            if href:
+                raw_hrefs.append(href)
+
+    results: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for href in raw_hrefs:
+        if href.lower().startswith(("javascript:", "mailto:", "data:", "#")):
+            continue
+        resolved = urljoin(page_url, href) if page_url else href
+        if resolved.startswith(("http://", "https://")) and is_in_scope_fn is not None and not is_in_scope_fn(resolved):
+            continue
+        parsed = urlparse(resolved)
+        if not parsed.query:
+            continue
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        if not qs:
+            continue
+        param_map = {k: (v[0] if v else "") for k, v in qs.items() if k}
+        if not param_map:
+            continue
+        base_path = parsed.path or "/"
+        path_with_query = f"{base_path}?{parsed.query}"
+        dedup_key = f"{parsed.netloc.lower()}{path_with_query}"
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        results.append({
+            "url": resolved,
+            "path": path_with_query,
+            "base_path": base_path,
+            "params": param_map,
+        })
+    return results
+
+
+def parse_endpoint_response(
+    body: bytes | str,
+    url: str,
+    content_type: str = "",
+    headers: Optional[Dict[str, Any]] = None,
+    is_in_scope_fn: Optional[Callable[[str], bool]] = None,
+) -> Dict[str, Any]:
+    """Parse an HTTP response body/headers for forms, link query params, JSON keys, and allowed methods."""
+    if isinstance(body, (bytes, bytearray)):
+        text = bytes(body[:_MAX_DISCOVERED_FETCH_BYTES]).decode("utf-8", errors="ignore")
+    else:
+        text = (body or "")[:_MAX_DISCOVERED_FETCH_BYTES]
+
+    ct_lower = (content_type or "").lower()
+    if not ct_lower and headers and isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "content-type" and v:
+                ct_lower = str(v).lower()
+                break
+
+    stripped = text.lstrip()
+    is_json = ("json" in ct_lower) or stripped.startswith(("{", "["))
+    is_html = ("html" in ct_lower) or ("<form" in text.lower()) or ("<a " in text.lower()) or stripped.lower().startswith(("<!doctype", "<html"))
+
+    forms: List[Dict[str, Any]] = []
+    link_params: List[Dict[str, Any]] = []
+    json_keys: List[str] = []
+    allowed_methods = extract_allowed_methods(headers)
+
+    if is_json and stripped.startswith(("{", "[")):
+        json_keys = extract_json_keys(stripped)
+    if is_html and not is_json:
+        forms = extract_forms_from_html(text, page_url=url, is_in_scope_fn=is_in_scope_fn)
+        link_params = extract_link_query_params(text, page_url=url, is_in_scope_fn=is_in_scope_fn)
+
+    params: List[str] = []
+    param_sources: Dict[str, str] = {}
+    url_base_path = urlparse(url).path or "/"
+
+    for form in forms:
+        for fld in form.get("fields", []):
+            fname = fld.get("name", "")
+            if fname and fname not in param_sources:
+                params.append(fname)
+                param_sources[fname] = "form"
+
+    for lp in link_params:
+        if lp.get("base_path") == url_base_path:
+            for pname in (lp.get("params") or {}).keys():
+                if pname and pname not in param_sources:
+                    params.append(pname)
+                    param_sources[pname] = "link_query"
+
+    for jk in json_keys[:25]:
+        if jk and jk not in param_sources:
+            params.append(jk)
+            param_sources[jk] = "json_response"
+
+    return {
+        "forms": forms,
+        "link_params": link_params,
+        "json_keys": json_keys,
+        "allowed_methods": allowed_methods,
+        "params": params,
+        "param_sources": param_sources,
+    }
 
 
 def _looks_like_route_path(path: str) -> bool:
@@ -362,9 +754,22 @@ class EndpointScanner(BaseScanner):
         progress_callback=None,
         recon=None,
         probe_common_paths: bool = False,
+        fetch_discovered: bool = False,
     ) -> None:
         super().__init__(rip_report, settings, progress_callback=progress_callback, recon=recon)
         self._probe_common_paths_enabled = bool(probe_common_paths)
+        self._fetch_discovered_enabled = bool(fetch_discovered)
+
+    def _effective_delay(self) -> float:
+        """Return configured delay or rate_limit_delay in seconds."""
+        raw_delay = getattr(self._settings, "delay", 0.0)
+        if not raw_delay:
+            raw_delay = getattr(self._settings, "rate_limit_delay", 0.0)
+        try:
+            delay = float(raw_delay or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return delay if delay > 0 else 0.0
 
     @property
     def name(self) -> str:
@@ -646,68 +1051,229 @@ class EndpointScanner(BaseScanner):
                     self._extract_from_js_text(body, source, record_fn, graphql_ops, base_urls)
 
             # 2. <form action="..." method="..."> and submit button formaction="..."
-            for form_tag in soup.find_all("form"):
-                raw_action = str(form_tag.get("action") or "").strip()
-                if raw_action.lower().startswith(("javascript:", "mailto:", "data:", "#")):
-                    raw_action = ""
-                method = str(form_tag.get("method") or "GET").strip().upper() or "GET"
-
-                params: List[str] = []
-                for inp in form_tag.find_all(["input", "select", "textarea"]):
-                    fname = str(inp.get("name") or "").strip()
-                    if not fname:
-                        continue
-                    if inp.name == "input":
-                        itype = str(inp.get("type") or "text").lower()
-                        if itype in ("submit", "button", "reset", "image"):
-                            continue
-                    if fname not in params:
-                        params.append(fname)
-
-                def _emit_form_action(act_str: str, act_method: str) -> None:
-                    resolved = urljoin(effective_base, act_str) if (act_str and effective_base) else act_str
-                    if not resolved:
-                        return
-                    if resolved.startswith(("http://", "https://")) and not self._is_in_scope_url(resolved):
-                        return
-                    parsed_act = urlparse(resolved)
-                    if resolved.startswith(("http://", "https://")):
-                        if target_netloc and parsed_act.netloc.lower() != target_netloc:
-                            path_key = resolved
-                        else:
-                            path_key = parsed_act.path or "/"
-                            if parsed_act.query:
-                                path_key = f"{path_key}?{parsed_act.query}"
-                        record_fn(path_key, source, method=act_method, full_url=resolved, params=params)
+            parsed_forms = extract_forms_from_html(
+                html_content,
+                page_url=effective_base,
+                is_in_scope_fn=self._is_in_scope_url,
+            )
+            for form_entry in parsed_forms:
+                resolved = form_entry["action"]
+                act_method = form_entry["method"]
+                f_fields = form_entry["fields"]
+                f_params = [fld["name"] for fld in f_fields if fld.get("name")]
+                parsed_act = urlparse(resolved)
+                if resolved.startswith(("http://", "https://")):
+                    if target_netloc and parsed_act.netloc.lower() != target_netloc:
+                        path_key = resolved
                     else:
-                        record_fn(resolved, source, method=act_method, params=params)
+                        path_key = form_entry["path"]
+                    record_fn(
+                        path_key,
+                        source,
+                        method=act_method,
+                        full_url=resolved,
+                        params=f_params,
+                        param_source="form",
+                        forms=[form_entry],
+                    )
+                else:
+                    record_fn(
+                        form_entry["path"],
+                        source,
+                        method=act_method,
+                        params=f_params,
+                        param_source="form",
+                        forms=[form_entry],
+                    )
 
-                if raw_action:
-                    _emit_form_action(raw_action, method)
-                elif effective_base:
-                    _emit_form_action(urlparse(effective_base).path or "/", method)
-
-                for btn in form_tag.find_all(["button", "input"], attrs={"formaction": True}):
-                    fa = str(btn.get("formaction") or "").strip()
-                    if fa and not fa.lower().startswith(("javascript:", "mailto:", "data:", "#")):
-                        fm = str(btn.get("formmethod") or method).strip().upper() or method
-                        _emit_form_action(fa, fm)
+            # 3. Same-origin <a href="...?k=v"> link query parameters
+            link_entries = extract_link_query_params(
+                html_content,
+                page_url=effective_base,
+                is_in_scope_fn=self._is_in_scope_url,
+            )
+            for lp in link_entries:
+                lp_url = lp["url"]
+                lp_params = list((lp.get("params") or {}).keys())
+                parsed_lp = urlparse(lp_url)
+                if lp_url.startswith(("http://", "https://")):
+                    if target_netloc and parsed_lp.netloc.lower() != target_netloc:
+                        lp_key = lp_url
+                    else:
+                        lp_key = lp["path"]
+                    record_fn(
+                        lp_key,
+                        source,
+                        method="GET",
+                        full_url=lp_url,
+                        params=lp_params,
+                        param_source="link_query",
+                        link_params=[lp],
+                    )
+                else:
+                    record_fn(
+                        lp["path"],
+                        source,
+                        method="GET",
+                        params=lp_params,
+                        param_source="link_query",
+                        link_params=[lp],
+                    )
         else:
             # Regex fallback when BeautifulSoup is unavailable
             for sm in re.finditer(r"<script\b[^>]*>(.*?)</script>", html_content, re.IGNORECASE | re.DOTALL):
                 body = sm.group(1) or ""
                 if body.strip():
                     self._extract_from_js_text(body, source, record_fn, graphql_ops, base_urls)
-            for fm in re.finditer(r"<form\b([^>]*)>", html_content, re.IGNORECASE):
-                attrs = fm.group(1)
-                am = re.search(r"""action\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", attrs, re.IGNORECASE)
-                mm = re.search(r"""method\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", attrs, re.IGNORECASE)
-                raw_action = next((g for g in am.groups() if g is not None), "") if am else ""
-                method = (next((g for g in mm.groups() if g is not None), "GET") if mm else "GET").upper()
-                resolved = urljoin(effective_base, raw_action) if (raw_action and effective_base) else raw_action
-                if resolved and self._is_in_scope_url(resolved):
-                    pk = urlparse(resolved).path if resolved.startswith(("http://", "https://")) else resolved
-                    record_fn(pk or "/", source, method=method, full_url=resolved if resolved.startswith(("http://", "https://")) else None)
+            for form_entry in extract_forms_from_html(
+                html_content,
+                page_url=effective_base,
+                is_in_scope_fn=self._is_in_scope_url,
+            ):
+                resolved = form_entry["action"]
+                f_params = [fld["name"] for fld in form_entry["fields"] if fld.get("name")]
+                record_fn(
+                    form_entry["path"],
+                    source,
+                    method=form_entry["method"],
+                    full_url=resolved if resolved.startswith(("http://", "https://")) else None,
+                    params=f_params,
+                    param_source="form",
+                    forms=[form_entry],
+                )
+            for lp in extract_link_query_params(
+                html_content,
+                page_url=effective_base,
+                is_in_scope_fn=self._is_in_scope_url,
+            ):
+                lp_url = lp["url"]
+                record_fn(
+                    lp["path"],
+                    source,
+                    method="GET",
+                    full_url=lp_url if lp_url.startswith(("http://", "https://")) else None,
+                    params=list((lp.get("params") or {}).keys()),
+                    param_source="link_query",
+                    link_params=[lp],
+                )
+
+    def fetch_and_parse_endpoints(
+        self,
+        urls: Optional[List[str]] = None,
+        max_endpoints: int = 30,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Boundedly fetch discovered in-scope endpoints and parse forms, links, JSON keys, and Allow verbs."""
+        target_urls: List[str] = []
+        seen_norm: Set[str] = set()
+        for raw_u in (urls or []):
+            if not raw_u or "${" in raw_u or "{" in raw_u or "}" in raw_u:
+                continue
+            full_u = self._resolve_full_url(raw_u)
+            if not full_u.startswith(("http://", "https://")):
+                continue
+            if not self._is_in_scope_url(full_u):
+                continue
+            norm = full_u.split("#", 1)[0]
+            if norm in seen_norm:
+                continue
+            path_l = (urlparse(norm).path or "").lower()
+            if any(path_l.endswith(ext) for ext in _STATIC_ASSET_EXTS):
+                continue
+            seen_norm.add(norm)
+            target_urls.append(norm)
+            if len(target_urls) >= max_endpoints:
+                break
+
+        if not target_urls:
+            return {}
+
+        try:
+            return self._run_coro_sync(self._fetch_and_parse_async(target_urls))
+        except Exception as exc:
+            self._log(f"Discovered-endpoint fetch error: {exc}")
+            return {}
+
+    async def _fetch_and_parse_async(self, urls: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Async implementation of bounded endpoint fetching and response parsing."""
+        import aiohttp
+
+        results: Dict[str, Dict[str, Any]] = {}
+        timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
+        timeout = aiohttp.ClientTimeout(total=timeout_val)
+        connector = aiohttp.TCPConnector(ssl=False)
+        headers = self._build_headers()
+        proxy = self._get_proxy()
+        delay = self._effective_delay()
+
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            headers=headers,
+            max_line_size=131072,
+            max_field_size=131072,
+        ) as session:
+            for idx, url in enumerate(urls):
+                if not self._is_in_scope_url(url):
+                    continue
+                if idx > 0 and delay > 0:
+                    await asyncio.sleep(delay)
+                parsed_resp: Dict[str, Any] = {
+                    "forms": [],
+                    "link_params": [],
+                    "json_keys": [],
+                    "allowed_methods": [],
+                    "params": [],
+                    "param_sources": {},
+                    "status_code": 0,
+                    "content_type": "",
+                }
+                try:
+                    async with session.get(url, allow_redirects=True, proxy=proxy) as resp:
+                        parsed_resp["status_code"] = resp.status
+                        final_url = str(resp.url)
+                        if not self._is_in_scope_url(final_url):
+                            continue
+                        resp_hdrs = {k: v for k, v in resp.headers.items()}
+                        ct = resp.headers.get("Content-Type", "") or ""
+                        parsed_resp["content_type"] = ct
+                        if 200 <= resp.status < 300:
+                            raw_body = await resp.content.read(_MAX_DISCOVERED_FETCH_BYTES)
+                            parsed_resp.update(
+                                parse_endpoint_response(
+                                    raw_body,
+                                    final_url,
+                                    content_type=ct,
+                                    headers=resp_hdrs,
+                                    is_in_scope_fn=self._is_in_scope_url,
+                                )
+                            )
+                        else:
+                            parsed_resp["allowed_methods"] = extract_allowed_methods(resp_hdrs)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    continue
+
+                # Optional safe OPTIONS verb probe for resource/profile-like endpoints
+                # when no write verb was discovered yet.
+                path_lower = (urlparse(url).path or "").lower()
+                has_write_verb = bool(set(parsed_resp["allowed_methods"]) & _WRITE_HTTP_VERBS) or any(
+                    str(f.get("method", "")).upper() in _WRITE_HTTP_VERBS for f in parsed_resp["forms"]
+                )
+                wants_options = any(tok in path_lower for tok in _UPDATE_VERB_PROBE_HINTS)
+                if wants_options and not has_write_verb and parsed_resp["status_code"] not in (0, 404):
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    try:
+                        async with session.options(url, allow_redirects=False, proxy=proxy) as opt_resp:
+                            opt_hdrs = {k: v for k, v in opt_resp.headers.items()}
+                            for verb in extract_allowed_methods(opt_hdrs):
+                                if verb not in parsed_resp["allowed_methods"]:
+                                    parsed_resp["allowed_methods"].append(verb)
+                    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                        pass
+
+                results[url] = parsed_resp
+
+        return results
 
     def probe_common_paths(self, base_url: str = "") -> List[Finding]:
         """Actively probe the bounded COMMON_ENDPOINT_PATHS list with soft-404, scope, and rate-limit guards."""
@@ -790,6 +1356,11 @@ class EndpointScanner(BaseScanner):
             method: Optional[str] = None,
             full_url: Optional[str] = None,
             params: Optional[List[str]] = None,
+            param_source: str = "",
+            forms: Optional[List[Dict[str, Any]]] = None,
+            link_params: Optional[List[Dict[str, Any]]] = None,
+            json_keys: Optional[List[str]] = None,
+            allowed_methods: Optional[List[str]] = None,
         ) -> None:
             key = _sanitize_endpoint_path(key)
             if not key:
@@ -802,18 +1373,57 @@ class EndpointScanner(BaseScanner):
                     "sources": set(),
                     "params": [],
                     "params_set": set(),
+                    "param_sources": {},
+                    "forms": [],
+                    "forms_seen": set(),
+                    "link_params": [],
+                    "link_params_seen": set(),
+                    "json_keys": [],
+                    "json_keys_seen": set(),
+                    "allowed_methods": set(),
                     "full_url": full_url or self._resolve_full_url(key),
                 }
             elif full_url and (not endpoints[key]["full_url"].startswith(("http://", "https://", "ws://", "wss://"))):
                 endpoints[key]["full_url"] = full_url
+            entry = endpoints[key]
             if method and method != "UNKNOWN":
-                endpoints[key]["methods"].add(method)
+                entry["methods"].add(method)
             if source:
-                endpoints[key]["sources"].add(source)
+                entry["sources"].add(source)
             if params:
                 for p in params:
-                    if isinstance(p, str) and p and p not in endpoints[key]["params_set"]:
-                        endpoints[key]["params_set"].add(p)
+                    if isinstance(p, str) and p:
+                        entry["params_set"].add(p)
+                        if param_source and p not in entry["param_sources"]:
+                            entry["param_sources"][p] = param_source
+            if forms:
+                for frm in forms:
+                    sig = (
+                        str(frm.get("action", "")),
+                        str(frm.get("method", "GET")).upper(),
+                        tuple(
+                            (str(fl.get("name", "")), str(fl.get("type", "text")))
+                            for fl in frm.get("fields", [])
+                        ),
+                    )
+                    if sig not in entry["forms_seen"]:
+                        entry["forms_seen"].add(sig)
+                        entry["forms"].append(frm)
+            if link_params:
+                for lp in link_params:
+                    sig = str(lp.get("url", "") or lp.get("path", ""))
+                    if sig and sig not in entry["link_params_seen"]:
+                        entry["link_params_seen"].add(sig)
+                        entry["link_params"].append(lp)
+            if json_keys:
+                for jk in json_keys:
+                    if isinstance(jk, str) and jk and jk not in entry["json_keys_seen"]:
+                        entry["json_keys_seen"].add(jk)
+                        entry["json_keys"].append(jk)
+            if allowed_methods:
+                for am in allowed_methods:
+                    if isinstance(am, str) and am.upper() in _VALID_HTTP_VERBS:
+                        entry["allowed_methods"].add(am.upper())
 
         for file_result in all_files:
             try:
@@ -828,19 +1438,51 @@ class EndpointScanner(BaseScanner):
 
             if kind == "openapi_json":
                 stripped = content.lstrip()
-                if stripped.startswith("{"):
+                if stripped.startswith(("{", "[")):
                     try:
                         doc = json.loads(content)
                     except (json.JSONDecodeError, ValueError):
                         doc = None
                     if isinstance(doc, dict):
-                        for o_path, o_method, o_params in _extract_openapi_endpoints_from_doc(doc, target_netloc):
-                            _record_endpoint(o_path, source, method=o_method, params=o_params)
+                        oa_eps = _extract_openapi_endpoints_from_doc(doc, target_netloc)
+                        if oa_eps:
+                            for o_path, o_method, o_params in oa_eps:
+                                _record_endpoint(
+                                    o_path,
+                                    source,
+                                    method=o_method,
+                                    params=o_params,
+                                    param_source="openapi",
+                                )
+                            continue
+                    # Non-OpenAPI JSON API response: extract JSON keys for this endpoint URL
+                    if doc is not None and file_url:
+                        jkeys = extract_json_keys(doc)
+                        if jkeys:
+                            pf_u = urlparse(file_url)
+                            pk = pf_u.path or "/"
+                            if target_netloc and pf_u.netloc and pf_u.netloc.lower() != target_netloc:
+                                pk = file_url
+                            _record_endpoint(
+                                pk,
+                                source,
+                                method="GET",
+                                full_url=file_url,
+                                params=jkeys[:25],
+                                param_source="json_response",
+                                json_keys=jkeys,
+                            )
                 continue
 
             if kind == "openapi_yaml":
                 for o_path, o_method, o_params in _extract_openapi_endpoints_from_yaml(content, target_netloc):
-                    _record_endpoint(o_path, source, method=o_method, params=o_params)
+                    _record_endpoint(
+                        o_path,
+                        source,
+                        method=o_method,
+                        params=o_params,
+                        param_source="openapi",
+                    )
                 continue
 
             if kind == "html":
@@ -880,32 +1522,161 @@ class EndpointScanner(BaseScanner):
                 if parsed_req.query:
                     path_key = f"{path_key}?{parsed_req.query}"
 
-            _record_endpoint(path_key, src_tag, method=req_method, full_url=req_url)
+            cap_params: List[str] = []
+            cap_src = "captured_query"
+            if parsed_req.query:
+                cap_params.extend(k for k in parse_qs(parsed_req.query, keep_blank_values=True).keys() if k)
+            raw_body = req.get("post_data") or req.get("body")
+            if raw_body:
+                if isinstance(raw_body, dict):
+                    bkeys = extract_json_keys(raw_body, max_depth=2, max_keys=25)
+                    cap_params.extend(bkeys)
+                    cap_src = "captured_body"
+                elif isinstance(raw_body, str):
+                    bs = raw_body.strip()
+                    if bs.startswith(("{", "[")):
+                        cap_params.extend(extract_json_keys(bs, max_depth=2, max_keys=25))
+                        cap_src = "captured_body"
+                    elif "=" in bs:
+                        cap_params.extend(k for k in parse_qs(bs, keep_blank_values=True).keys() if k)
+                        cap_src = "captured_body"
+
+            req_hdrs = req.get("response_headers") or req.get("headers")
+            allow_verbs = extract_allowed_methods(req_hdrs) if isinstance(req_hdrs, dict) else []
+
+            _record_endpoint(
+                path_key,
+                src_tag,
+                method=req_method,
+                full_url=req_url,
+                params=cap_params or None,
+                param_source=cap_src if cap_params else "",
+                allowed_methods=allow_verbs or None,
+            )
 
         # Optional bounded common-path probe (disabled by default so offline callers never hit the network)
         if self._probe_common_paths_enabled:
             for pf in self.probe_common_paths():
+                pf_meta = pf.metadata if isinstance(getattr(pf, "metadata", None), dict) else {}
                 _record_endpoint(
                     pf.title,
                     "probe:common_paths",
                     method="GET",
                     full_url=pf.url,
+                    params=pf_meta.get("params") or None,
+                    forms=pf_meta.get("forms") or None,
+                    link_params=pf_meta.get("link_params") or None,
+                    json_keys=pf_meta.get("json_keys") or None,
+                    allowed_methods=pf_meta.get("allowed_methods") or None,
                 )
 
-        # Extract URL parameters (preserving any form/OpenAPI params already collected)
+        # Optional bounded fetch & parse of discovered endpoints (disabled by default for offline callers)
+        if self._fetch_discovered_enabled and endpoints:
+            candidate_urls = [
+                info["full_url"]
+                for info in endpoints.values()
+                if info.get("full_url", "").startswith(("http://", "https://"))
+            ]
+            fetched_map = self.fetch_and_parse_endpoints(candidate_urls)
+            for fetched_url, parsed_info in fetched_map.items():
+                pf_u = urlparse(fetched_url)
+                fk = pf_u.path or "/"
+                if pf_u.query:
+                    fk = f"{fk}?{pf_u.query}"
+                if target_netloc and pf_u.netloc and pf_u.netloc.lower() != target_netloc:
+                    fk = fetched_url
+                allow_verbs = parsed_info.get("allowed_methods") or []
+                f_forms = parsed_info.get("forms") or []
+                f_links = parsed_info.get("link_params") or []
+                f_jkeys = parsed_info.get("json_keys") or []
+                f_psources = parsed_info.get("param_sources") or {}
+
+                # Record extracted data back on the fetched endpoint
+                _record_endpoint(
+                    fk,
+                    "fetch:endpoint_parse",
+                    full_url=fetched_url,
+                    forms=f_forms or None,
+                    link_params=f_links or None,
+                    json_keys=f_jkeys or None,
+                    allowed_methods=allow_verbs or None,
+                )
+                for pname in (parsed_info.get("params") or []):
+                    _record_endpoint(
+                        fk,
+                        "fetch:endpoint_parse",
+                        full_url=fetched_url,
+                        params=[pname],
+                        param_source=f_psources.get(pname, "fetched"),
+                    )
+                for verb in allow_verbs:
+                    if verb not in ("OPTIONS", "HEAD"):
+                        _record_endpoint(fk, "fetch:allow_header", method=verb, full_url=fetched_url)
+
+                # Also register any distinct form actions and link query targets found inside the page
+                for frm in f_forms:
+                    fa = frm.get("action", "")
+                    fp = frm.get("path", "")
+                    if fp:
+                        _record_endpoint(
+                            fp,
+                            "fetch:form",
+                            method=frm.get("method", "GET"),
+                            full_url=fa if fa.startswith(("http://", "https://")) else None,
+                            params=[fl["name"] for fl in frm.get("fields", []) if fl.get("name")],
+                            param_source="form",
+                            forms=[frm],
+                        )
+                for lp in f_links:
+                    lp_u = lp.get("url", "")
+                    lp_p = lp.get("path", "")
+                    if lp_p:
+                        _record_endpoint(
+                            lp_p,
+                            "fetch:link",
+                            method="GET",
+                            full_url=lp_u if lp_u.startswith(("http://", "https://")) else None,
+                            params=list((lp.get("params") or {}).keys()),
+                            param_source="link_query",
+                            link_params=[lp],
+                        )
+
+        # Extract URL template/query parameters + apply parameter-name inference
         for path, info in endpoints.items():
             params = list(sorted(info.get("params_set", set())))
+            param_sources: Dict[str, str] = dict(info.get("param_sources", {}))
             for m in _RE_URL_PARAMS.finditer(path):
                 pname = m.group(1) or m.group(2)
                 if pname and pname not in params:
                     params.append(pname)
+                    param_sources.setdefault(pname, "url_template")
+            if "?" in path:
+                qs_part = path.split("?", 1)[1].split("#", 1)[0]
+                for qname in parse_qs(qs_part, keep_blank_values=True).keys():
+                    if qname and qname not in params:
+                        params.append(qname)
+                        param_sources.setdefault(qname, "url_query")
+
+            inferred_params: List[str] = []
+            for inf_p in infer_params_for_path(path):
+                if inf_p not in params:
+                    params.append(inf_p)
+                    inferred_params.append(inf_p)
+                    param_sources[inf_p] = "inferred"
+
             info["params"] = params
+            info["inferred_params"] = inferred_params
+            info["param_sources"] = param_sources
 
         # Create findings (preserving distinct HTTP methods on the same path)
         by_method: Dict[str, List[str]] = {}
         for path, info in sorted(endpoints.items()):
             methods_set: Set[str] = info["methods"]
-            http_methods = sorted(m for m in methods_set if m not in ("ROUTE", "WS", "UNKNOWN"))
+            allow_set: Set[str] = info.get("allowed_methods", set())
+            http_methods = sorted(
+                m for m in (methods_set | {v for v in allow_set if v not in ("OPTIONS", "HEAD")})
+                if m not in ("ROUTE", "WS", "UNKNOWN")
+            )
             if http_methods:
                 emit_methods = http_methods
             elif "WS" in methods_set:
@@ -917,6 +1688,12 @@ class EndpointScanner(BaseScanner):
 
             sources = sorted(info["sources"])
             params = info["params"]
+            inferred_params = info.get("inferred_params", [])
+            param_sources = info.get("param_sources", {})
+            forms_list = info.get("forms", [])
+            link_params_list = info.get("link_params", [])
+            json_keys_list = info.get("json_keys", [])
+            allowed_methods_list = sorted(allow_set)
             full_url = info["full_url"]
             finding_url = full_url if full_url.startswith(("http://", "https://", "ws://", "wss://")) else ""
 
@@ -924,8 +1701,13 @@ class EndpointScanner(BaseScanner):
                 by_method.setdefault(method, []).append(path)
 
                 desc = f"Method: {method}"
-                if params:
-                    desc += f", Parameters: {', '.join(params)}"
+                observed_params = [p for p in params if p not in inferred_params]
+                if observed_params:
+                    desc += f", Parameters: {', '.join(observed_params)}"
+                if inferred_params:
+                    desc += f", Inferred Parameters: {', '.join(inferred_params)}"
+                if allowed_methods_list:
+                    desc += f", Allow: {', '.join(allowed_methods_list)}"
                 desc += f", Found in: {', '.join(sources[:3])}"
 
                 # Determine exploit intel based on endpoint characteristics
@@ -960,6 +1742,30 @@ class EndpointScanner(BaseScanner):
                     ei_impact = "Real-time data interception, injection via WebSocket"
                     ei_cwe = "CWE-345"
 
+                ep_meta: Dict[str, Any] = {
+                    "method": method,
+                    "full_url": full_url,
+                    "source_files": sources,
+                    "params": params,
+                    "exploit": ei_exploit,
+                    "impact": ei_impact,
+                    "cwe": ei_cwe,
+                    "owasp": ei_owasp,
+                    "time_to_exploit": ei_time,
+                }
+                if inferred_params:
+                    ep_meta["inferred_params"] = inferred_params
+                if param_sources:
+                    ep_meta["param_sources"] = param_sources
+                if forms_list:
+                    ep_meta["forms"] = forms_list
+                if link_params_list:
+                    ep_meta["link_params"] = link_params_list
+                if json_keys_list:
+                    ep_meta["json_keys"] = json_keys_list
+                if allowed_methods_list:
+                    ep_meta["allowed_methods"] = allowed_methods_list
+
                 self._add_finding(Finding(
                     severity=Severity.INFO,
                     category="endpoints",
@@ -967,17 +1773,7 @@ class EndpointScanner(BaseScanner):
                     description=desc,
                     evidence=f"{method} {path}",
                     url=finding_url,
-                    metadata={
-                        "method": method,
-                        "full_url": full_url,
-                        "source_files": sources,
-                        "params": params,
-                        "exploit": ei_exploit,
-                        "impact": ei_impact,
-                        "cwe": ei_cwe,
-                        "owasp": ei_owasp,
-                        "time_to_exploit": ei_time,
-                    },
+                    metadata=ep_meta,
                 ))
 
         # GraphQL operation findings

@@ -247,9 +247,61 @@ class FormScanner(BaseScanner):
                     if not ep_url:
                         continue
                     method = str(meta.get("method", "GET") or "GET").upper()
+                    inferred_set = {
+                        str(ip).lower() for ip in (meta.get("inferred_params") or []) if isinstance(ip, str)
+                    }
                     for pname in (meta.get("params") or []):
-                        if isinstance(pname, str) and _is_sensitive_field(pname):
+                        if isinstance(pname, str) and pname.lower() not in inferred_set and _is_sensitive_field(pname):
                             _emit(pname, ep_url, method, f"{cat}_metadata_param")
+                    for jk in (meta.get("json_keys") or []):
+                        if isinstance(jk, str) and _is_sensitive_field(jk):
+                            _emit(jk, ep_url, method, f"{cat}_json_key")
+                    for lp in (meta.get("link_params") or []):
+                        if not isinstance(lp, dict):
+                            continue
+                        lp_url = str(lp.get("url", "") or ep_url)
+                        for qname in (lp.get("params") or {}).keys():
+                            if isinstance(qname, str) and _is_sensitive_field(qname):
+                                _emit(qname, lp_url, "GET", f"{cat}_link_query")
+                    for frm in (meta.get("forms") or []):
+                        if not isinstance(frm, dict):
+                            continue
+                        f_action = str(frm.get("action", "") or ep_url)
+                        f_method = str(frm.get("method", "GET") or "GET").upper()
+                        f_fields = frm.get("fields") or []
+                        has_csrf_field = False
+                        has_pw_field = False
+                        for fld in f_fields:
+                            if not isinstance(fld, dict):
+                                continue
+                            fname = str(fld.get("name", "") or "").strip()
+                            ftype = str(fld.get("type", "text") or "text").lower()
+                            if ftype == "password":
+                                has_pw_field = True
+                            if ftype == "hidden" and fname.lower() in _CSRF_NAMES:
+                                has_csrf_field = True
+                            if fname and _is_sensitive_field(fname):
+                                _emit(fname, f_action, f_method, f"{cat}_form_{ftype}")
+                        if f_method == "POST" and not has_csrf_field:
+                            csrf_key = (f_action.lower(), "__csrf__")
+                            if csrf_key not in seen:
+                                seen.add(csrf_key)
+                                self._add_finding(Finding(
+                                    severity=Severity.HIGH if has_pw_field else Severity.MEDIUM,
+                                    category="forms",
+                                    title="Form missing CSRF token",
+                                    description=f"POST form at {f_action} has no anti-CSRF token.",
+                                    evidence=f"POST {f_action} fields={[fl.get('name') for fl in f_fields if isinstance(fl, dict)]}",
+                                    url=ep_url,
+                                    remediation="Add a hidden CSRF token field validated server-side.",
+                                    metadata={
+                                        "form_action": f_action,
+                                        "form_method": f_method,
+                                        "field_source": f"{cat}_form",
+                                        "cwe": "CWE-352",
+                                        "owasp": "A01:2021 Broken Access Control",
+                                    },
+                                ))
 
     def _scan_file(self, filepath: str, url: str) -> None:
         try:

@@ -39,6 +39,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "container_k8s": "passive",
     "iot_ot": "passive",
     "osint_defense": "passive",
+    "privacy": "passive",
     "forensics": "passive",
     # Surface discovery
     "endpoints": "discovery",

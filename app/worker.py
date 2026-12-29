@@ -997,6 +997,19 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("physical lane", exc)
+        try:
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "privacy":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    if meta.get("summary"):
+                        recon.privacy = {
+                            "summary": meta.get("summary", {}),
+                            "sources": meta.get("sources", []),
+                            "errors": meta.get("errors", []),
+                        }
+                    break
+        except Exception as exc:
+            _notice("privacy lane", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1664,6 +1677,14 @@ class RipperWorker(threading.Thread):
                 scanners.append(OsintDefenseScanner(rip_report, cfg, self._on_progress))
             except ImportError:
                 pass
+        # Opt-in privacy/compliance lane: provided data only, offline.
+        if (getattr(cfg, "privacy_paths", None) or
+                active_set & {"privacy", "gdpr", "ccpa", "consent", "pii"}):
+            try:
+                from .privacy import PrivacyScanner
+                scanners.append(PrivacyScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
         # Opt-in physical/hardware lane: provided exports only, offline.
         if (getattr(cfg, "physical_paths", None) or
                 active_set & {"physical", "hardware", "badge",
@@ -1716,6 +1737,10 @@ class RipperWorker(threading.Thread):
                 "access-control": "physical",
                 "bios": "physical",
                 "usb": "physical",
+                "gdpr": "privacy",
+                "ccpa": "privacy",
+                "consent": "privacy",
+                "pii": "privacy",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

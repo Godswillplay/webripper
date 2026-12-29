@@ -661,32 +661,64 @@ class RipperWorker(threading.Thread):
                 self._loop = None
 
     def _finalize_ledgers(self, recon: ReconReport) -> None:
-        """Bind findings to recorded exchanges and build coverage outcomes."""
+        """Bind findings to recorded exchanges and build coverage outcomes.
+
+        Each ledger is finalized and assigned independently: a failure in
+        one step (e.g. coverage derivation) must never leave the others
+        as ``{}`` in the report or strand hypotheses non-terminal.
+        """
+        ledger = getattr(self, "_traffic_ledger", None)
+        if ledger is None:
+            ledger = TrafficLedger()
+            self._traffic_ledger = ledger
+        matrix = getattr(self, "_outcome_matrix", None) or OutcomeMatrix()
+        self._outcome_matrix = matrix
+        planner = getattr(self, "_planner", None)
+
+        def _notice(step: str, exc: Exception) -> None:
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message=f"Ledger finalization notice ({step}): {exc}",
+            ))
+
         try:
-            ledger = getattr(self, "_traffic_ledger", None)
-            if ledger is None:
-                ledger = TrafficLedger()
-                self._traffic_ledger = ledger
             bind_finding_exchanges(recon, ledger)
-            matrix = build_outcome_matrix(
-                recon, ledger, getattr(self, "_outcome_matrix", None))
-            planner = getattr(self, "_planner", None)
-            if planner is not None and planner.enabled:
+        except Exception as exc:
+            _notice("bind exchanges", exc)
+        try:
+            recon.exchange_ledger = ledger.to_dict()
+        except Exception as exc:
+            _notice("exchange ledger", exc)
+        try:
+            matrix = build_outcome_matrix(recon, ledger, matrix)
+            self._outcome_matrix = matrix
+        except Exception as exc:
+            _notice("coverage matrix", exc)
+        if planner is not None and planner.enabled:
+            try:
                 if not planner.ledger.hypotheses:
                     planner.ingest(recon, getattr(recon, "rip_report", None),
                                    recon.url)
                 planner.resolve(
                     recon, ledger, final=True,
                     wrap_reason="cancelled" if self._is_cancelled else "scan complete")
+            except Exception as exc:
+                _notice("hypothesis resolve", exc)
+            # Forced wrap-up even if resolve() failed partway.
+            try:
+                planner.force_terminal(
+                    "cancelled" if self._is_cancelled else "scan complete")
                 planner.apply_to_coverage(matrix)
+            except Exception as exc:
+                _notice("hypothesis wrap-up", exc)
+            try:
                 recon.hypothesis_ledger = planner.ledger.to_dict()
-            recon.exchange_ledger = ledger.to_dict()
+            except Exception as exc:
+                _notice("hypothesis ledger", exc)
+        try:
             recon.coverage_ledger = matrix.to_dict()
         except Exception as exc:
-            self._on_progress(ProgressEvent(
-                event_type=EventType.LOG,
-                message=f"Ledger finalization notice: {exc}",
-            ))
+            _notice("coverage ledger", exc)
 
     def _on_progress(self, event: ProgressEvent):
         """Forward progress events from the ripper to callback signals."""

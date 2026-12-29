@@ -730,57 +730,64 @@ class IntentPlanner:
         anomalies = list(getattr(recon, "all_anomalies", []) or [])
 
         for hyp in self.ledger.hypotheses:
-            if hyp.state in _TERMINAL and hyp.state != "skipped":
-                continue
-            if hyp.state == "skipped" and hyp.outcome_reason:
-                continue
-            match = self._matching_finding(hyp, findings)
-            if match is not None:
-                finding = match
-                hyp.state = "confirmed"
-                hyp.outcome_reason = "matching finding produced by check family"
-                title = str(getattr(finding, "title", ""))[:200]
-                if title and title not in hyp.finding_titles:
-                    hyp.finding_titles.append(title)
-                meta = finding.metadata if isinstance(
-                    getattr(finding, "metadata", None), dict) else {}
-                for ref in meta.get("exchange_ids") or []:
-                    if ref not in hyp.evidence_refs:
-                        hyp.evidence_refs.append(str(ref))
-                if traffic_ledger is not None and not hyp.evidence_refs:
-                    hyp.evidence_refs.extend(traffic_ledger.ids_for_url(
-                        getattr(finding, "url", "") or hyp.endpoint,
-                        source=hyp.scanner))
-                continue
-            if not final:
-                continue  # negatives settle only at wrap-up
-            if hyp.scanner not in ran:
-                if final:
-                    hyp.state = "skipped"
-                    hyp.outcome_reason = wrap_reason or \
-                        "check family did not run"
-                continue
-            endpoint_rows = [r for r in traffic_rows
-                             if r.source == hyp.scanner
-                             and _path_of(r.url) == _path_of(hyp.endpoint)]
-            endpoint_anomalies = [a for a in anomalies
-                                  if _path_of(getattr(a, "url", ""))
-                                  == _path_of(hyp.endpoint)]
-            if endpoint_rows and all(r.status >= 500 or r.error
-                                     for r in endpoint_rows):
-                hyp.state = "inconclusive"
-                hyp.outcome_reason = "only server/transport errors observed"
-                hyp.evidence_refs = [r.row_id for r in endpoint_rows[-5:]]
-            elif endpoint_anomalies and not endpoint_rows:
-                hyp.state = "inconclusive"
-                hyp.outcome_reason = "anomalies observed, no clean exchange"
-            else:
-                hyp.state = "refuted"
-                hyp.outcome_reason = "check ran, no matching finding"
-                if endpoint_rows:
+            try:
+                if hyp.state in _TERMINAL and hyp.state != "skipped":
+                    continue
+                if hyp.state == "skipped" and hyp.outcome_reason:
+                    continue
+                match = self._matching_finding(hyp, findings)
+                if match is not None:
+                    finding = match
+                    hyp.state = "confirmed"
+                    hyp.outcome_reason = "matching finding produced by check family"
+                    title = str(getattr(finding, "title", ""))[:200]
+                    if title and title not in hyp.finding_titles:
+                        hyp.finding_titles.append(title)
+                    meta = finding.metadata if isinstance(
+                        getattr(finding, "metadata", None), dict) else {}
+                    for ref in meta.get("exchange_ids") or []:
+                        if ref not in hyp.evidence_refs:
+                            hyp.evidence_refs.append(str(ref))
+                    if traffic_ledger is not None and not hyp.evidence_refs:
+                        hyp.evidence_refs.extend(traffic_ledger.ids_for_url(
+                            getattr(finding, "url", "") or hyp.endpoint,
+                            source=hyp.scanner))
+                    continue
+                if not final:
+                    continue  # negatives settle only at wrap-up
+                if hyp.scanner not in ran:
+                    if final:
+                        hyp.state = "skipped"
+                        hyp.outcome_reason = wrap_reason or \
+                            "check family did not run"
+                    continue
+                endpoint_rows = [r for r in traffic_rows
+                                 if r.source == hyp.scanner
+                                 and _path_of(r.url) == _path_of(hyp.endpoint)]
+                endpoint_anomalies = [a for a in anomalies
+                                      if _path_of(getattr(a, "url", ""))
+                                      == _path_of(hyp.endpoint)]
+                if endpoint_rows and all(r.status >= 500 or r.error
+                                         for r in endpoint_rows):
+                    hyp.state = "inconclusive"
+                    hyp.outcome_reason = "only server/transport errors observed"
                     hyp.evidence_refs = [r.row_id for r in endpoint_rows[-5:]]
+                elif endpoint_anomalies and not endpoint_rows:
+                    hyp.state = "inconclusive"
+                    hyp.outcome_reason = "anomalies observed, no clean exchange"
+                else:
+                    hyp.state = "refuted"
+                    hyp.outcome_reason = "check ran, no matching finding"
+                    if endpoint_rows:
+                        hyp.evidence_refs = [r.row_id for r in endpoint_rows[-5:]]
+            except Exception as exc:  # one bad row must not strand the rest
+                if final and hyp.state not in _TERMINAL:
+                    hyp.state = "inconclusive"
+                    hyp.outcome_reason = f"wrap-up error: {exc}"[:256]
 
         if final:
+            # Forced wrap-up: nothing may reach the report non-terminal.
+            self.force_terminal(wrap_reason or "scan complete")
             counts = self.ledger.summary()["counts"]
             self.ledger.wrap_up = {
                 "at": _now_iso(),
@@ -792,6 +799,27 @@ class IntentPlanner:
                 "elapsed_seconds": round(time.monotonic() - self.started_at, 2),
             }
         return self.ledger.summary()
+
+    def force_terminal(self, reason: str = "scan complete") -> int:
+        """Terminalise every pending/testing hypothesis; returns count.
+
+        ``testing`` means its check started but produced no verdict, so
+        it is inconclusive; ``pending`` never ran, so it is skipped.
+        Safe to call repeatedly and after a failed resolve().
+        """
+        settled = 0
+        for hyp in self.ledger.hypotheses:
+            if hyp.state == "testing":
+                hyp.state = "inconclusive"
+                hyp.outcome_reason = hyp.outcome_reason or \
+                    f"check did not settle before wrap-up ({reason})"
+                settled += 1
+            elif hyp.state == "pending":
+                hyp.state = "skipped"
+                hyp.outcome_reason = hyp.outcome_reason or \
+                    f"not tested before wrap-up ({reason})"
+                settled += 1
+        return settled
 
     @staticmethod
     def _matching_finding(hyp: Hypothesis,

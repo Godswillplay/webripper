@@ -63,14 +63,25 @@ def redact_headers(headers: Optional[Dict[str, Any]]) -> Dict[str, str]:
 
 
 def redact_url(url: str) -> str:
-    """Strip userinfo and credential-looking query values from a URL."""
+    """Strip userinfo and credential-looking query values from a URL.
+
+    Never raises and is idempotent: ledger rows store the redacted form
+    and later passes redact it again, so an IPv6 literal must keep its
+    brackets (``http://[::1]:8899``) and a malformed port must not blow
+    up finalization (that once emptied both ledgers in the report).
+    """
     try:
         parts = urlsplit(str(url or ""))
+        host = parts.hostname or ""
+        try:
+            port = parts.port
+        except ValueError:
+            port = None  # malformed/out-of-range port: drop it, keep host
     except ValueError:
         return str(url or "")[:512]
-    netloc = parts.hostname or ""
-    if parts.port:
-        netloc = f"{netloc}:{parts.port}"
+    netloc = f"[{host}]" if ":" in host else host
+    if port:
+        netloc = f"{netloc}:{port}"
     query = urlencode([
         (k, "[redacted]" if k.lower() in _SENSITIVE_QUERY_KEYS else v)
         for k, v in parse_qsl(parts.query, keep_blank_values=True)

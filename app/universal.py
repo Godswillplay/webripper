@@ -916,6 +916,15 @@ def run_universal_lanes(settings: Any,
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))
     snap_dir = getattr(settings, "snapshot_dir", "") or str(data.get("snapshot_dir") or "")
+    network_ad = data.get("network_ad")
+    if not isinstance(network_ad, dict):
+        # Also accept top-level ad_graph/dns keys in the input file.
+        extra = {k: data[k] for k in ("ad_graph", "directory_graph", "dns")
+                 if isinstance(data.get(k), dict)}
+        network_ad = extra or None
+    if network_ad:
+        from .network_ad import analyze_network_ad_data
+        _run("network_ad", lambda: analyze_network_ad_data(ctx, network_ad))
     if data.get("cloud"):
         from .cloud import analyze_cloud_data
         _run("cloud_posture", lambda: analyze_cloud_data(

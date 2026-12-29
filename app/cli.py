@@ -808,7 +808,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--authorized", action="store_true", help="Explicit target authorization scope for active modules")
     p.add_argument("--mode", choices=["scanner", "redteam", "audit", "simulate"], default="scanner", help="Toolkit mode: scanner (default), redteam, audit, simulate")
     p.add_argument("--redteam", action="store_true", help="Opt-in authorized red-team module pack (requires --authorized and state-changing approval)")
-    p.add_argument("--universal-input", dest="universal_input_file", default="", help="JSON input for universal lanes (access_context, network_graph, network, logs)")
+    p.add_argument("--universal-input", dest="universal_input_file", default="", help="JSON input for universal lanes (access_context, network_graph, network, network_ad, ad_graph, dns, logs)")
     p.add_argument("--snapshot-dir", dest="snapshot_dir", default="", help="Provided filesystem snapshot for audit/post-exploitation analysis")
     p.add_argument("--scope-hosts", dest="scope_hosts", default="", help="Comma-separated in-scope hosts for universal lanes")
     p.add_argument("--audit-log", dest="audit_log_path", default="", help="Append-only audit log JSONL path for universal lanes")

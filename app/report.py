@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .anomalies import build_anomaly_summary
+from .ledger import redact_url
 from .models import Finding, ReconReport, ScanResult, Severity, _format_size
 from .cvss import score_finding, CVSSScore
 from .sarif import generate_sarif_report, save_sarif_report
@@ -1027,7 +1028,9 @@ def _generate_html_report(report: ReconReport) -> str:
     fallback_nav = "".join(
         f'<a href="#{section_id}">{_esc(name)} ({len(sr.findings)})</a>'
         for name, section_id, sr in fallback)
-    display_url = _strip_userinfo(getattr(report, "url", ""))
+    # Both lanes: strip userinfo (cleaned) AND redact credential-looking
+    # query values / drop fragment (access_token etc.) via redact_url.
+    display_url = redact_url(_strip_userinfo(getattr(report, "url", "")))
     try:
         grade = _clean_text(report.risk_score) or "?"
     except Exception:

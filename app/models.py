@@ -20,6 +20,35 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+from .ledger import redact_headers, redact_url
+
+
+def _redact_urlish(value: Any) -> str:
+    """Redact userinfo / credential query values from a URL-like string.
+
+    Handles scheme-less authority forms (``user:pass@host:8080`` proxies)
+    that urlsplit would otherwise treat as a plain path.
+    """
+    text = str(value or "")
+    if not text:
+        return ""
+    if "://" not in text and "@" in text.split("/", 1)[0]:
+        return redact_url("//" + text).lstrip("/")
+    return redact_url(text)
+
+
+def _redact_secret(value: Any) -> str:
+    return "[redacted]" if str(value or "") else ""
+
+
+def _redact_custom_headers(headers: Any) -> Dict[str, str]:
+    out = redact_headers(headers if isinstance(headers, dict) else {})
+    for key, value in list(out.items()):
+        if value != "[redacted]" and str(value).strip().lower().startswith(
+                ("bearer ", "basic ", "token ")):
+            out[key] = "[redacted]"
+    return out
+
 
 # ---------------------------------------------------------------------------
 # Size formatting
@@ -306,7 +335,7 @@ class RipperSettings:
 
     def to_dict(self) -> dict:
         return {
-            "url": self.url,
+            "url": _redact_urlish(self.url),
             "output_dir": self.output_dir,
             "same_origin_only": self.same_origin_only,
             "include_external": self.include_external,
@@ -326,13 +355,13 @@ class RipperSettings:
             "auto_skills": self.auto_skills,
             "auth_context_name": self.auth_context_name,
             "auth_contexts_file": self.auth_contexts_file,
-            "auth_probe_url": self.auth_probe_url,
+            "auth_probe_url": _redact_urlish(self.auth_probe_url),
             "auth_probe_marker": self.auth_probe_marker,
             "browser_session_file": self.browser_session_file,
             "renderer_dir": self.renderer_dir,
             "renderer_formats": self.renderer_formats,
-            "proxy": self.proxy,
-            "custom_headers": self.custom_headers,
+            "proxy": _redact_urlish(self.proxy),
+            "custom_headers": _redact_custom_headers(self.custom_headers),
             "user_agent": self.user_agent,
             "profile": self.profile,
             "use_external_tools": self.use_external_tools,
@@ -422,22 +451,22 @@ class RipperSettings:
             "graph_db_path": self.graph_db_path,
             "lease_db_path": self.lease_db_path,
             "lease_seconds": self.lease_seconds,
-            "identity_a_cookie": self.identity_a_cookie,
-            "identity_a_token": self.identity_a_token,
-            "identity_b_cookie": self.identity_b_cookie,
-            "identity_b_token": self.identity_b_token,
+            "identity_a_cookie": _redact_secret(self.identity_a_cookie),
+            "identity_a_token": _redact_secret(self.identity_a_token),
+            "identity_b_cookie": _redact_secret(self.identity_b_cookie),
+            "identity_b_token": _redact_secret(self.identity_b_token),
             "identity_a_tenant_marker": self.identity_a_tenant_marker,
             "identity_b_tenant_marker": self.identity_b_tenant_marker,
             "active_scanners": self.active_scanners,
-            "auth_cookie": self.auth_cookie,
-            "auth_token": self.auth_token,
-            "custom_cookies": self.custom_cookies,
+            "auth_cookie": _redact_secret(self.auth_cookie),
+            "auth_token": _redact_secret(self.auth_token),
+            "custom_cookies": _redact_secret(self.custom_cookies),
             "wordlist_path": self.wordlist_path,
             "tool_timeout": self.tool_timeout,
-            "multi_targets": self.multi_targets,
+            "multi_targets": [_redact_urlish(u) for u in self.multi_targets],
             "enable_ai": self.enable_ai,
             "ai_model": self.ai_model,
-            "ai_endpoint": self.ai_endpoint,
+            "ai_endpoint": _redact_urlish(self.ai_endpoint),
         }
 
 
@@ -473,7 +502,7 @@ class FileResult:
     response_headers: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        d: dict = {"url": self.url, "status": self.status, "size": self.size}
+        d: dict = {"url": _redact_urlish(self.url), "status": self.status, "size": self.size}
         if self.content_type:
             d["content_type"] = self.content_type
         if self.local_path:
@@ -481,7 +510,7 @@ class FileResult:
         if self.error:
             d["error"] = self.error
         if self.response_headers:
-            d["response_headers"] = self.response_headers
+            d["response_headers"] = redact_headers(self.response_headers)
         return d
 
 
@@ -515,12 +544,12 @@ class RipReport:
             "pages_crawled": self.pages_crawled,
         }
         return {
-            "url": self.url,
+            "url": _redact_urlish(self.url),
             "start_time": self.start_time,
             "end_time": self.end_time,
             "settings": self.settings,
             "pages_crawled": self.pages_crawled,
-            "pages": list(self.pages),
+            "pages": [_redact_urlish(u) for u in self.pages],
             "total_downloaded": self.total_downloaded,
             "total_failed": self.total_failed,
             "total_size": self.total_size,
@@ -663,7 +692,7 @@ class Finding:
         if self.line_number:
             d["line_number"] = self.line_number
         if self.url:
-            d["url"] = self.url
+            d["url"] = _redact_urlish(self.url)
         if self.remediation:
             d["remediation"] = self.remediation
         if self.poc_curl:
@@ -696,7 +725,7 @@ class Anomaly:
     def to_dict(self) -> dict:
         d: Dict[str, Any] = {
             "kind": self.kind,
-            "url": self.url,
+            "url": _redact_urlish(self.url),
             "status_code": self.status_code,
         }
         if self.scanner:
@@ -990,7 +1019,7 @@ class ReconReport:
 
     def to_dict(self) -> dict:
         d = {
-            "url": self.url,
+            "url": _redact_urlish(self.url),
             "start_time": self.start_time,
             "end_time": self.end_time,
             "risk_score": self.risk_score,

@@ -138,6 +138,19 @@ def _extract_host_port_and_ipv6(target: str) -> Tuple[str, Optional[int], bool]:
     return host, port, is_ipv6
 
 
+def _is_safe_positional_host(host: str) -> bool:
+    """True iff *host* is safe as a positional argv element for nmap/sslscan.
+
+    A target like ``http://-oX/tmp/pwn`` yields hostname ``-ox``; passed
+    positionally the tool would parse it as an output-file flag (argument
+    injection). Real hostnames/IPs never start with '-' or contain
+    whitespace/control characters.
+    """
+    h = (host or "").strip()
+    return bool(h) and not h.startswith("-") and not any(
+        ch.isspace() or ord(ch) < 0x20 for ch in h)
+
+
 # =====================================================================
 # NMAP
 # =====================================================================
@@ -154,6 +167,9 @@ def run_nmap(target: str, output_dir: str, timeout: int = 180,
     xml_file = os.path.join(output_dir, "nmap_output.xml")
 
     clean_target, target_port, is_ipv6 = _extract_host_port_and_ipv6(target)
+    if not _is_safe_positional_host(clean_target):
+        cb("nmap: refusing target host that looks like a CLI flag")
+        return []
     port_args = ["-p", str(target_port)] if target_port else ["--top-ports", "1000"]
     ipv6_args = ["-6"] if is_ipv6 else []
     cmd = [path] + ipv6_args + ["-sV", "-sC", "-T4"] + port_args + ["-oX", xml_file, clean_target]
@@ -667,6 +683,9 @@ def run_sslscan(target: str, output_dir: str, timeout: int = 60,
 
     _ensure_output_dir(output_dir)
     host, port_num, is_ipv6 = _extract_host_port_and_ipv6(target)
+    if not _is_safe_positional_host(host):
+        cb("sslscan: refusing target host that looks like a CLI flag")
+        return []
     if is_ipv6:
         ssl_target = f"[{host}]:{port_num}" if port_num else host
     else:

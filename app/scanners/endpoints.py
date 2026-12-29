@@ -842,9 +842,15 @@ class EndpointScanner(BaseScanner):
 
     def _is_in_scope_url(self, url: str) -> bool:
         """Check whether an absolute HTTP(S) URL is in scope under current settings."""
-        if not url.startswith(("http://", "https://")):
+        parsed_u = urlparse(url or "")
+        # Relative paths resolve against the target origin. Anything with
+        # a scheme or authority (any case, or protocol-relative //host)
+        # must pass the scope check below -- a case-sensitive prefix test
+        # would wave "HTTP://evil/" and "//evil/" through as "relative".
+        if not parsed_u.scheme and not parsed_u.netloc:
             return True
-        parsed_u = urlparse(url)
+        if parsed_u.scheme.lower() not in ("http", "https", ""):
+            return False
         netloc = (parsed_u.netloc or "").lower()
         if any(tp in netloc for tp in _THIRD_PARTY_DOMAINS):
             return False

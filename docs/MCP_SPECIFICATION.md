@@ -63,9 +63,9 @@ WebRipper Recon 5.0 implements a production-grade, zero-dependency **Model Conte
 {
   "mcpServers": {
     "webripper": {
-      "command": "C:\\Users\\JAI\\Desktop\\webripper2.0\\.venv\\Scripts\\python.exe",
+      "command": "C:\\path\\to\\webripper\\.venv\\Scripts\\python.exe",
       "args": ["-m", "app.mcp"],
-      "cwd": "C:\\Users\\JAI\\Desktop\\webripper2.0"
+      "cwd": "C:\\path\\to\\webripper"
     }
   }
 }
@@ -128,10 +128,35 @@ Executes a reconnaissance and vulnerability audit against an authorized target U
           "type": "string",
           "description": "Optional Bearer token for authenticated reconnaissance"
         },
+        "scan_bola": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable BOLA/IDOR and BFLA authorization scanner (adjacent-ID checks run even without identities)"
+        },
+        "scan_access": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable forwarding-header trust and SSRF canary checks (default on; skipped in quick profile unless 'access' is in scanners)"
+        },
+        "scan_business_logic": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in, requires authorized)"
+        },
         "scan_graphql": {
           "type": "boolean",
           "default": false,
           "description": "Enable GraphQL schema & authorization auditor"
+        },
+        "scan_jwt": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable JWT checks (alg=none replay requires authorized)"
+        },
+        "scan_oauth": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable OAuth/OIDC checks (redirect probe requires authorized)"
         },
         "scan_llmapp": {
           "type": "boolean",
@@ -142,6 +167,22 @@ Executes a reconnaissance and vulnerability audit against an authorized target U
           "type": "boolean",
           "default": false,
           "description": "Enable Model Context Protocol target auditor"
+        },
+        "noise_profile": {
+          "type": "string",
+          "enum": ["quiet", "normal", "loud"],
+          "default": "normal",
+          "description": "Pacing preset; never loosens delay"
+        },
+        "approval_policy": {
+          "type": "string",
+          "default": "",
+          "description": "Per-class policy e.g. 'state-changing=deny' (ask fails closed over MCP: no interactive prompt)"
+        },
+        "scan_client_discovery": {
+          "type": "boolean",
+          "default": true,
+          "description": "Client-side JS/source-map discovery"
         }
       }
     }

@@ -17,7 +17,7 @@
 ```
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![Tests: 900+](https://img.shields.io/badge/tests-900%2B-brightgreen.svg)](tests/)
+[![Tests: pytest](https://img.shields.io/badge/tests-pytest-brightgreen.svg)](tests/)
 [![Local Intel DB](https://img.shields.io/badge/Intel-Local%20SQLite%20FTS5-success.svg)](app/intelligence/)
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-purple.svg)](app/mcp/)
 [![Intelligence: 30K+ Records](https://img.shields.io/badge/Intel%20DB-30%2C296%20Records-orange.svg)](app/intelligence/)
@@ -111,7 +111,7 @@ flowchart TD
 
 ## 3. The Scanner Matrix (33 scanners)
 
-`app/scanners/` contains 33 scanner modules plus the `discovery.py` helper and `base.py` (34 module files besides `__init__.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`, `--supply-chain`); external CLI tool orchestration runs on top unless `--no-tools`:
+`app/scanners/` contains 33 scanner modules plus the `discovery.py` helper and `base.py` (34 module files besides `__init__.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. The table below lists those scanner modules first, then the provided-data specialist modules that live directly under `app/` (`cloud.py`, `mobile.py`, `container_k8s.py`, `crypto_tls.py`, `network_ad.py`, `forensics.py`, `iot_ot.py`, `wireless.py`, `osint_defense.py`, `physical.py`, `privacy.py`, `web3.py`, `database.py`, `email_security.py`; the supply-chain specialist is `app/supply_chain.py`, dispatched via the `supply_chain.py` scanner row) — together the 15 specialist lanes registered in `app/specialist_registry.py` (`cloud`, `mobile`, `supply_chain`, `network_ad`, `container_k8s`, `crypto_tls`, `forensics`, `iot_ot`, `wireless`, `osint_defense`, `physical`, `privacy`, `web3`, `database`, `email_security`). Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`, `--supply-chain`); external CLI tool orchestration runs on top unless `--no-tools`:
 
 | | Module | Category | Capabilities & Detection Logic |
 | :--- | :--- | :--- | :--- |
@@ -158,7 +158,12 @@ flowchart TD
 | — | `web3.py` | Blockchain/Web3 | Offline analysis of provided data only (no chain/node interaction): Solidity-like contract source (reentrancy CEI pattern, tx.origin auth, unchecked call returns, delegatecall to user input, selfdestruct, access-control gaps, unprotected initialize/upgrade, pre-0.8/unchecked arithmetic, timestamp dependence, weak block randomness), wallet/key handling (hardcoded/env private keys & mnemonics redacted to fingerprints, known test keys, insecure key storage, secret .env not gitignored), node RPC exposure (open JSON-RPC, personal/debug/admin APIs, unlocked accounts, no-auth, CORS/vhosts wildcards); observed tier, POSSIBLE confidence ceiling (`--web3`). |
 | — | `database.py` | Database | Offline analysis of provided data only (never connects to a DB): SQL/NoSQL config posture for MySQL/PostgreSQL/MongoDB/Redis/Elasticsearch/Cassandra/MSSQL (bind 0.0.0.0, auth disabled incl. pg_hba trust/AllowAll/xpack off, default/empty/plaintext passwords redacted, TLS off, excessive privileges, xp_cmdshell/LOAD_FILE/secure_file_priv/local_infile/JS/debug features, Redis protected-mode/requirepass), exposed DB/admin-UI indicators in provided scan/banner data, query-log analysis (slow/full-scan, injection patterns, error leakage, PII redacted), backup exposure (public/webroot backups, unencrypted dumps, backup credentials); observed tier, redacted evidence (`--database`). |
 | — | `email_security.py` | Email/Messaging | Offline analysis of provided mail-server config (open-relay indicators, STARTTLS off/weak protocols/ciphers, AUTH over cleartext, VRFY/EXPN, explicit MTA-STS/TLS-RPT/BIMI absence), provided DNS records (SPF/DKIM/DMARC depth delegated to `osint_defense.py`, not duplicated), raw headers/messages (Authentication-Results failures, Reply-To/Return-Path mismatch, display-name spoofing, lookalike sender domains, Message-ID/Date anomalies, Received-chain gaps), BEC heuristics (payment+urgency/secrecy+impersonation combos, capped LOW/POSSIBLE) and chat-platform config for Slack/Teams/Discord/Telegram (public sensitive channels, external guests, exposed webhooks/bot tokens redacted, retention/eDiscovery/audit off); observed tier, nothing sent or fetched (`--email-security`, `--owned-domain`). |
-| **Ext** | `app/tools/*` | CLI Tools | Coordinates external binaries (Nmap, Nikto, Nuclei, SQLmap, Gobuster, SSLScan, HTTPX, Subfinder, OWASP ZAP). |
+| — | `cloud.py` | Cloud Posture | Offline analysis of provided AWS/Azure/GCP posture JSON/YAML or snapshot/IaC directories (`--cloud`); authorized live anonymous-exposure checks via `--live-cloud-target` (§21). |
+| — | `mobile.py` | Mobile | Offline static analysis of a provided Android/iOS package, directory, or config file (`--mobile-artifact`); authorized live app-link checks via `--live-mobile-target` (§21). |
+| — | `container_k8s.py` | Container/K8s | Offline audit of provided Dockerfile, image config, compose, and Kubernetes manifests incl. RBAC/NetworkPolicy (`--container-k8s-dir`); authorized live anonymous-exposure checks via `--live-container-target` (§21). |
+| — | `crypto_tls.py` | Crypto/TLS | Offline analysis of provided certificates (PEM/DER), TLS posture JSON, config or source (`--crypto-tls`); also exercised by the `tls` and white-box lanes. |
+| — | `network_ad.py` | Network/AD | Offline analysis of provided SMB/LDAP/Kerberos/AD-graph/DNS exports (`--network-ad`); also reachable via `--universal-input` (`network_ad`/`ad_graph`/`dns` keys). |
+| **Ext** | `app/tools/*` | CLI Tools | Coordinates external binaries (nmap, nikto, sqlmap, hashid, gobuster, nuclei, sslscan, httpx, subfinder, Burp Suite, wpscan, whatweb, OWASP ZAP); a tool counts as installed only when its version command actually executes (Burp Suite, a portable JAR, is existence-checked). |
 
 ---
 
@@ -261,8 +266,7 @@ pip install -r requirements.txt -r dev-requirements.txt
 # 4. Install Playwright browser engine
 playwright install chromium
 
-# 5. Verify the installation (900+ tests; 907 collected on the
-#    revision this README was last reconciled against — the count grows)
+# 5. Verify the installation
 pytest tests/ -q
 ```
 
@@ -281,7 +285,7 @@ Select Audit Profile:
   [2] standard   - Standard comprehensive recon (crawl, CVEs, ports, canary probes) [DEFAULT]
   [3] aggressive - Deep full-surface inspection (subdomains, all canary probes, active audits)
 [?] Profile [1/2/3] (default: 2): 2
-[?] Crawl Depth [1-5] (default: 2): 2
+[?] Crawl Depth [1-10] (default: 2): 2
 [?] Enable Bug Bounty Scenario Canary Probes? [Y/n]: y
 [?] Orchestrate installed external tools (nuclei, nmap)? [Y/n]: y
 [?] Session cookie for authenticated scanning (optional, press Enter to skip):
@@ -408,7 +412,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--scanners` | — | Comma-separated list of active scanners to run (e.g. secrets,headers,scenarios) |
-| `--no-scenarios` | — | Disable Scenario Intelligence (#21) canary probes |
+| `--no-scenarios` | — | Disable Scenario Intelligence canary probes |
 | `--template-dir`, `--templates-dir` | — | Directory containing YAML HTTP check templates |
 | `--template-corpus` | — | Run the built-in original template corpus (154 checks; combine with tags/severity/KEV filters) |
 | `--template-tags` | — | Comma-separated template tags to select |
@@ -495,7 +499,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--universal-input` | — | JSON input for universal lanes (access_context, network_graph, network, logs) |
+| `--universal-input` | — | JSON input for universal lanes (access_context, network_graph, network, network_ad, ad_graph, dns, logs, plus inline specialist bundles) |
 | `--snapshot-dir` | — | Provided filesystem snapshot for audit/post-exploitation analysis |
 | `--scope-hosts` | — | Comma-separated in-scope hosts for universal lanes |
 | `--audit-log` | — | Append-only audit log JSONL path for universal lanes |
@@ -556,6 +560,61 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 * **Engagement memory, approvals, noise, import, client discovery**: runs are recorded per target in engagement memory (`--engagement-db`, `--no-engagement-memory` opts out; see `history` below). `--approval-policy` sets per-action-class policy (`passive`, `active-probe`, `state-changing` × `auto`/`ask`/`deny`) with `--approval-decider` recorded on decisions. `--noise {quiet,normal,loud}` and `--ua-rotation` shape request footprint (noise never loosens an explicit `--delay`). `--import <file>` (repeatable) imports HAR/raw-HTTP recorded traffic as scan surface; `--no-client-discovery` disables client-side JS/source-map discovery.
 * **Universal & live flags**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`/`--kill-switch-file`, `--beacon-*` and `--evasion-*` drive the universal lanes; the `--live-*` family plus `--cleanup` drives live execution (§21).
 
+### Lane Examples (one runnable command per lane)
+
+Provided-data specialist lanes are offline and need no target; several can be
+combined in one run and land in one report with a `specialist_coverage`
+summary. The `--mode` values are scan modes and still require a target
+(`audit` adds post-exploitation/network/cloud analysis of provided snapshot
+and universal-input data; `simulate` adds loopback beacon and evasion-variant
+simulation). Target lanes marked `--authorized` are active/state-changing and
+require explicit authorization for that target.
+
+```bash
+# Specialist lanes (provided data, offline, target optional)
+python -m app.main --cloud posture.json --json report.json
+python -m app.main --mobile-artifact app.apk --json report.json
+python -m app.main --container-k8s-dir ./k8s --json report.json
+python -m app.main --crypto-tls cert.pem --json report.json
+python -m app.main --forensics ./logs --json report.json
+python -m app.main --iot-ot ./firmware --json report.json
+python -m app.main --wireless survey.csv --json report.json
+python -m app.main --osint-defense ./artifacts --owned-domain example.com --json report.json
+python -m app.main --physical ./exports --json report.json
+python -m app.main --privacy ./dataset --json report.json
+python -m app.main --web3 ./contracts --json report.json
+python -m app.main --database ./db-config --json report.json
+python -m app.main --email-security message.eml --owned-domain example.com --json report.json
+python -m app.main --network-ad ad-export.json --json report.json
+python -m app.main --supply-chain --supply-chain-dir . --sbom-format both --sbom-out sbom.json --json report.json
+python -m app.main --source-dir ./src --json report.json   # white-box lane
+
+# Web/API/auth/AI lanes (target required)
+python -m app.main https://target.local --mode scanner --json report.json
+python -m app.main https://target.local --scanners api_security --authorized --json report.json
+python -m app.main https://target.local --graphql --authorized --json report.json
+python -m app.main https://target.local --bola --authorized --json report.json
+python -m app.main https://target.local --access --json report.json
+python -m app.main https://target.local --business-logic --authorized --json report.json
+python -m app.main https://target.local --jwt --oauth --json report.json
+python -m app.main https://target.local --auth-session --auth-login-url https://target.local/login --authorized --json report.json
+python -m app.main https://target.local --llm --authorized --json report.json
+python -m app.main https://target.local --mcp-target --authorized --json report.json
+python -m app.main https://target.local --template-corpus --template-severity high,critical --json report.json
+
+# Modes, universal lanes, live execution (dry-run unless --live-execute)
+python -m app.main https://target.local --mode audit --snapshot-dir ./snapshot --universal-input universal.json --json report.json
+python -m app.main https://target.local --mode simulate --universal-input universal.json --beacon-count 5 --json report.json
+python -m app.main https://lab.example.com --mode redteam --redteam --authorized --live-redteam --live-allowlist lab.example.com --json report.json
+python -m app.main --live-cloud-target https://storage.example.com --authorized --live-allowlist storage.example.com --json report.json
+python -m app.main --live-mobile-target https://app.example.com --authorized --live-allowlist app.example.com --json report.json
+python -m app.main --live-container-target http://127.0.0.1:2375 --authorized --live-allowlist 127.0.0.1 --json report.json
+
+# Intel and reporting
+python -m app.main intel verify --json
+python -m app.main https://target.local -o report.html --json report.json --sarif report.sarif --renderers-dir ./drafts
+```
+
 ### Subcommands
 
 Subcommands are dispatched on the first argument; each has its own `--help`.
@@ -588,8 +647,10 @@ python -m app.main proxy [--host 127.0.0.1] [--port 8899] [-o surface.json]
     [--max-requests N] [--allow-non-loopback] [-q]
 
 # Continuous watch / diff briefings
-python -m app.main watch [target] [-t TARGET] [-c CONFIG] [-b BASELINE]
-    [--current CURRENT] [-i INTERVAL] [-o OUTPUT_DIR]
+python -m app.main watch [target] [-t TARGET|--target TARGET]
+    [-c CONFIG|--config CONFIG] [-b BASELINE|--baseline BASELINE]
+    [--current CURRENT] [-i INTERVAL|--interval INTERVAL]
+    [-o OUTPUT_DIR|--output-dir OUTPUT_DIR]
     [--profile PROFILE] [--once] [--no-auth-check] [-q] [--json]
 
 # Local intel & false-positive feedback
@@ -807,8 +868,9 @@ WebRipper Recon 5.0 includes an automated benchmark harness (`benchmarks/runner.
 * **crAPI** (10 ground-truth targets in modelled fixtures)
 
 ```bash
-# Execute deterministic fixture benchmark evaluation (no target network)
-python -m benchmarks.runner --output BENCHMARK.md --format markdown --min-f1 0.70
+# Execute deterministic fixture benchmark evaluation (no target network;
+# --fixture-mode is the default, --testbed selects all|juice-shop|webgoat|crapi)
+python -m benchmarks.runner --fixture-mode --testbed all --output BENCHMARK.md --format markdown --min-f1 0.70
 
 # Execute live scanner evaluation against ephemeral local HTTP testbed
 python -m benchmarks.runner --live --output "" --min-f1 0.20

@@ -230,7 +230,7 @@ _VALID_SCANNERS = frozenset({
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
     "stored_xss", "subdomains", "supply_chain", "tech", "templates", "tls", "vulns", "waf",
-    "whitebox", "mobile",
+    "whitebox", "mobile", "container_k8s",
     # family-level names accepted in plan files
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
@@ -238,6 +238,7 @@ _VALID_SCANNERS = frozenset({
     "white-box", "source", "client", "client-discovery", "auth-session",
     "apk", "ipa",
     "supply-chain", "sbom", "deps",
+    "container-k8s", "k8s", "kubernetes", "container",
 })
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -604,6 +605,8 @@ def _validate_root_opts(opts: Any) -> List[str]:
         if not os.path.exists(mpath):
             errors.append(f"--mobile-artifact path does not exist: {mpath}")
     _check_input_dir(errors, "--supply-chain-dir", getattr(opts, "supply_chain_dir", ""))
+    if getattr(opts, "container_k8s_dir", "") and not os.path.exists(str(opts.container_k8s_dir)):
+        errors.append(f"--container-k8s-dir path does not exist: {opts.container_k8s_dir}")
     _check_input_file(errors, "--registry-catalog", getattr(opts, "supply_chain_registry_catalog", ""))
     _check_input_file(errors, "--advisory-feed", getattr(opts, "supply_chain_advisory_feed", ""))
     _check_output_file(errors, "--sbom-out", getattr(opts, "supply_chain_sbom_out", ""))
@@ -748,6 +751,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-template-calibration", dest="template_calibration", action="store_false", default=True, help="Disable random-path host calibration for template soft-404 suppression")
     p.add_argument("--source-dir", "--whitebox-source-dir", dest="whitebox_source_dir", default="", help="Opt-in local source tree for white-box route/guard/sink candidates (target optional)")
     p.add_argument("--mobile-artifact", "--mobile", dest="mobile_artifact", default="", help="Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional)")
+    p.add_argument("--container-k8s-dir", "--container-dir", dest="container_k8s_dir", default="", help="Opt-in local directory/file for offline container & Kubernetes audit (Dockerfile, image config, compose, K8s manifests/RBAC/NetworkPolicy; target optional)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -1612,6 +1616,10 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     if getattr(opts, "supply_chain_dir", "") and not primary_url and not opts.urls:
         return _execute_supply_chain_only(opts)
 
+    # 3.7 Container/K8s-only mode: local container/Kubernetes configs need no target.
+    if getattr(opts, "container_k8s_dir", "") and not primary_url and not opts.urls:
+        return _execute_container_k8s_only(opts)
+
     # 4. Target resolution: validate and normalise every target before
     # scanning any of them (a bad line in --urls fails the whole run).
     if not primary_url and not opts.urls:
@@ -2171,6 +2179,67 @@ def _execute_supply_chain_only(opts) -> int:
     return 2 if has_high else 0
 
 
+def _execute_container_k8s_only(opts) -> int:
+    """Run only the offline container/Kubernetes analyzer on local files."""
+    ck_dir = (getattr(opts, "container_k8s_dir", "") or "").strip()
+    if not ck_dir or not os.path.exists(ck_dir):
+        print(_red(f"Error: Container/K8s path not found: {ck_dir}"), file=sys.stderr)
+        return 1
+    from .container_k8s import ContainerK8sScanner
+    from .models import ReconReport, RipReport, Severity
+    from .report import _dumps_strict, generate_html_report
+
+    settings = RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        container_k8s_dir=ck_dir,
+    )
+    result = ContainerK8sScanner(RipReport(url=""), settings).scan()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    report = ReconReport(
+        url="", start_time=now_iso, end_time=now_iso,
+        settings=settings.to_dict(), rip_report=RipReport(url=""),
+        scan_results=[result],
+    )
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    report.container_k8s = {
+        "source": meta.get("source", ck_dir),
+        "files_examined": meta.get("files_examined", 0),
+        "skipped_files": meta.get("skipped_files", 0),
+        "truncated": meta.get("truncated", False),
+        "errors": meta.get("errors", []),
+        "summary": meta.get("summary", {}),
+    }
+    out_html = opts.output if opts.output and opts.output.lower().endswith((".html", ".htm")) else None
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json") else None)
+    if getattr(opts, "out_dir", ""):
+        os.makedirs(opts.out_dir, exist_ok=True)
+        out_html = out_html or os.path.join(opts.out_dir, "recon_report.html")
+        out_json = out_json or os.path.join(opts.out_dir, "recon_report.json")
+    if out_html:
+        os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
+        with open(out_html, "w", encoding="utf-8") as fh:
+            fh.write(generate_html_report(report))
+    if out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+        data = report.to_dict()
+        data["findings"] = [f.to_dict() for f in result.findings]
+        data["finding_count"] = len(result.findings)
+        data["container_k8s"] = report.container_k8s
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(_dumps_strict(data, indent=2))
+    if not getattr(opts, "quiet", False):
+        summary = report.container_k8s.get("summary") or {}
+        print(f"Container/K8s lane: {summary.get('files_examined', 0)} file(s), "
+              f"{summary.get('k8s_resources', 0)} K8s resource(s), "
+              f"findings={len(result.findings)}")
+    has_severe = any(f.severity in (Severity.CRITICAL, Severity.HIGH)
+                     for f in result.findings)
+    return 2 if has_severe else 0
+
+
 def _execute_whitebox_only(opts) -> int:
     """Run only the opt-in white-box lane against a local source tree."""
     source_dir = (getattr(opts, "whitebox_source_dir", "") or "").strip()
@@ -2500,6 +2569,7 @@ def _scan_target(
         template_calibration=bool(getattr(opts, "template_calibration", True)),
         whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
         mobile_artifact=getattr(opts, "mobile_artifact", "") or "",
+        container_k8s_dir=getattr(opts, "container_k8s_dir", "") or "",
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
         supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",
@@ -2902,6 +2972,7 @@ def _scan_target(
             data["candidate_queue"] = getattr(report, "candidate_queue", {}) or {}
             data["whitebox"] = getattr(report, "whitebox", {}) or {}
             data["supply_chain"] = getattr(report, "supply_chain", {}) or {}
+            data["container_k8s"] = getattr(report, "container_k8s", {}) or {}
             data["hypothesis_ledger"] = getattr(report, "hypothesis_ledger", {}) or {}
             data["noise_profile"] = getattr(report, "noise_profile", {}) or {}
             data["approval_gates"] = getattr(report, "approval_gates", {}) or {}

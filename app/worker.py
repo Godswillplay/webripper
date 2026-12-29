@@ -940,6 +940,21 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("white-box lane", exc)
+        try:
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "container_k8s":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    recon.container_k8s = {
+                        "source": meta.get("source", ""),
+                        "files_examined": meta.get("files_examined", 0),
+                        "skipped_files": meta.get("skipped_files", 0),
+                        "truncated": meta.get("truncated", False),
+                        "errors": meta.get("errors", []),
+                        "summary": meta.get("summary", {}),
+                    }
+                    break
+        except Exception as exc:
+            _notice("container/k8s lane", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1541,6 +1556,16 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in container/Kubernetes lane: offline Dockerfile/compose/K8s audit.
+        if (getattr(cfg, "container_k8s_dir", "") or "").strip() or \
+                active_set & {"container_k8s", "container-k8s", "k8s",
+                              "kubernetes", "container"}:
+            try:
+                from .container_k8s import ContainerK8sScanner
+                scanners.append(ContainerK8sScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -1560,6 +1585,10 @@ class RipperWorker(threading.Thread):
                 "supply-chain": "supply_chain",
                 "sbom": "supply_chain",
                 "deps": "supply_chain",
+                "container-k8s": "container_k8s",
+                "k8s": "container_k8s",
+                "kubernetes": "container_k8s",
+                "container": "container_k8s",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

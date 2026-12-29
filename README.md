@@ -408,6 +408,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--no-template-calibration` | `on` | Disable random-path host calibration for template soft-404 suppression |
 | `--source-dir`, `--whitebox-source-dir` | — | Opt-in local source tree for white-box route/guard/sink candidates (target optional) |
 | `--mobile-artifact`, `--mobile` | — | Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional) |
+| `--container-k8s-dir`, `--container-dir` | — | Opt-in local directory/file for offline container & Kubernetes audit (Dockerfile, image config JSON, docker-compose, K8s manifests incl. RBAC/NetworkPolicy; target optional) |
 | `--allow-incomplete-candidates` | `on` | Do not exit 6 when the candidate reconciliation queue is incomplete |
 | `--no-tools` | — | Skip external tool orchestration (nmap, nuclei, etc.) |
 | `--no-zap` | — | Disable OWASP ZAP passive proxy inspection |

@@ -1,0 +1,42 @@
+id: fixture-internal-health-details
+
+info:
+  name: Multi-Request Internal Health Details
+  author: webripper-team
+  severity: medium
+  description: Extracts the active service identifier from /api/health and checks its detailed diagnostics endpoint.
+  tags:
+    - health
+    - api
+    - fixture
+  remediation: Limit detailed service diagnostics endpoints to internal monitoring networks.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/health"
+    extractors:
+      - type: regex
+        name: service_name
+        part: body
+        regex:
+          - '"service"\s*:\s*"([a-z0-9_-]+)"'
+        group: 1
+        internal: true
+
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/health/details?service={{service_name}}"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        words:
+          - "uptime_seconds"
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/api/health/details?service=nonexistent-control-svc"

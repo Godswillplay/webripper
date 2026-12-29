@@ -42,6 +42,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "stored_xss": "active_vulns",
     "cors": "active_vulns",
     "scenarios": "active_vulns",
+    "templates": "active_vulns",
     "graphql": "active_vulns",
     "llmapp": "active_vulns",
     "mcptarget": "active_vulns",
@@ -196,6 +197,10 @@ def _estimate_scanner_requests(
 
     if name == "scenarios":
         return 25 if prof == "aggressive" else (12 if prof == "standard" else 4)
+
+    if name == "templates":
+        budget = int(getattr(settings, "template_budget", 100) or 0)
+        return min(budget, 20) if getattr(settings, "template_dir", "") else 0
 
     if name == "graphql":
         return 12 if prof == "aggressive" else 6

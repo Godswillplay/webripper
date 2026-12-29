@@ -1,0 +1,44 @@
+id: fixture-debug-info-endpoint
+
+info:
+  name: Debug Info Endpoint Exposed
+  author: webripper-team
+  severity: medium
+  description: Detects a diagnostic debug endpoint that reveals application build and mode information.
+  tags:
+    - debug
+    - exposure
+    - fixture
+  remediation: Disable diagnostic endpoints in production or protect them behind administrator authentication.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/debug/info"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - "debug_mode\\s*[:=]\\s*true"
+        case-insensitive: true
+      - type: word
+        part: body
+        words:
+          - "not found"
+        negative: true
+        case-insensitive: true
+    extractors:
+      - type: regex
+        name: build_version
+        part: body
+        regex:
+          - "build_version=([0-9]+\\.[0-9]+\\.[0-9]+)"
+        group: 1
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/debug/nonexistent-control"

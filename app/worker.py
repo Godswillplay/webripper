@@ -934,6 +934,14 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Native YAML HTTP Template-Check Engine
+        if (getattr(cfg, "template_dir", "") or "").strip() or "templates" in active_set:
+            try:
+                from .templates.runner import TemplateScanner
+                scanners.append(TemplateScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {

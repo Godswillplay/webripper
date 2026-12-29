@@ -1,0 +1,26 @@
+id: fixture-missing-nosniff-header
+
+info:
+  name: Missing X-Content-Type-Options Header
+  author: webripper-team
+  severity: low
+  description: Checks whether the root endpoint omits the X-Content-Type-Options response header.
+  tags:
+    - headers
+    - misconfig
+    - fixture
+  remediation: Add the 'X-Content-Type-Options: nosniff' header to HTTP responses.
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - "X-Content-Type-Options"
+        negative: true

@@ -87,6 +87,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--scanners", help="Comma-separated list of active scanners to run (e.g. secrets,headers,scenarios)")
     p.add_argument("--wordlist", default="", help="Custom wordlist file path for path/directory discovery")
     p.add_argument("--no-scenarios", action="store_true", help="Disable Scenario Intelligence (#21) canary probes")
+    p.add_argument("--template-dir", "--templates-dir", dest="template_dir", default="", help="Directory containing YAML HTTP check templates")
+    p.add_argument("--template-tags", dest="template_tags", default="", help="Comma-separated template tags to select")
+    p.add_argument("--template-severity", dest="template_severity", default="", help="Comma-separated template severities to select (e.g. high,critical)")
+    p.add_argument("--template-kev-only", dest="template_kev_only", action="store_true", help="Run only templates whose CVE IDs appear in local CISA KEV intel")
+    p.add_argument("--template-budget", dest="template_budget", type=int, default=100, help="Maximum HTTP requests for template checks (default: 100)")
     p.add_argument("--no-tools", action="store_true", help="Skip external tool orchestration (nmap, nuclei, etc.)")
     p.add_argument("--no-zap", dest="no_zap", action="store_true", help="Disable OWASP ZAP passive proxy inspection")
     p.add_argument("--tool-timeout", dest="tool_timeout", type=int, default=120, help="Timeout for external tools in seconds (default: 120)")
@@ -978,6 +983,11 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         scan_graphql=bool(getattr(opts, "graphql", False)),
         scan_llmapp=bool(getattr(opts, "llmapp", False)),
         scan_mcptarget=bool(getattr(opts, "mcptarget", False)),
+        template_dir=getattr(opts, "template_dir", "") or "",
+        template_tags=getattr(opts, "template_tags", "") or "",
+        template_severity=getattr(opts, "template_severity", "") or "",
+        template_kev_only=bool(getattr(opts, "template_kev_only", False)),
+        template_budget=max(0, int(getattr(opts, "template_budget", 100))),
         authorized=bool(getattr(opts, "authorized", False)),
         enable_dedup=not getattr(opts, "no_dedup", False),
         feedback_profile=getattr(opts, "feedback_profile", "") or "",

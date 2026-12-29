@@ -11,7 +11,7 @@
  [>] AGENT-NATIVE AUTOMATED RECONNAISSANCE ENGINE // PURE-CLI CYBER DEFENSE PLATFORM // PYTHON 3.11+
 ========================================================================================================
  ┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │  CORE: Pure Python 3.11+       AUDIT: 32 Scanner Modules       INTELLIGENCE: 30,296 FTS5 Recs   │
+ │  CORE: Pure Python 3.11+       AUDIT: 33 Scanner Modules       INTELLIGENCE: 30,296 FTS5 Recs   │
  │  RUNTIME: Headless / Zero-GUI  CHAINS: 17 Attack Path Correlators PROTOCOL: MCP JSON-RPC 2.0 Stdio│
  └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -30,7 +30,7 @@
 
 **WebRipper Recon 5.0** is an agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+, for use only on systems you own or are authorized to test. Default probes are designed to be non-destructive; state-changing checks are opt-in and gated (see §7). 
 
-Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 32-scanner-module vulnerability auditing, local bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
+Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 33-scanner-module vulnerability auditing, local bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
 
 ### Key Capabilities
 * **Pure CLI & Agent-Native Architecture**: Completely headless with zero desktop GUI dependencies. Run interactively with the terminal wizard (`--wizard`) or non-interactively in CI/CD pipelines and AI agent tool loops.
@@ -85,7 +85,7 @@ flowchart TD
         Recorder --> Mirror[Mirrored Asset Filesystem]
     end
 
-    subgraph AUDIT [03. 32-Module Scanner Audit Matrix]
+    subgraph AUDIT [03. 33-Module Scanner Audit Matrix]
         Mirror --> StaticAudit[Static: Secrets, Endpoints, DOM XSS, Forms, Cookies, CVEs, Emails]
         Mirror --> InfraAudit[Perimeter: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
         Mirror --> ActiveAudit[Active: Injections, BOLA, GraphQL, LLM, MCP Target, GitHub Dorks, Screenshots]
@@ -109,9 +109,9 @@ flowchart TD
 
 ---
 
-## 3. The Scanner Matrix (32 scanners)
+## 3. The Scanner Matrix (33 scanners)
 
-`app/scanners/` contains 32 scanner modules plus the `discovery.py` helper and `base.py` (33 module files besides `__init__.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`); external CLI tool orchestration runs on top unless `--no-tools`:
+`app/scanners/` contains 33 scanner modules plus the `discovery.py` helper and `base.py` (34 module files besides `__init__.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`, `--supply-chain`); external CLI tool orchestration runs on top unless `--no-tools`:
 
 | | Module | Category | Capabilities & Detection Logic |
 | :--- | :--- | :--- | :--- |
@@ -147,6 +147,7 @@ flowchart TD
 | — | `jwt.py` | Auth Tokens | JWT checks (`--jwt`/`--no-jwt`; on by default, `alg=none` replay needs `--authorized`). |
 | — | `oauth.py` | Auth Flows | OAuth/OIDC checks (`--oauth`/`--no-oauth`; on by default, redirect probe needs `--authorized`). |
 | — | `auth_session.py` | Auth / Session | Proof-gated session fixation, logout invalidation, password reset flow, MFA bypass surface, and account enumeration timing checks (`--auth-session`; opt-in, active probes need `--authorized`). |
+| — | `supply_chain.py` | Supply Chain | Offline dependency confusion, lockfile integrity & manifest drift, CycloneDX 1.5 / SPDX 2.3 SBOM generation, and offline CVE/KEV/advisory-feed matching (`--supply-chain`, `--supply-chain-dir`). |
 | — | `stored_xss.py` | Client-Side | Stored-XSS rescan of previously submitted canaries. |
 | **Ext** | `app/tools/*` | CLI Tools | Coordinates external binaries (Nmap, Nikto, Nuclei, SQLmap, Gobuster, SSLScan, HTTPX, Subfinder, OWASP ZAP). |
 
@@ -432,6 +433,12 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--auth-mfa-pending-token` | — | Pre-MFA bearer token for step-skip check (never serialized) |
 | `--auth-timing-samples` | `8` | Paired samples per group for timing enumeration (4–20) |
 | `--auth-timing-min-delta-ms` | `40.0` | Minimum median delta (ms) for timing enumeration |
+| `--supply-chain` | — | Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel) |
+| `--supply-chain-dir` | — | Opt-in local directory for offline supply-chain analysis (target optional) |
+| `--sbom-format` | — | SBOM format to emit (`cyclonedx`, `spdx`, or `both`) |
+| `--sbom-out` | — | Write generated SBOM JSON to this file path |
+| `--registry-catalog` | — | Offline public-registry catalog JSON fixture for dependency confusion checks |
+| `--advisory-feed` | — | Offline advisory JSON feed (WebRipper or OSV format) for vulnerability matching |
 | `--llm`, `--llmapp` | — | Enable AI/LLM prompt injection canary scanner |
 | `--mcp-target` | — | Enable MCP target auditor |
 | `--no-client-discovery` | `on` | Disable client-side JS/source-map discovery |

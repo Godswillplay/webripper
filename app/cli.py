@@ -229,13 +229,14 @@ _VALID_SCANNERS = frozenset({
     "cors", "cves", "dns", "emails", "endpoints", "forms", "github_dork",
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
-    "stored_xss", "subdomains", "tech", "templates", "tls", "vulns", "waf",
+    "stored_xss", "subdomains", "supply_chain", "tech", "templates", "tls", "vulns", "waf",
     "whitebox",
     # family-level names accepted in plan files
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
     "llm", "mcp", "mcp-target", "ports", "business", "oidc", "logic",
     "white-box", "source", "client", "client-discovery", "auth-session",
+    "supply-chain", "sbom", "deps",
 })
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -597,6 +598,10 @@ def _validate_root_opts(opts: Any) -> List[str]:
     _check_input_dir(errors, "--template-dir", opts.template_dir)
     _check_input_dir(errors, "--skills-dir", opts.skills_dir)
     _check_input_dir(errors, "--source-dir", opts.whitebox_source_dir)
+    _check_input_dir(errors, "--supply-chain-dir", getattr(opts, "supply_chain_dir", ""))
+    _check_input_file(errors, "--registry-catalog", getattr(opts, "supply_chain_registry_catalog", ""))
+    _check_input_file(errors, "--advisory-feed", getattr(opts, "supply_chain_advisory_feed", ""))
+    _check_output_file(errors, "--sbom-out", getattr(opts, "supply_chain_sbom_out", ""))
     _check_input_dir(errors, "--snapshot-dir", opts.snapshot_dir)
     _check_output_dir(errors, "--out-dir", opts.out_dir)
     _check_output_dir(errors, "--renderers-dir", opts.renderer_dir)
@@ -737,6 +742,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-template-clustering", dest="template_clustering", action="store_false", default=True, help="Disable deduplication of identical safe template requests")
     p.add_argument("--no-template-calibration", dest="template_calibration", action="store_false", default=True, help="Disable random-path host calibration for template soft-404 suppression")
     p.add_argument("--source-dir", "--whitebox-source-dir", dest="whitebox_source_dir", default="", help="Opt-in local source tree for white-box route/guard/sink candidates (target optional)")
+    p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
+    p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
+    p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
+    p.add_argument("--sbom-out", dest="supply_chain_sbom_out", default="", help="Write generated SBOM JSON to this file path")
+    p.add_argument("--registry-catalog", dest="supply_chain_registry_catalog", default="", help="Offline public-registry catalog JSON fixture for dependency confusion checks")
+    p.add_argument("--advisory-feed", dest="supply_chain_advisory_feed", default="", help="Offline advisory JSON feed (WebRipper or OSV format) for vulnerability matching")
     p.add_argument("--allow-incomplete-candidates", dest="candidate_fail_on_incomplete", action="store_false", default=True, help="Do not exit 6 when the candidate reconciliation queue is incomplete")
     p.add_argument("--no-tools", action="store_true", help="Skip external tool orchestration (nmap, nuclei, etc.)")
     p.add_argument("--no-zap", dest="no_zap", action="store_true", help="Disable OWASP ZAP passive proxy inspection")
@@ -1588,6 +1599,10 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     if getattr(opts, "whitebox_source_dir", "") and not primary_url and not opts.urls:
         return _execute_whitebox_only(opts)
 
+    # 3.6 Supply-chain-only mode: a local manifest/lockfile directory needs no target URL.
+    if getattr(opts, "supply_chain_dir", "") and not primary_url and not opts.urls:
+        return _execute_supply_chain_only(opts)
+
     # 4. Target resolution: validate and normalise every target before
     # scanning any of them (a bad line in --urls fails the whole run).
     if not primary_url and not opts.urls:
@@ -2063,6 +2078,90 @@ def _handle_skills_subcommand(subargs: List[str]) -> int:
     return 1
 
 
+def _execute_supply_chain_only(opts) -> int:
+    """Run only the offline supply-chain analyzer against a local directory."""
+    sc_dir = (getattr(opts, "supply_chain_dir", "") or "").strip()
+    if not sc_dir or not os.path.isdir(sc_dir):
+        print(_red(f"Error: Supply-chain directory not found: {sc_dir}"), file=sys.stderr)
+        return 1
+    from .models import ReconReport, RipReport, Severity
+    from .report import _dumps_strict
+    from .scanners.supply_chain import SupplyChainScanner
+
+    settings = RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        scan_supply_chain=True,
+        supply_chain_dir=sc_dir,
+        supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",
+        supply_chain_sbom_out=getattr(opts, "supply_chain_sbom_out", "") or "",
+        supply_chain_registry_catalog=getattr(opts, "supply_chain_registry_catalog", "") or "",
+        supply_chain_advisory_feed=getattr(opts, "supply_chain_advisory_feed", "") or "",
+    )
+    result = SupplyChainScanner(RipReport(url=""), settings).scan()
+    report = ReconReport(
+        url="",
+        start_time=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        end_time=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        settings=settings.to_dict(),
+        rip_report=RipReport(url=""),
+        scan_results=[result],
+    )
+    meta = result.metadata if isinstance(result.metadata, dict) else {}
+    report.supply_chain = {
+        "source_dir": meta.get("source_dir", sc_dir),
+        "files_scanned": meta.get("files_scanned", 0),
+        "files_matched": meta.get("files_matched", []),
+        "dependencies": meta.get("dependencies", []),
+        "registries": meta.get("registries", []),
+        "errors": meta.get("errors", []),
+        "summary": meta.get("summary", {}),
+    }
+
+    sbom_out = (getattr(opts, "supply_chain_sbom_out", "") or "").strip()
+    sbom_fmt = (getattr(opts, "supply_chain_sbom_format", "") or "cyclonedx").lower()
+    if sbom_out:
+        if sbom_fmt == "spdx":
+            sbom_payload = meta.get("sbom_spdx", {})
+        elif sbom_fmt == "both":
+            sbom_payload = {
+                "cyclonedx": meta.get("sbom_cyclonedx", {}),
+                "spdx": meta.get("sbom_spdx", {}),
+            }
+        else:
+            sbom_payload = meta.get("sbom_cyclonedx", {})
+        parent = os.path.dirname(os.path.abspath(sbom_out))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(sbom_out, "w", encoding="utf-8") as fh:
+            fh.write(_dumps_strict(sbom_payload, indent=2))
+
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json") else None
+    )
+    if out_json:
+        parent = os.path.dirname(os.path.abspath(out_json))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        data = report.to_dict()
+        data["findings"] = [f.to_dict() for f in result.findings]
+        data["finding_count"] = len(result.findings)
+        data["supply_chain"] = report.supply_chain
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(_dumps_strict(data, indent=2))
+
+    if not getattr(opts, "quiet", False):
+        s = report.supply_chain.get("summary") or {}
+        print(
+            f"Supply-chain lane: {s.get('files_matched', 0)} file(s), "
+            f"{s.get('dependencies', 0)} dependencies, {s.get('issues', 0)} issue(s)"
+        )
+
+    has_high = any(f.severity in (Severity.CRITICAL, Severity.HIGH) for f in result.findings)
+    return 2 if has_high else 0
+
+
 def _execute_whitebox_only(opts) -> int:
     """Run only the opt-in white-box lane against a local source tree."""
     source_dir = (getattr(opts, "whitebox_source_dir", "") or "").strip()
@@ -2334,6 +2433,12 @@ def _scan_target(
         template_clustering=bool(getattr(opts, "template_clustering", True)),
         template_calibration=bool(getattr(opts, "template_calibration", True)),
         whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
+        scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
+        supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
+        supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",
+        supply_chain_sbom_out=getattr(opts, "supply_chain_sbom_out", "") or "",
+        supply_chain_registry_catalog=getattr(opts, "supply_chain_registry_catalog", "") or "",
+        supply_chain_advisory_feed=getattr(opts, "supply_chain_advisory_feed", "") or "",
         candidate_fail_on_incomplete=bool(getattr(opts, "candidate_fail_on_incomplete", True)),
         authorized=bool(getattr(opts, "authorized", False)),
         mode=getattr(opts, "mode", "scanner") or "scanner",
@@ -2729,6 +2834,7 @@ def _scan_target(
                 data["scan_plan"] = report.scan_plan
             data["candidate_queue"] = getattr(report, "candidate_queue", {}) or {}
             data["whitebox"] = getattr(report, "whitebox", {}) or {}
+            data["supply_chain"] = getattr(report, "supply_chain", {}) or {}
             data["hypothesis_ledger"] = getattr(report, "hypothesis_ledger", {}) or {}
             data["noise_profile"] = getattr(report, "noise_profile", {}) or {}
             data["approval_gates"] = getattr(report, "approval_gates", {}) or {}

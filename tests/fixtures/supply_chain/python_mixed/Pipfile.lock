@@ -1,0 +1,33 @@
+{
+  "_meta": {
+    "hash": {"sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+    "pipfile-spec": 6,
+    "sources": [
+      {
+        "name": "pypi",
+        "url": "https://pypi.org/simple",
+        "verify_ssl": true
+      },
+      {
+        "name": "private",
+        "url": "http://pypi.internal.example/simple",
+        "verify_ssl": false
+      }
+    ]
+  },
+  "default": {
+    "jinja2": {
+      "version": "==2.11.2",
+      "hashes": []
+    },
+    "werkzeug": {
+      "version": "==2.2.2",
+      "hashes": ["sha1:0123456789abcdef0123456789abcdef01234567"]
+    },
+    "cryptography": {
+      "version": "==39.0.0",
+      "hashes": ["sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+    }
+  },
+  "develop": {}
+}

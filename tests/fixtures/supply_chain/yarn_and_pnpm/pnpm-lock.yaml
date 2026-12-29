@@ -1,0 +1,22 @@
+lockfileVersion: '6.0'
+
+dependencies:
+  lodash:
+    specifier: 4.17.19
+    version: 4.17.19
+  no-hash-pkg:
+    specifier: 1.0.0
+    version: 1.0.0
+
+packages:
+  /lodash@4.17.19:
+    resolution: {integrity: sha1-aaaaaaaaaaaaaaaaaaaaaaaaaaa=, tarball: http://registry.npmjs.org/lodash/-/lodash-4.17.19.tgz}
+    dev: false
+
+  /no-hash-pkg@1.0.0:
+    resolution: {tarball: https://registry.npmjs.org/no-hash-pkg/-/no-hash-pkg-1.0.0.tgz}
+    dev: false
+
+  /@acme/scoped-lib@2.1.0:
+    resolution: {integrity: sha512-v2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZNrsQ+LFTGHVxVjcXPs17LhbZVGedAJv8XZ1tvj5FvSg==}
+    dev: false

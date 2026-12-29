@@ -1,0 +1,13 @@
+GEM
+  remote: http://rubygems.org/
+  specs:
+    nokogiri (1.13.5)
+      racc (~> 1.4)
+    rails (6.1.7)
+
+PLATFORMS
+  x86_64-linux
+
+DEPENDENCIES
+  nokogiri (= 1.13.5)
+  rails (= 6.1.7)

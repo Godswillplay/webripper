@@ -1511,6 +1511,18 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in supply-chain lane: dependency confusion, lockfile integrity, SBOM, offline intel.
+        if (
+            getattr(cfg, "scan_supply_chain", False)
+            or (getattr(cfg, "supply_chain_dir", "") or "").strip()
+            or active_set & {"supply_chain", "supply-chain", "sbom", "deps"}
+        ):
+            try:
+                from .scanners.supply_chain import SupplyChainScanner
+                scanners.append(SupplyChainScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Opt-in white-box lane: local source candidates feed the planner.
         if (getattr(cfg, "whitebox_source_dir", "") or "").strip() or \
                 active_set & {"whitebox", "white-box", "source"}:
@@ -1534,6 +1546,9 @@ class RipperWorker(threading.Thread):
                 "source": "whitebox",
                 "client": "client_discovery",
                 "client-discovery": "client_discovery",
+                "supply-chain": "supply_chain",
+                "sbom": "supply_chain",
+                "deps": "supply_chain",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

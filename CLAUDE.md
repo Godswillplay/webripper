@@ -23,9 +23,9 @@
 3. **Defensive Posture & Ethical Scope**:
    - WebRipper Recon operates under authorized, non-destructive verification standards (OWASP WSTG, CWE, CVSS 3.1).
    - Maintain professional, defensive security terminology in all code comments, docstrings, findings descriptions, and documentation to prevent false-positive AI safety filter activations.
-4. **Vulnerability Scenario Intelligence (Scanner #21)**:
+4. **Vulnerability Scenario Intelligence (the `scenarios` scanner)**:
    - Uses embedded SQLite FTS5 database (`app/intelligence/intel.db`) containing 30,296 total records (1,362 scenarios, 15,219 HackerOne disclosures, 1,790 CISA KEV, 11,835 Nuclei templates, 14 PortSwigger research items, 76 takeover fingerprints).
-   - Scanner #21 matches detected technology stacks and issues a focused set of non-destructive canary probes (15–20 max) to prevent rate-limiting and WAF blocking.
+   - The `scenarios` scanner matches detected technology stacks and issues a focused set of non-destructive canary probes (15–20 max) to prevent rate-limiting and WAF blocking.
 5. **Deterministic Semantic Exit Codes**:
    - `0`: Clean execution, zero CRITICAL/HIGH findings.
    - `1`: Operational error / unhandled exception.
@@ -33,6 +33,7 @@
    - `3`: Target unreachable (connection refused, host unreachable, DNS resolution failed).
    - `4`: Target rate limiting (HTTP 429) detected.
    - `5`: Gateway or Web Application Firewall block detected (HTTP 403).
+   - `6`: Candidate reconciliation queue incomplete (result is not clean).
 6. **Rate-Limiting & Jitter**:
    - Base delay calculations in `AutoThrottle.get_delay()` must remain deterministic for tests and backoff algorithms.
    - Actual network socket sleep operations apply timing jitter via `AutoThrottle.delay_for()`.

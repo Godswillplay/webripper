@@ -5,7 +5,7 @@
 WebRipper Recon 5.0 is engineered as a **pure-CLI, agent-native security reconnaissance engine**. It rejects heavyweight desktop GUI frameworks in favor of a modular, headless pipeline optimized for:
 1. **Programmatic Orchestration**: Seamless integration with autonomous AI coding agents (Claude Code, Cursor, Antigravity) via JSON-RPC 2.0 Model Context Protocol (MCP) and NDJSON streaming.
 2. **Stealth & Anti-Fingerprinting**: Intelligent browser automation that mimics human navigation patterns, bypasses automated detection, and dynamically throttles requests.
-3. **Comprehensive Vulnerability Coverage**: A 31-module scanner audit matrix evaluating application logic, infrastructure perimeter, cryptographic standards, and real-world exploit scenarios.
+3. **Comprehensive Vulnerability Coverage**: A 33-module scanner audit matrix evaluating application logic, infrastructure perimeter, cryptographic standards, and real-world exploit scenarios.
 4. **Offline Intelligence**: Instant full-text search across 30,296 bug bounty records and exploit recipes without external network dependencies.
 5. **Correlation-First Reporting**: Connecting isolated, lower-severity signals into high-impact multi-stage attack chains with CVSS 3.1 scoring.
 
@@ -28,7 +28,7 @@ flowchart TD
         Recorder --> DiskMirror[Local Assets Mirroring]
     end
 
-    subgraph STAGE_3 [Stage 3: 31-Module Scanner Audit Pipeline]
+    subgraph STAGE_3 [Stage 3: 33-Module Scanner Audit Pipeline]
         DiskMirror --> Dispatcher[Concurrent Scanner Dispatcher]
         Dispatcher --> StaticScanners[AppSec: Secrets, Endpoints, DOM XSS, Forms, Cookies, CVEs, Emails]
         Dispatcher --> PerimeterScanners[Infra: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
@@ -64,7 +64,7 @@ flowchart TD
 - **Network Traffic Recorder**: Intercepts in-flight XHR, Fetch, and WebSocket events, capturing headers, payloads, and dynamic response bodies.
 - **Adaptive AutoThrottle**: Regulates pacing using moving average response latencies and backoff triggers upon encountering HTTP 429 status codes.
 
-### 3.2 31-Module Scanner Security Audit Pipeline (`app/scanners/`)
+### 3.2 33-Module Scanner Security Audit Pipeline (`app/scanners/`)
 All scanners inherit from `BaseScanner` (`app/scanners/base.py`) providing standard timing, progress callback dispatching, and normalized finding formats:
 1. `scenarios.py` (scenarios scanner): Queries `app/intelligence/` for technology-targeted recipes and fires 15–20 non-destructive verification canary probes.
 2. `tech.py`: Detects servers, web frameworks, CDNs, and passive Favicon MD5 hash fingerprints.
@@ -90,7 +90,18 @@ All scanners inherit from `BaseScanner` (`app/scanners/base.py`) providing stand
 22. `graphql.py`: GraphQL introspection, field-suggestion schema recovery, depth & batching checks (`--graphql`).
 23. `llmapp.py`: Prompt injection canary verification on LLM/chat endpoints (`--llm`).
 24. `mcptarget.py`: Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`).
-- `External Tools` (`app/tools/*`): Coordinates external CLI tools (Nmap, Nikto, Nuclei, SQLmap, Gobuster, SSLScan, HTTPX, Subfinder, OWASP ZAP).
+25. `access.py`: Forwarding-header trust and SSRF canary checks (`--access`/`--no-access`).
+26. `api_security.py`: Excessive data exposure / BOPLA and bounded rate-limit absence checks (`--scanners api_security`).
+27. `auth_session.py`: Session fixation, logout invalidation, reset/MFA surface and enumeration-timing checks (`--auth-session`).
+28. `business.py`: Coupon reuse, negative values, mass assignment (`--business-logic`, state-changing opt-in).
+29. `client_discovery.py`: Client-side JS/source-map discovery (`--no-client-discovery` opts out).
+30. `jwt.py`: JWT checks (`--jwt`/`--no-jwt`).
+31. `oauth.py`: OAuth/OIDC checks (`--oauth`/`--no-oauth`).
+32. `stored_xss.py`: Stored-XSS rescan of previously submitted canaries.
+33. `supply_chain.py`: Offline dependency-confusion, lockfile-integrity, SBOM and advisory matching (`--supply-chain`).
+
+Plus `discovery.py`, a shared discovery-metadata helper consumed by other scanners rather than dispatched standalone, and the 15 provided-data specialist lanes registered in `app/specialist_registry.py` (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT, wireless, OSINT defense, physical, privacy, Web3, database, email security), the template corpus lane, and the white-box lane, dispatched alongside the scanner matrix.
+- `External Tools` (`app/tools/*`): Coordinates external CLI tools (nmap, nikto, sqlmap, hashid, gobuster, nuclei, sslscan, httpx, subfinder, Burp Suite, wpscan, whatweb, OWASP ZAP).
 
 ### 3.3 Attack Chain Correlator (`app/correlator.py`)
 Analyzes the global finding set to detect multi-step attack scenarios. When multiple complementary weaknesses exist (such as an exposed `.git` directory + hardcoded database credentials + an open database port), the correlator synthesizes a composite `AttackChain` with aggregate severity, exploit timeline, and actionable remediation steps.

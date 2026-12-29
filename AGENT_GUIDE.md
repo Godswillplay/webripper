@@ -46,10 +46,21 @@ Runs an automated reconnaissance and vulnerability audit against an authorized t
     "profile": { "type": "string", "enum": ["quick", "standard", "aggressive"], "default": "quick" },
     "scanners": { "type": "string", "description": "Comma-separated scanner filter (e.g. 'secrets,headers,scenarios')" },
     "delay": { "type": "number", "default": 0.0, "description": "Delay between requests in seconds" },
+    "target": { "type": "string", "description": "Alias for url" },
+    "depth": { "type": "integer", "description": "Explicit crawl depth override (1-5)" },
+    "cookie": { "type": "string", "description": "Optional Cookie header value for authenticated reconnaissance" },
+    "token": { "type": "string", "description": "Optional Bearer token for authenticated reconnaissance" },
     "scan_bola": { "type": "boolean", "default": false, "description": "Enable BOLA/IDOR & BFLA scanner (adjacent-ID checks run even without identities)" },
+    "scan_access": { "type": "boolean", "default": true, "description": "Forwarding-header trust and SSRF canary checks (skipped in quick unless 'access' is in scanners)" },
+    "scan_business_logic": { "type": "boolean", "default": false, "description": "Business-logic checks (state-changing, opt-in, requires authorized)" },
     "scan_graphql": { "type": "boolean", "default": false, "description": "Enable GraphQL schema & authorization auditor" },
+    "scan_jwt": { "type": "boolean", "default": true, "description": "JWT checks (alg=none replay requires authorized)" },
+    "scan_oauth": { "type": "boolean", "default": true, "description": "OAuth/OIDC checks (redirect probe requires authorized)" },
     "scan_llmapp": { "type": "boolean", "default": false, "description": "Enable AI/LLM prompt injection canary scanner" },
     "scan_mcptarget": { "type": "boolean", "default": false, "description": "Enable Model Context Protocol target auditor" },
+    "noise_profile": { "type": "string", "enum": ["quiet", "normal", "loud"], "default": "normal", "description": "Pacing preset; never loosens delay" },
+    "approval_policy": { "type": "string", "default": "", "description": "Per-class policy e.g. 'state-changing=deny' (ask fails closed over MCP)" },
+    "scan_client_discovery": { "type": "boolean", "default": true, "description": "Client-side JS/source-map discovery" },
     "authorized": { "type": "boolean", "default": false, "description": "Required true for active modules / standard / aggressive profiles" }
   }
   ```
@@ -344,14 +355,58 @@ To detect security regressions between software releases:
 
 The complete, parser-verified flag matrix lives in README §7 (`tests/test_docs_cli_accuracy.py` keeps it in sync with `app/cli.py: build_parser()`); `python -m app.main --help` prints the same list. The major flag groups an agent is expected to drive:
 
-* **Target & mode**: positional `target`, `--url`, `--target`, `--urls`, `--profile {quick,standard,aggressive}`, `--headless`, `--wizard` (TTY only — agents should not use it), `--mcp`, `--mode {scanner,redteam,audit,simulate}`, `--authorized` (required for active modules), `--redteam` (opt-in, needs `--authorized` + state-changing approval).
+* **Target & mode**: positional `target`, `--url`, `--target`, `--urls`, `--profile {quick,standard,aggressive}`, `--headless`, `--wizard`/`--interactive` (TTY only — agents should not use it), `--mcp`, `--mode {scanner,redteam,audit,simulate}`, `--authorized` (required for active modules), `--redteam` (opt-in, needs `--authorized` + state-changing approval).
 * **Output**: `--version` prints the version and exits. `-o`/`--output`, `--out-dir`, `--json`, `--sarif` + `--sarif-all`, `--renderers-dir` + `--renderer-formats` (human-review drafts, never auto-submits), `--json-stream`, `--stream-file`, `--open`, `-q`/`--quiet`, `-v`/`--verbose`.
-* **Crawl controls**: `--depth`, `--timeout`, `--delay`, `--workers`, `--max-files`, `--max-pages-per-pattern`, `--suppress-duplicates`, `--robots`, `--no-dynamic`, `--include-external`, `--proxy`, `--user-agent`, `--noise {quiet,normal,loud}`, `--ua-rotation`, `--wordlist`, `--header`, `--cookie`, `--custom-cookies`, `--token`.
+* **Crawl controls**: `--depth`, `--timeout`, `--delay`, `--workers`, `--max-files`, `--max-pages-per-pattern`, `--suppress-duplicates`, `--robots`/`--respect-robots`, `--no-dynamic`, `--include-external`, `--proxy`, `--user-agent`, `--noise {quiet,normal,loud}`, `--ua-rotation`, `--wordlist`, `--header`, `--cookie`, `--custom-cookies`, `--token`.
 * **Sessions / auth / plans / skills / browser session**: `--session-db`, `--session-id`, `--resume`, `--auth-context`, `--auth-contexts-file`, `--auth-probe-url`, `--auth-probe-marker`, `--browser-session` (imported auth contexts; secret values never written to reports), `--plan`, `--skills-dir`, `--auto-skills`, `--list-skills`, `--identity-a-cookie`, `--identity-a-token`, `--identity-b-cookie`, `--identity-b-token`, `--identity-a-tenant-marker`, `--identity-b-tenant-marker`, `--feedback-profile`.
-* **Scanners & templates**: `--scanners`, `--no-scenarios`, `--bola`, `--access`/`--no-access`, `--business-logic` (state-changing, opt-in), `--graphql`, `--jwt`/`--no-jwt`, `--oauth`/`--no-oauth`, `--llm`, `--mcp-target`, `--template-dir`, `--template-corpus` (built-in 154-check corpus), `--template-tags`, `--template-severity`, `--template-kev-only`, `--template-budget`, `--no-template-clustering`, `--no-template-calibration`, `--source-dir`, `--iot-ot` (repeatable; offline IoT/embedded/OT analysis of provided firmware/config/MQTT/Modbus/UPnP artifacts, target optional), `--allow-incomplete-candidates`, `--no-tools`, `--no-zap`, `--tool-timeout`, `--no-client-discovery`, `--no-dedup`, `--enable-ai`, `--ai-model`, `--ai-endpoint`.
-* **Specialist modules**: all 15 specialist lanes (cloud `--cloud`, mobile, supply chain, network/AD `--network-ad`, container/K8s, crypto/TLS `--crypto-tls`, forensics, IoT/OT, wireless, OSINT defense, physical, privacy, Web3, database, email security) are registered in `app/specialist_registry.py`; combine several without a target and they all run into one report; every report carries `specialist_coverage` (ran / skipped / no-input per lane).* **Planner / specialists / graph / leases / engagement / approvals**: `--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`, `--no-specialists`, `--lane-budgets`, `--graph-db`, `--lease-db`, `--lease-seconds`, `--engagement-db`, `--no-engagement-memory`, `--approval-policy`, `--approval-decider`.
-* **Universal & live**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`, `--kill-switch-file`, `--beacon-count`, `--beacon-interval`, `--beacon-jitter`, `--evasion-payload`, `--evasion-target`, `--live-redteam`, `--live-execute`, `--cleanup`, `--live-allowlist`, `--live-root`, `--live-actions`, `--live-session`, `--live-host`, `--live-user`, `--live-ssh-port`, `--live-ssh-key`, `--live-command`, `--live-persistence`, `--live-persistence-command`, `--live-public-key`, `--live-cleanup-registry`, `--live-recording`, `--live-c2-host`, `--live-c2-port`, `--live-c2-agent-id`, `--live-cloud-target`, `--live-mobile-target`, `--live-container-target` (authorized live specialist checks: read-only GET, `--authorized` + `--live-allowlist` + active-probe approval, dry-run unless `--live-execute`, bounded, no credentials sent, metadata endpoints refused).
+* **Scanners & templates**: `--scanners` (including `api_security` for the API lane), `--no-scenarios`, `--bola`, `--access`/`--no-access`, `--business-logic` (state-changing, opt-in), `--graphql`, `--jwt`/`--no-jwt`, `--oauth`/`--no-oauth`, `--auth-session` (with `--auth-login-url`, `--auth-logout-url`, `--auth-reset-url`, `--auth-reset-confirm-url`, `--auth-mfa-url`, `--auth-timing-url`, `--auth-test-user`, `--auth-test-password`, `--auth-mfa-pending-cookie`, `--auth-mfa-pending-token`, `--auth-timing-samples`, `--auth-timing-min-delta-ms`; active probes need `--authorized`), `--llm`/`--llmapp`, `--mcp-target`, `--template-dir`/`--templates-dir`, `--template-corpus` (built-in 154-check corpus), `--template-tags`, `--template-severity`, `--template-kev-only`, `--template-budget`, `--no-template-clustering`, `--no-template-calibration`, `--source-dir`/`--whitebox-source-dir`, `--allow-incomplete-candidates`, `--no-tools`, `--no-zap`, `--tool-timeout`, `--no-client-discovery`, `--no-dedup`, `--enable-ai`, `--ai-model`, `--ai-endpoint`.
+* **Specialist modules**: all 15 specialist lanes are registered in `app/specialist_registry.py` (`cloud`, `mobile`, `supply_chain`, `network_ad`, `container_k8s`, `crypto_tls`, `forensics`, `iot_ot`, `wireless`, `osint_defense`, `physical`, `privacy`, `web3`, `database`, `email_security`); combine several without a target and they all run into one report; every report carries `specialist_coverage` (ran / skipped / no-input per lane). Input flags (provided-data, offline, target optional; most repeatable): cloud `--cloud`/`--cloud-posture`, mobile `--mobile-artifact`/`--mobile`, supply chain `--supply-chain` + `--supply-chain-dir` (SBOM: `--sbom-format {cyclonedx,spdx,both}`, `--sbom-out`, `--registry-catalog`, `--advisory-feed`), network/AD `--network-ad`/`--ad`, container/K8s `--container-k8s-dir`/`--container-dir`, crypto/TLS `--crypto-tls`/`--crypto`, `--forensics`, `--iot-ot`, `--wireless`, `--osint-defense` (+ `--owned-domain`), `--physical`, `--privacy`, `--web3`/`--blockchain`, `--database`, email `--email-security`/`--messaging-security` (+ `--owned-domain`).
+* **Planner / specialists / graph / leases / engagement / approvals**: `--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`, `--no-specialists`, `--lane-budgets`, `--graph-db`, `--lease-db`, `--lease-seconds`, `--engagement-db`, `--no-engagement-memory`, `--approval-policy`, `--approval-decider`.
+* **Universal & live**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`, `--kill-switch-file`, `--beacon-count`, `--beacon-interval`, `--beacon-jitter`, `--evasion-payload`, `--evasion-target`, `--live-redteam`, `--live-execute`, `--cleanup`, `--live-allowlist`, `--live-root`, `--live-actions`, `--live-session {local,ssh,winrm}` (winrm is a transport stub), `--live-host`, `--live-user`, `--live-ssh-port`, `--live-ssh-key`, `--live-command`, `--live-persistence`, `--live-persistence-command`, `--live-public-key`, `--live-cleanup-registry`, `--live-recording`, `--live-c2-host`, `--live-c2-port`, `--live-c2-agent-id`, `--live-cloud-target`, `--live-mobile-target`, `--live-container-target` (authorized live specialist checks: read-only GET, `--authorized` + `--live-allowlist` + active-probe approval, dry-run unless `--live-execute`, bounded, no credentials sent, metadata endpoints refused).
 * **Import / watch / intel / diff / retest**: `--import` (HAR/raw-HTTP surface import, repeatable), `--watch`, `--watch-config`, `--intel-update`, `--intel-query`, `--feedback-stats`, `--dismiss`, `--dismiss-target`, `--diff`, `--retest`, `--allow-state-changing`.
+
+### Lane examples (one runnable command per lane)
+
+Provided-data specialist lanes are offline and need no target. Target lanes
+marked `--authorized` are active/state-changing.
+
+```bash
+python -m app.main --cloud posture.json --json report.json
+python -m app.main --mobile-artifact app.apk --json report.json
+python -m app.main --container-k8s-dir ./k8s --json report.json
+python -m app.main --crypto-tls cert.pem --json report.json
+python -m app.main --forensics ./logs --json report.json
+python -m app.main --iot-ot ./firmware --json report.json
+python -m app.main --wireless survey.csv --json report.json
+python -m app.main --osint-defense ./artifacts --owned-domain example.com --json report.json
+python -m app.main --physical ./exports --json report.json
+python -m app.main --privacy ./dataset --json report.json
+python -m app.main --web3 ./contracts --json report.json
+python -m app.main --database ./db-config --json report.json
+python -m app.main --email-security message.eml --owned-domain example.com --json report.json
+python -m app.main --network-ad ad-export.json --json report.json
+python -m app.main --supply-chain --supply-chain-dir . --sbom-format both --sbom-out sbom.json --json report.json
+python -m app.main --source-dir ./src --json report.json
+python -m app.main https://target.local --mode scanner --json report.json
+python -m app.main https://target.local --scanners api_security --authorized --json report.json
+python -m app.main https://target.local --graphql --authorized --json report.json
+python -m app.main https://target.local --bola --authorized --json report.json
+python -m app.main https://target.local --access --json report.json
+python -m app.main https://target.local --business-logic --authorized --json report.json
+python -m app.main https://target.local --jwt --oauth --json report.json
+python -m app.main https://target.local --auth-session --auth-login-url https://target.local/login --authorized --json report.json
+python -m app.main https://target.local --llm --authorized --json report.json
+python -m app.main https://target.local --mcp-target --authorized --json report.json
+python -m app.main https://target.local --template-corpus --template-severity high,critical --json report.json
+python -m app.main https://target.local --mode audit --snapshot-dir ./snapshot --universal-input universal.json --json report.json
+python -m app.main https://target.local --mode simulate --universal-input universal.json --beacon-count 5 --json report.json
+python -m app.main https://lab.example.com --mode redteam --redteam --authorized --live-redteam --live-allowlist lab.example.com --json report.json
+python -m app.main --live-cloud-target https://storage.example.com --authorized --live-allowlist storage.example.com --json report.json
+python -m app.main --live-mobile-target https://app.example.com --authorized --live-allowlist app.example.com --json report.json
+python -m app.main --live-container-target http://127.0.0.1:2375 --authorized --live-allowlist 127.0.0.1 --json report.json
+python -m app.main intel verify --json
+python -m app.main https://target.local -o report.html --json report.json --sarif report.sarif --renderers-dir ./drafts
+```
 
 ### Subcommands (first argument; each has its own `--help`)
 
@@ -368,8 +423,10 @@ python -m app.main skills match --report report.json [--dir DIR] [--json]
 python -m app.main import capture.har [-o surface.json] [--json]
 python -m app.main proxy [--host 127.0.0.1] [--port 8899] [-o surface.json]
     [--max-requests N] [--allow-non-loopback] [-q]
-python -m app.main watch [target] [-t TARGET] [-c CONFIG] [-b BASELINE]
-    [--current CURRENT] [-i INTERVAL] [-o OUTPUT_DIR] [--profile PROFILE]
+python -m app.main watch [target] [-t TARGET|--target TARGET]
+    [-c CONFIG|--config CONFIG] [-b BASELINE|--baseline BASELINE]
+    [--current CURRENT] [-i INTERVAL|--interval INTERVAL]
+    [-o OUTPUT_DIR|--output-dir OUTPUT_DIR] [--profile PROFILE]
     [--once] [--no-auth-check] [-q] [--json]
 python -m app.main intel update [--offline] [--db PATH] [--version-tag TAG]
 python -m app.main intel feedback-stats [--feedback-profile NAME]

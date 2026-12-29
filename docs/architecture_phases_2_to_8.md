@@ -41,9 +41,9 @@ flowchart TD
         DiffReplay --> AuthFindings[IDOR / BOLA / BFLA Findings]
     end
 
-    subgraph SCAN_MATRIX [Standard 31-Module Scanner Matrix]
+    subgraph SCAN_MATRIX [Standard 33-Module Scanner Matrix]
         StaticScanners[Static & Passive Scanners]
-        ActiveScanners[Active Probes & Scenario Canary #21]
+        ActiveScanners[Active Probes & Scenario Canary Probes]
     end
 
     subgraph PHASE_2 [Phase 2: Deduplication & Submission Quality]
@@ -969,10 +969,11 @@ $$\begin{array}{|c|l|c|l|}
 \hline
 \textbf{Exit Code} & \textbf{Semantic State} & \textbf{Priority Weight} & \textbf{Condition} \\
 \hline
-\mathbf{2} & \text{CRITICAL / HIGH Findings Detected} & 50 & \ge 1 \text{ Verified or High-Confidence Critical/High finding} \\
-\mathbf{3} & \text{Target Unreachable} & 40 & \text{DNS failure, connection refused, host down} \\
-\mathbf{5} & \text{WAF / Security Gateway Blocked} & 30 & \text{HTTP 403 Forbidden from Cloudflare/Akamai/AWS WAF} \\
-\mathbf{4} & \text{Rate Limited by Target} & 20 & \text{HTTP 429 Too Many Requests} \\
+\mathbf{2} & \text{CRITICAL / HIGH Findings Detected} & 60 & \ge 1 \text{ Verified or High-Confidence Critical/High finding} \\
+\mathbf{3} & \text{Target Unreachable} & 50 & \text{DNS failure, connection refused, host down} \\
+\mathbf{5} & \text{WAF / Security Gateway Blocked} & 40 & \text{HTTP 403 Forbidden from Cloudflare/Akamai/AWS WAF} \\
+\mathbf{4} & \text{Rate Limited by Target} & 30 & \text{HTTP 429 Too Many Requests} \\
+\mathbf{6} & \text{Candidate Queue Incomplete} & 20 & \text{Queued/testing/blocked candidates remain; not clean} \\
 \mathbf{1} & \text{Operational Error} & 10 & \text{Invalid syntax, unhandled exception, file I/O failure} \\
 \mathbf{0} & \text{Clean Execution} & 0 & \text{Scan completed with zero CRITICAL/HIGH findings} \\
 \hline
@@ -980,7 +981,7 @@ $$\begin{array}{|c|l|c|l|}
 
 #### Implementation Contract
 ```python
-_EXIT_CODE_PRIORITY = {2: 50, 3: 40, 5: 30, 4: 20, 1: 10, 0: 0}
+_EXIT_CODE_PRIORITY = {2: 60, 3: 50, 5: 40, 4: 30, 6: 20, 1: 10, 0: 0}
 
 def resolve_worst_exit_code(exit_codes: List[int]) -> int:
     """Resolve multiple target or multi-iteration exit codes to the highest priority code."""

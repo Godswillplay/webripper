@@ -1,0 +1,8 @@
+include README.md CHANGELOG.md requirements.txt
+recursive-include app/templates *.yaml *.md
+recursive-include app/intelligence *.db *.json *.csv
+recursive-include app/plans *.yaml
+recursive-include app/skill_packs *.md
+include app/icon.ico
+global-exclude *.pyc
+global-exclude __pycache__

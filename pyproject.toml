@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "webripper"
+# Version is derived from app.__version__ (single source of truth);
+# see [tool.setuptools.dynamic] below. Do not duplicate it here.
+dynamic = ["version"]
+description = "WebRipper Recon — autonomous security reconnaissance, scraping & pentest platform"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "playwright>=1.44",
+    "beautifulsoup4>=4.12",
+    "lxml>=5.2",
+    "aiohttp>=3.9",
+    "brotli>=1.1.0",
+    "packaging>=23",
+    "yarl>=1.9",
+]
+
+[project.scripts]
+webripper = "app.main:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pyinstaller>=6.6"]
+
+[tool.setuptools.dynamic]
+version = { attr = "app.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+app = [
+    "*.ico",
+    "intelligence/*.db",
+    "intelligence/data/*.json",
+    "intelligence/data/*.csv",
+    "templates/**/*.yaml",
+    "templates/**/*.md",
+    "plans/*.yaml",
+    "skill_packs/*.md",
+]

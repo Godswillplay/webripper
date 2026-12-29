@@ -46,6 +46,7 @@ _KNOWN_SQL_ERRORS = [
     "ora-00942",
     "unclosed quotation mark",
     "microsoft ole db provider for odbc drivers",
+    "sql syntax error",
     "syntax error",
     "sqlstate[42000]",
     "sqlstate[22p02]",
@@ -56,6 +57,7 @@ _KNOWN_SQL_ERRORS = [
 
 # Error signatures that alone are insufficient to confirm SQLi without a boolean differential
 _REQUIRE_BOOLEAN_DIFF_ERRORS = frozenset({
+    "syntax error",
     "sqlite3.operationalerror",
     "sqlite3.warning",
     "unrecognized token",
@@ -224,10 +226,15 @@ class SQLiValidator(BaseValidator):
                 and true_delta.similarity_ratio >= 0.80
                 and abs(true_delta.length_delta) < 200
             )
+            # WAF blocks, rate limits, and gateway errors are not SQL boolean divergence
+            non_sqli_false_statuses = (0, 403, 429, 502, 503, 504)
             false_diverges = (
-                false_resp.status != baseline.status
-                or false_delta.similarity_ratio < 0.70
-                or abs(false_delta.length_delta) > 50
+                false_resp.status not in non_sqli_false_statuses
+                and (
+                    false_resp.status != baseline.status
+                    or false_delta.similarity_ratio < 0.70
+                    or abs(false_delta.length_delta) > 50
+                )
             )
 
             if true_matches_base and false_diverges:
@@ -282,14 +289,14 @@ class SQLiValidator(BaseValidator):
 
                 delta = self.compare_responses(baseline, probe_resp, signatures=_KNOWN_SQL_ERRORS)
                 if delta.signatures_found:
-                    weak_matches = [
+                    strong_matches = [
                         sig for sig in delta.signatures_found
-                        if sig.lower() in _REQUIRE_BOOLEAN_DIFF_ERRORS
+                        if sig.lower() not in _REQUIRE_BOOLEAN_DIFF_ERRORS
                     ]
-                    if weak_matches:
-                        observed_weak_error = observed_weak_error or weak_matches[0]
+                    if not strong_matches:
+                        observed_weak_error = observed_weak_error or delta.signatures_found[0]
                         continue
-                    matched_sig = delta.signatures_found[0]
+                    matched_sig = strong_matches[0]
                     verbatim_m = re.search(re.escape(matched_sig), probe_resp.body, re.IGNORECASE)
                     verbatim_err = verbatim_m.group(0) if verbatim_m else matched_sig
                     if verbatim_m:

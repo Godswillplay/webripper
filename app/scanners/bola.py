@@ -541,6 +541,32 @@ def is_login_or_error_response(resp: ReplayResponse, baseline_content_type: str 
         if "<html" in body_lower or "<!doctype html" in body_lower:
             return True
 
+    # HTTP-200 JSON auth/access-denial envelopes (e.g. {"ok": false, "error": "Not authorized"})
+    stripped = resp.body.strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, dict):
+                err_text = " ".join(
+                    str(data.get(k, "") or "")
+                    for k in ("error", "err", "message", "msg", "detail")
+                ).lower()
+                denial_tokens = (
+                    "unauthorized", "not authorized", "unauthenticated",
+                    "authentication required", "login required", "forbidden",
+                    "access denied", "permission denied", "not found",
+                )
+                if any(tok in err_text for tok in denial_tokens) and (
+                    data.get("ok") is False
+                    or data.get("success") is False
+                    or "error" in data
+                    or "err" in data
+                    or len(data) <= 3
+                ):
+                    return True
+        except Exception:
+            pass
+
     # Standard login forms and error signposts
     login_indicators = [
         'type="password"',
@@ -780,6 +806,8 @@ def evaluate_bfla_response(
         return False, "BASELINE_ADMIN_FAILED", Confidence.INFO, Severity.INFO
 
     ct_a = resp_a.header("content-type")
+    if is_login_or_error_response(resp_a, ct_a):
+        return False, "BASELINE_ADMIN_DENIAL_OR_ERROR", Confidence.INFO, Severity.INFO
 
     # 2. Check Anonymous access to admin endpoint
     if not resp_anon.error and resp_anon.status == 200 and not is_login_or_error_response(resp_anon, ct_a):

@@ -728,6 +728,24 @@ class VulnScanner(BaseScanner):
                                 _start = _idx + 1
                             if reflected_dangerous:
                                 break
+                        _head_dangerous = reflected_dangerous
+                        from ..validation.xss import _find_executable_xss_context
+
+                        prefix_slice = body.split(probe_canary)[0][-80:].lower()
+                        is_encoded = any(
+                            enc in prefix_slice
+                            for enc in ("&lt;", "&#60;", "&#x3c;", "\\u003c", "\\x3c")
+                        )
+                        if "javascript:" in probe_payload.lower():
+                            expect_ctx = "javascript_uri"
+                        elif "<script>" in probe_payload.lower():
+                            expect_ctx = "script"
+                        else:
+                            expect_ctx = "event_handler"
+                        exec_ctx = _find_executable_xss_context(
+                            body, probe_canary, probe_payload, expect_context=expect_ctx
+                        )
+                        reflected_dangerous = _head_dangerous or (not is_encoded and bool(exec_ctx))
 
                         if reflected_dangerous:
                             confidence = "LIKELY"
@@ -859,10 +877,15 @@ class VulnScanner(BaseScanner):
                             and true_sim >= 0.80
                         )
                     )
+                    # WAF blocks, rate limits, and gateway errors are not SQL boolean divergence
+                    non_sqli_false_statuses = (0, 403, 429, 502, 503, 504)
                     false_diverges = (
-                        false_status != baseline_status
-                        or abs(false_len - baseline_len) > max(20, int(baseline_len * 0.2))
-                        or false_sim < 0.75
+                        false_status not in non_sqli_false_statuses
+                        and (
+                            false_status != baseline_status
+                            or abs(false_len - baseline_len) > max(20, int(baseline_len * 0.2))
+                            or false_sim < 0.75
+                        )
                     )
 
                     if true_matches and false_diverges:
@@ -915,7 +938,17 @@ class VulnScanner(BaseScanner):
             return
 
         async with sem:
+            baseline_body = ""
+            try:
+                _, _, baseline_body, _ = await self._dispatch_target_probe(
+                    session, target, target.get("original", ""), proxy, allow_redirects=True,
+                )
+            except Exception:
+                baseline_body = ""
+
             for payload, signature in _LFI_PAYLOADS:
+                if signature in baseline_body:
+                    continue
                 try:
                     status, _, body, url = await self._dispatch_target_probe(
                         session, target, payload, proxy, allow_redirects=True,
@@ -996,7 +1029,13 @@ class VulnScanner(BaseScanner):
                             continue
                     elif status == 200 and len(body) > 100 and any(h in ssrf_url for h in ("localhost", "127.0.0.1", "[::1]")):
                         orig_has_sig = ("127.0.0.1" in orig_body_lower or "root:" in orig_body_lower)
-                        if not orig_has_sig and ("127.0.0.1" in body_lower or "root:" in body_lower):
+                        # Strip echoed SSRF payload (raw, URL-encoded, and host-only forms) so reflection isn't mistaken for fetch
+                        ssrf_l = ssrf_url.lower()
+                        stripped_body = body_lower.replace(ssrf_l, "").replace(urllib.parse.quote(ssrf_l, safe=""), "")
+                        ssrf_host = (urlparse(ssrf_url).hostname or "").lower()
+                        if ssrf_host == "127.0.0.1":
+                            stripped_body = re.sub(r"https?://127\.0\.0\.1(?::\d+)?/?", "", stripped_body)
+                        if not orig_has_sig and ("127.0.0.1" in stripped_body or "root:" in stripped_body):
                             confidence = "LIKELY"
                             desc = f"SSRF likely — server fetched internal content from {ssrf_url}"
                         else:

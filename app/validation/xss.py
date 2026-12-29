@@ -49,6 +49,17 @@ _JS_URI_ATTRS = frozenset({
 })
 
 
+_JS_SCRIPT_TYPES = frozenset({
+    "",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "application/ecmascript",
+    "module",
+})
+
+
 class _ExecutableXSSContextParser(HTMLParser):
     """Minimal HTML parser (convert_charrefs=False) detecting unencoded canary execution contexts."""
 
@@ -72,7 +83,13 @@ class _ExecutableXSSContextParser(HTMLParser):
             self._non_exec_depth = 1
             return
         if tag_l == "script":
-            self._in_script = True
+            script_type = ""
+            for attr_name, attr_val in attrs:
+                if attr_name and attr_name.lower() == "type" and attr_val is not None:
+                    script_type = attr_val.split(";", 1)[0].strip().lower()
+                    break
+            if script_type in _JS_SCRIPT_TYPES:
+                self._in_script = True
             return
 
         if not self._in_script:
@@ -458,7 +475,7 @@ class XSSValidator(BaseValidator):
                             except Exception:
                                 canary_val = None
 
-                            if canary_val == _DOM_CANARY_VALUE or dialog_messages:
+                            if canary_val == _DOM_CANARY_VALUE:
                                 execution_verified = True
                                 execution_details = {
                                     "engine": "Playwright Headless Chromium",

@@ -205,20 +205,38 @@ class ExposedFilesValidator(BaseValidator):
         if ".env" in path_lower:
             if is_html:
                 return False, ".env File", "HTML response body received instead of env key=value pairs"
-            env_match = re.search(r'^[A-Z0-9_]{2,}\s*=\s*.+', body, re.MULTILINE)
-            if env_match:
+            bait_vals = (
+                "changeme", "placeholder", "example", "dummy", "sample",
+                "your_key", "your_token", "your_password", "your-api-key",
+                "your_api_key", "akiaiosfodnn7example", "process.env.", "os.environ",
+                "todo", "replace_me", "insert_key_here",
+            )
+            for env_match in re.finditer(r'^[A-Z0-9_]{2,}\s*=\s*(.+)$', body, re.MULTILINE):
+                val = env_match.group(1).strip().strip('"\'')
+                val_l = val.lower()
+                if not val or any(b in val_l for b in bait_vals):
+                    continue
                 return True, "Environment Variables (.env)", f"Matched: {env_match.group(0)[:30]}"
-            return False, ".env File", "No valid KEY=value pairs found"
+            return False, ".env File", "No valid non-placeholder KEY=value pairs found"
 
         # 3. JSON Configuration or OpenAPI / Swagger
         if path_lower.endswith(".json") or "swagger" in path_lower or "openapi" in path_lower:
             try:
                 data = json.loads(body)
                 if isinstance(data, dict):
+                    error_envelope_keys = frozenset({
+                        "error", "err", "errors", "message", "msg", "detail", "details",
+                        "status", "status_code", "statuscode", "code", "ok", "success",
+                        "path", "timestamp", "trace", "request_id",
+                    })
+                    keys_l = {str(k).lower() for k in data.keys()}
+                    has_err_signal = bool(keys_l & {"error", "err", "errors", "status", "status_code", "statuscode", "code", "detail"})
+                    if has_err_signal and keys_l <= error_envelope_keys:
+                        return False, "JSON Error Response", "Generic JSON error/status envelope"
                     # Check for non-trivial JSON structure (not generic error JSON)
                     if any(k in data for k in ("openapi", "swagger", "paths", "info", "database", "secret", "version", "name")):
                         return True, "Valid JSON Config/Schema", f"Keys: {list(data.keys())[:5]}"
-                    if len(data) >= 2 and not ("error" in data and len(data) == 1):
+                    if len(data) >= 2:
                         return True, "Valid JSON Structure", f"Keys: {list(data.keys())[:5]}"
                 elif isinstance(data, list) and len(data) > 0:
                     return True, "Valid JSON List", f"Length: {len(data)}"
@@ -247,7 +265,7 @@ class ExposedFilesValidator(BaseValidator):
             )
             if cfg_match:
                 return True, "Backup Config/Source File", cfg_match.group(0)[:40]
-            if body.startswith(("PK\x03\x04", "\x1f\x8b")) or (len(body_stripped) > 20 and ("{" in body_stripped or "=" in body_stripped)):
+            if body.startswith(("PK\x03\x04", "\x1f\x8b")):
                 return True, "Backup Archive/Data File", f"Size: {len(body_stripped)} bytes"
             return False, "Backup File", "Missing authentic backup/config/source signatures"
 
@@ -274,7 +292,10 @@ class ExposedFilesValidator(BaseValidator):
             return False, "Apache Server Status", "Missing server-status telemetry"
 
         if "elmah" in path_lower:
-            if "elmah" in body_lower or "error log for" in body_lower:
+            elmah_markers = ("error log for", "asp.net error log", "<errorlog", "powered by elmah")
+            if any(m in body_lower for m in elmah_markers) or (
+                "elmah" in body_lower and "status code" in body_lower and is_html
+            ):
                 return True, "ELMAH Error Log", "ELMAH diagnostic log confirmed"
             return False, "ELMAH", "Missing ELMAH signatures"
 
@@ -284,11 +305,23 @@ class ExposedFilesValidator(BaseValidator):
             return False, "Console Endpoint", "Missing console signatures"
 
         if any(seg in path_lower for seg in ("/admin", "/administrator", "/wp-admin", "/dashboard")):
+            if not is_html:
+                return False, "Admin Endpoint", "Non-HTML response without administrative UI signatures"
             not_found_markers = ("404 not found", "page not found", "cannot get", "not found</title>")
-            admin_markers = ("admin", "dashboard", "administration", "control panel", 'type="password"', "type='password'", "management")
-            if not any(nf in body_lower for nf in not_found_markers) and any(am in body_lower for am in admin_markers):
+            if any(nf in body_lower for nf in not_found_markers):
+                return False, "Admin Endpoint", "Generic 404 response"
+            has_password_input = bool(re.search(r"<input\b[^>]*\btype\s*=\s*['\"]?password\b", body_lower))
+            strong_admin_markers = (
+                "admin panel", "control panel", "django administration",
+                "phpmyadmin", "adminer", "cpanel", "wp-login",
+            )
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", body_lower, re.S)
+            title_admin = bool(
+                title_m and any(w in title_m.group(1) for w in ("admin", "login", "sign in", "console", "dashboard"))
+            )
+            if has_password_input or title_admin or any(am in body_lower for am in strong_admin_markers):
                 return True, "Admin / Management Endpoint", "Administrative interface signatures confirmed"
-            return False, "Admin Endpoint", "Generic 404 or missing administrative signatures"
+            return False, "Admin Endpoint", "Generic page missing administrative UI signatures"
 
         # 6.5 Directory Listing (Autoindex)
         from ..scanners.paths import detect_directory_listing
@@ -299,14 +332,22 @@ class ExposedFilesValidator(BaseValidator):
         # 7. Specific sensitive-content signatures, any path: private
         # keys, credential material and config secrets are proof of
         # exposure wherever they appear.
-        secret_match = re.search(
+        secret_bait = (
+            "akiaiosfodnn7example", "changeme", "placeholder", "example",
+            "dummy", "sample", "process.env", "os.environ", "your_", "todo",
+        )
+        for secret_match in re.finditer(
             r"(-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----|"
-            r"aws_secret_access_key\s*=|AKIA[0-9A-Z]{16}|"
+            r"aws_secret_access_key\s*=\s*\S+|AKIA[0-9A-Z]{16}|"
             r"(?:DB_PASS(?:WORD)?|SECRET_KEY|API_SECRET|PRIVATE_KEY)\s*[:=]\s*\S+|"
             r"^[^:\s]+:\$(?:apr1|1|5|6|2[aby])\$[^:\s]+)",
-            body, re.IGNORECASE | re.MULTILINE)
-        if secret_match:
-            return True, "Sensitive Credential Material", secret_match.group(0)[:40]
+            body, re.IGNORECASE | re.MULTILINE,
+        ):
+            hit = secret_match.group(0)
+            hit_l = hit.lower()
+            if any(b in hit_l for b in secret_bait):
+                continue
+            return True, "Sensitive Credential Material", hit[:40]
 
         # 8. Endpoint existence is NOT a vulnerability proof.  A generic
         # non-HTML 200 (e.g. an ordinary JSON API endpoint such as

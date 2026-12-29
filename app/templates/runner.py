@@ -931,6 +931,10 @@ class TemplateRunner:
             elif nc_resp.error:
                 meta["negative_control_status"] = "error"
                 meta["negative_control_error"] = nc_resp.error
+            elif nc_resp.status in (0, 429, 502, 503, 504):
+                meta["negative_control_status"] = "inconclusive_status"
+                meta["negative_control_url"] = nc_url
+                meta["negative_control_status_code"] = nc_resp.status
             else:
                 nc_matched, _ = _evaluate_matchers(req.matchers, req.matchers_condition, nc_resp)
                 meta["negative_control_matched"] = nc_matched

@@ -11,32 +11,31 @@
  [>] AGENT-NATIVE AUTOMATED RECONNAISSANCE ENGINE // PURE-CLI CYBER DEFENSE PLATFORM // PYTHON 3.11+
 ========================================================================================================
  ┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │  CORE: Pure Python 3.11+       AUDIT: 24 Specialized Scanners     INTELLIGENCE: 30,296 FTS5 Recs   │
+ │  CORE: Pure Python 3.11+       AUDIT: 31 Scanner Modules       INTELLIGENCE: 30,296 FTS5 Recs   │
  │  RUNTIME: Headless / Zero-GUI  CHAINS: 17 Attack Path Correlators PROTOCOL: MCP JSON-RPC 2.0 Stdio│
  └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests: 445+ Passed](https://img.shields.io/badge/tests-445%2B%20passed-brightgreen.svg)](tests/)
-[![Offline First](https://img.shields.io/badge/Offline--First-100%25-success.svg)](tests/)
+[![Tests: 900+](https://img.shields.io/badge/tests-900%2B-brightgreen.svg)](tests/)
+[![Local Intel DB](https://img.shields.io/badge/Intel-Local%20SQLite%20FTS5-success.svg)](app/intelligence/)
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-purple.svg)](app/mcp/)
 [![Intelligence: 30K+ Records](https://img.shields.io/badge/Intel%20DB-30%2C296%20Records-orange.svg)](app/intelligence/)
 
-> **WebRipper Recon 5.0** is an authorized, pure-CLI, offline-first, proof-based briefing engine and web security reconnaissance platform. It combines proof-verified vulnerability validation (zero `VERIFIED` without cryptographic or differential proof), SimHash cluster deduplication, dual-identity differential authorization auditing (BOLA/BFLA), non-destructive attack chain verification, continuous diff briefings ("watch" mode), AI/MCP target auditing, and an embedded JSON-RPC 2.0 Model Context Protocol (MCP) server for autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**) and CI/CD pipelines.
+> **WebRipper Recon 5.0** is an authorized-use, pure-CLI, proof-based briefing engine and web security reconnaissance platform. Its intelligence database is local (SQLite FTS5, no lookup service needed at scan time), but scanning itself talks to the target over the network, and opt-in features (`intel update`, external tools, the local-AI endpoint) may make their own network calls. Default scanner probes are designed to be non-destructive; explicitly opt-in state-changing lanes (`--business-logic`, `--redteam`, `--live-execute`) are not — see §7 and §21. It combines proof-verified vulnerability validation (zero `VERIFIED` without cryptographic or differential proof), SimHash cluster deduplication, dual-identity differential authorization auditing (BOLA/BFLA), attack chain verification, continuous diff briefings ("watch" mode), AI/MCP target auditing, and an embedded JSON-RPC 2.0 Model Context Protocol (MCP) server for autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**) and CI/CD pipelines.
 
 ---
 
 ## 1. Executive Summary & Purpose
 
-**WebRipper Recon 5.0** is an authorized, non-destructive, agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+. 
+**WebRipper Recon 5.0** is an agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+, for use only on systems you own or are authorized to test. Default probes are designed to be non-destructive; state-changing checks are opt-in and gated (see §7). 
 
-Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 24-scanner vulnerability auditing, offline bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
+Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 31-scanner-module vulnerability auditing, local bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
 
 ### Key Capabilities
 * **Pure CLI & Agent-Native Architecture**: Completely headless with zero desktop GUI dependencies. Run interactively with the terminal wizard (`--wizard`) or non-interactively in CI/CD pipelines and AI agent tool loops.
-* **Semantic Exit Codes**: Deterministic status codes (`0` Clean, `1` Error, `2` High/Critical Finding, `3` Target Unreachable, `4` Rate Limited, `5` WAF Blocked) for automated build gating.
-* **Offline Scenario Intelligence (Scanner #21)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,296 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
+* **Semantic Exit Codes**: Deterministic status codes (`0` Clean, `1` Error, `2` High/Critical Finding, `3` Target Unreachable, `4` Rate Limited, `5` WAF Blocked, `6` Candidate Queue Incomplete) for automated build gating (§8).
+* **Local Scenario Intelligence (the `scenarios` scanner)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,296 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
 * **Native Model Context Protocol (MCP) Server**: Embedded stdio JSON-RPC 2.0 server (`python -m app.mcp`) providing 9 agent tools (`webripper_scan`, `lookup_vulnerability_intelligence`, `run_canary_probe`, `get_attack_chains`, `list_scans`, `webripper_watch_poll`, `webripper_diff_scans`, `dismiss_finding`, `get_feedback_stats`).
 * **Real-Time NDJSON Streaming & Diffing**: Stream live structured audit events via `--json-stream` and automatically calculate security regressions against baselines using `--diff`.
 * **17 Correlated Attack Chains**: Correlates isolated findings into composite attack paths (e.g., Next.js Server Actions + Source Maps, Spring Boot Actuators + Cloud IMDS SSRF, Subdomain Takeover + OAuth Callback Whitelist).
@@ -50,7 +49,7 @@ Designed for DevSecOps engineers, security researchers, and autonomous AI coding
                     \  ^  /               TARGET  : https://staging.example.com
                      |||||                PROFILE : STANDARD (Balanced Audit, Depth 2)
                      |||||                ENGINE  : WebRipper Recon 5.0 (Pure-CLI)
-                 .---'     '---.          STATUS  : 21 Scanners Dispatched | AutoThrottle ±15%
+                 .---'     '---.          STATUS  : Scanners Dispatched     | AutoThrottle ±15%
                 /               \
                |  [!] CRIT : 01  |        [!] FINDINGS RADAR DISCOVERY
                |  [*] HIGH : 02  |        ----------------------------------------------------
@@ -86,12 +85,12 @@ flowchart TD
         Recorder --> Mirror[Mirrored Asset Filesystem]
     end
 
-    subgraph AUDIT [03. 24-Scanner Audit Matrix]
+    subgraph AUDIT [03. 31-Module Scanner Audit Matrix]
         Mirror --> StaticAudit[Static: Secrets, Endpoints, DOM XSS, Forms, Cookies, CVEs, Emails]
         Mirror --> InfraAudit[Perimeter: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
         Mirror --> ActiveAudit[Active: Injections, BOLA, GraphQL, LLM, MCP Target, GitHub Dorks, Screenshots]
-        Mirror --> IntelAudit[Scanner #21: Scenario Intelligence & Canary Probing]
-        IntelAudit <--> IntelDB[(Offline SQLite FTS5: 30,296 Records)]
+        Mirror --> IntelAudit[scenarios scanner: Scenario Intelligence & Canary Probing]
+        IntelAudit <--> IntelDB[(Local SQLite FTS5: 30,296 Records)]
     end
 
     subgraph BRAIN [04. Correlation & AI Engine]
@@ -110,43 +109,50 @@ flowchart TD
 
 ---
 
-## 3. The 24-Scanner Security Matrix
+## 3. The Scanner Matrix (31 modules)
 
-WebRipper Recon 5.0 executes 24 specialized Python audit scanners plus external CLI tool orchestration against mirrored assets, server headers, and network endpoints:
+`app/scanners/` contains 31 scanner modules (plus `base.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`); external CLI tool orchestration runs on top unless `--no-tools`:
 
-| Scanner | ID / Module | Category | Capabilities & Detection Logic |
+| | Module | Category | Capabilities & Detection Logic |
 | :--- | :--- | :--- | :--- |
-| **01** | `scenarios.py` | Intelligence | Targeted bug bounty canary probes via FTS5 database matching detected tech stacks. |
-| **02** | `tech.py` | Perimeter | Fingerprints CMSs, web frameworks, CDNs, servers, and passive Favicon MD5 hashes. |
-| **03** | `secrets.py` | AppSec | Shannon entropy analysis & 30+ regexes for AWS, Google, GitHub, JWT, Stripe, SSH keys. |
-| **04** | `endpoints.py` | API Recon | Discovers REST, GraphQL, WebSocket, and Next.js routes plus OpenAPI/Swagger (JSON/YAML with local `$ref`), HTML form actions/fields, link query params, response JSON keys, `Allow` methods, and inferred path params. Fetches discovered endpoints when `scan_paths` is enabled on non-`quick` profiles. |
-| **05** | `javascript.py` | Client-Side | Static taint analysis for DOM XSS sinks (`eval`, `innerHTML`, `document.write`). |
-| **06** | `forms.py` | Auth / CSRF | Audits HTML `<form>` tags for plaintext transmission, missing CSRF tokens, file uploads, external actions, and hidden/readonly sensitive fields; passively inspects downloaded OpenAPI/Swagger and JSON Schema documents for client-supplied price/total/amount/role-like fields (no mutation requests). |
-| **07** | `cookies.py` | Session Sec | Verifies `Set-Cookie` attributes (`HttpOnly`, `Secure`, `SameSite`, prefix rules). |
-| **08** | `cves.py` | Known CVEs | Cross-references identified software versions with public CVE and exploit databases. |
-| **09** | `headers.py` | Perimeter | Evaluates `HSTS`, `CSP`, `X-Frame-Options`, `Permissions-Policy`, and security headers. |
-| **10** | `cors.py` | Origin Audit | Discovers candidate URLs from captured requests, prior `endpoints`/`paths` findings, direct JS/HTML route extraction, and crawled pages (prioritizing API/JSON paths, skipping static extensions, scope-guarded, capped at 30 URLs). Probes attacker and `null` `Origin` headers; `CORSValidator` marks `VERIFIED` only on dynamic origin reflection with `Access-Control-Allow-Credentials: true`. |
-| **11** | `tls.py` | Cryptography | Checks certificate expiration, self-signed chains, and deprecated TLS 1.0/1.1 protocols. |
-| **12** | `dns.py` | DNS / OSINT | Resolves A, AAAA, MX, TXT, SPF, CNAME records; detects dangling CNAME pointers. |
-| **13** | `portscan.py` | TCP Perimeter | Non-blocking socket port scanner (ports 21–8443) with HTTP active banner grabbing. |
-| **14** | `waf.py` | WAF Profiling | Fingerprints Cloudflare, AWS WAF, Akamai, Imperva, ModSecurity, and Fastly. |
-| **15** | `subdomains.py`| Host Discovery| Resolves curated high-value subdomains (`api`, `dev`, `stage`, `admin`, `vpn`, `auth`). |
-| **16** | `paths.py` | Sensitive Paths| Probes for exposed `.env`, `.git`, `backup.sql`, `phpinfo.php`, `/admin`, `.DS_Store` with soft-404/SPA catch-all filtering; detects web server directory listings (`Index of /`, `Directory listing for /`, `Parent Directory` links) in both active probes and crawled HTML pages (ignoring JSON bodies). |
-| **17** | `vulns.py` | Active Injections| Non-destructive canary injection probes for Reflected XSS, SQLi errors, Open Redirects, SSRF. |
-| **18** | `github_dork.py`| OSINT | Generates targeted GitHub search dork URLs to locate external repository leaks. |
-| **19** | `emails.py` | OSINT | Extracts corporate email addresses, author metadata, and contact directories. |
-| **20** | `screenshots.py`| Visual Recon | Captures high-resolution full-page PNG screenshots via Playwright. |
-| **21** | `bola.py` | AuthZ / IDOR | Dual-identity differential replay for BOLA/IDOR and BFLA (`--identity-a-*`/`--identity-b-*`), plus adjacent numeric ID (`id-1`/`id+1`) checking against a not-found baseline (runs when `--bola`/`scan_bola=True` even without configured identities; capped at 25 path shapes). |
-| **22** | `graphql.py` | API Security | GraphQL introspection, field-suggestion schema recovery, depth & batching checks. |
-| **23** | `llmapp.py` | AI Security | Prompt injection canary verification (`WR_CANARY_*`) on LLM/chat endpoints (`--llm`). |
-| **24** | `mcptarget.py` | Agent Sec | Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`). |
+| — | `scenarios.py` | Intelligence | Targeted bug bounty canary probes via FTS5 database matching detected tech stacks. |
+| — | `tech.py` | Perimeter | Fingerprints CMSs, web frameworks, CDNs, servers, and passive Favicon MD5 hashes. |
+| — | `secrets.py` | AppSec | Shannon entropy analysis & 30+ regexes for AWS, Google, GitHub, JWT, Stripe, SSH keys. |
+| — | `endpoints.py` | API Recon | Discovers REST, GraphQL, WebSocket, and Next.js routes plus OpenAPI/Swagger (JSON/YAML with local `$ref`), HTML form actions/fields, link query params, response JSON keys, `Allow` methods, and inferred path params. Fetches discovered endpoints when `scan_paths` is enabled on non-`quick` profiles. |
+| — | `javascript.py` | Client-Side | Static taint analysis for DOM XSS sinks (`eval`, `innerHTML`, `document.write`). |
+| — | `forms.py` | Auth / CSRF | Audits HTML `<form>` tags for plaintext transmission, missing CSRF tokens, file uploads, external actions, and hidden/readonly sensitive fields; passively inspects downloaded OpenAPI/Swagger and JSON Schema documents for client-supplied price/total/amount/role-like fields (no mutation requests). |
+| — | `cookies.py` | Session Sec | Verifies `Set-Cookie` attributes (`HttpOnly`, `Secure`, `SameSite`, prefix rules). |
+| — | `cves.py` | Known CVEs | Cross-references identified software versions with public CVE and exploit databases. |
+| — | `headers.py` | Perimeter | Evaluates `HSTS`, `CSP`, `X-Frame-Options`, `Permissions-Policy`, and security headers. |
+| — | `cors.py` | Origin Audit | Discovers candidate URLs from captured requests, prior `endpoints`/`paths` findings, direct JS/HTML route extraction, and crawled pages (prioritizing API/JSON paths, skipping static extensions, scope-guarded, capped at 30 URLs). Probes attacker and `null` `Origin` headers; `CORSValidator` marks `VERIFIED` only on dynamic origin reflection with `Access-Control-Allow-Credentials: true`. |
+| — | `tls.py` | Cryptography | Checks certificate expiration, self-signed chains, and deprecated TLS 1.0/1.1 protocols. |
+| — | `dns.py` | DNS / OSINT | Resolves A, AAAA, MX, TXT, SPF, CNAME records; detects dangling CNAME pointers. |
+| — | `portscan.py` | TCP Perimeter | Non-blocking socket port scanner (ports 21–8443) with HTTP active banner grabbing. |
+| — | `waf.py` | WAF Profiling | Fingerprints Cloudflare, AWS WAF, Akamai, Imperva, ModSecurity, and Fastly. |
+| — | `subdomains.py`| Host Discovery| Resolves curated high-value subdomains (`api`, `dev`, `stage`, `admin`, `vpn`, `auth`). |
+| — | `paths.py` | Sensitive Paths| Probes for exposed `.env`, `.git`, `backup.sql`, `phpinfo.php`, `/admin`, `.DS_Store` with soft-404/SPA catch-all filtering; detects web server directory listings (`Index of /`, `Directory listing for /`, `Parent Directory` links) in both active probes and crawled HTML pages (ignoring JSON bodies). |
+| — | `vulns.py` | Active Injections| Non-destructive canary injection probes for Reflected XSS, SQLi errors, Open Redirects, SSRF. |
+| — | `github_dork.py`| OSINT | Generates targeted GitHub search dork URLs to locate external repository leaks. |
+| — | `emails.py` | OSINT | Extracts corporate email addresses, author metadata, and contact directories. |
+| — | `screenshots.py`| Visual Recon | Captures high-resolution full-page PNG screenshots via Playwright. |
+| — | `bola.py` | AuthZ / IDOR | Dual-identity differential replay for BOLA/IDOR and BFLA (`--identity-a-*`/`--identity-b-*`), plus adjacent numeric ID (`id-1`/`id+1`) checking against a not-found baseline (runs when `--bola`/`scan_bola=True` even without configured identities; capped at 25 path shapes). |
+| — | `graphql.py` | API Security | GraphQL introspection, field-suggestion schema recovery, depth & batching checks. |
+| — | `llmapp.py` | AI Security | Prompt injection canary verification (`WR_CANARY_*`) on LLM/chat endpoints (`--llm`). |
+| — | `mcptarget.py` | Agent Sec | Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`). |
+| — | `access.py` | Access Control | Forwarding-header trust and SSRF canary checks (`--access`/`--no-access`; on by default, skipped in `quick`). |
+| — | `business.py` | Business Logic | Coupon reuse, negative values, mass assignment (`--business-logic`; state-changing, opt-in only). |
+| — | `client_discovery.py` | Client-Side | Client-side JS/source-map discovery feeding the scan surface (`--no-client-discovery` opts out). |
+| — | `discovery.py` | Shared Helper | Consumes endpoint/path discovery metadata (params, forms, link params) for interaction scanners; not dispatched standalone. |
+| — | `jwt.py` | Auth Tokens | JWT checks (`--jwt`/`--no-jwt`; on by default, `alg=none` replay needs `--authorized`). |
+| — | `oauth.py` | Auth Flows | OAuth/OIDC checks (`--oauth`/`--no-oauth`; on by default, redirect probe needs `--authorized`). |
+| — | `stored_xss.py` | Client-Side | Stored-XSS rescan of previously submitted canaries. |
 | **Ext** | `app/tools/*` | CLI Tools | Coordinates external binaries (Nmap, Nikto, Nuclei, SQLmap, Gobuster, SSLScan, HTTPX, Subfinder, OWASP ZAP). |
 
 ---
 
-## 4. Offline Vulnerability Scenario Intelligence Engine
+## 4. Local Vulnerability Scenario Intelligence Engine
 
-WebRipper Recon 5.0 embeds an offline SQLite FTS5 database ([`app/intelligence/intel.db`](file:///c:/Users/JAI/Desktop/webripper2.0/app/intelligence/intel.db)) containing **30,296 indexed intelligence records**:
+WebRipper Recon 5.0 embeds a local SQLite FTS5 database ([`app/intelligence/intel.db`](app/intelligence/intel.db)) containing **30,296 indexed intelligence records**:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -162,7 +168,7 @@ WebRipper Recon 5.0 embeds an offline SQLite FTS5 database ([`app/intelligence/i
 ```
 
 ### Targeted Canary Probing (Zero WAF Noise)
-Rather than firing thousands of brute-force requests, **Scanner #21** identifies the target's technology stack (e.g., Next.js, Spring Boot, Laravel, Django, WordPress) and dispatches only **15–20 high-confidence, non-destructive canary verification requests**.
+Rather than firing thousands of brute-force requests, **the `scenarios` scanner** identifies the target's technology stack (e.g., Next.js, Spring Boot, Laravel, Django, WordPress) and dispatches only **15–20 high-confidence canary verification requests**, designed to be read-only verification probes (they still hit the target over the network).
 
 Query the database directly from the CLI:
 ```bash
@@ -172,25 +178,27 @@ python -m app.main --intel-query "Next.js Server Actions"
 
 ---
 
-## 5. Correlated Attack Chains (Chains 1–15)
+## 5. Correlated Attack Chains (Chains 1–17)
 
-The correlation engine ([`app/correlator.py`](file:///c:/Users/JAI/Desktop/webripper2.0/app/correlator.py)) synthesizes isolated low- and medium-severity findings into actionable multi-step attack scenarios:
+The correlation engine ([`app/correlator.py`](app/correlator.py)) synthesizes isolated low- and medium-severity findings into actionable multi-step attack scenarios. The 17 chain rules, in code order:
 
-* **Chain 01**: Source Code Leak (`.git`) → Credential Extraction → Direct Database Access.
-* **Chain 02**: DOM XSS Sink + Missing CSP + Missing `HttpOnly` → Session Hijacking.
-* **Chain 03**: Sensitive Form + Missing CSRF Token → Unauthorized Account Modification.
-* **Chain 04**: Subdomain Takeover + Wildcard Parent Domain Cookie → Global Session Hijacking.
-* **Chain 05**: CORS Wildcard Origin + Credentials + Sensitive API → Cross-Origin Data Exfiltration.
-* **Chain 06**: Exposed Admin Interface + Disclosed Credentials + No Rate Limit → Administrative Takeover.
-* **Chain 07**: Multiple Critical Perimeter Ports Exposed → Direct Infrastructure Attack.
-* **Chain 08**: Deprecated TLS 1.0/1.1 + Plaintext Login Form → Network Credential Interception.
-* **Chain 09**: Known Unpatched Critical CVE + Exposed Service → Public Exploit Application.
-* **Chain 10**: Next.js Server Actions + Exposed Source Maps → Internal Backend Schema Exploitation.
-* **Chain 11**: Spring Boot Actuator (`/env`, `/heapdump`) + SSRF → Cloud IMDS / IAM Role Takeover.
-* **Chain 12**: Subdomain Takeover + OAuth Callback Whitelist → Global Account Hijacking.
-* **Chain 13**: CORS Origin Reflection + User API Endpoint → Client-Side Mass PII Exfiltration.
-* **Chain 14**: GraphQL Introspection + Array Query Batching → Rate-Limit Bypass & Data Extraction.
-* **Chain 15**: HTTP Request Smuggling (CL.TE / TE.CL) + Cache Header → Persistent Web Cache Poisoning.
+* **Chain 1**: Source Code Leak → Credential Theft → Database Access.
+* **Chain 2**: XSS → Session Hijack → Account Takeover.
+* **Chain 3**: CSRF + No Token → Account Manipulation.
+* **Chain 4**: Subdomain Takeover → Cookie Theft.
+* **Chain 5**: CORS Misconfiguration → Data Theft (fallback when no sensitive route matched Chain 15).
+* **Chain 6**: Exposed Admin + Weak Auth → Full Control.
+* **Chain 7**: Dangerous Open Ports → Direct Server Compromise.
+* **Chain 8**: TLS Weakness + Login Form → Credential Interception.
+* **Chain 9**: Active XSS + Insecure Cookies → Session Hijacking.
+* **Chain 10**: SQL Injection → Full Database Compromise.
+* **Chain 11**: Known CVE + Exposed Service → Known Exploit.
+* **Chain 12**: Next.js Server Actions Host Reflection + Source Maps → Internal API Compromise.
+* **Chain 13**: Spring Boot Actuator + Cloud Metadata / SSRF → Cloud IAM Takeover.
+* **Chain 14**: Subdomain Takeover + OAuth Callback Whitelist → Global Account Hijacking.
+* **Chain 15**: CORS Origin Reflection + Sensitive API Route → Client-Side Mass Data Exfiltration.
+* **Chain 16**: Production GraphQL Introspection + Disclosed IDOR / Batch Mutation.
+* **Chain 17**: HTTP Request Smuggling + Unkeyed Header → Web Cache Poisoning.
 
 ```text
   [ ATTACK CHAIN CORRELATION // MULTI-STAGE EXPLOIT MAPPING ]
@@ -239,8 +247,9 @@ pip install -r requirements.txt -r dev-requirements.txt
 # 4. Install Playwright browser engine
 playwright install chromium
 
-# 5. Verify the installation (445+ tests)
-pytest tests/ -v
+# 5. Verify the installation (900+ tests; 907 collected on the
+#    revision this README was last reconciled against — the count grows)
+pytest tests/ -q
 ```
 
 ---
@@ -248,25 +257,26 @@ pytest tests/ -v
 ## 7. Command-Line Reference & Invocations
 
 ### Interactive Terminal Wizard (Live CLI Session)
-Run `python -m app.main --wizard` (or `python main.py`) to launch the interactive prompt-driven setup:
+Run `python -m app.main --wizard` (aliases `-w`, `-i`, `--interactive`; also launched when no arguments are given) to launch the interactive prompt-driven setup. It requires an interactive TTY and asks exactly these questions, in order:
 
 ```text
- ╔══════════════════════════════════════════════════════════════════════════════════════════════╗
- ║                         WEBRIPPER RECON 5.0 — INTERACTIVE TERMINAL WIZARD                    ║
- ╠══════════════════════════════════════════════════════════════════════════════════════════════╣
- ║  [?] Target domain or URL        : https://staging.example.com                               ║
- ║  [?] Scan profile                : [2] Standard (Balanced passive recon + active probes)    ║
- ║  [?] Crawler traversal depth     : 2                                                         ║
- ║  [?] Concurrency workers [1-50]  : 10                                                        ║
- ║  [?] Request delay jitter (sec)  : 0.1                                                       ║
- ║  [?] HTML report destination     : report.html                                               ║
- ║  [?] JSON findings export path   : report.json                                               ║
- ║  [?] Dispatched security modules : [X] All 21 Active & Passive Scanners                      ║
- ║                                                                                              ║
- ║  [>] Launching headless stealth Playwright engine...                                         ║
- ║  [>] Running 24 scanners & querying 30,296 offline vulnerability scenario recipes...         ║
- ╚══════════════════════════════════════════════════════════════════════════════════════════════╝
+=== WebRipper Recon 5.0 — Interactive Mission Setup ===
+[?] Target URL: https://staging.example.com
+Select Audit Profile:
+  [1] quick      - Fast passive audit (metadata, headers, secrets, TLS)
+  [2] standard   - Standard comprehensive recon (crawl, CVEs, ports, canary probes) [DEFAULT]
+  [3] aggressive - Deep full-surface inspection (subdomains, all canary probes, active audits)
+[?] Profile [1/2/3] (default: 2): 2
+[?] Crawl Depth [1-5] (default: 2): 2
+[?] Enable Bug Bounty Scenario Canary Probes? [Y/n]: y
+[?] Orchestrate installed external tools (nuclei, nmap)? [Y/n]: y
+[?] Session cookie for authenticated scanning (optional, press Enter to skip):
+[?] Output HTML Report path (default: report.html): report.html
+[?] Auto-open HTML report in web browser upon completion? [Y/n]: y
+[*] Mission configured successfully. Launching reconnaissance engine...
 ```
+
+Answering `n` to the scenario/tools prompts appends `--no-scenarios`/`--no-tools`; a cookie appends `--cookie`; auto-open appends `--open`. Everything else is configured via flags (§7), not the wizard.
 
 ### Common Operational Commands
 
@@ -277,7 +287,7 @@ python -m app.main --wizard
 # 2. Automated audit with HTML report and JSON findings
 python -m app.main https://target.local -o report.html --json report.json
 
-# 3. Stealth passive reconnaissance (zero active network payloads)
+# 3. Quick profile with a passive-leaning scanner subset (still fetches the target)
 python -m app.main https://target.local --profile quick --scanners secrets,headers,tech,cves
 
 # 4. Authenticated API audit with bearer token and request delay
@@ -295,37 +305,251 @@ python -m app.mcp
 
 ### Complete Flag Matrix
 
-| Flag | Argument | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `target` or `--url` | String | Positional | Primary target URL or domain for authorized audit. |
-| `--profile` | Enum | `standard` | Audit profile: `quick` (passive), `standard` (balanced), `aggressive` (active). |
-| `-o`, `--output` | Filepath | None | Destination path for self-contained D3.js interactive HTML report. |
-| `--json` | Filepath | None | Destination path for machine-readable JSON finding report. |
-| `--depth` | Integer | `2` | Link crawler traversal depth limit. |
-| `--timeout` | Integer | `30` | Socket and HTTP request timeout in seconds. |
-| `--delay` | Float | `0.0` | Injected delay between requests (seconds) for rate limit evasion. |
-| `--scanners` | Comma-List | All | Filter scanners (e.g. `secrets,headers,scenarios,endpoints`). |
-| `--bola` | Flag | `False` | Enables BOLA/IDOR & BFLA scanner (`bola.py`); runs adjacent-ID check even without identities. |
-| `--graphql` | Flag | `False` | Enables GraphQL schema & authorization auditor (`graphql.py`). |
-| `--llm`, `--llmapp` | Flag | `False` | Enables AI/LLM prompt injection canary scanner (`llmapp.py`). |
-| `--mcp-target` | Flag | `False` | Enables Model Context Protocol target auditor (`mcptarget.py`). |
-| `--source-dir` | Directory | None | Opt-in white-box lane: extract routes, visible auth guards and dangerous sinks from local source. Static candidates are capped at POSSIBLE and feed dynamic hypotheses when a target is also given; target may be omitted for source-only analysis. |
-| `--template-dir` | Directory | None | Run declarative YAML HTTP templates. Identical safe requests are clustered/deduplicated and a random-path host calibration suppresses soft-404/catch-all matches (`--no-template-clustering`, `--no-template-calibration` opt out). |
-| `--allow-incomplete-candidates` | Flag | `False` | Do not exit `6` when static/template/scanner/hypothesis candidates remain unresolved. |
-| `--no-scenarios` | Flag | `False` | Disables Scanner #21 (vulnerability scenario canary probes). |
-| `--no-tools` | Flag | `False` | Disables external tool execution (Nmap, Nuclei, SQLmap). |
-| `--no-dedup` | Flag | `False` | Disables SimHash clustering and cross-scanner header/cookie deduplication. |
-| `--cookie` | String | None | Session cookie string for authenticated audits. |
-| `--token` | String | None | Bearer token for authenticated API audits. |
-| `--header` | String | None | Custom HTTP header (format `'Name: Value'`, repeatable). |
-| `--json-stream` | Flag | `False` | Streams real-time NDJSON audit telemetry directly to `stdout`. |
-| `--stream-file` | Filepath | None | Writes real-time NDJSON telemetry to a designated log file. |
-| `--diff` | Filepath | None | Compares current scan against a prior JSON baseline report. |
-| `--intel-query` | String | None | Queries local SQLite FTS5 intelligence catalog and exits. |
-| `--wizard` | Flag | `False` | Launches the interactive terminal configuration wizard. |
-| `--mcp` | Flag | `False` | Starts the Model Context Protocol stdio server. |
-| `-q`, `--quiet` | Flag | `False` | Suppresses decorative output; preserves machine exit code. |
-| `-v`, `--verbose` | Flag | `False` | Displays per-file download and scanning debug telemetry. |
+Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped by area. `tests/test_docs_cli_accuracy.py` fails if a documented flag does not exist in the parser or a parser flag is undocumented here, so this table cannot silently drift. Run `python -m app.main --help` for the same list from the binary itself.
+
+#### Target, mode & authorization
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--url` | — | Target URL to scan |
+| `--target` | — | Target URL to scan (flag) |
+| `--urls` | — | File with one URL per line (multi-target) |
+| `-w`, `--wizard`, `-i`, `--interactive` | — | Launch interactive terminal wizard |
+| `--mcp` | — | Launch native stdio JSON-RPC 2.0 MCP server |
+| `--headless` | — | Explicit headless mode for AI agents and CI/CD |
+| `--profile` | `standard` | Scan intensity profile Choices: `quick`, `standard`, `aggressive`. |
+| `--mode` | `scanner` | Toolkit mode: scanner (default), redteam, audit, simulate Choices: `scanner`, `redteam`, `audit`, `simulate`. |
+| `--authorized` | — | Explicit target authorization scope for active modules |
+| `--redteam` | — | Opt-in authorized red-team module pack (requires --authorized and state-changing approval) |
+
+#### Output & reporting
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-o`, `--output` | — | Output report path (HTML file, e.g. report.html) |
+| `--out-dir` | — | Directory for downloaded assets and artifacts |
+| `--json` | — | JSON output path |
+| `--sarif` | — | SARIF 2.1.0 output path |
+| `--sarif-all` | — | Include POSSIBLE and INFO findings in SARIF export (default: VERIFIED + LIKELY only) |
+| `--renderers-dir` | — | Write human-review renderer drafts (HackerOne-style, CSV, GitHub/Jira issues) to this directory; never auto-submits |
+| `--renderer-formats` | — | Comma-separated renderer formats: hackerone,csv,github,jira (default: all) |
+| `--open` | — | Automatically open generated HTML report in browser |
+| `--json-stream` | — | Stream real-time NDJSON events to stdout (agent-native) |
+| `--stream-file` | — | Write real-time NDJSON telemetry stream to file |
+| `-q`, `--quiet` | — | Minimal output (agent/pipeline friendly) |
+| `-v`, `--verbose` | — | Verbose real-time progress logging |
+| `-h`, `--help` | `==SUPPRESS==` | show this help message and exit |
+
+#### Crawl & request controls
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--depth` | `2` | Crawl depth (default: 2) |
+| `--timeout` | `30` | Per-request timeout in seconds (default: 30) |
+| `--delay` | — | Polite delay between requests in seconds (default: 0.0) |
+| `--workers` | `3` | Concurrent crawl workers (default: 3) |
+| `--max-files` | `1000` | Maximum files/pages to crawl (default: 1000) |
+| `--max-pages-per-pattern` | — | Anti-loop budget: max pages per normalized URL pattern (0 = unlimited) |
+| `--suppress-duplicates` | — | Anti-loop budget: suppress crawled pages with duplicate content hashes |
+| `--robots`, `--respect-robots` | — | Respect robots.txt disallow rules |
+| `--no-dynamic` | — | Disable Playwright dynamic browser capture |
+| `--include-external` | — | Include external origin assets in crawl |
+| `--proxy` | — | HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080) |
+| `--user-agent` | — | Custom User-Agent header string |
+| `--ua-rotation` | — | Rotate User-Agent between requests (default: off, stable identity) |
+| `--noise` | `normal` | Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay Choices: `quiet`, `normal`, `loud`. |
+| `--wordlist` | — | Custom wordlist file path for path/directory discovery |
+| `--header` | — | Custom request header (Format: 'Key: Value') |
+| `--cookie` | — | Cookie header value for authenticated scans |
+| `--custom-cookies` | — | Additional custom cookies string |
+| `--token` | — | Bearer authorization token |
+
+#### Sessions, auth contexts, plans & skills
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--session-db` | — | Local SQLite file path for resumable scan state |
+| `--session-id` | — | Explicit scan session identifier for persistence/resume |
+| `--resume` | — | Resume an interrupted scan without redoing completed scanner families |
+| `--plan` | — | Path to YAML/JSON automation plan file |
+| `--skills-dir` | — | Directory containing markdown skill packs |
+| `--auto-skills` | — | Suggest and enable scanners from matched skill packs |
+| `--list-skills` | — | List available markdown skill packs and exit |
+| `--auth-context` | — | Named auth context to use and tag findings with |
+| `--auth-contexts-file` | — | YAML/JSON file defining named auth contexts |
+| `--auth-probe-url` | — | Session-validity probe URL for active auth context |
+| `--auth-probe-marker` | — | Expected response marker confirming auth session validity |
+| `--browser-session` | — | Exported browser session JSON (cookie-editor/EditThisCookie/Playwright storage state) imported as auth contexts; values never written to reports |
+| `--identity-a-cookie` | — | Identity A cookie for dual-identity BOLA testing |
+| `--identity-a-token` | — | Identity A bearer token for dual-identity BOLA testing |
+| `--identity-b-cookie` | — | Identity B cookie for dual-identity BOLA testing |
+| `--identity-b-token` | — | Identity B bearer token for dual-identity BOLA testing |
+| `--identity-a-tenant-marker` | — | Tenant marker for Identity A in BOLA/BFLA checks |
+| `--identity-b-tenant-marker` | — | Tenant marker for Identity B in BOLA/BFLA checks |
+| `--feedback-profile` | — | Local false-positive feedback profile name |
+
+#### Scanners, templates & white-box
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--scanners` | — | Comma-separated list of active scanners to run (e.g. secrets,headers,scenarios) |
+| `--no-scenarios` | — | Disable Scenario Intelligence (#21) canary probes |
+| `--template-dir`, `--templates-dir` | — | Directory containing YAML HTTP check templates |
+| `--template-corpus` | — | Run the built-in original template corpus (44 checks; combine with tags/severity/KEV filters) |
+| `--template-tags` | — | Comma-separated template tags to select |
+| `--template-severity` | — | Comma-separated template severities to select (e.g. high,critical) |
+| `--template-kev-only` | — | Run only templates whose CVE IDs appear in local CISA KEV intel |
+| `--template-budget` | `100` | Maximum HTTP requests for template checks (default: 100) |
+| `--no-template-clustering` | `on` | Disable deduplication of identical safe template requests |
+| `--no-template-calibration` | `on` | Disable random-path host calibration for template soft-404 suppression |
+| `--source-dir`, `--whitebox-source-dir` | — | Opt-in local source tree for white-box route/guard/sink candidates (target optional) |
+| `--allow-incomplete-candidates` | `on` | Do not exit 6 when the candidate reconciliation queue is incomplete |
+| `--no-tools` | — | Skip external tool orchestration (nmap, nuclei, etc.) |
+| `--no-zap` | — | Disable OWASP ZAP passive proxy inspection |
+| `--tool-timeout` | `120` | Timeout for external tools in seconds (default: 120) |
+| `--bola` | — | Enable BOLA/IDOR and BFLA authorization scanner (adjacent-ID checks run even without identities) |
+| `--access` | `on` | Enable forwarding-header trust and SSRF canary checks (default: on, skipped in quick profile) |
+| `--no-access` | `on` | Disable forwarding-header trust and SSRF canary checks |
+| `--business-logic` | — | Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in) |
+| `--graphql` | — | Enable GraphQL schema and authorization auditor |
+| `--jwt` | `on` | Enable JWT checks (default: on; alg=none replay needs --authorized) |
+| `--no-jwt` | `on` | Disable JWT checks |
+| `--oauth` | `on` | Enable OAuth/OIDC checks (default: on; redirect probe needs --authorized) |
+| `--no-oauth` | `on` | Disable OAuth/OIDC checks |
+| `--llm`, `--llmapp` | — | Enable AI/LLM prompt injection canary scanner |
+| `--mcp-target` | — | Enable MCP target auditor |
+| `--no-client-discovery` | `on` | Disable client-side JS/source-map discovery |
+| `--no-dedup` | — | Disable SimHash clustering deduplication |
+| `--enable-ai` | — | Enable local AI executive summary generation |
+| `--ai-model` | `dolphin3-cyber:8b` | Local AI model name |
+| `--ai-endpoint` | `http://127.0.0.1:11434` | Local AI endpoint URL |
+
+#### Planner, specialists, graph, leases, engagement & approvals
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--hypothesis-max` | `250` | Cap on tracked planner hypotheses (default: 250) |
+| `--budget-requests` | — | Planner request budget; active checks wrap up when spent (0 = unlimited) |
+| `--budget-seconds` | — | Planner time budget in seconds; active checks wrap up when spent (0 = unlimited) |
+| `--no-planner` | — | Disable the deterministic hypothesis planner |
+| `--no-specialists` | — | Disable specialist lane dispatch |
+| `--lane-budgets` | — | Per-lane planned-request budgets, e.g. auth=100,api=50 |
+| `--graph-db` | — | Persist asset/exploration graph to this SQLite path |
+| `--lease-db` | — | Persist leased objective queue to this SQLite path (resumable) |
+| `--lease-seconds` | `300.0` | Objective lease duration in seconds (default: 300) |
+| `--engagement-db` | — | Engagement-memory SQLite path (default: history dir) |
+| `--no-engagement-memory` | `on` | Do not record this run in per-target engagement memory |
+| `--approval-policy` | — | Approval policy per action class, e.g. 'active-probe=ask,state-changing=deny' (classes: passive, active-probe, state-changing; policies: auto, ask, deny) |
+| `--approval-decider` | `operator` | Name recorded as decider on approval decisions |
+
+#### Universal lanes, red-team & live execution
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--universal-input` | — | JSON input for universal lanes (access_context, network_graph, network, logs) |
+| `--snapshot-dir` | — | Provided filesystem snapshot for audit/post-exploitation analysis |
+| `--scope-hosts` | — | Comma-separated in-scope hosts for universal lanes |
+| `--audit-log` | — | Append-only audit log JSONL path for universal lanes |
+| `--kill-switch-file` | — | Presence of this file engages the kill switch |
+| `--kill-switch` | — | Engage kill switch immediately |
+| `--beacon-count` | `5` | Loopback beacon simulation count |
+| `--beacon-interval` | `0.05` | Loopback beacon interval seconds |
+| `--beacon-jitter` | — | Loopback beacon jitter fraction |
+| `--evasion-payload` | — | Benign payload for filter evasion variant testing |
+| `--evasion-target` | — | Operator's own fixture URL for evasion testing |
+| `--live-redteam` | — | Enable live-execution red-team core (requires --redteam --authorized --live-allowlist; dry-run unless --live-execute) |
+| `--live-execute` | — | Actually execute live actions (default: dry-run plan only) |
+| `--cleanup` | — | Roll back registered live actions from the cleanup registry |
+| `--live-allowlist` | — | Comma-separated live target allowlist: hosts, *.domains, IPs, CIDRs, filesystem roots |
+| `--live-root` | — | Allowlisted filesystem root for live persistence/credential lanes |
+| `--live-actions` | — | Comma list: session,privesc,credentials,persistence,lateral,c2,evasion |
+| `--live-session` | `local` | Live session transport Choices: `local`, `ssh`, `winrm`. |
+| `--live-host` | — | Allowlisted SSH/WinRM/lateral host |
+| `--live-user` | — | Live session user |
+| `--live-ssh-port` | `22` | SSH port for live session/lateral |
+| `--live-ssh-key` | — | SSH private key path for live session/lateral |
+| `--live-command` | — | Command for live session / C2 task |
+| `--live-persistence` | — | Comma list: cron,systemd-user,shell-rc,authorized-keys |
+| `--live-persistence-command` | — | Command installed by persistence mechanisms |
+| `--live-public-key` | — | Public key for authorized-keys persistence |
+| `--live-cleanup-registry` | — | JSON cleanup registry path (inverse operations) |
+| `--live-recording` | — | Session recording JSONL path |
+| `--live-c2-host` | `127.0.0.1` | Lab C2 listener host (loopback/private allowlisted only) |
+| `--live-c2-port` | — | Lab C2 listener port (0 = ephemeral) |
+| `--live-c2-agent-id` | `lab-agent` | Lab C2 agent id |
+
+#### Import, watch, intel, diff & retest
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--import` | — | Import recorded traffic (HAR or raw HTTP requests) as scan surface; repeatable |
+| `--watch` | — | Start continuous monitoring watch mode |
+| `--watch-config` | — | Path to watch mode targets config file |
+| `--intel-update` | — | Fetch intel updates and update local intel DB |
+| `--feedback-stats` | — | Display local false-positive feedback statistics |
+| `--dismiss` | — | Dismiss a rule ID or finding pattern locally |
+| `--dismiss-target` | — | Target scope for dismissal (optional) |
+| `--intel-query` | — | Query local vulnerability intelligence SQLite database and exit |
+| `--diff` | — | Compare current audit against previous recon_report.json baseline |
+| `--retest` | — | Retest VERIFIED/LIKELY findings from a previous report JSON |
+| `--allow-state-changing` | — | Explicitly opt in to retesting state-changing business-logic findings |
+
+### Feature Areas Behind the Flags
+
+* **Modes & authorization**: `--mode {scanner,redteam,audit,simulate}` selects the toolkit mode (default `scanner`); `--authorized` declares explicit target authorization for active modules; `--redteam` opts into the authorized red-team module pack (requires `--authorized` and the state-changing approval gate). Live execution is separate and dry-run by default (§21).
+* **SARIF & renderers**: `--sarif <path>` writes SARIF 2.1.0 (VERIFIED + LIKELY by default; `--sarif-all` adds POSSIBLE/INFO). `--renderers-dir <dir>` writes human-review drafts (HackerOne-style, CSV, GitHub/Jira issues; `--renderer-formats` selects) and never auto-submits.
+* **Sessions, auth, plans, skills, browser session**: `--session-db`/`--session-id`/`--resume` persist and resume scan state in SQLite without redoing completed scanner families. `--auth-context` + `--auth-contexts-file` define named auth contexts, validated via `--auth-probe-url`/`--auth-probe-marker`; `--browser-session <file>` imports an exported browser session (cookie-editor/EditThisCookie/Playwright storage state) as auth contexts, with values never written to reports. `--plan <file>` runs a YAML/JSON automation plan; `--skills-dir`, `--auto-skills` and `--list-skills` manage markdown skill packs that suggest/enable scanners.
+* **Template corpus**: `--template-dir` runs your YAML HTTP check templates; `--template-corpus` runs the built-in original corpus (44 checks), filtered by `--template-tags`, `--template-severity`, `--template-kev-only` and capped by `--template-budget`. `--no-template-clustering`/`--no-template-calibration` opt out of request deduplication and soft-404 host calibration.
+* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.
+* **JWT / OAuth / access / business-logic**: `--jwt`/`--no-jwt` and `--oauth`/`--no-oauth` are on by default (their active replays/probes need `--authorized`); `--access`/`--no-access` controls forwarding-header trust + SSRF canary checks; `--business-logic` is state-changing and opt-in only.
+* **Engagement memory, approvals, noise, import, client discovery**: runs are recorded per target in engagement memory (`--engagement-db`, `--no-engagement-memory` opts out; see `history` below). `--approval-policy` sets per-action-class policy (`passive`, `active-probe`, `state-changing` × `auto`/`ask`/`deny`) with `--approval-decider` recorded on decisions. `--noise {quiet,normal,loud}` and `--ua-rotation` shape request footprint (noise never loosens an explicit `--delay`). `--import <file>` (repeatable) imports HAR/raw-HTTP recorded traffic as scan surface; `--no-client-discovery` disables client-side JS/source-map discovery.
+* **Universal & live flags**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`/`--kill-switch-file`, `--beacon-*` and `--evasion-*` drive the universal lanes; the `--live-*` family plus `--cleanup` drives live execution (§21).
+
+### Subcommands
+
+Subcommands are dispatched on the first argument; each has its own `--help`.
+
+```bash
+# Engagement-memory run history (omit target for all targets)
+python -m app.main history [target] [--limit N] [--engagement-db PATH] [--json]
+
+# Retest VERIFIED/LIKELY findings from a previous report JSON
+# (exit 2 if any are still present; state-changing retests need the opt-in)
+python -m app.main retest report.json [--url URL] [-o OUT] [--json OUT]
+    [--out-dir DIR] [--delay S] [--timeout S] [--proxy URL]
+    [--user-agent UA] [--cookie C] [--custom-cookies C] [--token T]
+    [--header 'K: V'] [--include-external] [--allow-state-changing] [-q] [-v]
+# Equivalent flag form on a scan: --retest report.json
+
+# Automation plans (YAML/JSON)
+python -m app.main plan validate plan.yaml
+python -m app.main plan run plan.yaml [--resume] [-q] [-v]
+
+# Markdown skill packs
+python -m app.main skills list [--dir DIR] [--json]
+python -m app.main skills match --report report.json [--dir DIR] [--json]
+
+# Import HAR / raw HTTP traffic as scan surface (no target requests sent)
+python -m app.main import capture.har [more.har ...] [-o surface.json] [--json]
+
+# Local recording HTTP proxy (redacted ledger; loopback by default)
+python -m app.main proxy [--host 127.0.0.1] [--port 8899] [-o surface.json]
+    [--max-requests N] [--allow-non-loopback] [-q]
+
+# Continuous watch / diff briefings
+python -m app.main watch [target] [-t TARGET] [-c CONFIG] [-b BASELINE]
+    [--current CURRENT] [-i INTERVAL] [-o OUTPUT_DIR]
+    [--profile PROFILE] [--once] [--no-auth-check] [-q] [--json]
+
+# Local intel & false-positive feedback
+python -m app.main intel update [--offline] [--db PATH] [--version-tag TAG]
+python -m app.main intel feedback-stats [--feedback-profile NAME]
+python -m app.main intel dismiss <rule_id> [--target T]
+    [--action {suppress,dismiss,downrank}] [--rationale TEXT]
+    [--pattern-type TYPE] [--feedback-profile NAME]
+```
+
+`--allow-non-loopback` on `proxy` binds a non-loopback interface and creates an open-proxy risk; only use it on a trusted network. `intel update` without `--offline` fetches updates over the network; scans themselves never auto-download intel.
 
 ---
 
@@ -343,11 +567,13 @@ WebRipper Recon adheres to deterministic exit codes for programmatic automation 
 | **`5`** | `WAF_BLOCKED` | Request traffic was intercepted by a WAF or Security Gateway (HTTP 403). |
 | **`6`** | `CANDIDATES_INCOMPLETE` | Candidate reconciliation queue has queued/testing/blocked leads. This is not a clean result. |
 
+> **Exit Code Priority Hierarchy** (multi-target runs return the highest-priority code): $2 > 3 > 5 > 4 > 6 > 1 > 0$. If both a rate limit and a critical vulnerability occur, code `2` is returned.
+
 ---
 
 ## 9. Model Context Protocol (MCP) Integration
 
-WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server.py`](file:///c:/Users/JAI/Desktop/webripper2.0/app/mcp/server.py)) compatible with **Claude Code**, **Cursor**, **Antigravity**, and **Claude Desktop**.
+WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server.py`](app/mcp/server.py)) compatible with **Claude Code**, **Cursor**, **Antigravity**, and **Claude Desktop**.
 
 ### Cursor & Claude Code Configuration (`.cursor/mcp.json` or `.mcp.json`)
 ```json
@@ -365,7 +591,7 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 
 * **`webripper_scan`**: Runs an authorized background security audit against a target URL with configurable profiles and scanner filters (requires `'authorized': true` for active modules).
 * **`lookup_vulnerability_intelligence`**: Instantly searches 30,296 records across Nuclei, HackerOne, CISA KEV, and PortSwigger recipes using SQLite FTS5.
-* **`run_canary_probe`**: Executes a single non-destructive canary verification probe against a specific URL endpoint.
+* **`run_canary_probe`**: Executes a single canary verification probe (designed read-only) against a specific URL endpoint.
 * **`get_attack_chains`**: Synthesizes correlated multi-stage attack paths from past or active scan findings with weakest-link confidence validation.
 * **`list_scans`**: Queries scan history, finding counts, and risk grades from local SQLite history.
 * **`webripper_watch_poll`**: Executes a scheduled watch mode cycle for an authorized target and returns change-only briefings.
@@ -455,7 +681,7 @@ python -m app.main https://target.com \
 Synthesizes complex, multi-stage attack scenarios from isolated perimeter findings. Governed by the strict **Weakest-Link Invariant**:
 $$\text{Confidence}(\text{Chain}) = \min_{s \in \text{Steps}} \text{Confidence}(s)$$
 
-* **Non-Destructive Step Probing**: Probes each link in the correlated chain using strictly read-only checks (GET/HEAD or passive inspection). Never mutates remote state.
+* **Read-Only Step Probing**: Chain verification (`app/chains/verifier.py`) restricts itself to GET/HEAD/OPTIONS, plus POST only for JSON-RPC/GraphQL introspection; other methods are downgraded to GET. That is a property of the chain verifier, not of every opt-in lane in the toolkit.
 * **Hypothetical Badging**: If any step in a chain cannot be conclusively proven without destructive exploits, the chain confidence remains `POSSIBLE` or `LIKELY` and is badged `HYPOTHETICAL` in HTML and JSON reports.
 
 ---
@@ -522,7 +748,7 @@ WebRipper Recon 5.0 includes an automated benchmark harness (`benchmarks/runner.
 * **crAPI** (10 ground-truth targets in modelled fixtures)
 
 ```bash
-# Execute offline deterministic benchmark evaluation
+# Execute deterministic fixture benchmark evaluation (no target network)
 python -m benchmarks.runner --output BENCHMARK.md --format markdown --min-f1 0.70
 
 # Execute live scanner evaluation against ephemeral local HTTP testbed
@@ -533,29 +759,11 @@ Current deterministic fixture benchmark performance across 37 modelled testbed t
 * **Precision**: $94.12\%$
 * **Recall**: $86.49\%$
 * **Overall $F_1$ Score**: $0.9014$ ($90.14\%$)
-* Comprehensive benchmark results are tracked in [BENCHMARK.md](file:///c:/Users/JAI/Desktop/webripper2.0/BENCHMARK.md).
+* Comprehensive benchmark results are tracked in [BENCHMARK.md](BENCHMARK.md).
 
 ---
 
-## 19. Semantic Exit Codes
-
-WebRipper returns deterministic semantic exit codes for automated CI/CD gating:
-
-| Code | Status | Meaning |
-|:---:|:---|:---|
-| **`0`** | `CLEAN` | Scan completed successfully with zero Critical or High findings. |
-| **`1`** | `FATAL_ERROR` | Syntax error, bad arguments, or unhandled exception. |
-| **`2`** | `HIGH_OR_CRITICAL` | One or more Critical or High severity vulnerabilities detected. |
-| **`3`** | `TARGET_UNREACHABLE`| Target host could not be reached, DNS failed, or connection refused. |
-| **`4`** | `RATE_LIMITED` | HTTP 429 Too Many Requests encountered during crawl or audit. |
-| **`5`** | `WAF_BLOCKED` | WAF/CDN challenge or blocking page encountered (Cloudflare, Akamai, etc.). |
-| **`6`** | `CANDIDATES_INCOMPLETE` | Candidate queue incomplete; unresolved leads remain, so the run is not clean. |
-
-> **Exit Code Priority Hierarchy**: $2 > 3 > 5 > 4 > 6 > 1 > 0$. If both a rate limit and a critical vulnerability occur, code `2` is returned.
-
----
-
-## 20. CI/CD Pipeline Integration (GitHub Actions)
+## 19. CI/CD Pipeline Integration (GitHub Actions)
 
 Integrate WebRipper Recon directly into your security regression testing pipeline:
 
@@ -606,16 +814,18 @@ jobs:
 
 ---
 
-## 21. Security & Legal Notice
+## 20. Security & Legal Notice
 
 WebRipper Recon 5.0 is designed strictly for **authorized security audits, defensive posture assessments, and vulnerability remediation** on systems, domains, and applications owned by you or where you possess explicit, written permission from the system owner.
 
 Unauthorized scanning, probing, or testing of third-party systems without prior authorization violates the Computer Fraud and Abuse Act (CFAA), the UK Computer Misuse Act, and international cybersecurity statutes.
 
+> **License**: this repository currently contains **no `LICENSE` file**, so no license terms are granted by this README; do not assume MIT or any other license until one is added.
+
 ---
 *WebRipper Recon 5.0 — Pure-CLI & Agent-Native Security Engineering.*
 
-## Live-execution red-team core
+## 21. Live-Execution Red-Team Core
 
 For operator-owned, lab, or explicitly authorized systems. Live actions
 execute for real (managed shell sessions, persistence install/remove,

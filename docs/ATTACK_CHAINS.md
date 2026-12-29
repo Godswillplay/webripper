@@ -4,7 +4,7 @@
 
 Real-world security breaches rarely result from a single isolated vulnerability. Instead, attackers chain multiple lower-severity weaknesses together to achieve high-impact outcomes (e.g. data breaches, administrative takeovers, or remote code execution).
 
-WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](file:///c:/Users/JAI/Desktop/webripper2.0/app/correlator.py)) analyzes findings across all 24 Python scanners plus external tools and synthesizes them into **17 composite attack chains**.
+WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](../app/correlator.py)) analyzes findings across all 31 scanner modules plus external tools and synthesizes them into **17 composite attack chains**.
 
 ---
 

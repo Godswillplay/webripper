@@ -524,6 +524,9 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--live-c2-host` | `127.0.0.1` | Lab C2 listener host (loopback/private allowlisted only) |
 | `--live-c2-port` | — | Lab C2 listener port (0 = ephemeral) |
 | `--live-c2-agent-id` | `lab-agent` | Lab C2 agent id |
+| `--live-cloud-target` | — | Authorized live cloud anonymous-exposure check target URL (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent) |
+| `--live-mobile-target` | — | Authorized live mobile app-domain URL for app-link verification checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET) |
+| `--live-container-target` | — | Authorized live Docker/kubelet/registry/Kubernetes API base URL for anonymous-exposure checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET) |
 
 #### Import, watch, intel, diff & retest
 
@@ -547,7 +550,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 * **SARIF & renderers**: `--sarif <path>` writes SARIF 2.1.0 (VERIFIED + LIKELY by default; `--sarif-all` adds POSSIBLE/INFO). `--renderers-dir <dir>` writes human-review drafts (HackerOne-style, CSV, GitHub/Jira issues; `--renderer-formats` selects) and never auto-submits.
 * **Sessions, auth, plans, skills, browser session**: `--session-db`/`--session-id`/`--resume` persist and resume scan state in SQLite without redoing completed scanner families. `--auth-context` + `--auth-contexts-file` define named auth contexts, validated via `--auth-probe-url`/`--auth-probe-marker`; `--browser-session <file>` imports an exported browser session (cookie-editor/EditThisCookie/Playwright storage state) as auth contexts, with values never written to reports. `--plan <file>` runs a YAML/JSON automation plan; `--skills-dir`, `--auto-skills` and `--list-skills` manage markdown skill packs that suggest/enable scanners.
 * **Template corpus**: `--template-dir` runs your YAML HTTP check templates; `--template-corpus` runs the built-in original corpus (44 checks), filtered by `--template-tags`, `--template-severity`, `--template-kev-only` and capped by `--template-budget`. `--no-template-clustering`/`--no-template-calibration` opt out of request deduplication and soft-404 host calibration.
-* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); the 15 provided-data specialist modules (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT, wireless, OSINT defense, physical, privacy, Web3, database, email security) are described by one registry (`app/specialist_registry.py`), can be combined without a target, and every report carries a `specialist_coverage` summary (ran / skipped / no-input per lane); `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.
+* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); the 15 specialist modules (provided-data, plus authorized live checks for cloud/mobile/container) (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT, wireless, OSINT defense, physical, privacy, Web3, database, email security) are described by one registry (`app/specialist_registry.py`), can be combined without a target, and every report carries a `specialist_coverage` summary (ran / skipped / no-input per lane); `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.
 * **JWT / OAuth / access / business-logic**: `--jwt`/`--no-jwt` and `--oauth`/`--no-oauth` are on by default (their active replays/probes need `--authorized`); `--access`/`--no-access` controls forwarding-header trust + SSRF canary checks; `--business-logic` is state-changing and opt-in only.
 * **Engagement memory, approvals, noise, import, client discovery**: runs are recorded per target in engagement memory (`--engagement-db`, `--no-engagement-memory` opts out; see `history` below). `--approval-policy` sets per-action-class policy (`passive`, `active-probe`, `state-changing` × `auto`/`ask`/`deny`) with `--approval-decider` recorded on decisions. `--noise {quiet,normal,loud}` and `--ua-rotation` shape request footprint (noise never loosens an explicit `--delay`). `--import <file>` (repeatable) imports HAR/raw-HTTP recorded traffic as scan surface; `--no-client-discovery` disables client-side JS/source-map discovery.
 * **Universal & live flags**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`/`--kill-switch-file`, `--beacon-*` and `--evasion-*` drive the universal lanes; the `--live-*` family plus `--cleanup` drives live execution (§21).
@@ -901,3 +904,35 @@ python -m app.main https://lab.example.com --mode redteam --redteam \
 WinRM is an interface stub (injectable transport, no bundled protocol).
 The lab C2 listener binds loopback/private allowlisted addresses only,
 and the agent refuses non-allowlisted controllers.
+
+### Live specialist checks (cloud / mobile / container)
+
+The cloud, mobile and container/K8s lanes also have authorized live
+modes: `--live-cloud-target <url>`, `--live-mobile-target <url>` and
+`--live-container-target <url>` (all repeatable, target optional — they
+combine with provided-data inputs and with each other). These are
+read-only `GET` checks, so they use the `active-probe` approval class
+instead of `state-changing`, but every other rail is the same:
+`--authorized`, a non-empty `--live-allowlist` covering every target
+(and every redirect hop), the approval gate, an audit log, the kill
+switch, and dry-run by default (`--live-execute` to actually send).
+Bounds: at most 20 targets and 64 requests per lane, 3 redirects,
+10s timeout, 256 KiB response cap. No credentials are ever sent;
+targets with userinfo or a query string (signed URLs) and cloud
+metadata endpoints are refused outright, and response bodies are never
+stored — findings record status, markers and counts only. Checks:
+cloud storage anonymous listing/read; mobile `assetlinks.json` /
+`apple-app-site-association` validity, signing fingerprints, app IDs,
+wildcard paths and cleartext app domains; Docker `/containers/json`,
+kubelet `/pods`, registry `/v2/_catalog`, Kubernetes `/api` + `/version`
+and `/metrics` anonymous exposure (no secret/exec endpoints, ever).
+Results land in each lane's report section under `live`
+(`dry_run`, `planned_requests`, `requests_made`, `checks`, `denied`,
+`audit`).
+
+```bash
+# Plan only (dry-run), then execute:
+python -m app.main --live-container-target http://127.0.0.1:2375 \
+  --authorized --live-allowlist 127.0.0.1 --json report.json
+#   ... same flags plus --live-execute
+```

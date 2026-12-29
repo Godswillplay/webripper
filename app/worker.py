@@ -202,6 +202,10 @@ class RipperWorker(threading.Thread):
                 prompt_fn=self._approval_prompt,
                 decider=getattr(self.settings, "approval_decider", "operator"),
             )
+            # Live specialist lanes share this gate so their active-probe
+            # decisions land in the report's approval_gates section.
+            self.settings._approval_gate = self._approval_gate
+            self.settings._approval_prompt = self._approval_prompt
             import_files = list(getattr(self.settings, "import_files", []) or [])
             if import_files:
                 try:
@@ -951,6 +955,7 @@ class RipperWorker(threading.Thread):
                         "truncated": meta.get("truncated", False),
                         "errors": meta.get("errors", []),
                         "summary": meta.get("summary", {}),
+                        "live": meta.get("live", {}),
                     }
                     break
         except Exception as exc:
@@ -1692,6 +1697,7 @@ class RipperWorker(threading.Thread):
 
         # Opt-in mobile artifact lane: offline Android/iOS package analysis.
         if (getattr(cfg, "mobile_artifact", "") or "").strip() or \
+                getattr(cfg, "live_mobile_targets", None) or \
                 active_set & {"mobile", "apk", "ipa"}:
             try:
                 from .mobile import MobileScanner
@@ -1701,6 +1707,7 @@ class RipperWorker(threading.Thread):
 
         # Opt-in container/Kubernetes lane: offline Dockerfile/compose/K8s audit.
         if (getattr(cfg, "container_k8s_dir", "") or "").strip() or \
+                getattr(cfg, "live_container_targets", None) or \
                 active_set & {"container_k8s", "container-k8s", "k8s",
                               "kubernetes", "container"}:
             try:
@@ -1793,10 +1800,12 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
-        # Opt-in cloud / network-AD / crypto-TLS lanes: provided data only,
+        # Opt-in cloud / network-AD / crypto-TLS lanes: provided data
+        # (cloud also has authorized live checks),
         # offline (previously reachable only via --universal-input or not
         # at all; now first-class like every other specialist lane).
         if (getattr(cfg, "cloud_paths", None) or
+                getattr(cfg, "live_cloud_targets", None) or
                 active_set & {"cloud", "cloud_posture", "cloud-posture",
                               "aws", "azure", "gcp"}):
             try:

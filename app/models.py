@@ -328,6 +328,11 @@ class RipperSettings:
     live_c2_host: str = "127.0.0.1"
     live_c2_port: int = 0
     live_c2_agent_id: str = "lab-agent"
+    # Authorized live specialist checks (cloud/mobile/container): read-only
+    # GETs, dry-run unless live_execute, allowlist+authorized+approval gated
+    live_cloud_targets: List[str] = field(default_factory=list)
+    live_mobile_targets: List[str] = field(default_factory=list)
+    live_container_targets: List[str] = field(default_factory=list)
     live_c2_token: str = ""       # never serialized in to_dict
     enable_dedup: bool = True     # SimHash clustering and submission quality guard
     feedback_profile: str = ""    # Local feedback profile name (suppression & downranking)
@@ -506,6 +511,12 @@ class RipperSettings:
             "live_c2_host": self.live_c2_host,
             "live_c2_port": self.live_c2_port,
             "live_c2_agent_id": self.live_c2_agent_id,
+            "live_cloud_targets": [_redact_urlish(u)
+                                   for u in self.live_cloud_targets],
+            "live_mobile_targets": [_redact_urlish(u)
+                                    for u in self.live_mobile_targets],
+            "live_container_targets": [_redact_urlish(u)
+                                       for u in self.live_container_targets],
             "enable_dedup": self.enable_dedup,
             "feedback_profile": self.feedback_profile,
             "hypothesis_planner_enabled": self.hypothesis_planner_enabled,

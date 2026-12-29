@@ -553,6 +553,18 @@ def _validate_root_opts(opts: Any) -> List[str]:
                             _VALID_LIVE_PERSISTENCE)
         except ValueError as exc:
             errors.append(str(exc))
+    for _attr, _flag in (("live_cloud_targets", "--live-cloud-target"),
+                         ("live_mobile_targets", "--live-mobile-target"),
+                         ("live_container_targets",
+                          "--live-container-target")):
+        _clean = []
+        for _raw in getattr(opts, _attr, []) or []:
+            try:
+                from .live_specialists import normalize_live_target
+                _clean.append(normalize_live_target(_raw))
+            except ValueError as exc:
+                errors.append(f"{_flag}: {exc}")
+        setattr(opts, _attr, _clean)
     if opts.sarif_all and not opts.sarif_output and not (
             opts.output and opts.output.lower().endswith(".sarif")):
         errors.append("--sarif-all requires --sarif (or -o <file>.sarif); "
@@ -576,7 +588,8 @@ def _validate_root_opts(opts: Any) -> List[str]:
             "live_persistence_types", "live_persistence_command",
             "live_public_key", "live_cleanup_registry",
             "live_recording_path", "live_c2_host", "live_c2_port",
-            "live_c2_agent_id", "noise_profile", "ua_rotation",
+            "live_c2_agent_id", "live_cloud_targets", "live_mobile_targets",
+            "live_container_targets", "noise_profile", "ua_rotation",
             "approval_policy", "approval_decider", "import_files",
             "scan_client_discovery", "quiet", "headless",
         }
@@ -918,6 +931,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--live-c2-host", dest="live_c2_host", default="127.0.0.1", help="Lab C2 listener host (loopback/private allowlisted only)")
     p.add_argument("--live-c2-port", dest="live_c2_port", type=_int_range(0, 65535, "--live-c2-port"), default=0, help="Lab C2 listener port (0 = ephemeral)")
     p.add_argument("--live-c2-agent-id", dest="live_c2_agent_id", default="lab-agent", help="Lab C2 agent id")
+    p.add_argument("--live-cloud-target", dest="live_cloud_targets", action="append", default=[], metavar="URL", help="Authorized live cloud anonymous-exposure check target URL (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent)")
+    p.add_argument("--live-mobile-target", dest="live_mobile_targets", action="append", default=[], metavar="URL", help="Authorized live mobile app-domain URL for app-link verification checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET)")
+    p.add_argument("--live-container-target", dest="live_container_targets", action="append", default=[], metavar="URL", help="Authorized live Docker/kubelet/registry/Kubernetes API base URL for anonymous-exposure checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET)")
     p.add_argument("--noise", dest="noise_profile", choices=["quiet", "normal", "loud"], default="normal", help="Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay")
     p.add_argument("--ua-rotation", dest="ua_rotation", action="store_true", help="Rotate User-Agent between requests (default: off, stable identity)")
     p.add_argument("--approval-policy", dest="approval_policy", default="", help="Approval policy per action class, e.g. 'active-probe=ask,state-changing=deny' (classes: passive, active-probe, state-changing; policies: auto, ask, deny)")
@@ -1688,7 +1704,15 @@ def run_cli(args: Optional[List[str]] = None) -> int:
         _lanes = _specialist_only_lanes(opts)
         if len(_lanes) > 1 or (_lanes and getattr(opts, "whitebox_source_dir", "")):
             return _execute_combined_specialists_only(opts, _lanes)
-        if len(_lanes) == 1 and _lanes[0] in ("cloud", "network_ad", "crypto_tls"):
+        if len(_lanes) == 1 and (
+                _lanes[0] in ("cloud", "network_ad", "crypto_tls")
+                or (_lanes[0] == "mobile"
+                    and getattr(opts, "live_mobile_targets", None))
+                or (_lanes[0] == "container_k8s"
+                    and getattr(opts, "live_container_targets", None))):
+            # mobile/container with only provided data keep their
+            # dedicated executors below; live targets route here so the
+            # rails + report section are shared.
             return _execute_specialist_only(opts, _lanes[0])
     if getattr(opts, "whitebox_source_dir", "") and not primary_url and not opts.urls:
         return _execute_whitebox_only(opts)
@@ -2229,7 +2253,7 @@ def _specialist_only_lanes(opts) -> List[str]:
 
 def _specialist_settings(opts) -> RipperSettings:
     """Settings carrying every specialist input from the CLI namespace."""
-    return RipperSettings(
+    settings = RipperSettings(
         url="",
         output_dir=getattr(opts, "out_dir", "") or "",
         profile=getattr(opts, "profile", "standard") or "standard",
@@ -2260,7 +2284,29 @@ def _specialist_settings(opts) -> RipperSettings:
             opts, "supply_chain_registry_catalog", "") or "",
         supply_chain_advisory_feed=getattr(
             opts, "supply_chain_advisory_feed", "") or "",
+        authorized=bool(getattr(opts, "authorized", False)),
+        live_execute=bool(getattr(opts, "live_execute", False)),
+        live_allowlist=getattr(opts, "live_allowlist", "") or "",
+        live_cloud_targets=list(getattr(opts, "live_cloud_targets", [])
+                                or []),
+        live_mobile_targets=list(getattr(opts, "live_mobile_targets", [])
+                                 or []),
+        live_container_targets=list(
+            getattr(opts, "live_container_targets", []) or []),
+        approval_policy=getattr(opts, "approval_policy", "") or "",
+        approval_decider=getattr(opts, "approval_decider", "operator")
+        or "operator",
+        audit_log_path=getattr(opts, "audit_log_path", "") or "",
+        kill_switch_file=getattr(opts, "kill_switch_file", "") or "",
+        kill_switch=bool(getattr(opts, "kill_switch", False)),
     )
+    from .approvals import ApprovalGate
+    settings._approval_gate = ApprovalGate(
+        settings.approval_policy or None,
+        prompt_fn=(_approval_prompt
+                   if "ask" in (settings.approval_policy or "") else None),
+        decider=settings.approval_decider)
+    return settings
 
 
 def _specialist_scanner(lane_id: str, rip_report, settings):
@@ -2386,6 +2432,9 @@ def _run_specialist_lanes(opts, lane_ids: List[str]) -> int:
         setattr(report, field_name, section)
     report.specialist_coverage = build_specialist_coverage(
         report, settings=settings)
+    gate = getattr(settings, "_approval_gate", None)
+    if gate is not None:
+        report.approval_gates = gate.to_dict()
     out_html, out_json = _write_specialist_report(opts, report)
     if not getattr(opts, "quiet", False):
         for result in results:
@@ -2612,6 +2661,9 @@ def _execute_whitebox_only(opts) -> int:
         live_c2_host=getattr(opts, "live_c2_host", "127.0.0.1") or "127.0.0.1",
         live_c2_port=int(getattr(opts, "live_c2_port", 0) or 0),
         live_c2_agent_id=getattr(opts, "live_c2_agent_id", "lab-agent") or "lab-agent",
+        live_cloud_targets=list(getattr(opts, "live_cloud_targets", []) or []),
+        live_mobile_targets=list(getattr(opts, "live_mobile_targets", []) or []),
+        live_container_targets=list(getattr(opts, "live_container_targets", []) or []),
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",
@@ -3476,6 +3528,9 @@ def _scan_target(
         live_c2_host=getattr(opts, "live_c2_host", "127.0.0.1") or "127.0.0.1",
         live_c2_port=int(getattr(opts, "live_c2_port", 0) or 0),
         live_c2_agent_id=getattr(opts, "live_c2_agent_id", "lab-agent") or "lab-agent",
+        live_cloud_targets=list(getattr(opts, "live_cloud_targets", []) or []),
+        live_mobile_targets=list(getattr(opts, "live_mobile_targets", []) or []),
+        live_container_targets=list(getattr(opts, "live_container_targets", []) or []),
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",

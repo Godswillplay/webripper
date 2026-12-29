@@ -68,9 +68,10 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="cloud", title="Cloud posture (AWS/Azure/GCP)",
         module="app.cloud", entry_point="CloudScanner",
-        input_kind="posture JSON/YAML file or snapshot/IaC directory",
-        cli_flags=("--cloud", "--cloud-posture"),
-        settings_fields=("cloud_paths",),
+        input_kind="posture JSON/YAML file or snapshot/IaC directory, "
+                   "or live cloud endpoint URL (authorized, dry-run default)",
+        cli_flags=("--cloud", "--cloud-posture", "--live-cloud-target"),
+        settings_fields=("cloud_paths", "live_cloud_targets"),
         report_field="cloud", scanner_names=("cloud_posture", "cloud"),
         aliases=("cloud-posture", "aws", "azure", "gcp"),
         universal_keys=("cloud",),
@@ -78,9 +79,10 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="mobile", title="Mobile app static analysis",
         module="app.mobile", entry_point="MobileScanner",
-        input_kind="Android/iOS package, directory, or config file",
-        cli_flags=("--mobile-artifact", "--mobile"),
-        settings_fields=("mobile_artifact",),
+        input_kind="Android/iOS package, directory, or config file, "
+                   "or live app domain URL (authorized, dry-run default)",
+        cli_flags=("--mobile-artifact", "--mobile", "--live-mobile-target"),
+        settings_fields=("mobile_artifact", "live_mobile_targets"),
         report_field="mobile", scanner_names=("mobile",),
         aliases=("apk", "ipa"),
     ),
@@ -106,9 +108,12 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="container_k8s", title="Container & Kubernetes audit",
         module="app.container_k8s", entry_point="ContainerK8sScanner",
-        input_kind="Dockerfile/image-config/compose/K8s manifest file or directory",
-        cli_flags=("--container-k8s-dir", "--container-dir"),
-        settings_fields=("container_k8s_dir",),
+        input_kind="Dockerfile/image-config/compose/K8s manifest file or "
+                   "directory, or live Docker/kubelet/registry/K8s API URL "
+                   "(authorized, dry-run default)",
+        cli_flags=("--container-k8s-dir", "--container-dir",
+                   "--live-container-target"),
+        settings_fields=("container_k8s_dir", "live_container_targets"),
         report_field="container_k8s", scanner_names=("container_k8s",),
         aliases=("container-k8s", "k8s", "kubernetes", "container"),
     ),

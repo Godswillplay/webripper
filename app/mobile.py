@@ -1876,12 +1876,40 @@ class MobileScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
         artifact = (getattr(self._settings, "mobile_artifact", "") or "").strip()
-        if not artifact:
+        live_targets = [str(t) for t in
+                        (getattr(self._settings, "live_mobile_targets", [])
+                         or []) if str(t or "").strip()]
+        if not artifact and not live_targets:
             return self._build_result(start, enabled=False, findings_count=0)
-        analysis = analyze_mobile_artifact(artifact)
-        for finding in analysis.findings:
-            self._add_finding(finding)
-        payload = analysis.to_dict()
+        if artifact:
+            analysis = analyze_mobile_artifact(artifact)
+            for finding in analysis.findings:
+                self._add_finding(finding)
+            payload = analysis.to_dict()
+        else:
+            payload = {
+                "artifact_path": "", "platform": "unknown",
+                "package_id": "", "version_name": "", "min_sdk": None,
+                "target_sdk": None, "min_os_version": "",
+                "permissions": [], "exported_components": [],
+                "url_schemes": [], "associated_domains": [],
+                "network_config": {}, "discovered_urls": [],
+                "files_examined": 0, "skipped_files": 0,
+                "truncated": False, "errors": [], "summary": {},
+            }
+        live_meta: Dict[str, Any] = {}
+        if live_targets:
+            from .live_specialists import (LiveCheckContext,
+                                           live_denied_metadata)
+            live_ctx = LiveCheckContext.from_settings(self._settings)
+            try:
+                live_result = analyze_mobile_live(live_targets, ctx=live_ctx)
+                for finding in live_result.findings:
+                    self._add_finding(finding)
+                live_meta = live_result.metadata.get("live") or {}
+            except Exception as exc:  # rails denial recorded, not a crash
+                live_meta = live_denied_metadata(
+                    "mobile", "live_mobile", live_targets, exc, live_ctx)
         return self._build_result(
             start,
             enabled=True,
@@ -1903,4 +1931,205 @@ class MobileScanner(BaseScanner):
             truncated=payload["truncated"],
             errors=payload["errors"],
             summary=payload["summary"],
+            live=live_meta,
         )
+
+
+# ---------------------------------------------------------------------------
+# Authorized live checks (bounded, approval-gated; see live_specialists)
+# ---------------------------------------------------------------------------
+
+_ASSETLINKS_PATH = "/.well-known/assetlinks.json"
+_AASA_PATH = "/.well-known/apple-app-site-association"
+_FINGERPRINT_RE = re.compile(r"^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$")
+
+
+def _mobile_live_urls(targets) -> List[str]:
+    from .live_specialists import normalize_live_target
+    from urllib.parse import urlparse as _up, urlunparse as _uu
+    urls: List[str] = []
+    for raw in targets or []:
+        url = normalize_live_target(raw)
+        parsed = _up(url)
+        if parsed.path in (_ASSETLINKS_PATH, _AASA_PATH):
+            urls.append(url)
+        else:
+            origin = _uu((parsed.scheme, parsed.netloc, "", "", "", ""))
+            urls.append(origin + _ASSETLINKS_PATH)
+            urls.append(origin + _AASA_PATH)
+    return list(dict.fromkeys(urls))
+
+
+def analyze_mobile_live(targets, ctx=None, transport=None) -> ScanResult:
+    """Live app-link verification check on operator-named app domains.
+
+    Fetches ``/.well-known/assetlinks.json`` (Android App Links) and
+    ``/.well-known/apple-app-site-association`` (iOS Universal Links)
+    with bounded read-only GETs and validates their shape: SPA-fallback
+    HTML, missing signing fingerprints, missing app IDs and wildcard
+    path claims are findings; a cleartext-http app domain is flagged
+    because app-link verification requires https.  Raises on rails
+    denial; scanners record that as ``denied``.
+    """
+    from .live_specialists import LiveCheckContext, LiveChecker
+    from urllib.parse import urlparse as _up
+    ctx = ctx or LiveCheckContext()
+    checker = LiveChecker("mobile", "live_mobile", ctx, transport)
+    planned = _mobile_live_urls(list(targets or []))
+    checker.prepare(list(targets or []), planned)
+    started = time.time()
+    findings: List[Finding] = []
+    by_origin: Dict[str, Dict[str, Any]] = {}
+    for url in planned:
+        resp = checker.get(url)
+        if resp is None:
+            continue
+        parsed = _up(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        slot = by_origin.setdefault(origin, {})
+        kind = "assetlinks" if url.endswith(_ASSETLINKS_PATH) else "aasa"
+        slot[kind] = resp
+        if resp.status != 200:
+            continue
+        ctype = resp.header("Content-Type").lower()
+        try:
+            doc = json.loads(resp.text)
+        except (ValueError, RecursionError):
+            doc = None
+        if kind == "assetlinks":
+            if not isinstance(doc, list) or "json" not in ctype:
+                findings.append(checker.finding(
+                    Severity.LOW, "mobile.live.assetlinks_invalid",
+                    f"assetlinks.json is not valid Digital Asset Links JSON: {url}",
+                    "Android App Links verification will fail: the "
+                    "well-known file is not a JSON statement list "
+                    "(an SPA HTML fallback is the usual cause).",
+                    url=url, category="mobile",
+                    evidence=f"status=200 content-type={ctype[:80]} "
+                             f"bytes={len(resp.body)}",
+                    remediation="Serve a JSON statement list at "
+                                "/.well-known/assetlinks.json with "
+                                "Content-Type application/json."))
+                continue
+            for entry in doc[:50]:
+                if not isinstance(entry, dict):
+                    continue
+                relations = entry.get("relation") or []
+                target = entry.get("target") or {}
+                if not isinstance(target, dict):
+                    target = {}
+                if "delegate_permission/common.handle_all_urls" in relations:
+                    fingerprints = target.get(
+                        "sha256_cert_fingerprints") or []
+                    if not fingerprints:
+                        findings.append(checker.finding(
+                            Severity.MEDIUM,
+                            "mobile.live.assetlinks_no_fingerprint",
+                            f"assetlinks handle_all_urls without signing fingerprint: {url}",
+                            "The statement delegates all URLs to an app "
+                            "but lists no sha256_cert_fingerprints, so "
+                            "Android cannot verify the app signing key.",
+                            url=url, category="mobile",
+                            evidence=f"package={str(target.get('package_name') or '')[:80]}",
+                            remediation="Add the release signing "
+                                        "certificate SHA-256 fingerprint."))
+                    elif not any(_FINGERPRINT_RE.match(str(fp).strip())
+                                 for fp in fingerprints):
+                        findings.append(checker.finding(
+                            Severity.LOW,
+                            "mobile.live.assetlinks_bad_fingerprint",
+                            f"assetlinks fingerprint format invalid: {url}",
+                            "No sha256_cert_fingerprints entry matches "
+                            "the colon-separated SHA-256 format Android "
+                            "expects; verification will fail.",
+                            url=url, category="mobile",
+                            evidence=f"fingerprints={len(fingerprints)}",
+                            remediation="Use uppercase colon-separated "
+                                        "SHA-256 fingerprints."))
+                    if not target.get("package_name"):
+                        findings.append(checker.finding(
+                            Severity.LOW,
+                            "mobile.live.assetlinks_no_package",
+                            f"assetlinks statement without package_name: {url}",
+                            "A handle_all_urls statement names no Android "
+                            "package, so it delegates to nothing verifiable.",
+                            url=url, category="mobile",
+                            remediation="Set target.package_name."))
+        else:  # AASA
+            applinks = doc.get("applinks") if isinstance(doc, dict) else None
+            if not isinstance(applinks, dict) or "json" not in ctype:
+                findings.append(checker.finding(
+                    Severity.LOW, "mobile.live.aasa_invalid",
+                    f"apple-app-site-association is not valid AASA JSON: {url}",
+                    "iOS Universal Links verification will fail: the "
+                    "well-known file is not JSON with an applinks object.",
+                    url=url, category="mobile",
+                    evidence=f"status=200 content-type={ctype[:80]} "
+                             f"bytes={len(resp.body)}",
+                    remediation="Serve AASA JSON at "
+                                "/.well-known/apple-app-site-association "
+                                "with Content-Type application/json."))
+                continue
+            details = applinks.get("details") or []
+            for detail in details[:50] if isinstance(details, list) else []:
+                if not isinstance(detail, dict):
+                    continue
+                if not (detail.get("appID") or detail.get("appIDs")):
+                    findings.append(checker.finding(
+                        Severity.MEDIUM, "mobile.live.aasa_no_app_id",
+                        f"AASA detail without appID: {url}",
+                        "A Universal Links detail entry names no appID, "
+                        "so iOS cannot bind the domain to the app.",
+                        url=url, category="mobile",
+                        remediation="Set appID to <TeamID>.<bundle-id>."))
+                paths = detail.get("paths") or []
+                components = detail.get("components") or []
+                broad = any(str(p).strip() in ("*", "/*")
+                            for p in paths if isinstance(p, str))
+                broad = broad or any(
+                    isinstance(c, dict)
+                    and str(c.get("/") or "").strip() in ("*", "/*")
+                    for c in components if isinstance(components, list))
+                if broad:
+                    findings.append(checker.finding(
+                        Severity.LOW, "mobile.live.aasa_broad_paths",
+                        f"AASA claims every path on the domain: {url}",
+                        "Universal Links paths/components match '*', so "
+                        "every URL on this domain opens the app, "
+                        "including paths meant for the web.",
+                        url=url, category="mobile",
+                        remediation="Scope paths/components to the app's "
+                                    "own routes."))
+    for origin, slot in by_origin.items():
+        statuses = {k: v.status for k, v in slot.items()}
+        if len(slot) == 2 and all(s == 404 for s in statuses.values()):
+            findings.append(checker.finding(
+                Severity.LOW, "mobile.live.applink_files_missing",
+                f"No app-link verification files on {origin}",
+                "Both assetlinks.json and apple-app-site-association "
+                "returned 404; Android App Links / iOS Universal Links "
+                "cannot verify this domain (deep links fall back to "
+                "browser/chooser, and lookalike apps can claim the "
+                "custom-scheme surface).",
+                url=origin, category="mobile", confidence="POSSIBLE",
+                evidence=f"statuses={statuses}",
+                remediation="Publish the well-known verification files "
+                            "for the platforms the app ships on."))
+        if origin.startswith("http://") and slot:
+            findings.append(checker.finding(
+                Severity.MEDIUM, "mobile.live.cleartext",
+                f"Mobile app domain served over cleartext http: {origin}",
+                "App-link verification files and any app API traffic on "
+                "this origin are cleartext; Android/iOS verification "
+                "requires https and the content can be rewritten in "
+                "transit.",
+                url=origin, category="mobile",
+                evidence=f"statuses={statuses}",
+                remediation="Serve the app domain over https and redirect "
+                            "http to https."))
+    return ScanResult(
+        scanner_name="mobile",
+        description="Authorized live mobile app-link verification checks "
+                    "(read-only GET, observed tier)",
+        scan_time=time.time() - started, findings=findings,
+        metadata={"tier": "observed", "live": checker.metadata()})

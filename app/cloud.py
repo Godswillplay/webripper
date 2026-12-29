@@ -1891,7 +1891,10 @@ class CloudScanner:
         started = time.time()
         paths = [str(p) for p in
                  (getattr(self._settings, "cloud_paths", []) or [])]
-        if not paths:
+        live_targets = [str(t) for t in
+                        (getattr(self._settings, "live_cloud_targets", [])
+                         or []) if str(t or "").strip()]
+        if not paths and not live_targets:
             return ScanResult(scanner_name="cloud_posture",
                               description=self.description,
                               scan_time=time.time() - started,
@@ -1925,6 +1928,18 @@ class CloudScanner:
                 continue
             findings.extend(result.findings)
             sources.append(path)
+        live_meta: Dict[str, Any] = {}
+        if live_targets:
+            from .live_specialists import (LiveCheckContext,
+                                           live_denied_metadata)
+            live_ctx = LiveCheckContext.from_settings(self._settings)
+            try:
+                live_result = analyze_cloud_live(live_targets, ctx=live_ctx)
+                findings.extend(live_result.findings)
+                live_meta = live_result.metadata.get("live") or {}
+            except Exception as exc:  # rails denial recorded, not a crash
+                live_meta = live_denied_metadata(
+                    "cloud", "live_cloud", live_targets, exc, live_ctx)
         return ScanResult(
             scanner_name="cloud_posture",
             description=self.description,
@@ -1937,4 +1952,89 @@ class CloudScanner:
                             "findings": len(findings)},
                 "providers": providers, "sources": sources,
                 "files_examined": files_examined, "errors": errors,
+                "live": live_meta,
             })
+
+
+# ---------------------------------------------------------------------------
+# Authorized live checks (bounded, approval-gated; see live_specialists)
+# ---------------------------------------------------------------------------
+
+_CLOUD_LISTING_MARKERS = (
+    ("ListBucketResult", "S3-style bucket listing"),
+    ("ListAllMyBucketsResult", "S3-style bucket enumeration"),
+    ("EnumerationResults", "Azure Blob container listing"),
+    ('"storage#objects"', "GCS object listing"),
+    ('"storage#buckets"', "GCS bucket listing"),
+)
+_CLOUD_HEADER_MARKERS = ("x-amz-", "x-goog-", "x-ms-", "x-azure")
+_CLOUD_HOST_MARKERS = ("s3.amazonaws.com", ".s3.", "blob.core.windows.net",
+                       "storage.googleapis.com", "storage.cloud.google.com")
+
+
+def analyze_cloud_live(targets, ctx=None, transport=None) -> ScanResult:
+    """Anonymous-exposure check of operator-named cloud endpoints.
+
+    One bounded GET per target, no credentials sent.  A 200 with a storage
+    listing marker is a public listing; a 200 from a recognisable cloud
+    storage endpoint is anonymously readable; 401/403 is recorded as an
+    observation, not a finding.  Response bodies are never stored.
+    Raises PermissionError/KillSwitchEngaged/ValueError when the rails
+    deny the lane (dry-run included); scanners record that as ``denied``.
+    """
+    from .live_specialists import LiveCheckContext, LiveChecker
+    ctx = ctx or LiveCheckContext()
+    checker = LiveChecker("cloud", "live_cloud", ctx, transport)
+    checker.prepare(list(targets or []), list(targets or []))
+    started = time.time()
+    findings: List[Finding] = []
+    for url in checker.targets:
+        resp = checker.get(url)
+        if resp is None:
+            continue
+        text = resp.text
+        listing = next((label for marker, label in _CLOUD_LISTING_MARKERS
+                        if marker in text), "")
+        header_names = [k.lower() for k in (resp.headers or {})]
+        cloudish = (
+            any(h.startswith(_CLOUD_HEADER_MARKERS) for h in header_names)
+            or any(m in url for m in _CLOUD_HOST_MARKERS))
+        if resp.status == 200 and listing:
+            count = text.count("<Contents>") + text.count("<Blob>")
+            findings.append(checker.finding(
+                Severity.HIGH, "cloud.live.public_listing",
+                f"Cloud storage listing anonymously readable: {url}",
+                f"Unauthenticated GET returned a {listing}; anyone can "
+                "enumerate the objects in this storage container.",
+                url=url, category="cloud",
+                evidence=f"status=200 listing={listing} entries>={count} "
+                         f"bytes={len(resp.body)}",
+                remediation="Block public access / remove anonymous list "
+                            "permission on the bucket/container."))
+        elif resp.status == 200 and cloudish:
+            findings.append(checker.finding(
+                Severity.MEDIUM, "cloud.live.anonymous_read",
+                f"Cloud endpoint anonymously readable: {url}",
+                "Unauthenticated GET succeeded against a recognisable "
+                "cloud storage endpoint; verify this object/container is "
+                "intended to be public.",
+                url=url, category="cloud",
+                evidence=f"status=200 bytes={len(resp.body)} "
+                         f"content-type={resp.header('Content-Type')[:80]}",
+                remediation="Require authentication or signed URLs unless "
+                            "public read is intentional."))
+        elif resp.status == 200:
+            findings.append(checker.finding(
+                Severity.LOW, "cloud.live.anonymous_read_generic",
+                f"Endpoint anonymously readable: {url}",
+                "Unauthenticated GET succeeded; no cloud storage markers "
+                "were seen, so this may be intentionally public content.",
+                url=url, category="cloud", confidence="POSSIBLE",
+                evidence=f"status=200 bytes={len(resp.body)}",
+                remediation="Confirm anonymous read is intended."))
+    return ScanResult(
+        scanner_name="cloud_posture",
+        description="Authorized live cloud anonymous-exposure checks "
+                    "(read-only GET, observed tier)",
+        scan_time=time.time() - started, findings=findings,
+        metadata={"tier": "observed", "live": checker.metadata()})

@@ -30,6 +30,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "javascript": "passive", "client_discovery": "passive",
     "forms": "passive", "cookies": "passive", "emails": "passive",
     "cves": "passive", "whitebox": "passive", "mobile": "passive", "zap": "passive",
+    "cloud": "passive", "container_k8s": "passive",
     # Network requests without intended mutation.
     "crawler": "active-probe", "endpoints": "active-probe",
     "paths": "active-probe", "cors": "active-probe",
@@ -44,6 +45,10 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "templates": "active-probe", "validator": "active-probe",
     "chains": "active-probe", "external_tools": "active-probe",
     "retest": "active-probe",
+    # Authorized live specialist checks: read-only GETs, no mutation.
+    "live_cloud": "active-probe",
+    "live_mobile": "active-probe",
+    "live_container_k8s": "active-probe",
     # Intended or likely mutation of target state.
     "business_logic": "state-changing",
     "stored_xss": "state-changing",
@@ -149,6 +154,14 @@ class ApprovalGate:
         self.decisions: List[Dict[str, Any]] = []
         self._ask_cache: Dict[str, bool] = {}
         self._lock = threading.Lock()
+
+    # A gate is shared state (one decision log per run); copying settings
+    # that carry a gate must keep the same gate, not clone its lock.
+    def __copy__(self) -> "ApprovalGate":
+        return self
+
+    def __deepcopy__(self, memo: Any) -> "ApprovalGate":
+        return self
 
     def check(self, action_name: str,
               action_class: Optional[str] = None) -> bool:

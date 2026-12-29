@@ -2172,19 +2172,199 @@ class ContainerK8sScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
         local_dir = (getattr(self._settings, "container_k8s_dir", "") or "").strip()
-        if not local_dir:
+        live_targets = [str(t) for t in
+                        (getattr(self._settings, "live_container_targets", [])
+                         or []) if str(t or "").strip()]
+        if not local_dir and not live_targets:
             return self._build_result(start, enabled=False, findings_count=0,
                                       summary={})
-        analysis = analyze_container_k8s(local_dir)
-        for finding in analysis.findings:
-            self._add_finding(finding)
-        return self._build_result(
-            start,
-            enabled=True,
-            source=analysis.source,
-            files_examined=analysis.files_examined,
-            skipped_files=analysis.skipped_files,
-            truncated=analysis.truncated,
-            errors=analysis.errors,
-            summary=analysis.summary,
-        )
+        if local_dir:
+            analysis = analyze_container_k8s(local_dir)
+            for finding in analysis.findings:
+                self._add_finding(finding)
+            meta = {
+                "source": analysis.source,
+                "files_examined": analysis.files_examined,
+                "skipped_files": analysis.skipped_files,
+                "truncated": analysis.truncated,
+                "errors": analysis.errors,
+                "summary": analysis.summary,
+            }
+        else:
+            meta = {"source": "", "files_examined": 0, "skipped_files": 0,
+                    "truncated": False, "errors": [], "summary": {}}
+        live_meta: Dict[str, Any] = {}
+        if live_targets:
+            from .live_specialists import (LiveCheckContext,
+                                           live_denied_metadata)
+            live_ctx = LiveCheckContext.from_settings(self._settings)
+            try:
+                live_result = analyze_container_live(live_targets,
+                                                     ctx=live_ctx)
+                for finding in live_result.findings:
+                    self._add_finding(finding)
+                live_meta = live_result.metadata.get("live") or {}
+            except Exception as exc:  # rails denial recorded, not a crash
+                live_meta = live_denied_metadata(
+                    "container_k8s", "live_container_k8s", live_targets,
+                    exc, live_ctx)
+        return self._build_result(start, enabled=True, live=live_meta, **meta)
+
+
+# ---------------------------------------------------------------------------
+# Authorized live checks (bounded, approval-gated; see live_specialists)
+# ---------------------------------------------------------------------------
+
+# Fixed read-only discovery surface.  Deliberately excludes anything that
+# returns secrets or can mutate/execute (no /api/v1/secrets, no exec/logs,
+# no Docker POST endpoints): anonymous *exposure* is the check, and the
+# response bodies are reduced to markers/counts, never stored.
+_CONTAINER_LIVE_PATHS = (
+    "/version", "/api", "/healthz", "/v2/", "/v2/_catalog",
+    "/containers/json", "/pods", "/metrics",
+)
+
+
+def _container_live_urls(targets) -> List[str]:
+    from .live_specialists import normalize_live_target
+    from urllib.parse import urlparse as _up, urlunparse as _uu
+    urls: List[str] = []
+    for raw in targets or []:
+        url = normalize_live_target(raw)
+        parsed = _up(url)
+        if parsed.path.rstrip("/") in _CONTAINER_LIVE_PATHS or \
+                parsed.path in _CONTAINER_LIVE_PATHS:
+            urls.append(url)
+        else:
+            origin = _uu((parsed.scheme, parsed.netloc, "", "", "", ""))
+            base = origin + parsed.path.rstrip("/")
+            urls.extend(base + p for p in _CONTAINER_LIVE_PATHS)
+    return list(dict.fromkeys(urls))
+
+
+def _json_doc(resp) -> Any:
+    try:
+        return json.loads(resp.text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def analyze_container_live(targets, ctx=None, transport=None) -> ScanResult:
+    """Anonymous-exposure check of Docker / kubelet / registry / K8s APIs.
+
+    Bounded read-only GETs against a fixed discovery surface on
+    operator-named base URLs.  Findings require content markers (JSON
+    shape / metric exposition), so soft-404 HTML cannot false-positive.
+    Raises on rails denial; scanners record that as ``denied``.
+    """
+    from .live_specialists import LiveCheckContext, LiveChecker
+    from urllib.parse import urlparse as _up
+    ctx = ctx or LiveCheckContext()
+    checker = LiveChecker("container_k8s", "live_container_k8s", ctx,
+                          transport)
+    planned = _container_live_urls(list(targets or []))
+    checker.prepare(list(targets or []), planned)
+    started = time.time()
+    findings: List[Finding] = []
+    for url in planned:
+        resp = checker.get(url)
+        if resp is None or resp.status != 200:
+            continue
+        path = _up(url).path
+        doc = _json_doc(resp)
+        if path.endswith("/containers/json") and isinstance(doc, list):
+            findings.append(checker.finding(
+                Severity.HIGH, "container.live.docker_containers_anonymous",
+                f"Docker container list anonymously readable: {url}",
+                "Unauthenticated GET /containers/json returned the "
+                "container inventory; an exposed Docker API is "
+                "effectively host root once write access is reached.",
+                url=url, category="container_k8s",
+                evidence=f"status=200 containers={len(doc)}",
+                remediation="Bind the Docker daemon to the unix socket "
+                            "or require TLS client certificates; never "
+                            "expose 2375."))
+        elif path.endswith("/pods") and isinstance(doc, dict) and \
+                (doc.get("kind") == "PodList"
+                 or isinstance(doc.get("items"), list)):
+            items = doc.get("items") or []
+            findings.append(checker.finding(
+                Severity.HIGH, "container.live.kubelet_pods_anonymous",
+                f"Kubelet pod list anonymously readable: {url}",
+                "Unauthenticated GET /pods returned the node's pod "
+                "inventory (namespaces, images, env surface).",
+                url=url, category="container_k8s",
+                evidence=f"status=200 pods={len(items)}",
+                remediation="Set kubelet --anonymous-auth=false and "
+                            "require webhook/token authentication."))
+        elif path.endswith("/v2/_catalog") and isinstance(doc, dict) and \
+                isinstance(doc.get("repositories"), list):
+            findings.append(checker.finding(
+                Severity.MEDIUM,
+                "container.live.registry_catalog_anonymous",
+                f"Container registry catalog anonymously readable: {url}",
+                "Unauthenticated GET /v2/_catalog enumerated every "
+                "repository in the registry.",
+                url=url, category="container_k8s",
+                evidence=f"status=200 repositories="
+                         f"{len(doc['repositories'])}",
+                remediation="Require registry authentication and disable "
+                            "anonymous catalog access."))
+        elif path.endswith("/version") and isinstance(doc, dict) and \
+                any(k in doc for k in ("ApiVersion", "GitVersion",
+                                       "Version", "Platform")):
+            version = str(doc.get("GitVersion") or doc.get("Version")
+                          or doc.get("ApiVersion") or "")[:60]
+            findings.append(checker.finding(
+                Severity.MEDIUM, "container.live.version_anonymous",
+                f"Container/Kubernetes version anonymously readable: {url}",
+                "Unauthenticated GET /version disclosed the exact "
+                "daemon/cluster version for CVE targeting.",
+                url=url, category="container_k8s",
+                evidence=f"status=200 version={version}",
+                remediation="Require authentication for /version or "
+                            "restrict the API to trusted networks."))
+        elif path.endswith("/api") and isinstance(doc, dict) and \
+                (doc.get("kind") == "APIVersions"
+                 or isinstance(doc.get("versions"), list)):
+            findings.append(checker.finding(
+                Severity.MEDIUM, "container.live.k8s_api_anonymous",
+                f"Kubernetes API discovery anonymously readable: {url}",
+                "Unauthenticated GET /api returned API versions; "
+                "anonymous discovery usually pairs with over-broad "
+                "system:anonymous bindings.",
+                url=url, category="container_k8s",
+                evidence=f"status=200 versions="
+                         f"{len(doc.get('versions') or [])}",
+                remediation="Remove system:anonymous bindings beyond "
+                            "health endpoints."))
+        elif path.endswith("/metrics") and (
+                "# HELP" in resp.text or "# TYPE" in resp.text):
+            findings.append(checker.finding(
+                Severity.MEDIUM, "container.live.metrics_anonymous",
+                f"Metrics endpoint anonymously readable: {url}",
+                "Unauthenticated GET /metrics returned Prometheus "
+                "exposition (workload, namespace and resource detail).",
+                url=url, category="container_k8s",
+                evidence=f"status=200 bytes={len(resp.body)}",
+                remediation="Require authentication or network-restrict "
+                            "the metrics endpoint."))
+        elif path.rstrip("/").endswith("/v2") and \
+                resp.header("Docker-Distribution-Api-Version"):
+            findings.append(checker.finding(
+                Severity.LOW, "container.live.registry_anonymous",
+                f"Container registry API anonymously reachable: {url}",
+                "Unauthenticated GET /v2/ answered as a Docker "
+                "registry; confirm pull access requires auth.",
+                url=url, category="container_k8s", confidence="POSSIBLE",
+                evidence="status=200 docker-distribution-api-version="
+                         + resp.header(
+                             "Docker-Distribution-Api-Version")[:40],
+                remediation="Require registry authentication."))
+        # /healthz 200 "ok" is an observation only (recorded in checks).
+    return ScanResult(
+        scanner_name="container_k8s",
+        description="Authorized live container/Kubernetes anonymous-"
+                    "exposure checks (read-only GET, observed tier)",
+        scan_time=time.time() - started, findings=findings,
+        metadata={"tier": "observed", "live": checker.metadata()})

@@ -7,10 +7,10 @@
 
 ## 1. System Overview & Agent Persona
 
-WebRipper Recon 5.0 is an authorized, non-destructive, agent-native web security reconnaissance and attack-surface auditing engine. As an AI agent working with WebRipper Recon, you operate under **defensive security engineering paradigms**:
+WebRipper Recon 5.0 is an agent-native web security reconnaissance and attack-surface auditing engine for authorized targets only. Default probes are designed to be non-destructive, but opt-in lanes (`--business-logic`, `--redteam`, `--live-execute`) change state and are gated; the intel DB is local, while scanning itself uses the network to reach the target. As an AI agent working with WebRipper Recon, you operate under **defensive security engineering paradigms**:
 
 * **Ethical & Authorized Scope**: All audits, canary probes, and code reviews are performed exclusively on systems owned by the user or where explicit testing authorization has been established.
-* **Non-Destructive Verification**: Verification probes (canary requests) are designed to verify existence and reachability without corrupting databases, injecting destructive payloads, or causing denial of service.
+* **Non-Destructive by Default, Not by Guarantee**: Default verification probes (canary requests) are designed to verify existence and reachability without corrupting databases or causing denial of service. State-changing lanes are opt-in (`--business-logic`, `--redteam`, `--live-*`) and require `--authorized` plus approval gates; never enable them on a target whose authorization does not cover state changes.
 * **Defensive Taxonomy**: All finding summaries, remediation steps, and tool arguments must use professional, defensive security terminology (OWASP WSTG, CWE, CVSS 3.1) to avoid triggering upstream safety filters.
 
 ---
@@ -122,7 +122,7 @@ Instantly searches 30,296 records across Nuclei templates, HackerOne bug bounty 
   ```
 
 ### Tool 3: `run_canary_probe`
-Executes a focused, non-destructive HTTP verification check for a specific `scenario_id` on a `target_url` without running a full crawl.
+Executes a focused HTTP verification check (designed read-only) for a specific `scenario_id` on a `target_url` without running a full crawl.
 
 * **Parameters**:
   ```json
@@ -208,7 +208,7 @@ async def run_agent_audit(target: str) -> ReconReport:
     recon = ReconReport(url=target, rip_report=rip_report)
     recon.attack_chains = correlate(recon)
 
-    # 4. Query offline intelligence for detected technologies
+    # 4. Query local intelligence for detected technologies
     intel = ScenarioEngine()
     recipes = intel.find_scenarios_for_tech(["nextjs"])
 
@@ -238,7 +238,7 @@ flowchart TD
     SecretsCheck -->|Yes| VerifyEntropy[Verify Shannon Entropy & False Positives]
     VerifyEntropy --> DiscloseSecret[Format Remediation & Key Rotation Steps]
     
-    Triage --> ScenarioCheck{Scanner #21 Scenarios Matched?}
+    Triage --> ScenarioCheck{scenarios Scanner Matched?}
     ScenarioCheck -->|Yes| CanaryVerify[Execute run_canary_probe to verify live exploitability]
     CanaryVerify -->|Matched| FlagCritical[Correlate Attack Chain & Produce PoC]
     CanaryVerify -->|No Match| DemoteFinding[Demote to INFORMATIONAL / Potential]
@@ -279,7 +279,7 @@ When orchestrating WebRipper from an automated loop or subprocess, pass `--json-
 ```json
 {"event": "scan_started", "timestamp": "2026-11-21T06:00:00Z", "target": "https://staging.example.com", "profile": "standard"}
 {"event": "crawl_progress", "downloaded": 14, "total_queued": 42, "current_url": "https://staging.example.com/assets/main.js"}
-{"event": "phase_change", "phase": "audit_matrix", "active_scanners": 21}
+{"event": "phase_change", "phase": "audit_matrix", "active_scanners": 12}
 {"event": "finding_discovered", "severity": "CRITICAL", "category": "secrets", "title": "Stripe Live Secret Key Disclosed"}
 {"event": "scan_completed", "grade": "F", "elapsed_seconds": 8.4, "critical": 1, "high": 2, "medium": 3, "low": 0}
 ```
@@ -319,25 +319,82 @@ To detect security regressions between software releases:
    ```bash
    python -m app.main https://staging.example.com --diff baseline.json --json current.json -o report.html
    ```
-3. **Artifact Analysis (`recon_diff.json`)**:
+3. **Artifact Analysis (`recon_diff.json`)**: the diff writer (`app/cli.py`) emits exactly this shape — counts under `summary`, finding lists under `new_findings` / `resolved_findings` / `persisting_findings` (there is no `regression_detected` field; derive it from `summary.new`):
    ```json
    {
-     "target": "https://staging.example.com",
-     "new_vulnerabilities": [
-       { "title": "Exposed Spring Boot Actuator /env", "severity": "CRITICAL" }
+     "baseline_file": "baseline.json",
+     "timestamp": "2026-11-21T06:00:00",
+     "summary": { "new": 1, "resolved": 1, "persisting": 4 },
+     "new_findings": [
+       { "title": "Exposed Spring Boot Actuator /env", "severity": "CRITICAL", "category": "paths" }
      ],
-     "remediated_vulnerabilities": [
-       { "title": "Missing HSTS Header", "severity": "LOW" }
+     "resolved_findings": [
+       { "title": "Missing HSTS Header", "severity": "LOW", "category": "headers" }
      ],
-     "persisting_vulnerabilities_count": 4,
-     "regression_detected": true
+     "persisting_findings": [
+       { "title": "Missing CSP Header", "severity": "MEDIUM", "category": "headers" }
+     ]
    }
    ```
-   * **Agent Action**: If `"regression_detected": true` or `new_vulnerabilities` contains CRITICAL/HIGH findings, reject the deployment build and cite the exact new findings.
+   * **Agent Action**: If `summary.new > 0` and any entry in `new_findings` is CRITICAL/HIGH, reject the deployment build and cite the exact new findings. `summary.resolved` counts fixed findings; `summary.persisting` counts findings present in both scans.
 
 ---
 
-## 8. Defensive Terminology & Safety Protocols
+## 8. CLI Reference for Agents (flags, subcommands, exit codes)
+
+The complete, parser-verified flag matrix lives in README §7 (`tests/test_docs_cli_accuracy.py` keeps it in sync with `app/cli.py: build_parser()`); `python -m app.main --help` prints the same list. The major flag groups an agent is expected to drive:
+
+* **Target & mode**: positional `target`, `--url`, `--target`, `--urls`, `--profile {quick,standard,aggressive}`, `--headless`, `--wizard` (TTY only — agents should not use it), `--mcp`, `--mode {scanner,redteam,audit,simulate}`, `--authorized` (required for active modules), `--redteam` (opt-in, needs `--authorized` + state-changing approval).
+* **Output**: `-o`/`--output`, `--out-dir`, `--json`, `--sarif` + `--sarif-all`, `--renderers-dir` + `--renderer-formats` (human-review drafts, never auto-submits), `--json-stream`, `--stream-file`, `--open`, `-q`/`--quiet`, `-v`/`--verbose`.
+* **Crawl controls**: `--depth`, `--timeout`, `--delay`, `--workers`, `--max-files`, `--max-pages-per-pattern`, `--suppress-duplicates`, `--robots`, `--no-dynamic`, `--include-external`, `--proxy`, `--user-agent`, `--noise {quiet,normal,loud}`, `--ua-rotation`, `--wordlist`, `--header`, `--cookie`, `--custom-cookies`, `--token`.
+* **Sessions / auth / plans / skills / browser session**: `--session-db`, `--session-id`, `--resume`, `--auth-context`, `--auth-contexts-file`, `--auth-probe-url`, `--auth-probe-marker`, `--browser-session` (imported auth contexts; secret values never written to reports), `--plan`, `--skills-dir`, `--auto-skills`, `--list-skills`, `--identity-a-cookie`, `--identity-a-token`, `--identity-b-cookie`, `--identity-b-token`, `--identity-a-tenant-marker`, `--identity-b-tenant-marker`, `--feedback-profile`.
+* **Scanners & templates**: `--scanners`, `--no-scenarios`, `--bola`, `--access`/`--no-access`, `--business-logic` (state-changing, opt-in), `--graphql`, `--jwt`/`--no-jwt`, `--oauth`/`--no-oauth`, `--llm`, `--mcp-target`, `--template-dir`, `--template-corpus` (built-in 44-check corpus), `--template-tags`, `--template-severity`, `--template-kev-only`, `--template-budget`, `--no-template-clustering`, `--no-template-calibration`, `--source-dir`, `--allow-incomplete-candidates`, `--no-tools`, `--no-zap`, `--tool-timeout`, `--no-client-discovery`, `--no-dedup`, `--enable-ai`, `--ai-model`, `--ai-endpoint`.
+* **Planner / specialists / graph / leases / engagement / approvals**: `--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`, `--no-specialists`, `--lane-budgets`, `--graph-db`, `--lease-db`, `--lease-seconds`, `--engagement-db`, `--no-engagement-memory`, `--approval-policy`, `--approval-decider`.
+* **Universal & live**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`, `--kill-switch-file`, `--beacon-count`, `--beacon-interval`, `--beacon-jitter`, `--evasion-payload`, `--evasion-target`, `--live-redteam`, `--live-execute`, `--cleanup`, `--live-allowlist`, `--live-root`, `--live-actions`, `--live-session`, `--live-host`, `--live-user`, `--live-ssh-port`, `--live-ssh-key`, `--live-command`, `--live-persistence`, `--live-persistence-command`, `--live-public-key`, `--live-cleanup-registry`, `--live-recording`, `--live-c2-host`, `--live-c2-port`, `--live-c2-agent-id`.
+* **Import / watch / intel / diff / retest**: `--import` (HAR/raw-HTTP surface import, repeatable), `--watch`, `--watch-config`, `--intel-update`, `--intel-query`, `--feedback-stats`, `--dismiss`, `--dismiss-target`, `--diff`, `--retest`, `--allow-state-changing`.
+
+### Subcommands (first argument; each has its own `--help`)
+
+```bash
+python -m app.main history [target] [--limit N] [--engagement-db PATH] [--json]
+python -m app.main retest report.json [--url URL] [-o OUT] [--json OUT] [--out-dir DIR]
+    [--delay S] [--timeout S] [--proxy URL] [--user-agent UA] [--cookie C]
+    [--custom-cookies C] [--token T] [--header 'K: V'] [--include-external]
+    [--allow-state-changing] [-q] [-v]        # exit 2 if findings still present
+python -m app.main plan validate plan.yaml
+python -m app.main plan run plan.yaml [--resume] [-q] [-v]
+python -m app.main skills list [--dir DIR] [--json]
+python -m app.main skills match --report report.json [--dir DIR] [--json]
+python -m app.main import capture.har [-o surface.json] [--json]
+python -m app.main proxy [--host 127.0.0.1] [--port 8899] [-o surface.json]
+    [--max-requests N] [--allow-non-loopback] [-q]
+python -m app.main watch [target] [-t TARGET] [-c CONFIG] [-b BASELINE]
+    [--current CURRENT] [-i INTERVAL] [-o OUTPUT_DIR] [--profile PROFILE]
+    [--once] [--no-auth-check] [-q] [--json]
+python -m app.main intel update [--offline] [--db PATH] [--version-tag TAG]
+python -m app.main intel feedback-stats [--feedback-profile NAME]
+python -m app.main intel dismiss <rule_id> [--target T]
+    [--action {suppress,dismiss,downrank}] [--rationale TEXT]
+    [--pattern-type TYPE] [--feedback-profile NAME]
+```
+
+### Exit codes
+
+| Code | Meaning |
+| :---: | :--- |
+| `0` | Clean — no CRITICAL/HIGH findings |
+| `1` | Error (bad arguments, invalid URL, operational failure) |
+| `2` | CRITICAL/HIGH findings detected (also: retest findings still present) |
+| `3` | Target unreachable |
+| `4` | Rate limited (HTTP 429) |
+| `5` | WAF blocked |
+| `6` | Candidate queue incomplete — not a clean result |
+
+Multi-target priority: `2 > 3 > 5 > 4 > 6 > 1 > 0`.
+
+---
+
+## 9. Defensive Terminology & Safety Protocols
 
 To ensure unhindered communication with upstream AI APIs (Claude, OpenAI, Gemini), always formulate reports and prompts in accordance with defensive industry guidelines:
 

@@ -2,7 +2,7 @@
 
 ## 1. Engine Overview
 
-WebRipper Recon 5.0 includes an offline vulnerability intelligence engine powered by an embedded SQLite database ([`app/intelligence/intel.db`](file:///c:/Users/JAI/Desktop/webripper2.0/app/intelligence/intel.db)) utilizing **Full-Text Search (FTS5)**. 
+WebRipper Recon 5.0 includes an offline vulnerability intelligence engine powered by an embedded SQLite database ([`app/intelligence/intel.db`](../app/intelligence/intel.db)) utilizing **Full-Text Search (FTS5)**. 
 
 The catalog contains **30,296 indexed intelligence records** curated from primary cybersecurity sources:
 - **11,835 Nuclei Community Templates**: Signatures, matchers, CVEs, and CVSS vectors.
@@ -93,12 +93,12 @@ CREATE VIRTUAL TABLE intel_fts USING fts5(
 
 ---
 
-## 3. Targeted Canary Probing Mechanism (Scanner #21)
+## 3. Targeted Canary Probing Mechanism (scenarios scanner)
 
 ### The Anti-WAF Strategy
 Traditional vulnerability scanners flood targets with tens of thousands of aggressive fuzzing payloads, triggering WAF bans, IP rate-limiting, and network socket exhaustion.
 
-**Scanner #21 (`app/scanners/scenarios.py`)** solves this through fingerprint-targeted canary probing:
+**scenarios scanner (`app/scanners/scenarios.py`)** solves this through fingerprint-targeted canary probing:
 1. **Stack Identification**: Tech fingerprinting (`TechScanner`) identifies frameworks (e.g. `nextjs`, `spring`, `laravel`, `wordpress`, `django`, `rails`, `express`).
 2. **Selective Querying**: The `ScenarioEngine` queries `intel.db` for scenarios matching the detected tech stack.
 3. **Canary Verification**: Fires only **15–20 high-probability, non-destructive canary requests** specifically tailored to the target's stack.

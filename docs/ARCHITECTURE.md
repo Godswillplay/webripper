@@ -5,7 +5,7 @@
 WebRipper Recon 5.0 is engineered as a **pure-CLI, agent-native security reconnaissance engine**. It rejects heavyweight desktop GUI frameworks in favor of a modular, headless pipeline optimized for:
 1. **Programmatic Orchestration**: Seamless integration with autonomous AI coding agents (Claude Code, Cursor, Antigravity) via JSON-RPC 2.0 Model Context Protocol (MCP) and NDJSON streaming.
 2. **Stealth & Anti-Fingerprinting**: Intelligent browser automation that mimics human navigation patterns, bypasses automated detection, and dynamically throttles requests.
-3. **Comprehensive Vulnerability Coverage**: A 24-scanner audit matrix evaluating application logic, infrastructure perimeter, cryptographic standards, and real-world exploit scenarios.
+3. **Comprehensive Vulnerability Coverage**: A 31-module scanner audit matrix evaluating application logic, infrastructure perimeter, cryptographic standards, and real-world exploit scenarios.
 4. **Offline Intelligence**: Instant full-text search across 30,296 bug bounty records and exploit recipes without external network dependencies.
 5. **Correlation-First Reporting**: Connecting isolated, lower-severity signals into high-impact multi-stage attack chains with CVSS 3.1 scoring.
 
@@ -28,12 +28,12 @@ flowchart TD
         Recorder --> DiskMirror[Local Assets Mirroring]
     end
 
-    subgraph STAGE_3 [Stage 3: 24-Scanner Audit Pipeline]
+    subgraph STAGE_3 [Stage 3: 31-Module Scanner Audit Pipeline]
         DiskMirror --> Dispatcher[Concurrent Scanner Dispatcher]
         Dispatcher --> StaticScanners[AppSec: Secrets, Endpoints, DOM XSS, Forms, Cookies, CVEs, Emails]
         Dispatcher --> PerimeterScanners[Infra: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
         Dispatcher --> ActiveScanners[Active: Vulns, BOLA, GraphQL, LLM, MCP Target, GitHub Dorks, Screenshots]
-        Dispatcher --> ScenarioScanner[Scanner #21: app/scanners/scenarios.py]
+        Dispatcher --> ScenarioScanner[scenarios scanner: app/scanners/scenarios.py]
         ScenarioScanner <--> FTS5Engine[app/intelligence/engine.py: intel.db]
     end
 
@@ -64,9 +64,9 @@ flowchart TD
 - **Network Traffic Recorder**: Intercepts in-flight XHR, Fetch, and WebSocket events, capturing headers, payloads, and dynamic response bodies.
 - **Adaptive AutoThrottle**: Regulates pacing using moving average response latencies and backoff triggers upon encountering HTTP 429 status codes.
 
-### 3.2 24-Scanner Security Audit Pipeline (`app/scanners/`)
+### 3.2 31-Module Scanner Security Audit Pipeline (`app/scanners/`)
 All scanners inherit from `BaseScanner` (`app/scanners/base.py`) providing standard timing, progress callback dispatching, and normalized finding formats:
-1. `scenarios.py` (Scanner #21): Queries `app/intelligence/` for technology-targeted recipes and fires 15–20 non-destructive verification canary probes.
+1. `scenarios.py` (scenarios scanner): Queries `app/intelligence/` for technology-targeted recipes and fires 15–20 non-destructive verification canary probes.
 2. `tech.py`: Detects servers, web frameworks, CDNs, and passive Favicon MD5 hash fingerprints.
 3. `secrets.py`: High-entropy Shannon evaluation and 30+ regex patterns for API keys and tokens.
 4. `endpoints.py`: Regex extraction of REST, GraphQL, and internal Next.js/React endpoints from scripts.

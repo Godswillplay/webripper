@@ -35,10 +35,14 @@ class TLSScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
         target_url = self._settings.url or ""
-        parsed = urlparse(target_url)
-        scheme = (parsed.scheme or "http").lower()
-        hostname = parsed.hostname or ""
-        port = parsed.port or (443 if scheme == "https" else 80)
+        try:
+            parsed = urlparse(target_url)
+            scheme = (parsed.scheme or "http").lower()
+            hostname = parsed.hostname or ""
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError as exc:
+            self._log(f"Invalid target URL '{target_url}': {exc}")
+            return self._build_result(start, error=str(exc))
 
         if scheme != "https":
             self._add_finding(Finding(
@@ -79,14 +83,20 @@ class TLSScanner(BaseScanner):
         """Open a TCP socket, tunneling through HTTP CONNECT proxy if configured."""
         proxy = self._get_proxy()
         if proxy:
-            pp = urlparse(proxy)
-            if pp.scheme.lower() in ("http", "https") and pp.hostname:
-                proxy_port = pp.port or (443 if pp.scheme.lower() == "https" else 8080)
-                sock = socket.create_connection((pp.hostname, proxy_port), timeout=timeout)
+            try:
+                pp = urlparse(proxy)
+                proxy_scheme = pp.scheme.lower()
+                proxy_host = pp.hostname
+                proxy_port = pp.port or (443 if proxy_scheme == "https" else 8080)
+            except ValueError as exc:
+                raise OSError(f"Invalid proxy URL '{proxy}': {exc}") from exc
+            if proxy_scheme in ("http", "https") and proxy_host:
+                sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
                 try:
+                    target_host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
                     connect_req = (
-                        f"CONNECT {hostname}:{port} HTTP/1.1\r\n"
-                        f"Host: {hostname}:{port}\r\n\r\n"
+                        f"CONNECT {target_host}:{port} HTTP/1.1\r\n"
+                        f"Host: {target_host}:{port}\r\n\r\n"
                     ).encode("ascii")
                     sock.sendall(connect_req)
                     buf = b""

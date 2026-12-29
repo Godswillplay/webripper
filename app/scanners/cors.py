@@ -8,6 +8,7 @@ dangerous CORS configurations that allow cross-origin data theft.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import re
 import time
@@ -312,6 +313,16 @@ class CORSScanner(BaseScanner):
                 # Short-circuit subdomain/prefix tests if arbitrary Origin is already reflected
                 if arbitrary_matched:
                     return
+
+                # Skip subdomain/prefix bypass probes for IP literals (e.g. ::1 -> evil.::1 is invalid)
+                is_ip_host = False
+                try:
+                    ipaddress.ip_address(host_lower.strip("[]"))
+                    is_ip_host = True
+                except ValueError:
+                    pass
+                if is_ip_host:
+                    continue
 
                 # Test 3: Subdomain of target
                 if delay > 0:

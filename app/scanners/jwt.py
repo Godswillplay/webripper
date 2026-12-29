@@ -15,6 +15,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import time
@@ -267,8 +268,19 @@ class JWTScanner(BaseScanner):
                     "LIKELY", alg)
         else:
             try:
-                exp = float(payload["exp"])
-                iat = float(payload.get("iat") or 0)
+                raw_exp = payload["exp"]
+                raw_iat = payload.get("iat")
+                if isinstance(raw_exp, bool):
+                    raise ValueError("bool exp")
+                exp = float(raw_exp)
+                if not math.isfinite(exp) or exp < 0 or exp > 32503680000:
+                    raise ValueError("out-of-range exp")
+                if raw_iat is None or isinstance(raw_iat, bool):
+                    iat = 0.0
+                else:
+                    iat = float(raw_iat)
+                    if not math.isfinite(iat) or iat < 0 or iat > 32503680000:
+                        iat = 0.0
                 if exp < time.time():
                     finding(Severity.LOW, "JWT Already Expired",
                             "Captured token exp is in the past; if the server still accepts it, expiry is not enforced.",
@@ -277,7 +289,7 @@ class JWTScanner(BaseScanner):
                     finding(Severity.LOW, "JWT Long-Lived Token",
                             f"Token lifetime is {(exp - iat) / 86400:.0f} days, widening the replay window if leaked.",
                             "POSSIBLE", '"exp"')
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 finding(Severity.LOW, "JWT Malformed exp Claim",
                         "exp claim is not a numeric timestamp.", "POSSIBLE", '"exp"')
 
@@ -366,7 +378,8 @@ class JWTScanner(BaseScanner):
                             endpoint, headers=headers, proxy=self._get_proxy(),
                             allow_redirects=False,
                         ) as resp:
-                            results[label] = (resp.status, (await resp.text())[:4000])
+                            raw = await resp.content.read(4000)
+                            results[label] = (resp.status, raw.decode("utf-8", errors="replace"))
                     except Exception:
                         results[label] = (0, "")
                 base_status, _ = results["baseline"]

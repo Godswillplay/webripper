@@ -93,8 +93,9 @@ ASSET_EXTENSIONS = re.compile(
     re.IGNORECASE,
 )
 
-_WINDOWS_RESERVED = re.compile(r'[<>:"|?*]')
+_WINDOWS_RESERVED = re.compile(r'[<>:"|?*\x00-\x1f]')
 _MAX_COMPONENT = 200
+_MAX_HTML_BYTES = 10 * 1024 * 1024  # 10MB safety cap for HTML pages
 
 _WINDOWS_DEVICE_NAMES = frozenset({
     "CON", "PRN", "AUX", "NUL",
@@ -176,8 +177,12 @@ def _normalize_url(url: str, base: str) -> Optional[str]:
         if not is_host_like:
             url = "/" + after_slashes
 
-    resolved = urljoin(base, url)
-    parsed = urlparse(resolved)
+    try:
+        resolved = urljoin(base, url)
+        parsed = urlparse(resolved)
+        _ = parsed.port  # validate port range / syntax
+    except ValueError:
+        return None
     if parsed.scheme not in ("http", "https"):
         return None
 
@@ -225,7 +230,7 @@ def _sanitize_path(url: str, output_dir: str) -> str:
         safe_segments.append(seg)
 
     if parsed.query:
-        query_hash = hashlib.md5(parsed.query.encode()).hexdigest()[:10]
+        query_hash = hashlib.md5(parsed.query.encode("utf-8", errors="replace")).hexdigest()[:10]
         if safe_segments and not raw_path.endswith("/"):
             name = safe_segments[-1]
             dot = name.rfind(".")
@@ -246,7 +251,7 @@ def _sanitize_path(url: str, output_dir: str) -> str:
     try:
         Path(target_path).resolve().relative_to(Path(canonical_out).resolve())
     except ValueError:
-        target_path = os.path.normpath(os.path.join(output_dir, host, "safe_fallback_" + hashlib.md5(url.encode()).hexdigest()[:8] + ".html"))
+        target_path = os.path.normpath(os.path.join(output_dir, host, "safe_fallback_" + hashlib.md5(url.encode("utf-8", errors="replace")).hexdigest()[:8] + ".html"))
     return target_path
 
 
@@ -379,7 +384,11 @@ class WebRipper:
         self._origin = f"{parsed_origin.scheme.lower()}://{parsed_origin.netloc.lower()}"
 
         try:
-            timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
+            eff_timeout = max(0.5, float(self._settings.timeout or 30.0))
+        except (TypeError, ValueError):
+            eff_timeout = 30.0
+        try:
+            timeout = aiohttp.ClientTimeout(total=eff_timeout)
             connector = aiohttp.TCPConnector(ssl=False)
 
             # Build realistic browser headers with client hints and custom overrides
@@ -627,7 +636,7 @@ class WebRipper:
                     self._base_url = final_url
                     parsed_fin = urlparse(final_url)
                     self._origin = f"{parsed_fin.scheme.lower()}://{parsed_fin.netloc.lower()}"
-                self._root_html = await resp.text(errors="replace")
+                self._root_html = await self._read_capped_text(resp, _MAX_HTML_BYTES)
                 root_headers = _headers_to_dict(resp.headers)
 
                 # Save root HTML to disk
@@ -721,7 +730,7 @@ class WebRipper:
                             self._base_url = final_url
                             parsed_fin = urlparse(final_url)
                             self._origin = f"{parsed_fin.scheme.lower()}://{parsed_fin.netloc.lower()}"
-                        self._root_html = await resp.text(errors="replace")
+                        self._root_html = await self._read_capped_text(resp, _MAX_HTML_BYTES)
                         root_path = _sanitize_path(self._base_url, self._settings.output_dir)
                         root_path = self._safe_write_text(root_path, self._root_html)
                         root_size = len(self._root_html.encode("utf-8", errors="replace"))
@@ -1141,7 +1150,7 @@ class WebRipper:
                                 if "text/html" not in ct.lower():
                                     self._add(final_url, self._base_url)
                                     return
-                                page_html = await resp.text(errors="replace")
+                                page_html = await self._read_capped_text(resp, _MAX_HTML_BYTES)
                                 page_headers = _headers_to_dict(resp.headers)
                         except Exception as exc:
                             self._emit_log(f"Crawl error {page_url}: {exc}")
@@ -1464,6 +1473,23 @@ class WebRipper:
     def _is_scannable(url: str) -> bool:
         lower = urlparse(url).path.lower()
         return lower.endswith((".js", ".mjs", ".cjs", ".css", ".map"))
+
+    @staticmethod
+    async def _read_capped_text(resp: Any, max_bytes: int) -> str:
+        """Read at most *max_bytes* from an aiohttp response and decode safely as UTF-8."""
+        chunks: List[bytes] = []
+        total = 0
+        async for chunk in resp.content.iter_chunked(65536):
+            remaining = max_bytes - total
+            if remaining <= 0:
+                break
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                total += remaining
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
 
     async def _fetch_asset_for_scan(
         self, session: aiohttp.ClientSession, url: str

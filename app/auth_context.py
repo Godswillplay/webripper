@@ -25,6 +25,7 @@ from .ledger import recorded_urlopen
 from .models import Finding, RipperSettings
 
 VALID_AUTH_TYPES = frozenset({"none", "cookie", "header", "basic", "bearer"})
+_MAX_PROBE_BODY_BYTES = 1 * 1024 * 1024  # 1MB safety cap for auth validity probes
 
 ProbeFetcher = Callable[[str, Dict[str, str], float], Tuple[int, Dict[str, str], str]]
 ReauthHook = Callable[["AuthContext"], Optional[Union["AuthContext", Dict[str, Any]]]]
@@ -39,11 +40,11 @@ def _default_probe_fetcher(url: str, headers: Dict[str, str], timeout: float) ->
         with recorded_urlopen(req, timeout=timeout, context=ctx, source="auth") as resp:
             status = int(getattr(resp, "status", 200) or 200)
             resp_headers = {k: v for k, v in resp.headers.items()}
-            body = resp.read().decode("utf-8", errors="replace")
+            body = resp.read(_MAX_PROBE_BODY_BYTES).decode("utf-8", errors="replace")
             return status, resp_headers, body
     except urllib.error.HTTPError as exc:
         resp_headers = {k: v for k, v in exc.headers.items()} if exc.headers else {}
-        body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        body = exc.read(_MAX_PROBE_BODY_BYTES).decode("utf-8", errors="replace") if exc.fp else ""
         return int(exc.code), resp_headers, body
 
 
@@ -192,6 +193,12 @@ class AuthContext:
             self.auth_type = auth_type
         if "cookies" in updated:
             self.cookies = _clean_cookie_header(str(updated["cookies"] or ""))
+            # Drop stale Cookie headers unless the refresh payload explicitly replaced headers.
+            if not ("headers" in updated and isinstance(updated["headers"], dict) and any(
+                str(k).lower() == "cookie" for k in updated["headers"]
+            )):
+                for ek in [k for k in self.headers if k.lower() == "cookie"]:
+                    self.headers.pop(ek, None)
         if "headers" in updated and isinstance(updated["headers"], dict):
             self.headers = {str(k): str(v) for k, v in updated["headers"].items()}
         if "username" in updated:
@@ -200,6 +207,12 @@ class AuthContext:
             self.password = str(updated["password"] or "")
         if "token" in updated:
             self.token = str(updated["token"] or "")
+            # Drop stale Authorization headers unless the refresh payload explicitly replaced headers.
+            if not ("headers" in updated and isinstance(updated["headers"], dict) and any(
+                str(k).lower() == "authorization" for k in updated["headers"]
+            )):
+                for ek in [k for k in self.headers if k.lower() == "authorization"]:
+                    self.headers.pop(ek, None)
 
     def to_dict(self, *, redact_secrets: bool = True) -> Dict[str, Any]:
         """Serialize auth context safely (redacting secret values by default)."""
@@ -260,7 +273,25 @@ class AuthContext:
         probe_url = str(data.get("probe_url") or probe.get("url") or "").strip()
         probe_marker = str(data.get("probe_marker") or probe.get("marker") or "").strip()
         probe_neg = str(data.get("probe_negative_marker") or probe.get("negative_marker") or "").strip()
-        probe_status = int(data.get("probe_expected_status") or probe.get("expected_status") or 200)
+        raw_probe_status = data.get("probe_expected_status", probe.get("expected_status", 200))
+        if raw_probe_status is None or raw_probe_status == "":
+            raw_probe_status = 200
+        if isinstance(raw_probe_status, bool):
+            raise ValueError(f"Auth context '{name}': 'probe_expected_status' must be an integer")
+        try:
+            probe_status = int(raw_probe_status)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Auth context '{name}': 'probe_expected_status' must be an integer") from exc
+
+        raw_max_reauth = data.get("max_reauth_attempts", 3)
+        if raw_max_reauth is None or raw_max_reauth == "":
+            raw_max_reauth = 3
+        if isinstance(raw_max_reauth, bool):
+            raise ValueError(f"Auth context '{name}': 'max_reauth_attempts' must be an integer")
+        try:
+            max_reauth = int(raw_max_reauth)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Auth context '{name}': 'max_reauth_attempts' must be an integer") from exc
 
         return cls(
             name=name,
@@ -274,7 +305,7 @@ class AuthContext:
             probe_marker=probe_marker,
             probe_negative_marker=probe_neg,
             probe_expected_status=probe_status,
-            max_reauth_attempts=int(data.get("max_reauth_attempts", 3)),
+            max_reauth_attempts=max_reauth,
         )
 
 
@@ -369,7 +400,13 @@ class AuthContextManager:
             self._record_event("session_expired", ctx.name, reason)
             return False, reason
 
-        haystack = body + "\n" + "\n".join(f"{k}: {v}" for k, v in (resp_headers or {}).items())
+        if isinstance(body, (bytes, bytearray)):
+            body_text = body.decode("utf-8", errors="replace")
+        elif body is None:
+            body_text = ""
+        else:
+            body_text = str(body)
+        haystack = body_text + "\n" + "\n".join(f"{k}: {v}" for k, v in (resp_headers or {}).items())
         if ctx.probe_negative_marker and ctx.probe_negative_marker in haystack:
             reason = f"negative_marker_present:{ctx.probe_negative_marker}"
             self._record_event("session_expired", ctx.name, reason)
@@ -459,7 +496,7 @@ def load_auth_contexts_file(path: str) -> Dict[str, AuthContext]:
     """Load named AuthContext definitions from a JSON or YAML file."""
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(f"Auth contexts file not found: {path}")
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
         raw = fh.read()
 
     lower = path.lower()

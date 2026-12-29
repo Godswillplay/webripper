@@ -915,7 +915,7 @@ class PathScanner(BaseScanner):
                 await asyncio.sleep(self._settings.delay)
             async with session.get(url, allow_redirects=False, proxy=proxy) as resp:
                 baseline["status"] = resp.status
-                body = await resp.read()
+                body = await resp.content.read(2 * 1024 * 1024)
                 baseline["content_length"] = len(body)
                 baseline["body_hash"] = hashlib.md5(body[:4096]).hexdigest()
                 ct_b = (resp.headers.get("Content-Type", "") or "").lower()
@@ -938,7 +938,7 @@ class PathScanner(BaseScanner):
             elif self._settings.delay > 0:
                 await asyncio.sleep(self._settings.delay)
             async with session.get(base_url + "/", allow_redirects=True, proxy=proxy) as resp:
-                body = await resp.read()
+                body = await resp.content.read(2 * 1024 * 1024)
                 baseline["home_status"] = resp.status
                 baseline["home_length"] = len(body)
                 baseline["home_hash"] = hashlib.md5(body[:4096]).hexdigest()
@@ -1007,7 +1007,7 @@ class PathScanner(BaseScanner):
 
                     # ---- 200 OK ----
                     if status == 200:
-                        body = await resp.read()
+                        body = await resp.content.read(2 * 1024 * 1024)
                         body_text = body.decode("utf-8", errors="ignore")
                         self._record_response_anomalies(status=status, body=body_text, url=url, metadata={"path": path})
                         body_len = len(body)
@@ -1171,7 +1171,7 @@ class PathScanner(BaseScanner):
 
                     # ---- 5xx SERVER ERROR (recorded as anomaly, never a finding) ----
                     if 500 <= status <= 599:
-                        body_5xx = await resp.read()
+                        body_5xx = await resp.content.read(512 * 1024)
                         self._record_response_anomalies(
                             status=status,
                             body=body_5xx.decode("utf-8", errors="ignore"),
@@ -1193,9 +1193,12 @@ class PathScanner(BaseScanner):
         """Check if a redirect target is just the homepage, subpath root, or generic catch-all."""
         if not location:
             return False
-        parsed_base = urlparse(base_url)
-        resolved = urljoin(base_url.rstrip("/") + "/", location)
-        parsed_loc = urlparse(resolved)
+        try:
+            parsed_base = urlparse(base_url)
+            resolved = urljoin(base_url.rstrip("/") + "/", location)
+            parsed_loc = urlparse(resolved)
+        except ValueError:
+            return False
 
         base_path = parsed_base.path.rstrip("/").lower()
         loc_path = parsed_loc.path.rstrip("/").lower()

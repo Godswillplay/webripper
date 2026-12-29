@@ -40,12 +40,15 @@ _HTML_ENCODED_MARKERS = ("&lt;", "&#60;", "&#x3c;", "\\u003c", "\\x3c")
 
 
 def _origin_of(url: str) -> str:
-    parsed = urlparse(url or "")
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ("http", "https") or not parsed.netloc:
+    try:
+        parsed = urlparse(url or "")
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https") or not parsed.netloc:
+            return ""
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
         return ""
-    host = (parsed.hostname or "").lower()
-    port = parsed.port
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
     if ":" in host and not host.startswith("["):

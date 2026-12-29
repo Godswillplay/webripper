@@ -24,9 +24,46 @@ from .traffic_import import ImportedExchange, ImportedSurface, _exchange_from_pa
 
 MAX_HEADER_BYTES = 64 * 1024
 MAX_BODY_BYTES = 10 * 1024 * 1024
+MAX_CHUNK_LINE_BYTES = 8 * 1024
 _HOP_HEADERS = {"connection", "keep-alive", "proxy-connection",
                 "proxy-authorization", "te", "trailer",
                 "transfer-encoding", "upgrade"}
+
+
+def _parse_host_port(authority: str, default_port: int) -> Tuple[str, int]:
+    """Parse IPv4/hostname/IPv6 authority like '[::1]:8080', '[::1]', or 'host:80'."""
+    raw = (authority or "").strip()
+    if not raw:
+        return "", default_port
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return "", default_port
+        host = raw[1:end]
+        rest = raw[end + 1:]
+        if rest.startswith(":"):
+            try:
+                port = int(rest[1:])
+                if 1 <= port <= 65535:
+                    return host, port
+            except ValueError:
+                pass
+        return host, default_port
+    if raw.count(":") == 1:
+        host, port_text = raw.split(":", 1)
+        try:
+            port = int(port_text)
+            if 1 <= port <= 65535:
+                return host, port
+        except ValueError:
+            pass
+        return host, default_port
+    return raw, default_port
+
+
+def _format_host_header(host: str, port: int, default_port: int = 80) -> str:
+    display = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"{display}:{port}" if port != default_port else display
 
 
 def _is_loopback(host: str) -> bool:
@@ -59,31 +96,51 @@ async def _read_body(reader: asyncio.StreamReader, headers: Dict[str, str],
     lowered = {k.lower(): v for k, v in headers.items()}
     body = already
     if "chunked" in lowered.get("transfer-encoding", "").lower():
-        # Dechunk for recording/forwarding simplicity.
+        # Dechunk for recording/forwarding simplicity with strict size bounds.
         out = bytearray()
         buffer = body
         while True:
             while b"\r\n" not in buffer:
+                if len(buffer) > MAX_CHUNK_LINE_BYTES:
+                    return bytes(out)
                 chunk = await reader.read(4096)
                 if not chunk:
                     return bytes(out)
                 buffer += chunk
             line, _, buffer = buffer.partition(b"\r\n")
+            if len(line) > MAX_CHUNK_LINE_BYTES:
+                return bytes(out)
+            size_tok = line.strip().split(b";")[0] or b"0"
+            if size_tok.startswith((b"-", b"+")):
+                return bytes(out)
             try:
-                size = int(line.strip().split(b";")[0] or b"0", 16)
+                size = int(size_tok, 16)
             except ValueError:
+                return bytes(out)
+            if size < 0:
                 return bytes(out)
             if size == 0:
                 return bytes(out)
-            while len(buffer) < size + 2:
-                chunk = await reader.read(8192)
+            remaining_cap = MAX_BODY_BYTES - len(out)
+            if remaining_cap <= 0:
+                return bytes(out[:MAX_BODY_BYTES])
+            read_target = min(size, remaining_cap)
+            while len(buffer) < read_target:
+                chunk = await reader.read(min(8192, read_target - len(buffer)))
+                if not chunk:
+                    out += buffer[:read_target]
+                    return bytes(out[:MAX_BODY_BYTES])
+                buffer += chunk
+            out += buffer[:read_target]
+            if size > remaining_cap or len(out) >= MAX_BODY_BYTES:
+                return bytes(out[:MAX_BODY_BYTES])
+            buffer = buffer[size:]
+            while len(buffer) < 2:
+                chunk = await reader.read(2 - len(buffer))
                 if not chunk:
                     return bytes(out)
                 buffer += chunk
-            out += buffer[:size]
-            buffer = buffer[size + 2:]
-            if len(out) > MAX_BODY_BYTES:
-                return bytes(out[:MAX_BODY_BYTES])
+            buffer = buffer[2:]
     try:
         length = max(0, int(lowered.get("content-length") or 0))
     except ValueError:
@@ -180,6 +237,10 @@ class RecordingProxy:
                 _read_headers(reader), timeout=self.timeout)
             if not raw:
                 return
+            if b"\r\n\r\n" not in raw and len(raw) >= MAX_HEADER_BYTES:
+                writer.write(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+                return
             head, _, rest = raw.partition(b"\r\n\r\n")
             request_line = head.decode("iso-8859-1", "ignore").split("\r\n")[0]
             parts = request_line.split(" ")
@@ -221,14 +282,10 @@ class RecordingProxy:
         else:
             host_header = next((v for k, v in headers.items()
                                 if k.lower() == "host"), "")
-            host = host_header.rsplit(":", 1)[0].strip("[]")
-            try:
-                port = int(host_header.rsplit(":", 1)[1]) \
-                    if ":" in host_header else 80
-            except ValueError:
-                port = 80
+            host, port = _parse_host_port(host_header, 80)
             path = target if target.startswith("/") else "/" + target
-            url = f"http://{host_header}{path}"
+            formatted_host = _format_host_header(host, port, 80) if host else host_header
+            url = f"http://{formatted_host}{path}"
         if not host:
             writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             await writer.drain()
@@ -239,7 +296,7 @@ class RecordingProxy:
             forward_headers = {
                 k: v for k, v in headers.items()
                 if k.lower() not in _HOP_HEADERS}
-            forward_headers.setdefault("Host", f"{host}:{port}" if port != 80 else host)
+            forward_headers.setdefault("Host", _format_host_header(host, port, 80))
             forward_headers["Content-Length"] = str(len(body))
             forward_headers["Connection"] = "close"
             lines = [f"{method} {path} HTTP/1.1"]
@@ -291,12 +348,11 @@ class RecordingProxy:
                               reader: asyncio.StreamReader,
                               writer: asyncio.StreamWriter,
                               started: float) -> None:
-        host, _, port_text = target.rpartition(":")
-        host = host.strip("[]") or target
-        try:
-            port = int(port_text or 443)
-        except ValueError:
-            port = 443
+        host, port = _parse_host_port(target, 443)
+        if not host:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            return
         upstream_reader, upstream_writer = await asyncio.wait_for(
             asyncio.open_connection(host, port), timeout=self.timeout)
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -320,8 +376,9 @@ class RecordingProxy:
                     pass
 
         # Metadata only: TLS payload is relayed, never inspected/stored.
+        host_display = f"[{host}]" if ":" in host and not host.startswith("[") else host
         exchange = _exchange_from_parts(
-            method="CONNECT", url=f"https://{host}:{port}/", status=200,
+            method="CONNECT", url=f"https://{host_display}:{port}/", status=200,
             request_headers=headers, response_headers={},
             request_body="", response_body=b"",
             content_type="", source="recording-proxy",

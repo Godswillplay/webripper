@@ -80,12 +80,15 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _origin_of(url: str) -> str:
-    parsed = urlparse(url)
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if not scheme or not host:
+    try:
+        parsed = urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if not scheme or not host:
+            return ""
+        port = parsed.port
+    except ValueError:
         return ""
-    port = parsed.port
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
     if ":" in host and not host.startswith("["):
@@ -133,7 +136,10 @@ def build_target_variables(target_url: str) -> Dict[str, str]:
     parsed = urlparse(target_url)
     scheme = (parsed.scheme or "http").lower()
     host = (parsed.hostname or "").lower()
-    port = parsed.port
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
     host_display = f"[{host}]" if (":" in host and not host.startswith("[")) else host
     hostname = f"{host_display}:{port}" if port is not None else host_display
@@ -570,6 +576,7 @@ class TemplateRunner:
         current_url = url
         current_method = method
         current_body = body
+        current_headers = dict(headers)
 
         for _hop in range(_MAX_REDIRECT_HOPS + 1):
             if not is_url_in_scope(current_url, target_url, self.settings):
@@ -581,7 +588,7 @@ class TemplateRunner:
                 return None
 
             signature = request_signature(
-                current_method, current_url, headers, current_body,
+                current_method, current_url, current_headers, current_body,
                 follow_redirects=follow_redirects,
             )
             if self.clustering and is_dedupable(current_method) \
@@ -596,7 +603,7 @@ class TemplateRunner:
 
             report.requests_sent += 1
             self._record_cluster(current_method, current_url, deduped=False)
-            resp = self._send_single_http(current_url, current_method, headers, current_body)
+            resp = self._send_single_http(current_url, current_method, current_headers, current_body)
             if self.clustering and is_dedupable(current_method) and not resp.error \
                     and not (follow_redirects and resp.status in (301, 302, 303, 307, 308)
                              and resp.location):
@@ -605,7 +612,19 @@ class TemplateRunner:
             if not follow_redirects or resp.status not in (301, 302, 303, 307, 308) or not resp.location:
                 return resp
 
-            next_url = urljoin(current_url, resp.location)
+            try:
+                next_url = urljoin(current_url, resp.location)
+                next_origin = _origin_of(next_url)
+            except ValueError:
+                return resp
+            if not next_origin:
+                return resp
+            # Never leak Authorization/Cookie across origin changes or HTTPS downgrades.
+            if next_origin != _origin_of(current_url):
+                current_headers = {
+                    k: v for k, v in current_headers.items()
+                    if k.lower() not in ("authorization", "cookie", "proxy-authorization")
+                }
             current_url = next_url
             if resp.status == 303:
                 current_method = "GET"

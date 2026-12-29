@@ -703,6 +703,13 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        if getattr(cfg, "scan_access", True) and (profile != "quick" or "access" in active_set):
+            try:
+                from .scanners.access import AccessScanner
+                scanners.append(AccessScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         if cfg.scan_javascript:
             try:
                 from .scanners.javascript import JavaScriptScanner

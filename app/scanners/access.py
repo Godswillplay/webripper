@@ -1,0 +1,436 @@
+"""
+Access-control checks for WebRipper Recon.
+
+Two proof-based checks against discovered, in-scope endpoints:
+
+1. Forwarding-header trust: endpoints answering 401/403 are retried once
+   per spoofable forwarding header. VERIFIED only when a retry returns 200
+   with a body clearly differing from the baseline denial/login body.
+2. SSRF URL-parameter: parameters that accept URLs are pointed only at an
+   in-process 127.0.0.1 ephemeral canary listener. VERIFIED only when the
+   listener receives the request. External/metadata addresses are never used.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import http.server
+import re
+import secrets as _secrets
+import socketserver
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+
+import aiohttp
+
+from .base import BaseScanner
+from ..models import Finding, ScanResult, Severity
+
+_MAX_HEADER_ENDPOINTS = 20
+_MAX_SSRF_PARAMS = 20
+_MAX_BODY_BYTES = 200_000
+_SSRF_WAIT_SECONDS = 5.0
+_URL_PARAMS = frozenset({"url", "uri", "callback", "fetch", "proxy", "redirect", "dest"})
+_STATIC_EXTS = (
+    ".js", ".mjs", ".cjs", ".css", ".map",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+    ".pdf", ".zip", ".tar", ".gz", ".mp4", ".mp3", ".webm",
+)
+_LOGIN_MARKERS = (
+    'type="password"', "type='password'", 'name="password"', "name='password'",
+    "please log in", "please sign in", "login required", "sign in to continue",
+)
+
+
+def _forwarding_headers(path: str) -> List[Tuple[str, str]]:
+    """One spoofable forwarding header per retry."""
+    return [
+        ("X-Forwarded-For", "127.0.0.1"),
+        ("X-Real-IP", "127.0.0.1"),
+        ("X-Original-URL", path or "/"),
+        ("X-Rewrite-URL", path or "/"),
+    ]
+
+
+def _looks_like_login(body: str) -> bool:
+    low = body.lower()
+    return any(marker in low for marker in _LOGIN_MARKERS)
+
+
+def _body_clearly_differs(baseline: str, retry: str) -> bool:
+    """True when retry body is not the baseline denial/login page."""
+    if not retry.strip():
+        return False
+    if _looks_like_login(retry):
+        return False
+    norm_base = re.sub(r"\s+", " ", baseline.strip().lower())
+    norm_retry = re.sub(r"\s+", " ", retry.strip().lower())
+    if norm_base == norm_retry:
+        return False
+    if not norm_base:
+        return True
+    ratio = difflib.SequenceMatcher(None, norm_base[:20000], norm_retry[:20000]).ratio()
+    return ratio < 0.9
+
+
+class _CanaryHandler(http.server.BaseHTTPRequestHandler):
+    hits: List[str] = []
+    lock = threading.Lock()
+
+    def log_message(self, format, *args):  # noqa: A002 - stdlib signature
+        pass
+
+    def do_GET(self):
+        with _CanaryHandler.lock:
+            _CanaryHandler.hits.append(self.path)
+        body = b"webripper-canary"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _CanaryServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class AccessScanner(BaseScanner):
+    """Forwarding-header trust and SSRF canary checks on discovered endpoints."""
+
+    @property
+    def name(self) -> str:
+        return "access"
+
+    @property
+    def description(self) -> str:
+        return "Tests forwarding-header trust on denied endpoints and URL parameters against a local canary"
+
+    # -- shared helpers ---------------------------------------------------
+
+    def _effective_delay(self) -> float:
+        raw = getattr(self._settings, "delay", 0.0) or getattr(
+            self._settings, "rate_limit_delay", 0.0
+        )
+        try:
+            delay = float(raw or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return delay if delay > 0 else 0.0
+
+    def _is_url_in_scope(self, url: str) -> bool:
+        """Respect same_origin_only / include_external / multi_targets guards."""
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return False
+        if getattr(self._settings, "include_external", False):
+            return True
+        allowed: List[str] = []
+        target = self._get_target_url()
+        if target:
+            allowed.append(target)
+        for mt in getattr(self._settings, "multi_targets", []) or []:
+            if mt:
+                allowed.append(mt)
+        if not allowed:
+            return True
+        same_origin = bool(getattr(self._settings, "same_origin_only", True))
+        req_netloc = parsed.netloc.lower()
+        req_host = (parsed.hostname or "").lower()
+        for base in allowed:
+            bp = urlparse(base)
+            if not bp.netloc:
+                continue
+            if same_origin:
+                if req_netloc == bp.netloc.lower():
+                    return True
+            else:
+                base_host = (bp.hostname or "").lower()
+                if base_host and (req_host == base_host or req_host.endswith("." + base_host)):
+                    return True
+        return False
+
+    def _collect_candidate_urls(self) -> List[str]:
+        """Discovered URLs (query strings preserved) from report + recon."""
+        target_url = self._get_target_url()
+        raw_items: List[object] = []
+
+        for req in getattr(self._report, "captured_requests", None) or []:
+            raw_items.append(req.get("url") if isinstance(req, dict) else getattr(req, "url", ""))
+        for f in getattr(self._report, "files", None) or []:
+            if not getattr(f, "error", ""):
+                raw_items.append(getattr(f, "url", ""))
+        for p in getattr(self._report, "pages", None) or []:
+            raw_items.append(p)
+        if target_url:
+            raw_items.append(target_url)
+        for mt in getattr(self._settings, "multi_targets", []) or []:
+            raw_items.append(mt)
+        if self._recon and hasattr(self._recon, "scan_results"):
+            for sr in self._recon.scan_results:
+                for f in getattr(sr, "findings", []) or []:
+                    if getattr(f, "category", "") != "endpoints":
+                        continue
+                    meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
+                    cand = (
+                        getattr(f, "url", "")
+                        or meta.get("full_url", "")
+                        or (f.title if isinstance(getattr(f, "title", ""), str)
+                            and f.title.startswith(("http://", "https://", "/")) else "")
+                    )
+                    raw_items.append(cand)
+
+        urls: List[str] = []
+        seen = set()
+        for raw in raw_items:
+            if not isinstance(raw, str):
+                continue
+            u = raw.strip()
+            if not u or u.startswith(("//", "data:", "blob:", "javascript:", "ws://", "wss://", "#")):
+                continue
+            if "${" in u or "{" in u or "}" in u:
+                continue
+            if u.startswith("/") and target_url:
+                u = urljoin(target_url, u)
+            u = u.split("#")[0]
+            if u in seen or not self._is_url_in_scope(u):
+                continue
+            if urlparse(u).path.lower().endswith(_STATIC_EXTS):
+                continue
+            seen.add(u)
+            urls.append(u)
+        return urls
+
+    # -- entry point --------------------------------------------------------
+
+    def scan(self) -> ScanResult:
+        start = time.time()
+        candidates = self._collect_candidate_urls()
+        if not candidates:
+            self._log("No in-scope discovered endpoints for access checks")
+            return self._build_result(start, target=self._settings.url)
+        self._log(f"Access checks on {len(candidates)} discovered endpoints")
+        try:
+            self._run_coro_sync(self._run_checks(candidates))
+        except Exception as exc:
+            self._log(f"Access check error: {exc}")
+        self._log(f"Access scan complete: {len(self._findings)} findings")
+        return self._build_result(
+            start,
+            target=self._settings.url,
+            candidates_count=len(candidates),
+        )
+
+    async def _run_checks(self, candidates: List[str]) -> None:
+        timeout = aiohttp.ClientTimeout(total=float(getattr(self._settings, "timeout", 30) or 30))
+        connector = aiohttp.TCPConnector(ssl=False)
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            headers=self._build_headers(),
+            max_line_size=131072,
+            max_field_size=131072,
+        ) as session:
+            await self._check_forwarding_headers(session, candidates)
+            await self._check_ssrf_params(session, candidates)
+
+    async def _fetch(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> Optional[Tuple[int, str]]:
+        delay = self._effective_delay()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            async with session.get(
+                url,
+                headers=extra_headers or {},
+                proxy=self._get_proxy(),
+                allow_redirects=False,
+            ) as resp:
+                body = (await resp.content.read(_MAX_BODY_BYTES)).decode("utf-8", "ignore")
+                return resp.status, body
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return None
+
+    # -- 1. forwarding-header trust -----------------------------------------
+
+    async def _check_forwarding_headers(
+        self, session: aiohttp.ClientSession, candidates: List[str]
+    ) -> None:
+        # One baseline per unique path; query strings kept from first sighting.
+        by_path: Dict[str, str] = {}
+        for u in candidates:
+            by_path.setdefault(urlparse(u).path or "/", u)
+        endpoints = list(by_path.values())[:_MAX_HEADER_ENDPOINTS]
+
+        for url in endpoints:
+            baseline = await self._fetch(session, url)
+            if baseline is None:
+                continue
+            base_status, base_body = baseline
+            if base_status not in (401, 403):
+                continue
+            path = urlparse(url).path or "/"
+            for header_name, header_value in _forwarding_headers(path):
+                retry = await self._fetch(session, url, {header_name: header_value})
+                if retry is None:
+                    continue
+                status, body = retry
+                if status != 200 or not _body_clearly_differs(base_body, body):
+                    continue
+                self._add_finding(Finding(
+                    severity=Severity.HIGH,
+                    confidence="VERIFIED",
+                    category="access",
+                    title=f"Forwarding-header trust bypass via {header_name}: {path}",
+                    description=(
+                        f"Endpoint returned {base_status} without headers but 200 with "
+                        f"{header_name}: {header_value}, serving a body that differs from "
+                        "the baseline denial/login response. The server trusts a "
+                        "client-supplied forwarding header for access control."
+                    ),
+                    evidence=(
+                        f"Baseline GET {url} -> {base_status} ({len(base_body)} bytes)\n"
+                        f"Retry with {header_name}: {header_value} -> 200 ({len(body)} bytes)\n"
+                        f"Retry body excerpt: {body[:200]!r}"
+                    ),
+                    url=url,
+                    remediation=(
+                        "Do not base access control on X-Forwarded-For/X-Real-IP/"
+                        "X-Original-URL/X-Rewrite-URL unless set by a trusted proxy "
+                        "that strips client-supplied values."
+                    ),
+                    metadata={
+                        "cwe": "CWE-290",
+                        "owasp": "A01:2021 Broken Access Control",
+                        "header": header_name,
+                        "header_value": header_value,
+                        "baseline_status": base_status,
+                        "proof": {
+                            "validator": "access_forwarding_header",
+                            "verified_at": datetime.now(timezone.utc).isoformat(),
+                            "request": {
+                                "method": "GET",
+                                "url": url,
+                                "headers": {header_name: header_value},
+                                "verification_type": "differential_forwarding_header",
+                            },
+                            "response": {
+                                "status": status,
+                                "baseline_status": base_status,
+                                "body_excerpt": body[:200],
+                            },
+                            "observed_delta": (
+                                f"{base_status} without header -> 200 with "
+                                f"{header_name}: {header_value}; body differs from baseline."
+                            ),
+                        },
+                    },
+                ))
+                break  # one verified header per endpoint is proof enough
+
+    # -- 2. SSRF URL-parameter canary ----------------------------------------
+
+    async def _check_ssrf_params(
+        self, session: aiohttp.ClientSession, candidates: List[str]
+    ) -> None:
+        targets: List[Tuple[str, str]] = []  # (url, param)
+        seen = set()
+        for u in candidates:
+            parsed = urlparse(u)
+            for key, _value in parse_qsl(parsed.query, keep_blank_values=True):
+                if key.lower() not in _URL_PARAMS:
+                    continue
+                dedup = (parsed.path, key.lower())
+                if dedup in seen:
+                    continue
+                seen.add(dedup)
+                targets.append((u, key))
+        targets = targets[:_MAX_SSRF_PARAMS]
+        if not targets:
+            return
+
+        with _CanaryHandler.lock:
+            _CanaryHandler.hits = []
+        server = _CanaryServer(("127.0.0.1", 0), _CanaryHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for url, param in targets:
+                token = _secrets.token_hex(8)
+                canary_url = f"http://127.0.0.1:{port}/wrcanary/{token}"
+                parsed = urlparse(url)
+                pairs = [
+                    (k, canary_url if k == param else v)
+                    for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                ]
+                probe_url = urlunparse(parsed._replace(query=urlencode(pairs)))
+                await self._fetch(session, probe_url)
+                # Give the target a moment to fetch the canary.
+                deadline = time.time() + _SSRF_WAIT_SECONDS
+                hit = False
+                while time.time() < deadline:
+                    with _CanaryHandler.lock:
+                        hit = any(token in h for h in _CanaryHandler.hits)
+                    if hit:
+                        break
+                    await asyncio.sleep(0.1)
+                if not hit:
+                    continue
+                self._add_finding(Finding(
+                    severity=Severity.HIGH,
+                    confidence="VERIFIED",
+                    category="access",
+                    title=f"SSRF via '{param}' parameter: {parsed.path or '/'}",
+                    description=(
+                        f"Server fetched an attacker-supplied URL from the '{param}' "
+                        "parameter: the in-process 127.0.0.1 canary listener received "
+                        "a request bearing the unique probe token."
+                    ),
+                    evidence=(
+                        f"Probe GET {probe_url}\n"
+                        f"Canary listener 127.0.0.1:{port} received /wrcanary/{token}"
+                    ),
+                    url=url,
+                    remediation=(
+                        "Validate and allowlist outbound URLs server-side; block "
+                        "private/loopback destinations and resolve DNS before fetching."
+                    ),
+                    metadata={
+                        "cwe": "CWE-918",
+                        "owasp": "A10:2021 SSRF",
+                        "parameter": param,
+                        "proof": {
+                            "validator": "access_ssrf_canary",
+                            "verified_at": datetime.now(timezone.utc).isoformat(),
+                            "request": {
+                                "method": "GET",
+                                "url": probe_url,
+                                "verification_type": "local_canary_listener",
+                            },
+                            "response": {
+                                "canary_hit": f"/wrcanary/{token}",
+                                "canary_listener": f"127.0.0.1:{port}",
+                            },
+                            "observed_delta": (
+                                "Canary listener received a request with the unique "
+                                "token supplied only via the target parameter."
+                            ),
+                        },
+                    },
+                ))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)

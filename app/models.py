@@ -160,6 +160,7 @@ class RipperSettings:
     scan_endpoints: bool = True
     scan_paths: bool = True
     scan_cors: bool = True
+    scan_access: bool = True   # forwarding-header trust / SSRF canary
     scan_javascript: bool = True
     scan_forms: bool = True
     scan_tls: bool = True
@@ -228,6 +229,7 @@ class RipperSettings:
             "scan_endpoints": self.scan_endpoints,
             "scan_paths": self.scan_paths,
             "scan_cors": self.scan_cors,
+            "scan_access": self.scan_access,
             "scan_javascript": self.scan_javascript,
             "scan_forms": self.scan_forms,
             "scan_tls": self.scan_tls,

@@ -77,10 +77,10 @@ _MAX_EXTRACT_BYTES = 4 * 1024 * 1024 * 1024
 _MAX_EXTRACT_MEMBERS = 100_000
 
 
-def _member_dest(dest_path: Path, name: str) -> Path:
+def _member_dest(dest_path: Path, name: str, kind: str = "archive") -> Path:
     member_dest = (dest_path / name).resolve()
     if member_dest != dest_path and not member_dest.is_relative_to(dest_path):
-        raise RuntimeError(f"archive slip attempt detected: {name}")
+        raise RuntimeError(f"{kind} Slip attempt detected: {name}")
     return member_dest
 
 
@@ -100,7 +100,7 @@ def extract_zip_capped(zf: zipfile.ZipFile, dest_path: Path,
         if stat.S_ISLNK(member.external_attr >> 16):
             raise RuntimeError(
                 f"Zip Slip symlink attempt detected: {member.filename}")
-        planned.append((member, _member_dest(dest_path, member.filename)))
+        planned.append((member, _member_dest(dest_path, member.filename, "Zip")))
         declared += max(0, member.file_size)
         if declared > max_bytes:
             raise RuntimeError(
@@ -146,7 +146,7 @@ def extract_tar_capped(tf, dest_path: Path,
         if count > max_members:
             raise RuntimeError(
                 f"archive has more than {max_members} members")
-        member_dest = _member_dest(dest_path, member.name)
+        member_dest = _member_dest(dest_path, member.name, "Tar")
         if member.isdir():
             member_dest.mkdir(parents=True, exist_ok=True)
             continue
@@ -158,7 +158,7 @@ def extract_tar_capped(tf, dest_path: Path,
             link_dest = (base / member.linkname).resolve()
             if not link_dest.is_relative_to(dest_path):
                 raise RuntimeError(
-                    f"Tar Slip link attempt detected: {member.linkname}")
+                    f"Tar Slip {'symlink' if member.issym() else 'hardlink'} attempt detected: {member.linkname}")
             member_dest.parent.mkdir(parents=True, exist_ok=True)
             if member_dest.exists() or member_dest.is_symlink():
                 member_dest.unlink()

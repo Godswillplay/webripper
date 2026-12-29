@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Callable, Coroutine, List, Optional, TypeVar
 
 from ..models import (
+    Anomaly,
     Finding,
     ProgressEvent,
     EventType,
@@ -92,6 +93,8 @@ class BaseScanner(ABC):
         self._callback = progress_callback or (lambda e: None)
         self._recon = recon
         self._findings: List[Finding] = []
+        self._anomalies: List[Anomaly] = []
+        self._anomaly_keys: set = set()
 
     @property
     @abstractmethod
@@ -130,6 +133,30 @@ class BaseScanner(ABC):
             message=f"[{self.name.upper()}] {message}",
         ))
 
+    def _record_response_anomalies(
+        self,
+        status: int,
+        body: Any = "",
+        url: str = "",
+        metadata: Optional[dict] = None,
+    ) -> List[Anomaly]:
+        """Classify and record operational anomalies (5xx / stack trace), never as findings."""
+        from ..anomalies import classify_response_anomaly
+        recorded: List[Anomaly] = []
+        for anom in classify_response_anomaly(
+            status=status,
+            body=body,
+            url=url,
+            scanner=self.name,
+            metadata=metadata,
+        ):
+            key = (anom.kind, anom.url, int(anom.status_code or 0), anom.signature)
+            if key not in self._anomaly_keys:
+                self._anomaly_keys.add(key)
+                self._anomalies.append(anom)
+                recorded.append(anom)
+        return recorded
+
     def _build_result(self, start_time: float, **metadata) -> ScanResult:
         """Build the final ScanResult from accumulated findings."""
         return ScanResult(
@@ -138,6 +165,7 @@ class BaseScanner(ABC):
             scan_time=time.time() - start_time,
             findings=list(self._findings),
             metadata=metadata,
+            anomalies=list(self._anomalies),
         )
 
     def _get_downloaded_files(self, extensions: tuple = ()) -> list:

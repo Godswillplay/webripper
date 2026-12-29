@@ -143,6 +143,12 @@ class OpenRedirectValidator(BaseValidator):
                 location_changed = probe_loc != baseline_loc
 
                 if is_external_target and location_changed:
+                    resp_hdrs = dict(probe.raw_headers or probe.headers)
+                    loc_line = ""
+                    for hk, hv in resp_hdrs.items():
+                        if hk.lower() == "location":
+                            loc_line = f"{hk}: {hv}"
+                            break
                     self.package_proof(
                         finding=finding,
                         request_info={
@@ -155,6 +161,7 @@ class OpenRedirectValidator(BaseValidator):
                         },
                         response_info={
                             "status": probe.status,
+                            "headers": resp_hdrs,
                             "location": probe_loc,
                             "baseline_location": baseline_loc or "<none>",
                         },
@@ -167,6 +174,7 @@ class OpenRedirectValidator(BaseValidator):
                             "redirect_target": payload,
                             "external_host": target_netloc or _EXTERNAL_HOST,
                         },
+                        evidence_quote=loc_line or None,
                     )
                     return finding
 

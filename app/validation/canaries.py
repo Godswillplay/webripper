@@ -180,6 +180,26 @@ class CanaryValidator(BaseValidator):
             f"vs baseline {baseline.elapsed_ms:.1f}ms (+{timing_delta:.1f}ms delay)."
         )
 
+        resp_info: Dict[str, Any] = {
+            "status": probe.status,
+            "body_hash": probe.body_hash,
+            "elapsed_ms": probe.elapsed_ms,
+            "matched_signature": matched_str,
+        }
+        verbatim_quote: Optional[str] = None
+        if marker_confirmed and matched_str:
+            headers_blob = "\n".join(f"{k}: {v}" for k, v in probe.headers.items())
+            if matched_str in probe.body:
+                idx = probe.body.find(matched_str)
+                s_start = max(0, idx - 200)
+                s_end = min(len(probe.body), idx + len(matched_str) + 200)
+                resp_info["body_snippet"] = probe.body[s_start:s_end]
+                resp_info["headers"] = dict(probe.raw_headers or probe.headers)
+                verbatim_quote = matched_str
+            elif matched_str in headers_blob:
+                resp_info["headers"] = dict(probe.headers)
+                verbatim_quote = matched_str
+
         self.package_proof(
             finding=finding,
             request_info={
@@ -188,17 +208,13 @@ class CanaryValidator(BaseValidator):
                 "headers": probe_headers,
                 "verification_type": "differential_canary_reflection",
             },
-            response_info={
-                "status": probe.status,
-                "body_hash": probe.body_hash,
-                "elapsed_ms": probe.elapsed_ms,
-                "matched_signature": matched_str,
-            },
+            response_info=resp_info,
             observed_delta=observed_delta_desc,
             extra={
                 "match_regex": match_regex,
                 "baseline_status": baseline.status,
                 "probe_status": probe.status,
             },
+            evidence_quote=verbatim_quote,
         )
         return finding

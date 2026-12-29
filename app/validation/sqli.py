@@ -290,6 +290,14 @@ class SQLiValidator(BaseValidator):
                         observed_weak_error = observed_weak_error or weak_matches[0]
                         continue
                     matched_sig = delta.signatures_found[0]
+                    verbatim_m = re.search(re.escape(matched_sig), probe_resp.body, re.IGNORECASE)
+                    verbatim_err = verbatim_m.group(0) if verbatim_m else matched_sig
+                    if verbatim_m:
+                        s_start = max(0, verbatim_m.start() - 200)
+                        s_end = min(len(probe_resp.body), verbatim_m.end() + 200)
+                        err_snippet = probe_resp.body[s_start:s_end]
+                    else:
+                        err_snippet = probe_resp.body[:500]
                     self.package_proof(
                         finding=finding,
                         request_info={
@@ -302,14 +310,17 @@ class SQLiValidator(BaseValidator):
                         response_info={
                             "status": probe_resp.status,
                             "body_hash": probe_resp.body_hash,
+                            "body_snippet": err_snippet,
+                            "headers": dict(probe_resp.raw_headers or probe_resp.headers),
                             "elapsed_ms": probe_resp.elapsed_ms,
-                            "matched_error": matched_sig,
+                            "matched_error": verbatim_err,
                         },
                         observed_delta=(
-                            f"SQL syntax error signature detected in probe response ('{matched_sig}') "
+                            f"SQL syntax error signature detected in probe response ('{verbatim_err}') "
                             f"which was absent in baseline response."
                         ),
                         extra={"delta": delta.to_dict()},
+                        evidence_quote=verbatim_err if verbatim_err in err_snippet else None,
                     )
                     return finding
 

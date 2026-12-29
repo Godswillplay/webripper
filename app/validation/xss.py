@@ -299,6 +299,13 @@ class XSSValidator(BaseValidator):
 
             matched_ctx = _find_executable_xss_context(probe_resp.body, canary, payload, expect_context=expect_ctx)
             if matched_ctx:
+                idx = probe_resp.body.find(canary)
+                if idx >= 0:
+                    s_start = max(0, idx - 200)
+                    s_end = min(len(probe_resp.body), idx + len(canary) + 200)
+                    snippet = probe_resp.body[s_start:s_end]
+                else:
+                    snippet = probe_resp.body[:500]
                 details: Dict[str, Any] = {
                     "verification_method": "differential_canary_reflection",
                     "method": "POST" if is_post else "GET",
@@ -308,6 +315,8 @@ class XSSValidator(BaseValidator):
                     "probe_url": probe_url,
                     "probe_status": probe_resp.status,
                     "probe_body_hash": probe_resp.body_hash,
+                    "probe_body_snippet": snippet,
+                    "probe_headers": dict(probe_resp.raw_headers or probe_resp.headers),
                     "payload": payload,
                     "canary": canary,
                     "context": matched_ctx,
@@ -518,6 +527,8 @@ class XSSValidator(BaseValidator):
                 response_info={
                     "status": diff_details["probe_status"],
                     "body_hash": diff_details["probe_body_hash"],
+                    "body_snippet": diff_details.get("probe_body_snippet", ""),
+                    "headers": diff_details.get("probe_headers", {}),
                     "baseline_status": diff_details["baseline_status"],
                     "baseline_body_hash": diff_details["baseline_body_hash"],
                     "context": diff_details["context"],
@@ -529,6 +540,7 @@ class XSSValidator(BaseValidator):
                     f"'{diff_details['context']}' context and was absent in baseline request without canary."
                 ),
                 extra=diff_details,
+                evidence_quote=diff_details["canary"],
             )
             return finding
 

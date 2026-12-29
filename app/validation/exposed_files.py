@@ -129,6 +129,30 @@ class ExposedFilesValidator(BaseValidator):
         # -------------------------------------------------------------------
         # 5. Proof Packaging & Verification
         # -------------------------------------------------------------------
+        verbatim_quote: Optional[str] = None
+        if sig_detail and sig_detail in target_resp.body:
+            verbatim_quote = sig_detail
+        elif sig_detail.startswith("Matched: "):
+            cand = sig_detail[len("Matched: "):]
+            if cand and cand in target_resp.body:
+                verbatim_quote = cand
+        elif sig_detail == "[core] section found" and "[core]" in target_resp.body:
+            verbatim_quote = "[core]"
+
+        resp_info: Dict[str, Any] = {
+            "status": target_resp.status,
+            "body_hash": target_resp.body_hash,
+            "content_length": len(target_resp.body),
+            "content_type": target_resp.header("content-type"),
+            "signature_verified": sig_name,
+        }
+        if verbatim_quote:
+            idx = target_resp.body.find(verbatim_quote)
+            s_start = max(0, idx - 200)
+            s_end = min(len(target_resp.body), idx + len(verbatim_quote) + 200)
+            resp_info["body_snippet"] = target_resp.body[s_start:s_end]
+            resp_info["headers"] = dict(target_resp.raw_headers or target_resp.headers)
+
         self.package_proof(
             finding=finding,
             request_info={
@@ -136,13 +160,7 @@ class ExposedFilesValidator(BaseValidator):
                 "url": target_url,
                 "verification_type": "soft404_differential_authentic_signature",
             },
-            response_info={
-                "status": target_resp.status,
-                "body_hash": target_resp.body_hash,
-                "content_length": len(target_resp.body),
-                "content_type": target_resp.header("content-type"),
-                "signature_verified": sig_name,
-            },
+            response_info=resp_info,
             observed_delta=(
                 f"Target path returned HTTP 200 with authentic {sig_name} signature ('{sig_detail}'). "
                 f"Distinct from non-existent path baseline (baseline status: {baseline.status}, "
@@ -152,6 +170,7 @@ class ExposedFilesValidator(BaseValidator):
                 "soft_404_detected_on_host": is_soft_404,
                 "signature_name": sig_name,
             },
+            evidence_quote=verbatim_quote,
         )
         return finding
 

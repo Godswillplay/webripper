@@ -185,6 +185,12 @@ class CORSValidator(BaseValidator):
 
         if confirmed and verified_resp is not None:
             base_acao_display = base_acao or "<none>"
+            resp_hdrs = dict(verified_resp.raw_headers or verified_resp.headers)
+            acao_line = ""
+            for hk, hv in resp_hdrs.items():
+                if hk.lower() == "access-control-allow-origin":
+                    acao_line = f"{hk}: {hv}"
+                    break
             self.package_proof(
                 finding=finding,
                 request_info={
@@ -198,6 +204,7 @@ class CORSValidator(BaseValidator):
                 },
                 response_info={
                     "status": verified_resp.status,
+                    "headers": resp_hdrs,
                     "access_control_allow_origin": verified_resp.header("access-control-allow-origin").strip(),
                     "access_control_allow_credentials": verified_resp.header("access-control-allow-credentials").strip(),
                     "baseline_acao": base_acao_display,
@@ -211,6 +218,7 @@ class CORSValidator(BaseValidator):
                     "origin_tested": verified_origin,
                     "credentials_allowed": True,
                 },
+                evidence_quote=acao_line or None,
             )
             return finding
 

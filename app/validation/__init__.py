@@ -18,6 +18,7 @@ from .exposed_files import ExposedFilesValidator
 from .secrets import SecretsValidator
 from .canaries import CanaryValidator
 from .engine import ValidationEngine
+from .receipt import extract_captured_blobs, verify_receipt_evidence, enforce_receipt_gate
 
 __all__ = [
     "BaseValidator",
@@ -31,4 +32,7 @@ __all__ = [
     "SecretsValidator",
     "CanaryValidator",
     "ValidationEngine",
+    "extract_captured_blobs",
+    "verify_receipt_evidence",
+    "enforce_receipt_gate",
 ]

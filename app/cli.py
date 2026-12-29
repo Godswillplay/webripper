@@ -72,6 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", help="Output report path (HTML file, e.g. report.html)")
     p.add_argument("--out-dir", help="Directory for downloaded assets and artifacts")
     p.add_argument("--json", dest="json_output", help="JSON output path")
+    p.add_argument("--sarif", dest="sarif_output", help="SARIF 2.1.0 output path")
+    p.add_argument("--sarif-all", dest="sarif_all", action="store_true", help="Include POSSIBLE and INFO findings in SARIF export (default: VERIFIED + LIKELY only)")
     p.add_argument("--depth", type=int, default=2, help="Crawl depth (default: 2)")
     p.add_argument("--timeout", type=int, default=30, help="Per-request timeout in seconds (default: 30)")
     p.add_argument("--delay", type=float, default=0.0, help="Polite delay between requests in seconds (default: 0.0)")
@@ -763,10 +765,12 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
 
     # Resolve output file paths for multi-target execution
     output_is_json = bool(opts.output and opts.output.lower().endswith(".json"))
+    output_is_sarif = bool(opts.output and opts.output.lower().endswith(".sarif"))
     output_is_html = bool(opts.output and opts.output.lower().endswith((".html", ".htm")))
-    output_is_dir = bool(opts.output and not output_is_json and not output_is_html)
+    output_is_dir = bool(opts.output and not output_is_json and not output_is_html and not output_is_sarif)
     out_html = opts.output if output_is_html else None
     out_json = opts.json_output or (opts.output if output_is_json else None)
+    out_sarif = getattr(opts, "sarif_output", None) or (opts.output if output_is_sarif else None)
     if total_targets > 1:
         if out_html:
             base, ext = os.path.splitext(out_html)
@@ -774,6 +778,9 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         if out_json:
             base, ext = os.path.splitext(out_json)
             out_json = f"{base}_{dom_slug}{ext}"
+        if out_sarif:
+            base, ext = os.path.splitext(out_sarif)
+            out_sarif = f"{base}_{dom_slug}{ext}"
 
     # Resolve asset output directory with isolation for multi-target execution
     if opts.out_dir:
@@ -782,6 +789,8 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         base_asset_dir = opts.output
     elif out_json and os.path.dirname(out_json):
         base_asset_dir = os.path.dirname(os.path.abspath(out_json))
+    elif out_sarif and os.path.dirname(out_sarif):
+        base_asset_dir = os.path.dirname(os.path.abspath(out_sarif))
     elif out_html and os.path.dirname(out_html):
         base_asset_dir = os.path.dirname(os.path.abspath(out_html))
     else:
@@ -1144,6 +1153,8 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                 item["metadata"] = meta_clean
                 exported_findings.append(item)
 
+            from .anomalies import build_anomaly_summary
+            anomaly_summary = build_anomaly_summary(getattr(report, "all_anomalies", []) or [])
             data = {
                 "target": url,
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1152,6 +1163,8 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                 "finding_count": len(all_findings),
                 "verified_count": findings_summary["counts_by_confidence"]["VERIFIED"],
                 "findings_summary": findings_summary,
+                "anomaly_summary": anomaly_summary,
+                "anomalies": anomaly_summary["items"],
                 "attack_chains": chains_export,
                 "findings": exported_findings,
             }
@@ -1159,6 +1172,13 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                 json_mod.dump(data, f, indent=2, default=str)
             if not opts.quiet:
                 print(f"  JSON:   {_green(os.path.abspath(out_json))}")
+
+        # Generate SARIF 2.1.0 report
+        if out_sarif:
+            from .sarif import save_sarif_report
+            save_sarif_report(report, out_sarif, include_all=bool(getattr(opts, "sarif_all", False)))
+            if not opts.quiet:
+                print(f"  SARIF:  {_green(os.path.abspath(out_sarif))}")
 
         # Baseline Diffing
         if getattr(opts, "diff", None):

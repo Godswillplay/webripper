@@ -231,6 +231,7 @@ _VALID_SCANNERS = frozenset({
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
     "stored_xss", "subdomains", "supply_chain", "tech", "templates", "tls", "vulns", "waf",
     "whitebox", "mobile", "container_k8s", "forensics", "iot_ot", "wireless",
+    "osint_defense",
     # family-level names accepted in plan files
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
@@ -242,6 +243,7 @@ _VALID_SCANNERS = frozenset({
     "iot", "ot", "embedded", "firmware",
     "ir", "dfir",
     "wifi", "wi-fi", "bluetooth", "ble", "rf",
+    "osint-defense", "phishing-defense", "impersonation",
 })
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -619,6 +621,23 @@ def _validate_root_opts(opts: Any) -> List[str]:
     for wpath in getattr(opts, "wireless_paths", []) or []:
         if not os.path.exists(str(wpath)):
             errors.append(f"--wireless path does not exist: {wpath}")
+    for opath in getattr(opts, "osint_defense_paths", []) or []:
+        if not os.path.exists(str(opath)):
+            errors.append(f"--osint-defense path does not exist: {opath}")
+    _owned = []
+    for raw_domain in getattr(opts, "osint_owned_domains", []) or []:
+        for piece in str(raw_domain).split(","):
+            piece = piece.strip().lower().rstrip(".")
+            if not piece:
+                continue
+            if not re.fullmatch(
+                    r"(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                    r"[a-z]{2,63}", piece) and not piece.startswith("xn--"):
+                errors.append(
+                    f"--owned-domain {piece!r} is not a valid domain")
+            elif piece not in _owned:
+                _owned.append(piece)
+    opts.osint_owned_domains = _owned
     _check_input_file(errors, "--registry-catalog", getattr(opts, "supply_chain_registry_catalog", ""))
     _check_input_file(errors, "--advisory-feed", getattr(opts, "supply_chain_advisory_feed", ""))
     _check_output_file(errors, "--sbom-out", getattr(opts, "supply_chain_sbom_out", ""))
@@ -767,6 +786,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--forensics", dest="forensics_paths", action="append", default=[], metavar="PATH", help="Opt-in provided log/event/artifact-listing file or directory for offline forensics/IR analysis (repeatable; target optional)")
     p.add_argument("--iot-ot", dest="iot_ot_paths", action="append", default=[], metavar="PATH", help="Opt-in provided firmware/rootfs/config/MQTT/Modbus-OT/UPnP artifact file or directory for offline IoT/embedded/OT analysis (repeatable; target optional)")
     p.add_argument("--wireless", dest="wireless_paths", action="append", default=[], metavar="PATH", help="Opt-in provided Wi-Fi survey/config, Bluetooth/BLE listing, or Zigbee/Z-Wave config file or directory for offline wireless/RF analysis (repeatable; target optional)")
+    p.add_argument("--osint-defense", dest="osint_defense_paths", action="append", default=[], metavar="PATH", help="Opt-in provided artifact file or directory for offline social-engineering/OSINT defense analysis: phishing-kit indicators, domain lookalikes, email-auth depth, exposure (repeatable; target optional; defensive only)")
+    p.add_argument("--owned-domain", dest="osint_owned_domains", action="append", default=[], metavar="DOMAIN", help="Owned domain for --osint-defense lookalike/impersonation scoring (repeatable, comma-separated allowed)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -1637,6 +1658,9 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     # 3.7 Wireless-only mode: provided captures/configs need no target URL.
     if getattr(opts, "wireless_paths", []) and not primary_url and not opts.urls:
         return _execute_wireless_only(opts)
+    # 3.8 OSINT-defense-only mode: provided artifacts need no target URL.
+    if getattr(opts, "osint_defense_paths", []) and not primary_url and not opts.urls:
+        return _execute_osint_defense_only(opts)
 
     # 3.7 Container/K8s-only mode: local container/Kubernetes configs need no target.
     if getattr(opts, "container_k8s_dir", "") and not primary_url and not opts.urls:
@@ -2498,7 +2522,6 @@ def _execute_iot_ot_only(opts) -> int:
                      for f in result.findings)
     return 2 if has_severe else 0
 
-
 def _execute_wireless_only(opts) -> int:
     """Run only the opt-in offline wireless/RF lane on provided data."""
     paths = [str(p) for p in (getattr(opts, "wireless_paths", []) or [])]
@@ -2551,6 +2574,66 @@ def _execute_wireless_only(opts) -> int:
         s = analysis.summary
         print(f"Wireless lane: access_points={s.get('access_points', 0)} "
               f"bluetooth_devices={s.get('bluetooth_devices', 0)} "
+              f"findings={len(result.findings)}")
+        if out_html:
+            print(f"  Report: {_green(os.path.abspath(out_html))}")
+        if out_json:
+            print(f"  JSON:   {_green(os.path.abspath(out_json))}")
+    has_severe = any(f.severity in (Severity.CRITICAL, Severity.HIGH)
+                     for f in result.findings)
+    return 2 if has_severe else 0
+
+def _execute_osint_defense_only(opts) -> int:
+    """Run only the opt-in offline OSINT/social-engineering defense lane."""
+    paths = [str(p) for p in (getattr(opts, "osint_defense_paths", []) or [])]
+    owned = [str(d) for d in (getattr(opts, "osint_owned_domains", []) or [])]
+    missing = [p for p in paths if not os.path.exists(p)]
+    if not paths or missing:
+        print(_red(f"Error: OSINT defense path not found: {missing or paths}"),
+              file=sys.stderr)
+        return 1
+    from .osint_defense import analyze_osint_defense_paths
+    from .models import ReconReport, RipReport, Severity
+    from .report import generate_html_report, generate_json_report
+
+    settings = RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        osint_defense_paths=paths,
+        osint_owned_domains=owned,
+    )
+    analysis = analyze_osint_defense_paths(paths, owned_domains=owned)
+    result = analysis.to_scan_result()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    report = ReconReport(
+        url="", start_time=now_iso, end_time=now_iso,
+        settings=settings.to_dict(), rip_report=RipReport(url=""),
+        scan_results=[result],
+    )
+    report.osint_defense = {
+        "summary": analysis.summary, "lookalikes": analysis.lookalikes,
+        "email_auth": analysis.email_auth, "exposure": analysis.exposure,
+        "sources": analysis.sources, "errors": analysis.errors,
+    }
+    out_html = opts.output if opts.output and opts.output.lower().endswith((".html", ".htm")) else None
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json") else None)
+    if getattr(opts, "out_dir", ""):
+        os.makedirs(opts.out_dir, exist_ok=True)
+        out_html = out_html or os.path.join(opts.out_dir, "recon_report.html")
+        out_json = out_json or os.path.join(opts.out_dir, "recon_report.json")
+    if out_html:
+        os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
+        with open(out_html, "w", encoding="utf-8") as fh:
+            fh.write(generate_html_report(report))
+    if out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(generate_json_report(report))
+    if not getattr(opts, "quiet", False):
+        s = analysis.summary
+        print(f"OSINT defense lane: lookalikes={s.get('lookalikes', 0)} "
               f"findings={len(result.findings)}")
         if out_html:
             print(f"  Report: {_green(os.path.abspath(out_html))}")
@@ -2780,6 +2863,8 @@ def _scan_target(
         forensics_paths=list(getattr(opts, "forensics_paths", []) or []),
         iot_ot_paths=list(getattr(opts, "iot_ot_paths", []) or []),
         wireless_paths=list(getattr(opts, "wireless_paths", []) or []),
+        osint_defense_paths=list(getattr(opts, "osint_defense_paths", []) or []),
+        osint_owned_domains=list(getattr(opts, "osint_owned_domains", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
         supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",

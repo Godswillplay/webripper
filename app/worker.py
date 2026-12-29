@@ -969,6 +969,21 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("iot/ot lane", exc)
+        try:
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "osint_defense":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    recon.osint_defense = {
+                        "summary": meta.get("summary", {}),
+                        "lookalikes": meta.get("lookalikes", []),
+                        "email_auth": meta.get("email_auth", {}),
+                        "exposure": meta.get("exposure", {}),
+                        "sources": meta.get("sources", []),
+                        "errors": meta.get("errors", []),
+                    }
+                    break
+        except Exception as exc:
+            _notice("osint defense lane", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1627,6 +1642,15 @@ class RipperWorker(threading.Thread):
                 scanners.append(WirelessScanner(rip_report, cfg, self._on_progress))
             except ImportError:
                 pass
+        # Opt-in OSINT/social-engineering defense lane: provided data only.
+        if (getattr(cfg, "osint_defense_paths", None) or
+                active_set & {"osint_defense", "osint-defense",
+                              "phishing-defense", "impersonation"}):
+            try:
+                from .osint_defense import OsintDefenseScanner
+                scanners.append(OsintDefenseScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
 
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
@@ -1646,6 +1670,9 @@ class RipperWorker(threading.Thread):
                 "client-discovery": "client_discovery",
                 "supply-chain": "supply_chain",
                 "ir": "forensics",
+                "osint-defense": "osint_defense",
+                "phishing-defense": "osint_defense",
+                "impersonation": "osint_defense",
                 "dfir": "forensics",
                 "sbom": "supply_chain",
                 "deps": "supply_chain",

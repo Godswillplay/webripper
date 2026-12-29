@@ -1111,6 +1111,10 @@ class WebRipper:
                             return
 
                     async with self._crawl_lock:
+                        if final_url != page_url and (
+                            final_url in self._visited_pages or final_url in self._downloaded_urls
+                        ):
+                            return
                         self._visited_pages.add(final_url)
                         if suppress_dups:
                             if not self._register_content_hash(page_html):
@@ -1176,6 +1180,9 @@ class WebRipper:
         links: Set[str] = set()
         try:
             soup = BeautifulSoup(html, "lxml")
+            base_tag = soup.find("base", href=True)
+            if base_tag and base_tag.get("href"):
+                base_url = urljoin(base_url, str(base_tag["href"]).strip())
             for tag in soup.find_all("a", href=True):
                 href = (tag.get("href") or "").strip()
                 if not href or href.startswith("#"):

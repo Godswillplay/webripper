@@ -682,7 +682,16 @@ class RipperWorker(threading.Thread):
                         if cookie_parts:
                             if existing_cookie_key and existing_cookie_key != "Cookie":
                                 del chain_headers[existing_cookie_key]
-                            chain_headers["Cookie"] = "; ".join(p.strip().rstrip(";") for p in cookie_parts if p and p.strip())
+                            cleaned_cookies = []
+                            for p in cookie_parts:
+                                cp = (p or "").strip()
+                                if cp.lower().startswith("cookie:"):
+                                    cp = cp.split(":", 1)[1].strip()
+                                cp = cp.rstrip(";").strip()
+                                if cp:
+                                    cleaned_cookies.append(cp)
+                            if cleaned_cookies:
+                                chain_headers["Cookie"] = "; ".join(cleaned_cookies)
                         if getattr(self.settings, "auth_token", "") and not any(k.lower() == "authorization" for k in chain_headers):
                             tok = self.settings.auth_token.strip()
                             chain_headers["Authorization"] = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"

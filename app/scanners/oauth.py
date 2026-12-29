@@ -125,6 +125,9 @@ class OAuthScanner(BaseScanner):
             if isinstance(req, dict):
                 add(str(req.get("url") or ""))
                 add(str(req.get("body") or ""))
+                add(str(req.get("post_data") or ""))
+                add(str(req.get("response_body") or ""))
+                add(str(req.get("response_preview") or ""))
         for f in getattr(self._report, "files", None) or []:
             add(getattr(f, "url", "") or "")
             path = getattr(f, "local_path", "") or ""

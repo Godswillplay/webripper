@@ -81,15 +81,12 @@ def _body_clearly_differs(baseline: str, retry: str) -> bool:
 
 
 class _CanaryHandler(http.server.BaseHTTPRequestHandler):
-    hits: List[str] = []
-    lock = threading.Lock()
-
     def log_message(self, format, *args):  # noqa: A002 - stdlib signature
         pass
 
     def do_GET(self):
-        with _CanaryHandler.lock:
-            _CanaryHandler.hits.append(self.path)
+        with self.server.lock:
+            self.server.hits.append(self.path)
         body = b"webripper-canary"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
@@ -102,6 +99,11 @@ class _CanaryHandler(http.server.BaseHTTPRequestHandler):
 class _CanaryServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def __init__(self, server_address, RequestHandlerClass):
+        self.hits: List[str] = []
+        self.lock = threading.Lock()
+        super().__init__(server_address, RequestHandlerClass)
 
 
 class AccessScanner(BaseScanner):
@@ -287,10 +289,11 @@ class AccessScanner(BaseScanner):
     async def _check_forwarding_headers(
         self, session: aiohttp.ClientSession, candidates: List[str]
     ) -> None:
-        # One baseline per unique path; query strings kept from first sighting.
-        by_path: Dict[str, str] = {}
+        # One baseline per unique (netloc, path); query strings kept from first sighting.
+        by_path: Dict[Tuple[str, str], str] = {}
         for u in candidates:
-            by_path.setdefault(urlparse(u).path or "/", u)
+            pu = urlparse(u)
+            by_path.setdefault((pu.netloc.lower(), pu.path or "/"), u)
         endpoints = list(by_path.values())[:_MAX_HEADER_ENDPOINTS]
 
         for url in endpoints:
@@ -372,7 +375,8 @@ class AccessScanner(BaseScanner):
                  fields: Optional[Dict[str, str]] = None) -> None:
             if param.lower() not in _URL_PARAMS or not self._is_url_in_scope(url):
                 return
-            dedup = (urlparse(url).path, param.lower(), method)
+            pu = urlparse(url)
+            dedup = (pu.netloc.lower(), pu.path, param.lower(), method)
             if dedup in seen:
                 return
             seen.add(dedup)
@@ -417,8 +421,6 @@ class AccessScanner(BaseScanner):
         if not targets:
             return
 
-        with _CanaryHandler.lock:
-            _CanaryHandler.hits = []
         server = _CanaryServer(("127.0.0.1", 0), _CanaryHandler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -448,13 +450,13 @@ class AccessScanner(BaseScanner):
                 probes.append((url, param, method, probe_url, token, parsed))
             deadline = time.time() + _SSRF_WAIT_SECONDS
             while time.time() < deadline:
-                with _CanaryHandler.lock:
-                    hits = list(_CanaryHandler.hits)
+                with server.lock:
+                    hits = list(server.hits)
                 if all(any(tok in h for h in hits) for *_, tok, _p in probes):
                     break
                 await asyncio.sleep(0.1)
-            with _CanaryHandler.lock:
-                hits = list(_CanaryHandler.hits)
+            with server.lock:
+                hits = list(server.hits)
             for url, param, method, probe_url, token, parsed in probes:
                 if not any(token in h for h in hits):
                     continue

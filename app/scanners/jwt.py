@@ -188,6 +188,9 @@ class JWTScanner(BaseScanner):
                 for key, value in (req.get("headers") or {}).items():
                     add(str(value), f"captured request header {key}", url)
                 add(str(req.get("body") or ""), "captured request body", url)
+                add(str(req.get("post_data") or ""), "captured request post_data", url)
+                add(str(req.get("response_body") or ""), "captured response body", url)
+                add(str(req.get("response_preview") or ""), "captured response preview", url)
         for f in getattr(self._report, "files", None) or []:
             url = getattr(f, "url", "") or ""
             for key, value in (getattr(f, "response_headers", {}) or {}).items():

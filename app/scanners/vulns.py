@@ -280,7 +280,7 @@ class VulnScanner(BaseScanner):
         for f in files:
             u = getattr(f, "url", "")
             err = getattr(f, "error", "")
-            if not u or err or not _is_valid_http_url(u):
+            if not u or err or not _is_in_scope(u):
                 continue
             parsed = urlparse(u)
             if not parsed.query:
@@ -319,7 +319,7 @@ class VulnScanner(BaseScanner):
                 for form_tag in soup.find_all("form"):
                     action = str(form_tag.get("action") or "").strip()
                     full_action = urljoin(u, action) if action else u
-                    if not _is_valid_http_url(full_action):
+                    if not _is_in_scope(full_action):
                         continue
 
                     method = str(form_tag.get("method") or "GET").upper()
@@ -388,7 +388,7 @@ class VulnScanner(BaseScanner):
             else:
                 continue
 
-            if not _is_valid_http_url(u):
+            if not _is_in_scope(u):
                 continue
             parsed = urlparse(u)
             base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
@@ -438,7 +438,7 @@ class VulnScanner(BaseScanner):
                         continue
                     if cand.startswith("/") and _is_valid_http_url(self._settings.url):
                         cand = urljoin(self._settings.url, cand)
-                    if not _is_valid_http_url(cand):
+                    if not _is_in_scope(cand):
                         continue
                     parsed = urlparse(cand)
                     if "{" in parsed.path or "}" in parsed.path:
@@ -698,19 +698,36 @@ class VulnScanner(BaseScanner):
 
                     # Check if our canary appears in response body
                     if probe_canary in body:
-                        prefix_slice = body.split(probe_canary)[0][-80:].lower()
-                        is_encoded = any(
-                            enc in prefix_slice
-                            for enc in ("&lt;", "&#60;", "&#x3c;", "\\u003c", "\\x3c")
+                        _enc_markers = ("&lt;", "&#60;", "&#x3c;", "\\u003c", "\\x3c")
+                        _dangerous_patterns = (
+                            f"<img src=x onerror={probe_canary}>",
+                            f"<svg onload={probe_canary}>",
+                            f"<script>{probe_canary}</script>",
+                            f"javascript:{probe_canary}",
+                            f'onmouseover="{probe_canary}',
+                            f"onerror={probe_canary}",
                         )
-                        reflected_dangerous = not is_encoded and (
-                            f"<img src=x onerror={probe_canary}>" in body or
-                            f"<svg onload={probe_canary}>" in body or
-                            f"<script>{probe_canary}</script>" in body or
-                            f"javascript:{probe_canary}" in body or
-                            f'onmouseover="{probe_canary}' in body or
-                            f"onerror={probe_canary}" in body
-                        )
+                        reflected_dangerous = False
+                        for _dp in _dangerous_patterns:
+                            _start = 0
+                            while True:
+                                _idx = body.find(_dp, _start)
+                                if _idx < 0:
+                                    break
+                                if _dp.startswith("<"):
+                                    reflected_dangerous = True
+                                    break
+                                _prefix = body[max(0, _idx - 80):_idx].lower()
+                                _last_enc = max((_prefix.rfind(enc) for enc in _enc_markers), default=-1)
+                                _is_match_encoded = _last_enc >= 0 and (
+                                    "&gt;" not in _prefix[_last_enc:] and ">" not in _prefix[_last_enc:]
+                                )
+                                if not _is_match_encoded:
+                                    reflected_dangerous = True
+                                    break
+                                _start = _idx + 1
+                            if reflected_dangerous:
+                                break
 
                         if reflected_dangerous:
                             confidence = "LIKELY"
@@ -1036,7 +1053,7 @@ class VulnScanner(BaseScanner):
                     if status in (301, 302, 303, 307, 308):
                         location = resp_headers.get("location", "")
                         loc_parsed = urlparse(location)
-                        loc_host = loc_parsed.netloc.lower()
+                        loc_host = (loc_parsed.hostname or "").lower()
                         if loc_host and (loc_host == "evil.com" or loc_host.endswith(".evil.com")):
                             self._add_finding(Finding(
                                 severity=Severity.MEDIUM,

@@ -953,16 +953,12 @@ class BOLAScanner(BaseScanner):
 
         if self._settings.custom_headers:
             for k, v in self._settings.custom_headers.items():
-                if keep_custom_auth and k.lower() not in ("cookie", "authorization"):
-                    headers[k] = v
-                elif not _is_auth_header_name(k):
+                if keep_custom_auth or not _is_auth_header_name(k):
                     headers[k] = v
 
         if extra_headers:
             for k, v in extra_headers.items():
-                if keep_custom_auth and k.lower() not in ("cookie", "authorization"):
-                    headers[k] = v
-                elif not _is_auth_header_name(k):
+                if keep_custom_auth or not _is_auth_header_name(k):
                     headers[k] = v
 
         cfg = self._get_identity_configs()

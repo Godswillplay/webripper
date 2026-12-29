@@ -412,6 +412,7 @@ class BusinessLogicScanner(BaseScanner):
     async def _send(
         self, session: aiohttp.ClientSession, cand: _Candidate,
         params: Dict[str, Any], method: Optional[str] = None,
+        preserve_query: bool = False,
     ) -> Optional[Tuple[int, str]]:
         delay = self._effective_delay()
         if delay > 0:
@@ -421,9 +422,10 @@ class BusinessLogicScanner(BaseScanner):
             verb = "POST"
         url, kwargs = cand.url, {}
         if verb == "GET" or cand.content_type == "query":
-            parsed = urlparse(url)
-            url = urlunparse(parsed._replace(query=urlencode(
-                {k: str(v) for k, v in params.items()})))
+            if params or (not preserve_query and cand.params):
+                parsed = urlparse(url)
+                url = urlunparse(parsed._replace(query=urlencode(
+                    {k: str(v) for k, v in params.items()})))
             verb = "GET" if verb == "GET" else verb
             if verb != "GET":
                 kwargs["data"] = {k: str(v) for k, v in params.items()}
@@ -566,7 +568,7 @@ class BusinessLogicScanner(BaseScanner):
         self, session: aiohttp.ClientSession, cand: _Candidate
     ) -> None:
         path = urlparse(cand.url).path or "/"
-        baseline = await self._send(session, cand, {}, method="GET")
+        baseline = await self._send(session, cand, {}, method="GET", preserve_query=True)
         if not baseline or baseline[0] != 200:
             return
         if _is_privileged(_privilege_state(baseline[1])):
@@ -591,7 +593,7 @@ class BusinessLogicScanner(BaseScanner):
                 break
         if not update or not (200 <= update[0] < 300):
             return
-        follow = await self._send(session, cand, {}, method="GET")
+        follow = await self._send(session, cand, {}, method="GET", preserve_query=True)
         persisted = bool(follow and follow[0] == 200
                          and _is_privileged(_privilege_state(follow[1])))
         echoed = _is_privileged(_privilege_state(update[1]))

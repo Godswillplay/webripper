@@ -225,7 +225,7 @@ def _validate_proxy_url(raw: Any) -> str:
 # Actual scanner names (app/scanners/*, templates, whitebox) plus the
 # family names plan files may use and the aliases the worker resolves.
 _VALID_SCANNERS = frozenset({
-    "access", "bola", "business_logic", "client_discovery", "cookies",
+    "access", "auth_session", "bola", "business_logic", "client_discovery", "cookies",
     "cors", "cves", "dns", "emails", "endpoints", "forms", "github_dork",
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
@@ -235,7 +235,7 @@ _VALID_SCANNERS = frozenset({
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
     "llm", "mcp", "mcp-target", "ports", "business", "oidc", "logic",
-    "white-box", "source", "client", "client-discovery",
+    "white-box", "source", "client", "client-discovery", "auth-session",
 })
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -771,6 +771,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-jwt", dest="scan_jwt", action="store_false", help="Disable JWT checks")
     p.add_argument("--oauth", dest="scan_oauth", action="store_true", default=True, help="Enable OAuth/OIDC checks (default: on; redirect probe needs --authorized)")
     p.add_argument("--no-oauth", dest="scan_oauth", action="store_false", help="Disable OAuth/OIDC checks")
+    p.add_argument("--auth-session", dest="scan_auth_session", action="store_true", help="Enable auth/session depth scanner (fixation, logout, reset, MFA, timing; active probes require --authorized)")
+    p.add_argument("--auth-login-url", dest="auth_login_url", default="", help="Login endpoint URL for auth/session depth checks")
+    p.add_argument("--auth-logout-url", dest="auth_logout_url", default="", help="Logout endpoint URL for logout-invalidation check")
+    p.add_argument("--auth-reset-url", dest="auth_reset_url", default="", help="Password reset initiation endpoint URL")
+    p.add_argument("--auth-reset-confirm-url", dest="auth_reset_confirm_url", default="", help="Password reset confirmation endpoint URL")
+    p.add_argument("--auth-mfa-url", dest="auth_mfa_url", default="", help="MFA/OTP verification endpoint URL")
+    p.add_argument("--auth-timing-url", dest="auth_timing_url", default="", help="Endpoint URL for account enumeration timing check")
+    p.add_argument("--auth-test-user", dest="auth_test_username", default="", help="Test account username/email for auth/session checks")
+    p.add_argument("--auth-test-password", dest="auth_test_password", default="", help="Test account password for auth/session checks (never serialized)")
+    p.add_argument("--auth-mfa-pending-cookie", dest="auth_mfa_pending_cookie", default="", help="Pre-MFA session cookie for step-skip check (never serialized)")
+    p.add_argument("--auth-mfa-pending-token", dest="auth_mfa_pending_token", default="", help="Pre-MFA bearer token for step-skip check (never serialized)")
+    p.add_argument("--auth-timing-samples", dest="auth_timing_samples", type=_int_range(4, 20, "--auth-timing-samples"), default=8, help="Paired samples per group for timing enumeration (4-20, default: 8)")
+    p.add_argument("--auth-timing-min-delta-ms", dest="auth_timing_min_delta_ms", type=_float_range(1.0, 10000.0, "--auth-timing-min-delta-ms"), default=40.0, help="Minimum median delta (ms) for timing enumeration (default: 40.0)")
     p.add_argument("--engagement-db", dest="engagement_db_path", default="", help="Engagement-memory SQLite path (default: history dir)")
     p.add_argument("--no-engagement-memory", dest="engagement_memory", action="store_false", default=True, help="Do not record this run in per-target engagement memory")
     p.add_argument("--llm", "--llmapp", dest="llmapp", action="store_true", help="Enable AI/LLM prompt injection canary scanner")
@@ -2295,6 +2308,19 @@ def _scan_target(
         scan_graphql=bool(getattr(opts, "graphql", False)),
         scan_jwt=bool(getattr(opts, "scan_jwt", True)),
         scan_oauth=bool(getattr(opts, "scan_oauth", True)),
+        scan_auth_session=bool(getattr(opts, "scan_auth_session", False)),
+        auth_login_url=getattr(opts, "auth_login_url", "") or "",
+        auth_logout_url=getattr(opts, "auth_logout_url", "") or "",
+        auth_reset_url=getattr(opts, "auth_reset_url", "") or "",
+        auth_reset_confirm_url=getattr(opts, "auth_reset_confirm_url", "") or "",
+        auth_mfa_url=getattr(opts, "auth_mfa_url", "") or "",
+        auth_timing_url=getattr(opts, "auth_timing_url", "") or "",
+        auth_test_username=getattr(opts, "auth_test_username", "") or "",
+        auth_test_password=getattr(opts, "auth_test_password", "") or "",
+        auth_mfa_pending_cookie=getattr(opts, "auth_mfa_pending_cookie", "") or "",
+        auth_mfa_pending_token=getattr(opts, "auth_mfa_pending_token", "") or "",
+        auth_timing_samples=int(getattr(opts, "auth_timing_samples", 8) or 8),
+        auth_timing_min_delta_ms=float(getattr(opts, "auth_timing_min_delta_ms", 40.0) or 40.0),
         engagement_memory=bool(getattr(opts, "engagement_memory", True)),
         engagement_db_path=getattr(opts, "engagement_db_path", "") or "",
         scan_llmapp=bool(getattr(opts, "llmapp", False)),

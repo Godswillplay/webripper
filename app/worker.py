@@ -1457,6 +1457,18 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Auth/session depth checks (opt-in; active probes require authorized)
+        if (
+            getattr(cfg, "scan_auth_session", False)
+            or "auth_session" in active_set
+            or "auth-session" in active_set
+        ):
+            try:
+                from .scanners.auth_session import AuthSessionScanner
+                scanners.append(AuthSessionScanner(rip_report, cfg, self._on_progress, recon=recon))
+            except ImportError:
+                pass
+
         # LLM Application Prompt Injection Canary Scanner
         if getattr(cfg, "scan_llmapp", False) or "llmapp" in active_set or "llm" in active_set:
             try:

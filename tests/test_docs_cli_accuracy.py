@@ -123,7 +123,7 @@ def test_no_stale_claims():
         assert "445" not in text, f"{name} still cites the stale 445 test count"
         assert "file:///c:" not in text, f"{name} contains a machine-local file link"
         assert "24-Scanner" not in text and "24-scanner" not in text, (
-            f"{name} still claims a 24-scanner matrix (31 modules exist)"
+            f"{name} still claims a 24-scanner matrix (32 modules exist)"
         )
         assert "Chains 1–15" not in text, f"{name} still claims 15 chains (17 exist)"
         assert "Scanner #21" not in text, f"{name} uses the stale Scanner #21 label"
@@ -137,7 +137,7 @@ def test_no_stale_claims():
         p.name for p in (ROOT / "app" / "scanners").glob("*.py")
         if p.name not in {"__init__.py", "base.py"}
     )
-    assert len(modules) == 31
+    assert len(modules) == 32
     missing = [m for m in modules if f"`{m}`" not in README]
     assert not missing, f"scanner modules missing from README matrix: {missing}"
 

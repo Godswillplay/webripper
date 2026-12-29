@@ -158,6 +158,10 @@ class AuthContext:
             else:
                 settings.auth_token = ""
                 headers["Authorization"] = auth_val
+        elif self.auth_type in ("none", "cookie"):
+            for existing in [ek for ek in headers if ek.lower() == "authorization"]:
+                headers.pop(existing, None)
+            settings.auth_token = ""
 
         for k, v in ctx_headers.items():
             if k in ("Cookie", "Authorization"):

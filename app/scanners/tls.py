@@ -293,6 +293,21 @@ class TLSScanner(BaseScanner):
                         metadata={"cwe": "", "owasp": ""},
                     ))
 
+            # Deep certificate analysis over the already-negotiated cert
+            # (provided-data lane; no additional probing). Expiry kinds are
+            # excluded because the checks below already report them.
+            if der_cert:
+                try:
+                    from ..crypto_tls import analyze_certificate_chain
+                    for finding in analyze_certificate_chain(
+                            [der_cert], hostname=hostname,
+                            exclude_kinds={"cert-expired", "cert-expiring-soon",
+                                           "chain-incomplete"}):
+                        finding.url = target_url
+                        self._add_finding(finding)
+                except Exception as exc:  # never break the scan on analysis
+                    self._log(f"Deep certificate analysis skipped: {exc}")
+
             # Probe whether legacy TLSv1.0/1.1 protocols are also enabled
             self._probe_legacy_protocols(hostname, port, timeout_val, version)
 

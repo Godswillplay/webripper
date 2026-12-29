@@ -150,6 +150,7 @@ flowchart TD
 | — | `supply_chain.py` | Supply Chain | Offline dependency confusion, lockfile integrity & manifest drift, CycloneDX 1.5 / SPDX 2.3 SBOM generation, and offline CVE/KEV/advisory-feed matching (`--supply-chain`, `--supply-chain-dir`). |
 | — | `stored_xss.py` | Client-Side | Stored-XSS rescan of previously submitted canaries. |
 | — | `forensics.py` | Forensics/IR | Offline analysis of provided logs/events/artifact listings: auth & web log detectors, IOC extraction with defang/allowlist handling, UTC timeline + correlation, artifact/autorun inventory; observed tier, redacted evidence (`--forensics`). |
+| — | `iot_ot.py` | IoT/Embedded/OT | Offline analysis of provided firmware/rootfs listings, device configs, MQTT broker/topic data, Modbus register maps, BACnet/DNP3/S7 config indicators and UPnP descriptions: setuid/world-writable, hardcoded/default credentials, cleartext services, unsigned updates, end-of-life components, anonymous MQTT, writable safety registers, WANIPConnection port mapping; observed tier, redacted evidence (`--iot-ot`). |
 | **Ext** | `app/tools/*` | CLI Tools | Coordinates external binaries (Nmap, Nikto, Nuclei, SQLmap, Gobuster, SSLScan, HTTPX, Subfinder, OWASP ZAP). |
 
 ---
@@ -411,6 +412,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--mobile-artifact`, `--mobile` | — | Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional) |
 | `--container-k8s-dir`, `--container-dir` | — | Opt-in local directory/file for offline container & Kubernetes audit (Dockerfile, image config JSON, docker-compose, K8s manifests incl. RBAC/NetworkPolicy; target optional) |
 | `--forensics` | — | Opt-in provided log/event/artifact-listing file or directory for offline forensics/IR analysis (repeatable; target optional) |
+| `--iot-ot` | — | Opt-in provided firmware/rootfs/config/MQTT/Modbus-OT/UPnP artifact file or directory for offline IoT/embedded/OT analysis (repeatable; target optional) |
 | `--allow-incomplete-candidates` | `on` | Do not exit 6 when the candidate reconciliation queue is incomplete |
 | `--no-tools` | — | Skip external tool orchestration (nmap, nuclei, etc.) |
 | `--no-zap` | — | Disable OWASP ZAP passive proxy inspection |

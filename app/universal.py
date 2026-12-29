@@ -919,6 +919,13 @@ def run_universal_lanes(settings: Any,
             from .forensics import analyze_forensics
             return analyze_forensics(data.get("forensics") or {}).to_scan_result()
         _run("forensics", _forensics_lane)
+    if data.get("iot_ot"):
+        # Provided-path analysis runs as the worker/CLI iot_ot scanner;
+        # the universal lane handles the inline bundle only.
+        def _iot_ot_lane() -> ScanResult:
+            from .iot_ot import analyze_iot_ot
+            return analyze_iot_ot(data.get("iot_ot") or {}).to_scan_result()
+        _run("iot_ot", _iot_ot_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

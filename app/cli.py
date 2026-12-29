@@ -230,7 +230,7 @@ _VALID_SCANNERS = frozenset({
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
     "stored_xss", "subdomains", "supply_chain", "tech", "templates", "tls", "vulns", "waf",
-    "whitebox", "mobile", "container_k8s", "forensics",
+    "whitebox", "mobile", "container_k8s", "forensics", "iot_ot",
     # family-level names accepted in plan files
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
@@ -239,6 +239,8 @@ _VALID_SCANNERS = frozenset({
     "apk", "ipa",
     "supply-chain", "sbom", "deps",
     "container-k8s", "k8s", "kubernetes", "container",
+    "iot", "ot", "embedded", "firmware",
+    "ir", "dfir",
 })
 _VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
 _VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
@@ -610,6 +612,9 @@ def _validate_root_opts(opts: Any) -> List[str]:
     for fpath in getattr(opts, "forensics_paths", []) or []:
         if not os.path.exists(str(fpath)):
             errors.append(f"--forensics path does not exist: {fpath}")
+    for ipath in getattr(opts, "iot_ot_paths", []) or []:
+        if not os.path.exists(str(ipath)):
+            errors.append(f"--iot-ot path does not exist: {ipath}")
     _check_input_file(errors, "--registry-catalog", getattr(opts, "supply_chain_registry_catalog", ""))
     _check_input_file(errors, "--advisory-feed", getattr(opts, "supply_chain_advisory_feed", ""))
     _check_output_file(errors, "--sbom-out", getattr(opts, "supply_chain_sbom_out", ""))
@@ -756,6 +761,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mobile-artifact", "--mobile", dest="mobile_artifact", default="", help="Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional)")
     p.add_argument("--container-k8s-dir", "--container-dir", dest="container_k8s_dir", default="", help="Opt-in local directory/file for offline container & Kubernetes audit (Dockerfile, image config, compose, K8s manifests/RBAC/NetworkPolicy; target optional)")
     p.add_argument("--forensics", dest="forensics_paths", action="append", default=[], metavar="PATH", help="Opt-in provided log/event/artifact-listing file or directory for offline forensics/IR analysis (repeatable; target optional)")
+    p.add_argument("--iot-ot", dest="iot_ot_paths", action="append", default=[], metavar="PATH", help="Opt-in provided firmware/rootfs/config/MQTT/Modbus-OT/UPnP artifact file or directory for offline IoT/embedded/OT analysis (repeatable; target optional)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -1627,6 +1633,10 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     if getattr(opts, "container_k8s_dir", "") and not primary_url and not opts.urls:
         return _execute_container_k8s_only(opts)
 
+    # 3.8 IoT/OT-only mode: provided firmware/config artifacts need no target.
+    if getattr(opts, "iot_ot_paths", []) and not primary_url and not opts.urls:
+        return _execute_iot_ot_only(opts)
+
     # 4. Target resolution: validate and normalise every target before
     # scanning any of them (a bad line in --urls fails the whole run).
     if not primary_url and not opts.urls:
@@ -2420,6 +2430,66 @@ def _execute_forensics_only(opts) -> int:
     return 2 if has_severe else 0
 
 
+def _execute_iot_ot_only(opts) -> int:
+    """Run only the opt-in offline IoT/embedded/OT lane on provided artifacts."""
+    paths = [str(p) for p in (getattr(opts, "iot_ot_paths", []) or [])]
+    missing = [p for p in paths if not os.path.exists(p)]
+    if not paths or missing:
+        print(_red(f"Error: IoT/OT path not found: {missing or paths}"),
+              file=sys.stderr)
+        return 1
+    from .iot_ot import analyze_iot_ot_paths
+    from .models import ReconReport, RipReport, Severity
+    from .report import generate_html_report, generate_json_report
+
+    settings = RipperSettings(
+        url="",
+        output_dir=getattr(opts, "out_dir", "") or "",
+        profile=getattr(opts, "profile", "standard") or "standard",
+        iot_ot_paths=paths,
+    )
+    analysis = analyze_iot_ot_paths(paths)
+    result = analysis.to_scan_result()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    report = ReconReport(
+        url="", start_time=now_iso, end_time=now_iso,
+        settings=settings.to_dict(), rip_report=RipReport(url=""),
+        scan_results=[result],
+    )
+    report.iot_ot = {
+        "summary": analysis.summary, "sources": analysis.sources,
+        "errors": analysis.errors, "components": analysis.components,
+        "upnp_services": analysis.upnp_services,
+    }
+    out_html = opts.output if opts.output and opts.output.lower().endswith((".html", ".htm")) else None
+    out_json = getattr(opts, "json_output", None) or (
+        opts.output if opts.output and opts.output.lower().endswith(".json") else None)
+    if getattr(opts, "out_dir", ""):
+        os.makedirs(opts.out_dir, exist_ok=True)
+        out_html = out_html or os.path.join(opts.out_dir, "recon_report.html")
+        out_json = out_json or os.path.join(opts.out_dir, "recon_report.json")
+    if out_html:
+        os.makedirs(os.path.dirname(os.path.abspath(out_html)), exist_ok=True)
+        with open(out_html, "w", encoding="utf-8") as fh:
+            fh.write(generate_html_report(report))
+    if out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+        with open(out_json, "w", encoding="utf-8") as fh:
+            fh.write(generate_json_report(report))
+    if not getattr(opts, "quiet", False):
+        s = analysis.summary
+        print(f"IoT/OT lane: files={s.get('files_examined', 0)} "
+              f"components={len(analysis.components)} "
+              f"findings={len(result.findings)}")
+        if out_html:
+            print(f"  Report: {_green(os.path.abspath(out_html))}")
+        if out_json:
+            print(f"  JSON:   {_green(os.path.abspath(out_json))}")
+    has_severe = any(f.severity in (Severity.CRITICAL, Severity.HIGH)
+                     for f in result.findings)
+    return 2 if has_severe else 0
+
+
 def _execute_mobile_only(opts) -> int:
     """Run only the opt-in offline mobile package analyzer."""
     artifact = (getattr(opts, "mobile_artifact", "") or "").strip()
@@ -2638,6 +2708,7 @@ def _scan_target(
         mobile_artifact=getattr(opts, "mobile_artifact", "") or "",
         container_k8s_dir=getattr(opts, "container_k8s_dir", "") or "",
         forensics_paths=list(getattr(opts, "forensics_paths", []) or []),
+        iot_ot_paths=list(getattr(opts, "iot_ot_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
         supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",
@@ -3041,6 +3112,8 @@ def _scan_target(
             data["whitebox"] = getattr(report, "whitebox", {}) or {}
             data["supply_chain"] = getattr(report, "supply_chain", {}) or {}
             data["container_k8s"] = getattr(report, "container_k8s", {}) or {}
+            data["iot_ot"] = getattr(report, "iot_ot", {}) or {}
+            data["forensics"] = getattr(report, "forensics", {}) or {}
             data["hypothesis_ledger"] = getattr(report, "hypothesis_ledger", {}) or {}
             data["noise_profile"] = getattr(report, "noise_profile", {}) or {}
             data["approval_gates"] = getattr(report, "approval_gates", {}) or {}

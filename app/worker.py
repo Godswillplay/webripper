@@ -955,6 +955,20 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("container/k8s lane", exc)
+        try:
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "iot_ot":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    recon.iot_ot = {
+                        "summary": meta.get("summary", {}),
+                        "sources": meta.get("sources", []),
+                        "errors": meta.get("errors", []),
+                        "components": meta.get("components", []),
+                        "upnp_services": meta.get("upnp_services", []),
+                    }
+                    break
+        except Exception as exc:
+            _notice("iot/ot lane", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1585,6 +1599,16 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in IoT/embedded/OT lane: provided artifacts only, offline.
+        if (getattr(cfg, "iot_ot_paths", None) or
+                active_set & {"iot_ot", "iot", "ot", "embedded",
+                              "firmware"}):
+            try:
+                from .iot_ot import IoTOtScanner
+                scanners.append(IoTOtScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -1610,6 +1634,10 @@ class RipperWorker(threading.Thread):
                 "k8s": "container_k8s",
                 "kubernetes": "container_k8s",
                 "container": "container_k8s",
+                "iot": "iot_ot",
+                "ot": "iot_ot",
+                "embedded": "iot_ot",
+                "firmware": "iot_ot",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

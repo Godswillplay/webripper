@@ -11,12 +11,17 @@ Provides dual-mode operational flexibility:
 from __future__ import annotations
 
 import argparse
+import difflib
+import math
 import os
+import re
 import sys
 import time
 import webbrowser
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
+
+from . import __version__
 
 from .models import RipperSettings, EventType, Finding
 
@@ -57,11 +62,630 @@ class ReconArgumentParser(argparse.ArgumentParser):
         sys.exit(1)
 
 
+
+_ROOT_EPILOG = """\
+subcommands (run '<subcommand> --help' for details):
+  plan validate <file>   Validate a YAML/JSON automation plan
+  plan run <file>        Run a YAML/JSON automation plan
+  skills list            List markdown skill packs
+  skills match           Match skill packs to a saved report
+  history [target]       Show engagement-memory run history
+  retest <report.json>   Retest VERIFIED/LIKELY findings from a report
+  import <file...>       Import HAR/raw HTTP traffic as scan surface
+  proxy                  Run the local recording proxy
+  watch                  Continuous monitoring watch mode
+  intel update           Fetch intel updates and update the local intel DB
+  intel feedback-stats   Show false-positive feedback statistics
+  intel dismiss <id>     Dismiss a finding pattern locally
+
+Exit codes:
+  0  clean (no CRITICAL/HIGH findings)
+  1  error (invalid input, configuration, or operational failure)
+  2  CRITICAL or HIGH findings discovered (retest: findings still present)
+  3  target unreachable
+  4  rate limited by target (HTTP 429)
+  5  blocked by WAF / security gateway
+  6  candidate reconciliation queue incomplete (result is not clean)
+"""
+
+
+def _int_range(lo: int, hi: int, flag: str) -> Callable[[str], int]:
+    def _parse(raw: str) -> int:
+        try:
+            value = int(raw, 10)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(
+                f"{flag} must be an integer between {lo} and {hi} (got {raw!r})")
+        if not lo <= value <= hi:
+            raise argparse.ArgumentTypeError(
+                f"{flag} must be between {lo} and {hi} (got {value})")
+        return value
+    return _parse
+
+
+def _float_range(lo: float, hi: float, flag: str,
+                 lo_exclusive: bool = False) -> Callable[[str], float]:
+    def _parse(raw: str) -> float:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(
+                f"{flag} must be a number between {lo} and {hi} (got {raw!r})")
+        if not math.isfinite(value):
+            raise argparse.ArgumentTypeError(
+                f"{flag} must be a finite number (got {raw!r})")
+        if value > hi or (value <= lo if lo_exclusive else value < lo):
+            bound = f"greater than {lo}" if lo_exclusive else f"at least {lo}"
+            raise argparse.ArgumentTypeError(
+                f"{flag} must be {bound} and at most {hi} (got {value})")
+        return value
+    return _parse
+
+
+def _redact_url_for_display(url: Any) -> str:
+    """URL safe to echo: userinfo and credential query values stripped."""
+    text = str(url or "")
+    text = re.sub(r"(://)[^/@\s]*@", r"\1***@", text)
+    text = re.sub(r"^[^/@\s:]+:[^/@\s]*@", "***@", text)
+    try:
+        from .ledger import redact_url
+        return redact_url(text)
+    except Exception:
+        return text
+
+
+def _redact_message(text: Any) -> str:
+    """Strip embedded credentials from an error message before printing."""
+    out = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s'\"]*@", r"\1***@", str(text))
+    return out
+
+
+_SCHEME_LIKE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):(.*)$", re.DOTALL)
+
+
+def validate_target_url(raw: Any, *, label: str = "target") -> str:
+    """Normalise a scan target or raise ValueError (credentials redacted).
+
+    Bare hosts and protocol-relative URLs gain https://; anything that
+    would otherwise be silently mangled (other schemes, missing host,
+    bad port, embedded whitespace) is rejected.
+    """
+    text = str(raw or "").strip()
+    shown = _redact_url_for_display(text) if text else "(empty)"
+    if not text:
+        raise ValueError(f"Invalid {label}: value is empty; expected a URL "
+                         "such as https://example.com")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in text):
+        raise ValueError(f"Invalid {label} {shown!r}: contains whitespace or "
+                         "control characters")
+    if "\\" in text:
+        raise ValueError(f"Invalid {label} {shown!r}: backslashes are not "
+                         "valid in a URL (use forward slashes)")
+    if text.startswith("//"):
+        text = "https:" + text
+    elif "://" in text:
+        scheme = text.split("://", 1)[0].lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Invalid {label} {shown!r}: scheme {scheme!r} "
+                             "is not supported; only http:// and https://")
+    else:
+        match = _SCHEME_LIKE_RE.match(text)
+        if match and not match.group(2)[:1].isdigit():
+            raise ValueError(
+                f"Invalid {label} {shown!r}: expected an http:// or https:// "
+                "URL (or a bare host such as example.com or example.com:8080)")
+        text = "https://" + text
+    try:
+        parsed = urlparse(text)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label} {shown!r}: {exc}") from exc
+    if not host:
+        raise ValueError(f"Invalid {label} {shown!r}: missing host; expected "
+                         "a URL such as https://example.com")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"Invalid {label} {shown!r}: port {port} is out of "
+                         "range (1-65535)")
+    if re.search(r"[^A-Za-z0-9._\-:]", host) or ".." in host \
+            or host.startswith((".", "-")) or host.endswith("-"):
+        raise ValueError(f"Invalid {label} {shown!r}: invalid host {host!r}")
+    return text
+
+
+def _validate_proxy_url(raw: Any) -> str:
+    text = str(raw or "").strip()
+    shown = _redact_url_for_display(text)
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in text) or "\\" in text:
+        raise ValueError(f"Invalid --proxy {shown!r}: contains whitespace, "
+                         "control characters, or backslashes")
+    if "://" not in text:
+        match = _SCHEME_LIKE_RE.match(text)
+        if match and not match.group(2)[:1].isdigit():
+            raise ValueError(f"Invalid --proxy {shown!r}: expected a proxy URL "
+                             "such as http://127.0.0.1:8080")
+        text = "http://" + text.lstrip("/")
+    scheme = text.split("://", 1)[0].lower()
+    if scheme not in ("http", "https", "socks5", "socks5h"):
+        raise ValueError(f"Invalid --proxy {shown!r}: scheme {scheme!r} is not "
+                         "supported (http, https, socks5, socks5h)")
+    try:
+        parsed = urlparse(text)
+        host, port = parsed.hostname, parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid --proxy {shown!r}: {exc}") from exc
+    if not host:
+        raise ValueError(f"Invalid --proxy {shown!r}: missing host")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"Invalid --proxy {shown!r}: port {port} is out of "
+                         "range (1-65535)")
+    return text
+
+
+# Actual scanner names (app/scanners/*, templates, whitebox) plus the
+# family names plan files may use and the aliases the worker resolves.
+_VALID_SCANNERS = frozenset({
+    "access", "bola", "business_logic", "client_discovery", "cookies",
+    "cors", "cves", "dns", "emails", "endpoints", "forms", "github_dork",
+    "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
+    "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
+    "stored_xss", "subdomains", "tech", "templates", "tls", "vulns", "waf",
+    "whitebox",
+    # family-level names accepted in plan files
+    "zap", "external_tools", "crawler", "validator", "chains",
+    # aliases resolved by the worker
+    "llm", "mcp", "mcp-target", "ports", "business", "oidc", "logic",
+    "white-box", "source", "client", "client-discovery",
+})
+_VALID_RENDERER_FORMATS = ("hackerone", "csv", "github", "jira")
+_VALID_TEMPLATE_SEVERITIES = ("critical", "high", "medium", "low", "info")
+_VALID_LANES = ("auth", "api", "injection", "client", "business", "infra")
+_VALID_LIVE_ACTIONS = ("session", "privesc", "credentials", "persistence",
+                       "lateral", "c2", "evasion")
+_VALID_LIVE_PERSISTENCE = ("cron", "systemd-user", "shell-rc",
+                           "authorized-keys")
+
+
+def _parse_csv_list(raw: Any, flag: str,
+                    valid: Optional[Any] = None) -> List[str]:
+    """Parse a comma list strictly: no empty or unknown entries."""
+    text = str(raw or "")
+    if not text.strip():
+        raise ValueError(f"{flag} requires at least one value")
+    values: List[str] = []
+    for chunk in text.split(","):
+        item = chunk.strip().lower()
+        if not item:
+            raise ValueError(f"{flag} {text!r} contains an empty entry")
+        if valid is not None and item not in valid:
+            hint = ""
+            close = difflib.get_close_matches(item, sorted(valid), n=1)
+            if close:
+                hint = f" (did you mean {close[0]!r}?)"
+            raise ValueError(
+                f"Unknown {flag} value {item!r}{hint}; valid values: "
+                f"{', '.join(sorted(valid))}")
+        if item not in values:
+            values.append(item)
+    return values
+
+
+def _validate_lane_budgets(raw: Any) -> None:
+    text = str(raw or "")
+    seen = set()
+    for chunk in text.split(","):
+        entry = chunk.strip()
+        if not entry:
+            raise ValueError(f"--lane-budgets {text!r} contains an empty entry")
+        if "=" not in entry:
+            raise ValueError(
+                f"Invalid --lane-budgets entry {entry!r}; expected "
+                "lane=budget, e.g. auth=100,api=50")
+        lane, _, value = entry.partition("=")
+        lane, value = lane.strip().lower(), value.strip()
+        if lane not in _VALID_LANES:
+            raise ValueError(
+                f"Unknown --lane-budgets lane {lane!r}; valid lanes: "
+                f"{', '.join(_VALID_LANES)}")
+        if lane in seen:
+            raise ValueError(f"--lane-budgets lists lane {lane!r} twice")
+        seen.add(lane)
+        try:
+            budget = int(value, 10)
+        except ValueError:
+            raise ValueError(
+                f"Invalid --lane-budgets budget for lane {lane!r}: "
+                f"{value!r} is not an integer")
+        if budget < 0:
+            raise ValueError(
+                f"Invalid --lane-budgets budget for lane {lane!r}: "
+                f"{budget} is negative (0 = unlimited)")
+
+
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _parse_headers(headers: Optional[List[str]]) -> dict:
+    """Parse 'Key: Value' headers; malformed entries are a hard error."""
+    result = {}
+    for header in headers or []:
+        text = str(header)
+        if ":" not in text:
+            raise ValueError(
+                f"Invalid --header {text!r}; expected 'Key: Value'")
+        key, _, val = text.partition(":")
+        key, val = key.strip(), val.strip()
+        if not _HEADER_NAME_RE.match(key):
+            raise ValueError(
+                f"Invalid --header name {key!r}; expected a valid HTTP "
+                "header name in 'Key: Value'")
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in val):
+            raise ValueError(
+                f"Invalid --header {key!r}: value contains control "
+                "characters")
+        result[key] = val
+    return result
+
+
+def _check_input_file(errors: List[str], flag: str, path: Any) -> None:
+    if path and not os.path.isfile(str(path)):
+        kind = "is a directory, not a file" if os.path.isdir(str(path)) \
+            else "does not exist"
+        errors.append(f"{flag} file {path} {kind}")
+
+
+def _check_input_dir(errors: List[str], flag: str, path: Any) -> None:
+    if path and not os.path.isdir(str(path)):
+        kind = "is a file, not a directory" if os.path.isfile(str(path)) \
+            else "does not exist"
+        errors.append(f"{flag} directory {path} {kind}")
+
+
+def _check_output_file(errors: List[str], flag: str, path: Any) -> None:
+    if not path:
+        return
+    if os.path.isdir(str(path)):
+        errors.append(f"{flag} path {path} is an existing directory; "
+                      "expected a file path")
+        return
+    parent = os.path.dirname(os.path.abspath(str(path)))
+    if os.path.exists(parent) and not os.path.isdir(parent):
+        errors.append(f"{flag} path {path} cannot be written: "
+                      f"{parent} is not a directory")
+
+
+def _check_output_dir(errors: List[str], flag: str, path: Any) -> None:
+    if path and os.path.exists(str(path)) and not os.path.isdir(str(path)):
+        errors.append(f"{flag} path {path} is an existing file; "
+                      "expected a directory")
+
+
+# Mode flags are mutually exclusive, and scan-shaping flags combined with
+# a mode that would ignore them are an error rather than a silent no-op.
+_MODE_ATTRS = [
+    ("wizard", "--wizard"), ("mcp", "--mcp"), ("plan_file", "--plan"),
+    ("retest_report", "--retest"), ("list_skills", "--list-skills"),
+    ("watch", "--watch"), ("intel_update", "--intel-update"),
+    ("feedback_stats", "--feedback-stats"), ("dismiss", "--dismiss"),
+    ("intel_query", "--intel-query"),
+]
+_MODE_ALLOWED_ATTRS = {
+    "wizard": {"wizard"},
+    "mcp": {"mcp"},
+    "plan_file": {"plan_file", "quiet", "verbose", "resume", "session_db",
+                  "session_id", "out_dir", "auth_context"},
+    "retest_report": {"retest_report", "target", "url", "target_flag",
+                      "output", "json_output", "out_dir", "delay", "timeout",
+                      "proxy", "user_agent", "cookie", "custom_cookies",
+                      "token", "header", "include_external",
+                      "allow_state_changing", "quiet", "verbose"},
+    "list_skills": {"list_skills", "skills_dir"},
+    "watch": {"watch", "target", "url", "target_flag", "watch_config",
+              "profile", "out_dir", "quiet", "verbose", "authorized",
+              "depth", "diff"},
+    "intel_update": {"intel_update"},
+    "feedback_stats": {"feedback_stats", "feedback_profile"},
+    "dismiss": {"dismiss", "dismiss_target", "feedback_profile"},
+    "intel_query": {"intel_query"},
+}
+
+
+def _validate_root_opts(opts: Any) -> List[str]:
+    """Collect every CLI input error before any mode runs or scan starts."""
+    errors: List[str] = []
+
+    # --- conflicting target sources / verbosity ---
+    sources = [name for name, val in (("target", opts.target),
+                                      ("--url", opts.url),
+                                      ("--target", opts.target_flag)) if val]
+    if len(sources) > 1:
+        errors.append(
+            f"Conflicting target options {' and '.join(sources)}: "
+            "provide the target only once")
+    if opts.quiet and opts.verbose:
+        errors.append("--quiet and --verbose cannot be combined")
+    if opts.json_stream and opts.verbose:
+        errors.append("--json-stream and --verbose cannot be combined "
+                      "(streaming implies --quiet)")
+    if opts.headless and opts.wizard:
+        errors.append("--headless and --wizard cannot be combined")
+
+    # --- mode exclusivity + ignored-flag detection ---
+    active_modes = [(attr, flag) for attr, flag in _MODE_ATTRS
+                    if getattr(opts, attr, None)]
+    if len(active_modes) > 1:
+        errors.append(
+            "Conflicting modes " + " and ".join(f for _, f in active_modes)
+            + ": run only one mode at a time")
+    mode = active_modes[0][0] if len(active_modes) == 1 else None
+    if mode:
+        defaults = build_parser().parse_args([])
+        flag_by_dest = {}
+        for action in build_parser()._actions:
+            long_opts = [o for o in action.option_strings
+                         if o.startswith("--")]
+            if long_opts:
+                flag_by_dest[action.dest] = "/".join(long_opts)
+        allowed = _MODE_ALLOWED_ATTRS[mode] | {"headless"}
+        ignored = []
+        for attr, default in vars(defaults).items():
+            if attr in allowed or attr == "target":
+                continue
+            if getattr(opts, attr, default) != default:
+                ignored.append(flag_by_dest.get(attr, attr))
+        if opts.target and "target" not in _MODE_ALLOWED_ATTRS[mode]:
+            ignored.append("target")
+        if ignored:
+            mode_flag = dict(_MODE_ATTRS)[mode]
+            errors.append(
+                f"{', '.join(sorted(ignored))} cannot be combined with "
+                f"{mode_flag} (it would be ignored)")
+        if errors:
+            return errors
+
+    # --- value validation shared by scan-like modes ---
+    try:
+        _parse_headers(getattr(opts, "header", None))
+    except ValueError as exc:
+        errors.append(str(exc))
+    if getattr(opts, "proxy", ""):
+        try:
+            opts.proxy = _validate_proxy_url(opts.proxy)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    if mode == "plan_file":
+        _check_input_file(errors, "--plan", opts.plan_file)
+        return errors
+    if mode == "retest_report":
+        _check_input_file(errors, "--retest", opts.retest_report)
+        _check_output_file(errors, "--json", opts.json_output)
+        if opts.output and os.path.isdir(str(opts.output)):
+            errors.append(f"-o/--output path {opts.output} is an existing "
+                          "directory; expected a file path")
+        _check_output_dir(errors, "--out-dir", opts.out_dir)
+        for raw in (opts.target, opts.url, opts.target_flag):
+            if raw:
+                try:
+                    validate_target_url(raw, label="--url")
+                except ValueError as exc:
+                    errors.append(str(exc))
+        return errors
+    if mode == "watch":
+        _check_input_file(errors, "--watch-config", opts.watch_config)
+        _check_output_dir(errors, "--out-dir", opts.out_dir)
+        _check_input_file(errors, "--diff", opts.diff)
+        return errors
+    if mode == "list_skills":
+        _check_input_dir(errors, "--skills-dir", opts.skills_dir)
+        return errors
+    if mode:
+        return errors
+
+    # --- scan / white-box mode ---
+    if opts.scanners is not None:
+        try:
+            _parse_csv_list(opts.scanners, "--scanners", _VALID_SCANNERS)
+        except ValueError as exc:
+            errors.append(str(exc))
+    if opts.renderer_formats:
+        try:
+            _parse_csv_list(opts.renderer_formats, "--renderer-formats",
+                            _VALID_RENDERER_FORMATS)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if not opts.renderer_dir:
+            errors.append("--renderer-formats requires --renderers-dir "
+                          "(otherwise it would be ignored)")
+    templates_active = bool(opts.template_dir or opts.template_corpus
+                            or (opts.scanners and "templates" in
+                                [s.strip().lower()
+                                 for s in opts.scanners.split(",")]))
+    if opts.template_severity:
+        try:
+            _parse_csv_list(opts.template_severity, "--template-severity",
+                            _VALID_TEMPLATE_SEVERITIES)
+        except ValueError as exc:
+            errors.append(str(exc))
+    if (opts.template_tags or opts.template_severity
+            or opts.template_kev_only) and not templates_active:
+        errors.append("template filters (--template-tags/--template-severity/"
+                      "--template-kev-only) require --template-dir, "
+                      "--template-corpus, or --scanners templates")
+    if opts.specialist_lane_budgets:
+        try:
+            _validate_lane_budgets(opts.specialist_lane_budgets)
+        except ValueError as exc:
+            errors.append(str(exc))
+    if opts.approval_policy:
+        try:
+            from .approvals import parse_approval_policy
+            parse_approval_policy(opts.approval_policy)
+        except ValueError as exc:
+            errors.append(str(exc))
+    if opts.live_actions:
+        try:
+            _parse_csv_list(opts.live_actions, "--live-actions",
+                            _VALID_LIVE_ACTIONS)
+        except ValueError as exc:
+            errors.append(str(exc))
+    if opts.live_persistence_types:
+        try:
+            _parse_csv_list(opts.live_persistence_types, "--live-persistence",
+                            _VALID_LIVE_PERSISTENCE)
+        except ValueError as exc:
+            errors.append(str(exc))
+    if opts.sarif_all and not opts.sarif_output and not (
+            opts.output and opts.output.lower().endswith(".sarif")):
+        errors.append("--sarif-all requires --sarif (or -o <file>.sarif); "
+                      "otherwise it would be ignored")
+    if opts.allow_state_changing:
+        errors.append("--allow-state-changing only applies to --retest; "
+                      "it would be ignored in a scan")
+    if opts.whitebox_source_dir and not (opts.target or opts.url
+                                         or opts.target_flag or opts.urls):
+        whitebox_used = {
+            "target", "url", "target_flag", "urls", "output", "json_output",
+            "out_dir", "profile", "whitebox_source_dir",
+            "candidate_fail_on_incomplete", "authorized", "mode", "redteam",
+            "universal_input_file", "snapshot_dir", "scope_hosts",
+            "audit_log_path", "kill_switch_file", "kill_switch",
+            "beacon_count", "beacon_interval", "beacon_jitter",
+            "evasion_payload", "evasion_target_url", "live_redteam",
+            "live_execute", "live_cleanup", "live_allowlist", "live_root",
+            "live_actions", "live_session_type", "live_host", "live_user",
+            "live_ssh_port", "live_ssh_key", "live_command",
+            "live_persistence_types", "live_persistence_command",
+            "live_public_key", "live_cleanup_registry",
+            "live_recording_path", "live_c2_host", "live_c2_port",
+            "live_c2_agent_id", "noise_profile", "ua_rotation",
+            "approval_policy", "approval_decider", "import_files",
+            "scan_client_discovery", "quiet", "headless",
+        }
+        defaults = build_parser().parse_args([])
+        ignored = sorted(
+            attr for attr, default in vars(defaults).items()
+            if attr not in whitebox_used
+            and getattr(opts, attr, default) != default)
+        if ignored:
+            errors.append(
+                f"{', '.join(ignored)} cannot be combined with a "
+                "white-box-only run (--source-dir without a target); "
+                "it would be ignored")
+    if opts.auth_probe_marker and not opts.auth_probe_url:
+        errors.append("--auth-probe-marker requires --auth-probe-url "
+                      "(otherwise it would be ignored)")
+    for attr, flag in (("auth_probe_url", "--auth-probe-url"),
+                       ("evasion_target_url", "--evasion-target")):
+        raw = getattr(opts, attr, "")
+        if raw:
+            try:
+                setattr(opts, attr, validate_target_url(raw, label=flag))
+            except ValueError as exc:
+                errors.append(str(exc))
+
+    # --- missing-file / wrong-kind preflight ---
+    _check_input_file(errors, "--urls", opts.urls)
+    _check_input_file(errors, "--wordlist", opts.wordlist)
+    _check_input_file(errors, "--auth-contexts-file", opts.auth_contexts_file)
+    _check_input_file(errors, "--browser-session", opts.browser_session_file)
+    _check_input_file(errors, "--diff", opts.diff)
+    _check_input_file(errors, "--universal-input", opts.universal_input_file)
+    _check_input_file(errors, "--live-ssh-key", opts.live_ssh_key)
+    for path in opts.import_files or []:
+        _check_input_file(errors, "--import", path)
+    _check_input_dir(errors, "--template-dir", opts.template_dir)
+    _check_input_dir(errors, "--skills-dir", opts.skills_dir)
+    _check_input_dir(errors, "--source-dir", opts.whitebox_source_dir)
+    _check_input_dir(errors, "--snapshot-dir", opts.snapshot_dir)
+    _check_output_dir(errors, "--out-dir", opts.out_dir)
+    _check_output_dir(errors, "--renderers-dir", opts.renderer_dir)
+    _check_output_file(errors, "--json", opts.json_output)
+    _check_output_file(errors, "--sarif", opts.sarif_output)
+    _check_output_file(errors, "--stream-file", opts.stream_file)
+    if opts.output and opts.output.lower().endswith(
+            (".html", ".htm", ".json", ".sarif")):
+        _check_output_file(errors, "-o/--output", opts.output)
+    elif opts.output:
+        _check_output_dir(errors, "-o/--output", opts.output)
+    for attr, flag in (("session_db", "--session-db"),
+                       ("graph_db_path", "--graph-db"),
+                       ("lease_db_path", "--lease-db"),
+                       ("engagement_db_path", "--engagement-db"),
+                       ("audit_log_path", "--audit-log"),
+                       ("live_cleanup_registry", "--live-cleanup-registry"),
+                       ("live_recording_path", "--live-recording")):
+        _check_output_file(errors, flag, getattr(opts, attr, ""))
+
+    # --- content preflight: fail now, not mid-scan / silently unauthenticated
+    if opts.wordlist and os.path.isfile(opts.wordlist):
+        try:
+            with open(opts.wordlist, "r", encoding="utf-8",
+                      errors="replace") as fh:
+                entries = [ln.strip() for ln in fh
+                           if ln.strip() and not ln.strip().startswith("#")]
+            if not entries:
+                errors.append(f"--wordlist file {opts.wordlist} contains "
+                              "no entries")
+        except OSError as exc:
+            errors.append(f"--wordlist file {opts.wordlist} cannot be "
+                          f"read: {exc.strerror or exc}")
+    if opts.template_dir and os.path.isdir(opts.template_dir):
+        has_template = any(
+            name.lower().endswith((".yaml", ".yml"))
+            for _root, _dirs, files in os.walk(opts.template_dir)
+            for name in files)
+        if not has_template:
+            errors.append(f"--template-dir {opts.template_dir} contains no "
+                          ".yaml/.yml template files")
+    auth_context_names = set()
+    if opts.auth_contexts_file and os.path.isfile(opts.auth_contexts_file):
+        try:
+            from .auth_context import load_auth_contexts_file
+            auth_context_names = set(
+                load_auth_contexts_file(opts.auth_contexts_file))
+        except Exception:
+            errors.append(f"--auth-contexts-file {opts.auth_contexts_file} "
+                          "could not be parsed")
+    if opts.browser_session_file and os.path.isfile(opts.browser_session_file):
+        try:
+            from .browser_session import load_browser_session_file
+            imported = load_browser_session_file(opts.browser_session_file)
+            auth_context_names |= set(imported.contexts)
+            if not imported.contexts:
+                errors.append(
+                    f"--browser-session file {opts.browser_session_file} "
+                    "contains no usable session cookies")
+        except Exception:
+            errors.append(f"--browser-session file "
+                          f"{opts.browser_session_file} could not be parsed")
+    if opts.auth_context and (opts.auth_contexts_file
+                              or opts.browser_session_file) \
+            and auth_context_names \
+            and opts.auth_context not in auth_context_names:
+        errors.append(
+            f"--auth-context {opts.auth_context!r} is not defined in the "
+            f"supplied auth file (available: "
+            f"{', '.join(sorted(auth_context_names))})")
+    return errors
+
+
+def _print_cli_errors(errors: List[str]) -> int:
+    for error in errors:
+        print(_red(f"Error: {_redact_message(error)}"), file=sys.stderr)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = ReconArgumentParser(
         prog="WebRipperRecon",
         description="WebRipper Recon 5.0 — Headless Security Reconnaissance Engine & CLI",
+        epilog=_ROOT_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument("--version", action="version",
+                   version=f"WebRipperRecon {__version__}",
+                   help="Show version and exit")
     p.add_argument("target", nargs="?", default="", help="Target URL to scan (positional)")
     p.add_argument("--url", help="Target URL to scan")
     p.add_argument("--target", dest="target_flag", help="Target URL to scan (flag)")
@@ -75,12 +699,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", dest="json_output", help="JSON output path")
     p.add_argument("--sarif", dest="sarif_output", help="SARIF 2.1.0 output path")
     p.add_argument("--sarif-all", dest="sarif_all", action="store_true", help="Include POSSIBLE and INFO findings in SARIF export (default: VERIFIED + LIKELY only)")
-    p.add_argument("--depth", type=int, default=2, help="Crawl depth (default: 2)")
-    p.add_argument("--timeout", type=int, default=30, help="Per-request timeout in seconds (default: 30)")
-    p.add_argument("--delay", type=float, default=0.0, help="Polite delay between requests in seconds (default: 0.0)")
-    p.add_argument("--workers", type=int, default=3, help="Concurrent crawl workers (default: 3)")
-    p.add_argument("--max-files", dest="max_files", type=int, default=1000, help="Maximum files/pages to crawl (default: 1000)")
-    p.add_argument("--max-pages-per-pattern", dest="max_pages_per_pattern", type=int, default=0, help="Anti-loop budget: max pages per normalized URL pattern (0 = unlimited)")
+    p.add_argument("--depth", type=_int_range(0, 10, "--depth"), default=2, help="Crawl depth, 0-10 (default: 2)")
+    p.add_argument("--timeout", type=_int_range(1, 3600, "--timeout"), default=30, help="Per-request timeout in seconds, 1-3600 (default: 30)")
+    p.add_argument("--delay", type=_float_range(0.0, 3600.0, "--delay"), default=0.0, help="Polite delay between requests in seconds, 0-3600 (default: 0.0)")
+    p.add_argument("--workers", type=_int_range(1, 64, "--workers"), default=3, help="Concurrent crawl workers, 1-64 (default: 3)")
+    p.add_argument("--max-files", dest="max_files", type=_int_range(1, 1000000, "--max-files"), default=1000, help="Maximum files/pages to crawl (default: 1000)")
+    p.add_argument("--max-pages-per-pattern", dest="max_pages_per_pattern", type=_int_range(0, 1000000, "--max-pages-per-pattern"), default=0, help="Anti-loop budget: max pages per normalized URL pattern (0 = unlimited)")
     p.add_argument("--suppress-duplicates", dest="suppress_duplicates", action="store_true", help="Anti-loop budget: suppress crawled pages with duplicate content hashes")
     p.add_argument("--session-db", dest="session_db", default="", help="Local SQLite file path for resumable scan state")
     p.add_argument("--session-id", dest="session_id", default="", help="Explicit scan session identifier for persistence/resume")
@@ -109,14 +733,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--template-tags", dest="template_tags", default="", help="Comma-separated template tags to select")
     p.add_argument("--template-severity", dest="template_severity", default="", help="Comma-separated template severities to select (e.g. high,critical)")
     p.add_argument("--template-kev-only", dest="template_kev_only", action="store_true", help="Run only templates whose CVE IDs appear in local CISA KEV intel")
-    p.add_argument("--template-budget", dest="template_budget", type=int, default=100, help="Maximum HTTP requests for template checks (default: 100)")
+    p.add_argument("--template-budget", dest="template_budget", type=_int_range(0, 1000000, "--template-budget"), default=100, help="Maximum HTTP requests for template checks (default: 100)")
     p.add_argument("--no-template-clustering", dest="template_clustering", action="store_false", default=True, help="Disable deduplication of identical safe template requests")
     p.add_argument("--no-template-calibration", dest="template_calibration", action="store_false", default=True, help="Disable random-path host calibration for template soft-404 suppression")
     p.add_argument("--source-dir", "--whitebox-source-dir", dest="whitebox_source_dir", default="", help="Opt-in local source tree for white-box route/guard/sink candidates (target optional)")
     p.add_argument("--allow-incomplete-candidates", dest="candidate_fail_on_incomplete", action="store_false", default=True, help="Do not exit 6 when the candidate reconciliation queue is incomplete")
     p.add_argument("--no-tools", action="store_true", help="Skip external tool orchestration (nmap, nuclei, etc.)")
     p.add_argument("--no-zap", dest="no_zap", action="store_true", help="Disable OWASP ZAP passive proxy inspection")
-    p.add_argument("--tool-timeout", dest="tool_timeout", type=int, default=120, help="Timeout for external tools in seconds (default: 120)")
+    p.add_argument("--tool-timeout", dest="tool_timeout", type=_int_range(1, 86400, "--tool-timeout"), default=120, help="Timeout for external tools in seconds (default: 120)")
     p.add_argument("--enable-ai", dest="enable_ai", action="store_true", help="Enable local AI executive summary generation")
     p.add_argument("--ai-model", dest="ai_model", default="dolphin3-cyber:8b", help="Local AI model name")
     p.add_argument("--ai-endpoint", dest="ai_endpoint", default="http://127.0.0.1:11434", help="Local AI endpoint URL")
@@ -133,15 +757,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--access", dest="scan_access", action="store_true", default=True, help="Enable forwarding-header trust and SSRF canary checks (default: on, skipped in quick profile)")
     p.add_argument("--no-access", dest="scan_access", action="store_false", help="Disable forwarding-header trust and SSRF canary checks")
     p.add_argument("--business-logic", dest="scan_business_logic", action="store_true", help="Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in)")
-    p.add_argument("--hypothesis-max", dest="hypothesis_max", type=int, default=250, help="Cap on tracked planner hypotheses (default: 250)")
-    p.add_argument("--budget-requests", dest="hypothesis_request_budget", type=int, default=0, help="Planner request budget; active checks wrap up when spent (0 = unlimited)")
-    p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=float, default=0.0, help="Planner time budget in seconds; active checks wrap up when spent (0 = unlimited)")
+    p.add_argument("--hypothesis-max", dest="hypothesis_max", type=_int_range(1, 100000, "--hypothesis-max"), default=250, help="Cap on tracked planner hypotheses (default: 250)")
+    p.add_argument("--budget-requests", dest="hypothesis_request_budget", type=_int_range(0, 10000000, "--budget-requests"), default=0, help="Planner request budget; active checks wrap up when spent (0 = unlimited)")
+    p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=_float_range(0.0, 86400.0, "--budget-seconds"), default=0.0, help="Planner time budget in seconds; active checks wrap up when spent (0 = unlimited)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
     p.add_argument("--no-specialists", dest="no_specialists", action="store_true", help="Disable specialist lane dispatch")
     p.add_argument("--lane-budgets", dest="specialist_lane_budgets", default="", help="Per-lane planned-request budgets, e.g. auth=100,api=50")
     p.add_argument("--graph-db", dest="graph_db_path", default="", help="Persist asset/exploration graph to this SQLite path")
     p.add_argument("--lease-db", dest="lease_db_path", default="", help="Persist leased objective queue to this SQLite path (resumable)")
-    p.add_argument("--lease-seconds", dest="lease_seconds", type=float, default=300.0, help="Objective lease duration in seconds (default: 300)")
+    p.add_argument("--lease-seconds", dest="lease_seconds", type=_float_range(0.0, 86400.0, "--lease-seconds", lo_exclusive=True), default=300.0, help="Objective lease duration in seconds (default: 300)")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
     p.add_argument("--jwt", dest="scan_jwt", action="store_true", default=True, help="Enable JWT checks (default: on; alg=none replay needs --authorized)")
     p.add_argument("--no-jwt", dest="scan_jwt", action="store_false", help="Disable JWT checks")
@@ -160,9 +784,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--audit-log", dest="audit_log_path", default="", help="Append-only audit log JSONL path for universal lanes")
     p.add_argument("--kill-switch-file", dest="kill_switch_file", default="", help="Presence of this file engages the kill switch")
     p.add_argument("--kill-switch", dest="kill_switch", action="store_true", help="Engage kill switch immediately")
-    p.add_argument("--beacon-count", dest="beacon_count", type=int, default=5, help="Loopback beacon simulation count")
-    p.add_argument("--beacon-interval", dest="beacon_interval", type=float, default=0.05, help="Loopback beacon interval seconds")
-    p.add_argument("--beacon-jitter", dest="beacon_jitter", type=float, default=0.0, help="Loopback beacon jitter fraction")
+    p.add_argument("--beacon-count", dest="beacon_count", type=_int_range(1, 10000, "--beacon-count"), default=5, help="Loopback beacon simulation count")
+    p.add_argument("--beacon-interval", dest="beacon_interval", type=_float_range(0.0, 3600.0, "--beacon-interval"), default=0.05, help="Loopback beacon interval seconds")
+    p.add_argument("--beacon-jitter", dest="beacon_jitter", type=_float_range(0.0, 1.0, "--beacon-jitter"), default=0.0, help="Loopback beacon jitter fraction")
     p.add_argument("--evasion-payload", dest="evasion_payload", default="", help="Benign payload for filter evasion variant testing")
     p.add_argument("--evasion-target", dest="evasion_target_url", default="", help="Operator's own fixture URL for evasion testing")
     p.add_argument("--live-redteam", dest="live_redteam", action="store_true", help="Enable live-execution red-team core (requires --redteam --authorized --live-allowlist; dry-run unless --live-execute)")
@@ -174,7 +798,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--live-session", dest="live_session_type", choices=["local", "ssh", "winrm"], default="local", help="Live session transport")
     p.add_argument("--live-host", dest="live_host", default="", help="Allowlisted SSH/WinRM/lateral host")
     p.add_argument("--live-user", dest="live_user", default="", help="Live session user")
-    p.add_argument("--live-ssh-port", dest="live_ssh_port", type=int, default=22, help="SSH port for live session/lateral")
+    p.add_argument("--live-ssh-port", dest="live_ssh_port", type=_int_range(1, 65535, "--live-ssh-port"), default=22, help="SSH port for live session/lateral")
     p.add_argument("--live-ssh-key", dest="live_ssh_key", default="", help="SSH private key path for live session/lateral")
     p.add_argument("--live-command", dest="live_command", default="", help="Command for live session / C2 task")
     p.add_argument("--live-persistence", dest="live_persistence_types", default="", help="Comma list: cron,systemd-user,shell-rc,authorized-keys")
@@ -183,7 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--live-cleanup-registry", dest="live_cleanup_registry", default="", help="JSON cleanup registry path (inverse operations)")
     p.add_argument("--live-recording", dest="live_recording_path", default="", help="Session recording JSONL path")
     p.add_argument("--live-c2-host", dest="live_c2_host", default="127.0.0.1", help="Lab C2 listener host (loopback/private allowlisted only)")
-    p.add_argument("--live-c2-port", dest="live_c2_port", type=int, default=0, help="Lab C2 listener port (0 = ephemeral)")
+    p.add_argument("--live-c2-port", dest="live_c2_port", type=_int_range(0, 65535, "--live-c2-port"), default=0, help="Lab C2 listener port (0 = ephemeral)")
     p.add_argument("--live-c2-agent-id", dest="live_c2_agent_id", default="lab-agent", help="Lab C2 agent id")
     p.add_argument("--noise", dest="noise_profile", choices=["quiet", "normal", "loud"], default="normal", help="Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay")
     p.add_argument("--ua-rotation", dest="ua_rotation", action="store_true", help="Rotate User-Agent between requests (default: off, stable identity)")
@@ -212,20 +836,12 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _parse_headers(headers: Optional[List[str]]) -> dict:
-    result = {}
-    if headers:
-        for h in headers:
-            if ":" in h:
-                key, val = h.split(":", 1)
-                result[key.strip()] = val.strip()
-    return result
-
-
 def run_wizard() -> int:
     """
     Interactive Terminal Wizard for human operators.
-    Prompts for target, profile, tools, and report settings, then starts the scan.
+    Prompts for target, profile, tools, and report settings, then starts
+    the scan.  Invalid answers are explained and re-prompted -- never
+    silently replaced with a default the operator did not choose.
     """
     if not sys.stdin.isatty():
         print("[!] Error: Interactive wizard requires an interactive TTY terminal.", file=sys.stderr)
@@ -247,47 +863,81 @@ def run_wizard() -> int:
             print("\n[!] Setup cancelled by operator.", file=sys.stderr)
             sys.exit(130)
 
+    def _wizard_yes_no(prompt: str) -> bool:
+        while True:
+            answer = _wizard_input(_cyan(prompt), "y").lower()
+            if answer in ("y", "yes"):
+                return True
+            if answer in ("n", "no"):
+                return False
+            print(_yellow(f"  Invalid answer {answer!r}: enter y or n "
+                          "(press Enter for yes)."))
+
     # 1. Target URL
     target_url = ""
     while not target_url:
         target_input = _wizard_input(_bold(_cyan("[?] Target URL: ")))
         if not target_input:
-            print(_yellow("  Target URL cannot be empty."))
+            print(_yellow("  Invalid target: Target URL cannot be empty."))
             continue
-        if not target_input.startswith(("http://", "https://")):
-            target_input = "https://" + target_input
-        target_url = target_input
+        try:
+            target_url = validate_target_url(target_input)
+        except ValueError as exc:
+            print(_yellow(f"  Invalid target: {exc}"))
 
     # 2. Profile
     print("\nSelect Audit Profile:")
     print("  [1] quick      - Fast passive audit (metadata, headers, secrets, TLS)")
     print("  [2] standard   - Standard comprehensive recon (crawl, CVEs, ports, canary probes) [DEFAULT]")
     print("  [3] aggressive - Deep full-surface inspection (subdomains, all canary probes, active audits)")
-    prof_choice = _wizard_input(_cyan("[?] Profile [1/2/3] (default: 2): "), "2")
-    profile_map = {"1": "quick", "2": "standard", "3": "aggressive"}
-    profile = profile_map.get(prof_choice, "standard")
+    profile_map = {"1": "quick", "2": "standard", "3": "aggressive",
+                   "quick": "quick", "standard": "standard",
+                   "aggressive": "aggressive"}
+    profile = ""
+    while not profile:
+        prof_choice = _wizard_input(
+            _cyan("[?] Profile [1/2/3] (default: 2): "), "2").lower()
+        profile = profile_map.get(prof_choice, "")
+        if not profile:
+            print(_yellow(f"  Invalid profile {prof_choice!r}: enter 1, 2, "
+                          "or 3 (press Enter for standard)."))
 
     # 3. Crawl Depth
-    depth_in = _wizard_input(_cyan("[?] Crawl Depth [1-5] (default: 2): "), "2")
-    depth = int(depth_in) if depth_in.isdigit() and 1 <= int(depth_in) <= 10 else 2
+    depth = 0
+    while not depth:
+        depth_in = _wizard_input(_cyan("[?] Crawl Depth [1-10] (default: 2): "), "2")
+        if depth_in.isdigit() and 1 <= int(depth_in) <= 10:
+            depth = int(depth_in)
+        else:
+            print(_yellow(f"  Invalid depth {depth_in!r}: enter a whole "
+                          "number from 1 to 10 (press Enter for 2)."))
 
-    # 4. Scenario Canary Probes (#21 Bug Bounty Intel)
-    scenario_in = _wizard_input(_cyan("[?] Enable Bug Bounty Scenario Canary Probes? [Y/n]: "), "y").lower()
-    enable_scenarios = scenario_in != "n"
+    # 4. Scenario Canary Probes
+    enable_scenarios = _wizard_yes_no(
+        "[?] Enable Bug Bounty Scenario Canary Probes? [Y/n]: ")
 
     # 5. External Tools
-    tools_in = _wizard_input(_cyan("[?] Orchestrate installed external tools (nuclei, nmap)? [Y/n]: "), "y").lower()
-    enable_tools = tools_in != "n"
+    enable_tools = _wizard_yes_no(
+        "[?] Orchestrate installed external tools (nuclei, nmap)? [Y/n]: ")
 
     # 6. Auth Cookie
     cookie_in = _wizard_input(_cyan("[?] Session cookie for authenticated scanning (optional, press Enter to skip): "))
 
     # 7. Output Report
-    out_report = _wizard_input(_cyan("[?] Output HTML Report path (default: report.html): "), "report.html")
+    out_report = ""
+    while not out_report:
+        candidate = _wizard_input(
+            _cyan("[?] Output HTML Report path (default: report.html): "),
+            "report.html")
+        if os.path.isdir(candidate):
+            print(_yellow(f"  Invalid output path {candidate!r}: that is "
+                          "an existing directory; enter a file path."))
+            continue
+        out_report = candidate
 
     # 8. Auto-Open in Browser
-    open_in = _wizard_input(_cyan("[?] Auto-open HTML report in web browser upon completion? [Y/n]: "), "y").lower()
-    auto_open = open_in != "n"
+    auto_open = _wizard_yes_no(
+        "[?] Auto-open HTML report in web browser upon completion? [Y/n]: ")
 
     print(_green("\n[*] Mission configured successfully. Launching reconnaissance engine...\n"))
 
@@ -402,6 +1052,10 @@ def _handle_intel_subcommand(subargs: List[str]) -> int:
     """Handle `webripper intel <update|feedback-stats|dismiss>` subcommands."""
     subcmd = subargs[0] if subargs else ""
     if subcmd == "update":
+        if len(subargs) > 1 and not any(a.startswith("-") for a in subargs[1:]):
+            print(_red(f"Error: Unexpected argument(s) for intel update: "
+                       f"{' '.join(subargs[1:])}"), file=sys.stderr)
+            return 1
         if len(subargs) > 1 and any(a.startswith("-") for a in subargs[1:]):
             from .intelligence.updater import main_update_cli
             return main_update_cli(subargs[1:])
@@ -479,8 +1133,8 @@ def _build_retest_parser() -> argparse.ArgumentParser:
     rp.add_argument("-o", "--output", default="", help="Output path for retest JSON report")
     rp.add_argument("--json", dest="json_output", default="", help="Output path for retest JSON report")
     rp.add_argument("--out-dir", dest="out_dir", default="", help="Output directory for retest_report.json")
-    rp.add_argument("--delay", type=float, default=0.0, help="Polite delay between requests in seconds (default: 0.0)")
-    rp.add_argument("--timeout", type=int, default=30, help="Per-request timeout in seconds (default: 30)")
+    rp.add_argument("--delay", type=_float_range(0.0, 3600.0, "--delay"), default=0.0, help="Polite delay between requests in seconds, 0-3600 (default: 0.0)")
+    rp.add_argument("--timeout", type=_int_range(1, 3600, "--timeout"), default=30, help="Per-request timeout in seconds, 1-3600 (default: 30)")
     rp.add_argument("--proxy", default="", help="HTTP/HTTPS proxy URL")
     rp.add_argument("--user-agent", dest="user_agent", default="", help="Custom User-Agent header string")
     rp.add_argument("--cookie", default="", help="Cookie header value")
@@ -501,6 +1155,34 @@ def _execute_retest(report_path: str, opts: Any) -> int:
     """
     import json as json_mod
     from .retest import retest_report
+
+    retest_errors: List[str] = []
+    if getattr(opts, "quiet", False) and getattr(opts, "verbose", False):
+        retest_errors.append("--quiet and --verbose cannot be combined")
+    _check_input_file(retest_errors, "retest report", report_path)
+    _check_output_file(retest_errors, "--json", getattr(opts, "json_output", ""))
+    if getattr(opts, "output", "") and os.path.isdir(str(opts.output)):
+        retest_errors.append(f"-o/--output path {opts.output} is an existing "
+                             "directory; expected a file path")
+    _check_output_dir(retest_errors, "--out-dir", getattr(opts, "out_dir", ""))
+    try:
+        _parse_headers(getattr(opts, "header", None))
+    except ValueError as exc:
+        retest_errors.append(str(exc))
+    if getattr(opts, "proxy", ""):
+        try:
+            opts.proxy = _validate_proxy_url(opts.proxy)
+        except ValueError as exc:
+            retest_errors.append(str(exc))
+    for raw in (getattr(opts, "url", ""), getattr(opts, "target", ""),
+                getattr(opts, "target_flag", "")):
+        if raw:
+            try:
+                validate_target_url(raw, label="--url")
+            except ValueError as exc:
+                retest_errors.append(str(exc))
+    if retest_errors:
+        return _print_cli_errors(retest_errors)
 
     settings_kwargs: Dict[str, Any] = dict(
         url=getattr(opts, "url", "") or getattr(opts, "target", "") or getattr(opts, "target_flag", "") or "",
@@ -536,10 +1218,10 @@ def _execute_retest(report_path: str, opts: Any) -> int:
             progress_callback=_on_prog,
         )
     except (FileNotFoundError, ValueError, json_mod.JSONDecodeError) as exc:
-        print(_red(f"Retest error: {exc}"), file=sys.stderr)
+        print(_red(f"Retest error: {_redact_message(exc)}"), file=sys.stderr)
         return 1
     except Exception as exc:
-        print(_red(f"Retest error: {exc}"), file=sys.stderr)
+        print(_red(f"Retest error: {_redact_message(exc)}"), file=sys.stderr)
         return 1
 
     out_path = getattr(opts, "json_output", "") or getattr(opts, "output", "") or ""
@@ -584,12 +1266,18 @@ def _execute_history(args: List[str]) -> int:
     hp = ReconArgumentParser(prog="WebRipperRecon history",
                              description="Show engagement-memory run history")
     hp.add_argument("target", nargs="?", default="", help="Target URL (omit for all targets)")
-    hp.add_argument("--limit", type=int, default=20, help="Max runs to show")
+    hp.add_argument("--limit", type=_int_range(1, 10000, "--limit"), default=20, help="Max runs to show, 1-10000 (default: 20)")
     hp.add_argument("--engagement-db", dest="engagement_db_path", default="",
                     help="Engagement-memory SQLite path")
     hp.add_argument("--json", dest="json_output", action="store_true",
                     help="Print JSON instead of text")
     opts = hp.parse_args(args)
+    if opts.engagement_db_path and not os.path.isfile(opts.engagement_db_path):
+        kind = "is a directory, not a file" \
+            if os.path.isdir(opts.engagement_db_path) else "does not exist"
+        print(_red(f"Error: --engagement-db {opts.engagement_db_path} {kind}"),
+              file=sys.stderr)
+        return 1
     from .engagement import EngagementStore
     store = EngagementStore(opts.engagement_db_path or None)
     runs = store.history(opts.target, limit=opts.limit)
@@ -600,7 +1288,8 @@ def _execute_history(args: List[str]) -> int:
         return 0
     if not runs:
         print("No engagement-memory runs recorded"
-              + (f" for {opts.target}" if opts.target else "") + ".")
+              + (f" for {_redact_url_for_display(opts.target)}"
+                 if opts.target else "") + ".")
         return 0
     print(_bold(_cyan("=== Engagement Memory ===")))
     for run in runs:
@@ -640,6 +1329,12 @@ def _execute_import(args: List[str]) -> int:
     ip.add_argument("-o", "--output", default="", help="Write imported surface JSON here")
     ip.add_argument("--json", dest="as_json", action="store_true", help="Print JSON")
     opts = ip.parse_args(args)
+    import_errors: List[str] = []
+    for path in opts.files:
+        _check_input_file(import_errors, "import", path)
+    _check_output_file(import_errors, "-o/--output", opts.output)
+    if import_errors:
+        return _print_cli_errors(import_errors)
     from .traffic_import import import_traffic_files
     surface = import_traffic_files(opts.files)
     data = surface.to_dict()
@@ -676,15 +1371,23 @@ def _execute_proxy(args: List[str]) -> int:
     pp = ReconArgumentParser(prog="WebRipperRecon proxy",
                              description="Local recording HTTP proxy (redacted ledger)")
     pp.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    pp.add_argument("--port", type=int, default=8899, help="Bind port (default: 8899)")
+    pp.add_argument("--port", type=_int_range(0, 65535, "--port"), default=8899, help="Bind port, 0-65535 (default: 8899; 0 = ephemeral)")
     pp.add_argument("-o", "--output", default="", help="Write recorded surface+ledger JSON here on exit")
-    pp.add_argument("--max-requests", dest="max_requests", type=int, default=0,
+    pp.add_argument("--max-requests", dest="max_requests", type=_int_range(0, 1000000, "--max-requests"), default=0,
                     help="Stop after N recorded requests (0 = until Ctrl-C)")
     pp.add_argument("--allow-non-loopback", dest="allow_non_loopback",
                     action="store_true",
                     help="Allow binding a non-loopback interface (open proxy risk)")
     pp.add_argument("-q", "--quiet", action="store_true", help="Minimal output")
     opts = pp.parse_args(args)
+    proxy_errors: List[str] = []
+    if not str(opts.host or "").strip() or any(
+            c.isspace() for c in str(opts.host)):
+        proxy_errors.append(f"Invalid --host {opts.host!r}: expected a "
+                            "hostname or IP address")
+    _check_output_file(proxy_errors, "-o/--output", opts.output)
+    if proxy_errors:
+        return _print_cli_errors(proxy_errors)
     from .recording_proxy import RecordingProxy
     try:
         proxy = RecordingProxy(
@@ -701,6 +1404,10 @@ def _execute_proxy(args: List[str]) -> int:
         asyncio.run(proxy.serve_until_done())
     except KeyboardInterrupt:
         pass
+    except OSError as exc:
+        print(_red(f"Proxy error: could not bind {opts.host}:{opts.port}: "
+                   f"{exc.strerror or exc}"), file=sys.stderr)
+        return 1
     data = proxy.to_dict()
     if opts.output:
         os.makedirs(os.path.dirname(os.path.abspath(opts.output)), exist_ok=True)
@@ -716,6 +1423,19 @@ def _execute_proxy(args: List[str]) -> int:
 
 
 
+
+def _guarded_subcommand(name: str, fn: Callable[[], int]) -> int:
+    """Run a subcommand; report failures cleanly instead of a traceback."""
+    try:
+        return fn()
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        print(_red(f"Error: {name}: {_redact_message(exc)}"),
+              file=sys.stderr)
+        return 1
+
+
 def run_cli(args: Optional[List[str]] = None) -> int:
     """
     Run CLI scan. Returns semantic exit code:
@@ -727,37 +1447,38 @@ def run_cli(args: Optional[List[str]] = None) -> int:
       5 = Target blocked audit via WAF / Security Gateway (403 Cloudflare/Akamai)
       6 = Candidate reconciliation queue incomplete (not a clean result)
     """
-    # 0. Subcommand dispatch BEFORE root parser.parse_args()
+    # 0. Subcommand dispatch BEFORE root parser.parse_args().  Subcommand
+    # failures are reported as a clean error + exit 1, never a traceback.
     raw_args = list(args) if args is not None else list(sys.argv[1:])
+    _subcommands = {
+        "intel": _handle_intel_subcommand,
+        "history": _execute_history,
+        "plan": _handle_plan_subcommand,
+        "skills": _handle_skills_subcommand,
+        "import": _execute_import,
+        "proxy": _execute_proxy,
+    }
     if raw_args and raw_args[0] == "watch":
         from .watch.engine import run_watch_cli
         return run_watch_cli(raw_args[1:])
-
-    if raw_args and raw_args[0] == "intel":
-        return _handle_intel_subcommand(raw_args[1:])
-
-    if raw_args and raw_args[0] == "history":
-        return _execute_history(raw_args[1:])
-
     if raw_args and raw_args[0] == "retest":
         rp = _build_retest_parser()
         r_opts = rp.parse_args(raw_args[1:])
-        return _execute_retest(r_opts.report, r_opts)
-
-    if raw_args and raw_args[0] == "plan":
-        return _handle_plan_subcommand(raw_args[1:])
-
-    if raw_args and raw_args[0] == "skills":
-        return _handle_skills_subcommand(raw_args[1:])
-
-    if raw_args and raw_args[0] == "import":
-        return _execute_import(raw_args[1:])
-
-    if raw_args and raw_args[0] == "proxy":
-        return _execute_proxy(raw_args[1:])
+        return _guarded_subcommand(
+            "retest", lambda: _execute_retest(r_opts.report, r_opts))
+    if raw_args and raw_args[0] in _subcommands:
+        handler = _subcommands[raw_args[0]]
+        return _guarded_subcommand(raw_args[0],
+                                   lambda: handler(raw_args[1:]))
 
     parser = build_parser()
     opts = parser.parse_args(args)
+
+    # 0.01 Validate everything up front: conflicts, value lists, and
+    # missing-file preflight fail before any mode runs or scan starts.
+    validation_errors = _validate_root_opts(opts)
+    if validation_errors:
+        return _print_cli_errors(validation_errors)
 
     # 0.02 --list-skills flag
     if getattr(opts, "list_skills", False):
@@ -854,7 +1575,8 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     if getattr(opts, "whitebox_source_dir", "") and not primary_url and not opts.urls:
         return _execute_whitebox_only(opts)
 
-    # 4. Target resolution
+    # 4. Target resolution: validate and normalise every target before
+    # scanning any of them (a bad line in --urls fails the whole run).
     if not primary_url and not opts.urls:
         # If no arguments provided in CLI invocation, guide user to wizard
         if not args:
@@ -863,22 +1585,33 @@ def run_cli(args: Optional[List[str]] = None) -> int:
         parser.print_help(sys.stderr)
         return 1
 
-    if not opts.quiet:
-        print(_cyan(_BANNER))
-
     targets = []
+    target_errors: List[str] = []
     if primary_url:
-        targets.append(primary_url)
+        try:
+            targets.append(validate_target_url(primary_url))
+        except ValueError as exc:
+            target_errors.append(str(exc))
     if opts.urls:
         try:
             with open(opts.urls, "r", encoding="utf-8") as f:
-                targets.extend(
-                    line.strip() for line in f
-                    if line.strip() and not line.strip().startswith("#")
-                )
+                for lineno, line in enumerate(f, 1):
+                    entry = line.strip()
+                    if not entry or entry.startswith("#"):
+                        continue
+                    try:
+                        targets.append(validate_target_url(
+                            entry, label=f"target in {opts.urls} line {lineno}"))
+                    except ValueError as exc:
+                        target_errors.append(str(exc))
         except OSError as e:
             print(_red(f"Error reading {opts.urls}: {e}"), file=sys.stderr)
             return 1
+    if target_errors:
+        return _print_cli_errors(target_errors)
+
+    if not opts.quiet:
+        print(_cyan(_BANNER))
 
     # Deduplicate while preserving order
     seen_targets = set()
@@ -899,7 +1632,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     for i, url in enumerate(targets, 1):
         if len(targets) > 1 and not opts.quiet:
             print(_bold(f"\n{'='*60}"))
-            print(_bold(f"  Target {i}/{len(targets)}: {url}"))
+            print(_bold(f"  Target {i}/{len(targets)}: {_redact_url_for_display(url)}"))
             print(_bold(f"{'='*60}"))
 
         exit_code = _scan_target(url, opts, target_index=i, total_targets=len(targets))
@@ -1130,8 +1863,9 @@ def _handle_plan_subcommand(subargs: List[str]) -> int:
         from .automation_plan import PlanValidationError, load_plan
         try:
             plan = load_plan(v_opts.plan_file)
-        except (FileNotFoundError, PlanValidationError) as exc:
-            print(_red(str(exc)), file=sys.stderr)
+        except (FileNotFoundError, PlanValidationError, OSError,
+                ValueError) as exc:
+            print(_red(_redact_message(exc)), file=sys.stderr)
             return 1
         print(_green(f"[*] Plan valid: {plan.name or os.path.basename(v_opts.plan_file)}"))
         print(f"    Target:   {plan.target}")
@@ -1150,6 +1884,10 @@ def _handle_plan_subcommand(subargs: List[str]) -> int:
         rp.add_argument("-q", "--quiet", action="store_true", help="Minimal output")
         rp.add_argument("-v", "--verbose", action="store_true", help="Verbose logging")
         r_opts = rp.parse_args(subargs[1:])
+        if r_opts.quiet and r_opts.verbose:
+            print(_red("Error: --quiet and --verbose cannot be combined"),
+                  file=sys.stderr)
+            return 1
         return _execute_plan_file(r_opts.plan_file, overrides=r_opts)
 
     print(_red(f"Error: Unknown plan subcommand '{subcmd}'. Expected: validate, run"), file=sys.stderr)
@@ -1161,8 +1899,9 @@ def _execute_plan_file(plan_path: str, overrides: Optional[Any] = None) -> int:
     from .automation_plan import PlanValidationError, build_auth_manager, load_plan, plan_to_cli_args
     try:
         plan = load_plan(plan_path)
-    except (FileNotFoundError, PlanValidationError) as exc:
-        print(_red(str(exc)), file=sys.stderr)
+    except (FileNotFoundError, PlanValidationError, OSError,
+            ValueError) as exc:
+        print(_red(_redact_message(exc)), file=sys.stderr)
         return 1
 
     if overrides is not None:
@@ -1191,9 +1930,17 @@ def _execute_plan_file(plan_path: str, overrides: Optional[Any] = None) -> int:
             cli_args.append("--verbose")
 
     parser = build_parser()
-    plan_opts = parser.parse_args(cli_args)
+    try:
+        plan_opts = parser.parse_args(cli_args)
+    except SystemExit:
+        print(_red("Error: plan contains values outside the accepted "
+                   "CLI ranges (see above)"), file=sys.stderr)
+        return 1
     if plan_opts.json_stream:
         plan_opts.quiet = True
+    plan_errors = _validate_root_opts(plan_opts)
+    if plan_errors:
+        return _print_cli_errors(plan_errors)
 
     auth_mgr = build_auth_manager(plan)
     targets = [plan.target] + [t for t in plan.targets if t != plan.target]
@@ -1254,20 +2001,34 @@ def _handle_skills_subcommand(subargs: List[str]) -> int:
         except (FileNotFoundError, SkillPackError, OSError, json_mod.JSONDecodeError) as exc:
             print(_red(f"Skill match error: {exc}"), file=sys.stderr)
             return 1
-        crawl = raw.get("crawl") if isinstance(raw, dict) and isinstance(raw.get("crawl"), dict) else raw
-        files = [
-            FileResult(
-                url=str(f.get("url") or ""),
-                status=int(f.get("status") or 0),
-                size=int(f.get("size") or 0),
-                content_type=str(f.get("content_type") or ""),
-                local_path=str(f.get("local_path") or ""),
-                error=str(f.get("error") or ""),
-                response_headers=dict(f.get("response_headers") or {}),
-            )
-            for f in (crawl.get("files") or [])
-            if isinstance(f, dict)
-        ]
+        if not isinstance(raw, dict):
+            print(_red("Skill match error: report must be a JSON object"),
+                  file=sys.stderr)
+            return 1
+        crawl = raw.get("crawl") if isinstance(raw.get("crawl"), dict) else raw
+        raw_files = crawl.get("files") or []
+        if not isinstance(raw_files, list):
+            print(_red("Skill match error: report 'files' must be a list"),
+                  file=sys.stderr)
+            return 1
+        try:
+            files = [
+                FileResult(
+                    url=str(f.get("url") or ""),
+                    status=int(f.get("status") or 0),
+                    size=int(f.get("size") or 0),
+                    content_type=str(f.get("content_type") or ""),
+                    local_path=str(f.get("local_path") or ""),
+                    error=str(f.get("error") or ""),
+                    response_headers=dict(f.get("response_headers") or {}),
+                )
+                for f in raw_files
+                if isinstance(f, dict)
+            ]
+        except (TypeError, ValueError) as exc:
+            print(_red(f"Skill match error: malformed report file entry: "
+                       f"{exc}"), file=sys.stderr)
+            return 1
         rip = RipReport(
             url=str(crawl.get("url") or raw.get("target") or ""),
             pages=list(crawl.get("pages") or []),
@@ -1410,14 +2171,12 @@ def _scan_target(
     auth_manager: Optional[Any] = None,
 ) -> int:
     """Scan a single target. Returns semantic exit code."""
-    # Ensure scheme
-    if "://" in url:
-        scheme = url.split("://", 1)[0].lower()
-        if scheme not in ("http", "https"):
-            print(_red(f"Error: Invalid URL scheme '{scheme}'. Only http:// and https:// are supported."), file=sys.stderr)
-            return 1
-    elif not url.startswith(("http://", "https://")):
-        url = "https://" + url
+    try:
+        url = validate_target_url(url)
+    except ValueError as exc:
+        print(_red(f"Error: {exc}"), file=sys.stderr)
+        return 1
+    display_url = _redact_url_for_display(url)
 
     parsed_url = urlparse(url)
     host = parsed_url.hostname or f"target{target_index}"
@@ -1599,7 +2358,7 @@ def _scan_target(
     settings = RipperSettings(**settings_kwargs)
 
     if not opts.quiet:
-        print(f"\n{_cyan('Target:')} {url}")
+        print(f"\n{_cyan('Target:')} {display_url}")
         print(f"{_cyan('Profile:')} {opts.profile}")
         print(f"{_cyan('Depth:')} {opts.depth}")
         print(f"{_cyan('Tools:')} {'disabled' if opts.no_tools else 'enabled'}")
@@ -1634,7 +2393,7 @@ def _scan_target(
 
         emit_stream({
             "event": "scan_started",
-            "target": url,
+            "target": display_url,
             "profile": opts.profile,
             "depth": opts.depth,
             "timestamp": time.time(),
@@ -1693,7 +2452,7 @@ def _scan_target(
             if event.event_type == EventType.PHASE_CHANGE:
                 emit_stream({
                     "event": "phase_change",
-                    "target": url,
+                    "target": display_url,
                     "phase": event.phase,
                     "message": event.message,
                     "timestamp": time.time(),
@@ -1702,17 +2461,17 @@ def _scan_target(
                 f = event.finding
                 emit_stream({
                     "event": "finding_discovered",
-                    "target": url,
+                    "target": display_url,
                     "severity": f.severity.value,
                     "category": f.category,
                     "title": f.title,
-                    "url": f.url,
+                    "url": _redact_url_for_display(f.url),
                     "timestamp": time.time(),
                 })
             elif event.event_type == EventType.FILE_DOWNLOADED:
                 emit_stream({
                     "event": "crawl_progress",
-                    "target": url,
+                    "target": display_url,
                     "downloaded": event.downloaded,
                     "total": event.total,
                     "timestamp": time.time(),
@@ -1755,7 +2514,7 @@ def _scan_target(
         if not report:
             if worker_errors:
                 for werr in worker_errors:
-                    print(_red(f"Scan error: {werr}"), file=sys.stderr)
+                    print(_red(f"Scan error: {_redact_message(werr)}"), file=sys.stderr)
             else:
                 print(_red("Scan produced no report"), file=sys.stderr)
             return 1
@@ -1764,10 +2523,10 @@ def _scan_target(
         if getattr(report, "unreachable", False) is True or (
             getattr(report, "rip_report", None) and getattr(report.rip_report, "unreachable", False) is True
         ):
-            print(_red(f"\nTarget unreachable: Could not connect to {url}"), file=sys.stderr)
+            print(_red(f"\nTarget unreachable: Could not connect to {display_url}"), file=sys.stderr)
             emit_stream({
                 "event": "target_unreachable",
-                "target": url,
+                "target": display_url,
                 "error": "Connection failed / Target unreachable",
                 "timestamp": time.time(),
             })
@@ -1815,7 +2574,7 @@ def _scan_target(
 
         emit_stream({
             "event": "scan_completed",
-            "target": url,
+            "target": display_url,
             "elapsed_seconds": round(elapsed, 2),
             "findings_count": len(all_findings),
             "critical": crit,
@@ -2015,7 +2774,7 @@ def _scan_target(
         return 0
 
     except Exception as e:
-        print(_red(f"Scan error: {e}"), file=sys.stderr)
+        print(_red(f"Scan error: {_redact_message(e)}"), file=sys.stderr)
         if opts.verbose:
             import traceback
             traceback.print_exc()

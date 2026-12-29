@@ -339,6 +339,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `-q`, `--quiet` | — | Minimal output (agent/pipeline friendly) |
 | `-v`, `--verbose` | — | Verbose real-time progress logging |
 | `-h`, `--help` | `==SUPPRESS==` | show this help message and exit |
+| `--version` | — | Show version and exit |
 
 #### Crawl & request controls
 

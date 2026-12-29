@@ -49,18 +49,13 @@ def main():
                 sys.exit(1)
             sys.exit(run_wizard())
 
-        first = sys.argv[1].lower()
-        if first in ("--mcp", "-mcp"):
+        # Legacy sole-argument MCP shortcut; anything else goes through
+        # run_cli so extra/conflicting arguments are validated, not
+        # silently ignored (e.g. --wizard <target>, --mcp <target>).
+        if len(sys.argv) == 2 and sys.argv[1].lower() == "-mcp":
             from app.mcp.server import run_mcp_server
             sys.exit(run_mcp_server())
 
-        if first in ("--wizard", "-w", "--interactive", "-i"):
-            if not sys.stdin.isatty():
-                print("[!] Error: Interactive wizard requires an interactive TTY terminal.", file=sys.stderr)
-                sys.exit(1)
-            sys.exit(run_wizard())
-
-        # CLI flag or positional URL provided: execute headless CLI
         sys.exit(run_cli(sys.argv[1:]))
 
     except KeyboardInterrupt:

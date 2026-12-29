@@ -1,0 +1,38 @@
+id: wr-api-graphql-suggestions
+
+info:
+  name: 'GraphQL field suggestions enabled'
+  author: webripper
+  severity: low
+  description: 'GraphQL errors suggest valid field names, helping attackers reconstruct a schema with introspection off.'
+  tags:
+    - api
+    - graphql
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable field suggestions in production error messages.'
+
+http:
+  - method: POST
+    path:
+      - "{{BaseURL}}/graphql"
+    headers:
+      Content-Type: 'application/json'
+    body: '{"query":"{__typenam}"}'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Did you mean'
+          - 'suggestion'
+        case-insensitive: true
+    negative-control:
+      method: POST
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-graphql-suggestions"

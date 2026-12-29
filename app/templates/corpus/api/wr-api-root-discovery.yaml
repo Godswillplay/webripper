@@ -1,0 +1,33 @@
+id: wr-api-root-discovery
+
+info:
+  name: 'API root enumerates routes'
+  author: webripper
+  severity: low
+  description: 'The API root enumerates endpoints, routes or resources for unauthenticated callers.'
+  tags:
+    - api
+    - discovery
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Return a minimal root document or require authentication.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"(endpoints|routes|resources)"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-root-discovery"

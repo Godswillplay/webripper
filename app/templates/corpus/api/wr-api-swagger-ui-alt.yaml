@@ -1,0 +1,35 @@
+id: wr-api-swagger-ui-alt
+
+info:
+  name: 'API documentation UI reachable at /api/docs'
+  author: webripper
+  severity: medium
+  description: 'An interactive API documentation UI is public at /api/docs, mapping every operation for attackers.'
+  tags:
+    - api
+    - docs
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for API documentation in production.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/docs"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Swagger UI'
+          - 'swagger-ui'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-swagger-ui-alt"

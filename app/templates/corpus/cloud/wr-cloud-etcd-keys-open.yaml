@@ -1,0 +1,39 @@
+id: wr-cloud-etcd-keys-open
+
+info:
+  name: 'etcd key tree open'
+  author: webripper
+  severity: critical
+  description: 'The etcd v2 key tree answers unauthenticated, potentially exposing cluster secrets.'
+  tags:
+    - cloud
+    - etcd
+    - kubernetes
+    - secrets
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Enable etcd client authentication and restrict the client port.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v2/keys/?recursive=true"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"action"\s*:\s*"get"'
+        case-insensitive: true
+      - type: regex
+        part: body
+        regex:
+          - '"node"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-etcd-keys-open"

@@ -1,0 +1,38 @@
+id: wr-cloud-docker-containers-list
+
+info:
+  name: 'Docker container list open'
+  author: webripper
+  severity: critical
+  description: 'The Docker daemon lists containers unauthenticated, confirming full daemon API exposure.'
+  tags:
+    - cloud
+    - docker
+    - api
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Never expose the Docker socket/API over TCP without TLS client authentication.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/containers/json"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"Image"\s*:'
+        case-insensitive: true
+      - type: regex
+        part: body
+        regex:
+          - '"State"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-docker-containers-list"

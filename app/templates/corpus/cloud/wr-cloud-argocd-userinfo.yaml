@@ -1,0 +1,34 @@
+id: wr-cloud-argocd-userinfo
+
+info:
+  name: 'Argo CD API reachable'
+  author: webripper
+  severity: medium
+  description: 'An Argo CD session API answers, fingerprinting a GitOps control surface.'
+  tags:
+    - cloud
+    - kubernetes
+    - gitops
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict Argo CD to operators via SSO and network policy.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/v1/session/userinfo"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '"loggedIn"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-argocd-userinfo"

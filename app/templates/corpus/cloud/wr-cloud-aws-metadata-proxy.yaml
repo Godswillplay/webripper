@@ -1,0 +1,36 @@
+id: wr-cloud-aws-metadata-proxy
+
+info:
+  name: 'Cloud metadata path proxied (AWS style)'
+  author: webripper
+  severity: critical
+  description: 'An AWS-style instance metadata path answers through this host, suggesting a proxy or SSRF route to cloud credentials.'
+  tags:
+    - cloud
+    - aws
+    - ssrf-surface
+  classification:
+    cwe-id: CWE-918
+  remediation: 'Block metadata addresses at the proxy and enforce IMDSv2 on instances.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/latest/meta-data/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'ami-id'
+          - 'instance-id'
+          - 'iam/'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-aws-metadata-proxy"

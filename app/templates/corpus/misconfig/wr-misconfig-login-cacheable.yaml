@@ -1,0 +1,34 @@
+id: wr-misconfig-login-cacheable
+
+info:
+  name: 'Login page lacks cache controls'
+  author: webripper
+  severity: medium
+  description: 'The login page is served without Cache-Control, so shared caches may retain sensitive page content.'
+  tags:
+    - misconfig
+    - cache
+    - auth
+    - headers
+  classification:
+    cwe-id: CWE-525
+  remediation: 'Send Cache-Control: no-store on authentication pages.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/login"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Cache-Control'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-login-cacheable"

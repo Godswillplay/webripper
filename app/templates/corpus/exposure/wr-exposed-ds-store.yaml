@@ -1,0 +1,33 @@
+id: wr-exposed-ds-store
+
+info:
+  name: 'macOS DS_Store file readable'
+  author: webripper
+  severity: low
+  description: 'A .DS_Store file is served, revealing directory and file names that aid further enumeration.'
+  tags:
+    - exposure
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Remove .DS_Store files from deployed content and block them at the server.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.DS_Store"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Bud1'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-ds-store"

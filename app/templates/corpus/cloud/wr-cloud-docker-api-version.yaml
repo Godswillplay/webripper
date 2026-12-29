@@ -1,0 +1,35 @@
+id: wr-cloud-docker-api-version
+
+info:
+  name: 'Docker API reachable'
+  author: webripper
+  severity: critical
+  description: 'The Docker daemon API answers its version endpoint; unauthenticated daemon access is host compromise.'
+  tags:
+    - cloud
+    - docker
+    - api
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Never expose the Docker socket/API over TCP without TLS client authentication.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/version"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"ApiVersion"'
+          - '"Os"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-docker-api-version"

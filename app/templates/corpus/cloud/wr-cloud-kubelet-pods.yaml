@@ -1,0 +1,33 @@
+id: wr-cloud-kubelet-pods
+
+info:
+  name: 'Kubelet pod list open'
+  author: webripper
+  severity: critical
+  description: 'A kubelet-style pod list answers unauthenticated, exposing workloads and container detail.'
+  tags:
+    - cloud
+    - kubernetes
+    - api
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Require kubelet authentication/authorization and restrict the kubelet port.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/pods"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"kind"\s*:\s*"PodList"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-kubelet-pods"

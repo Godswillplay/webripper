@@ -1,0 +1,35 @@
+id: wr-admin-rabbitmq-management
+
+info:
+  name: 'RabbitMQ management API open'
+  author: webripper
+  severity: high
+  description: 'The RabbitMQ management overview API answers unauthenticated, exposing broker version and topology.'
+  tags:
+    - admin
+    - queue
+    - api
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication and restrict the management port to operators.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/overview"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"rabbitmq_version"'
+          - '"management_version"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-rabbitmq-management"

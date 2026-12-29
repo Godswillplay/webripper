@@ -1,0 +1,36 @@
+id: wr-misconfig-open-redirect
+
+info:
+  name: 'Open redirect parameter honoured'
+  author: webripper
+  severity: medium
+  description: 'A redirect endpoint sent the browser to an untrusted probe URL supplied in a parameter.'
+  tags:
+    - misconfig
+    - redirect
+  classification:
+    cwe-id: CWE-601
+  remediation: 'Allow-list redirect targets or restrict them to relative paths.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/redirect?url=https://wr-probe.example"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 301
+          - 302
+          - 303
+          - 307
+          - 308
+      - type: regex
+        part: header
+        regex:
+          - 'location:\s*https://wr-probe\.example'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-open-redirect"

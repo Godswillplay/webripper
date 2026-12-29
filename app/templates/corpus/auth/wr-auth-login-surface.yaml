@@ -1,0 +1,41 @@
+id: wr-auth-login-surface
+
+info:
+  name: 'Login form reachable'
+  author: webripper
+  severity: info
+  description: 'A password login form is reachable on this surface, fingerprinting the authentication entry point.'
+  tags:
+    - auth
+    - login
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Protect the login with MFA, rate limiting and breached-password checks.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/login"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - 'type\s*=\s*["\'']password'
+        case-insensitive: true
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Sign in'
+          - 'Log in'
+          - 'Login'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-login-surface"

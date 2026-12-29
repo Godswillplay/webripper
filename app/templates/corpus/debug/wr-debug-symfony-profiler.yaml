@@ -1,0 +1,35 @@
+id: wr-debug-symfony-profiler
+
+info:
+  name: 'Symfony profiler reachable'
+  author: webripper
+  severity: high
+  description: 'The Symfony web profiler is reachable, exposing request, query and configuration detail per request.'
+  tags:
+    - debug
+    - php
+    - symfony
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable the profiler bundle in production.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/_profiler/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Symfony Profiler'
+          - '_profiler'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-symfony-profiler"

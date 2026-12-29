@@ -1,0 +1,39 @@
+id: wr-misconfig-cookie-no-samesite
+
+info:
+  name: 'Cookie set without SameSite'
+  author: webripper
+  severity: medium
+  description: 'A cookie is set without a SameSite attribute, weakening CSRF defence in depth.'
+  tags:
+    - misconfig
+    - cookie
+    - auth
+  classification:
+    cwe-id: CWE-1275
+  remediation: 'Set SameSite=Lax or Strict on session cookies.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'set-cookie:'
+        case-insensitive: true
+      - type: regex
+        part: header
+        regex:
+          - 'set-cookie:.*;\s*samesite='
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-cookie-no-samesite"

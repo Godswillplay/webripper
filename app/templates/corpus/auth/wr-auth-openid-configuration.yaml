@@ -1,0 +1,35 @@
+id: wr-auth-openid-configuration
+
+info:
+  name: 'OpenID Connect discovery published'
+  author: webripper
+  severity: info
+  description: 'OpenID Connect discovery metadata is published, fingerprinting the identity provider and its endpoints.'
+  tags:
+    - auth
+    - oidc
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Confirm the metadata is intended to be public and endpoints enforce current OIDC security practice.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.well-known/openid-configuration"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"issuer"'
+          - '"jwks_uri"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-openid-configuration"

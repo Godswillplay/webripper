@@ -1,0 +1,34 @@
+id: wr-api-admin-users-unauthenticated
+
+info:
+  name: 'Admin user API answers unauthenticated'
+  author: webripper
+  severity: critical
+  description: 'An administrative user API returns account data without authentication.'
+  tags:
+    - api
+    - auth
+    - admin
+    - privacy
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Require administrator authentication for admin APIs.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/admin/users"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"(email|username|role)"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-admin-users-unauthenticated"

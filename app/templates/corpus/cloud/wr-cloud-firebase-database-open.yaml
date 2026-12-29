@@ -1,0 +1,33 @@
+id: wr-cloud-firebase-database-open
+
+info:
+  name: 'Firebase database root readable'
+  author: webripper
+  severity: critical
+  description: 'A Firebase realtime database root document is readable without authentication.'
+  tags:
+    - cloud
+    - firebase
+    - database
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Tighten database rules to require authentication and per-user authorization.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.json"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '^\s*\{'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-firebase-database-open"

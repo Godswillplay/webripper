@@ -1,0 +1,35 @@
+id: wr-exposed-ssh-private-key
+
+info:
+  name: 'SSH private key readable'
+  author: webripper
+  severity: critical
+  description: 'An SSH private key file is downloadable by anyone who asks for it.'
+  tags:
+    - exposure
+    - secrets
+    - ssh
+  classification:
+    cwe-id: CWE-798
+  remediation: 'Remove the key from web content, revoke it everywhere it was trusted, and issue a replacement.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/id_rsa"
+      - "{{BaseURL}}/.ssh/id_rsa"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'PRIVATE KEY'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-ssh-private-key"

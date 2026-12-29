@@ -1,0 +1,35 @@
+id: wr-cloud-s3-bucket-listing
+
+info:
+  name: 'Object storage bucket listing public'
+  author: webripper
+  severity: high
+  description: 'An S3-style bucket listing is public, enumerating stored objects for download.'
+  tags:
+    - cloud
+    - storage
+    - exposure
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Disable public listing and audit object ACLs or bucket policy.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/?list-type=2"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '<ListBucketResult'
+          - '<Contents>'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-s3-bucket-listing"

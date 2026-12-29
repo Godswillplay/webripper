@@ -1,0 +1,33 @@
+id: wr-misconfig-x-debug-token
+
+info:
+  name: 'Debug token header disclosed'
+  author: webripper
+  severity: medium
+  description: 'An X-Debug or X-Debug-Token header is emitted, fingerprinting a profiler that may be reachable.'
+  tags:
+    - misconfig
+    - headers
+    - debug
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable profiler/debug headers in production.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'X-Debug-Token'
+          - 'X-Debug'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-x-debug-token"

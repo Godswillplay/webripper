@@ -817,7 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wordlist", default="", help="Custom wordlist file path for path/directory discovery")
     p.add_argument("--no-scenarios", action="store_true", help="Disable Scenario Intelligence (#21) canary probes")
     p.add_argument("--template-dir", "--templates-dir", dest="template_dir", default="", help="Directory containing YAML HTTP check templates")
-    p.add_argument("--template-corpus", dest="template_corpus", action="store_true", help="Run the built-in original template corpus (44 checks; combine with tags/severity/KEV filters)")
+    p.add_argument("--template-corpus", dest="template_corpus", action="store_true", help="Run the built-in original template corpus (154 checks; combine with tags/severity/KEV filters)")
     p.add_argument("--template-tags", dest="template_tags", default="", help="Comma-separated template tags to select")
     p.add_argument("--template-severity", dest="template_severity", default="", help="Comma-separated template severities to select (e.g. high,critical)")
     p.add_argument("--template-kev-only", dest="template_kev_only", action="store_true", help="Run only templates whose CVE IDs appear in local CISA KEV intel")

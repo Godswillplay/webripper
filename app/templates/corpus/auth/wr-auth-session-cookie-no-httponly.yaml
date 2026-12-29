@@ -1,0 +1,39 @@
+id: wr-auth-session-cookie-no-httponly
+
+info:
+  name: 'Login cookie set without HttpOnly'
+  author: webripper
+  severity: medium
+  description: 'The login response sets a cookie without HttpOnly, so script injection could read session material.'
+  tags:
+    - auth
+    - cookie
+    - session
+  classification:
+    cwe-id: CWE-1004
+  remediation: 'Set HttpOnly, Secure and SameSite on session cookies.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/login"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'set-cookie:'
+        case-insensitive: true
+      - type: regex
+        part: header
+        regex:
+          - 'set-cookie:.*;\s*httponly'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-session-cookie-no-httponly"

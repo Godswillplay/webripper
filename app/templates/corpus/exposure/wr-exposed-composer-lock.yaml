@@ -1,0 +1,35 @@
+id: wr-exposed-composer-lock
+
+info:
+  name: 'Composer lock file readable'
+  author: webripper
+  severity: low
+  description: 'A Composer lock file is downloadable, pinning exact dependency versions for vulnerability matching.'
+  tags:
+    - exposure
+    - php
+    - supply-chain
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Block lock files from static serving or accept the version disclosure deliberately.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/composer.lock"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"packages"'
+          - '"content-hash"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-composer-lock"

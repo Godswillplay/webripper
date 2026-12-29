@@ -1,0 +1,34 @@
+id: wr-admin-couchdb-fauxton
+
+info:
+  name: 'CouchDB Fauxton console reachable'
+  author: webripper
+  severity: high
+  description: 'The CouchDB Fauxton console is reachable; combined with weak admin credentials it exposes every database.'
+  tags:
+    - admin
+    - database
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict Fauxton to operators and enforce strong admin credentials.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/_utils/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Fauxton'
+          - 'CouchDB'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-couchdb-fauxton"

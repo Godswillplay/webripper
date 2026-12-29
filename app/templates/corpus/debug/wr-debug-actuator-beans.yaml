@@ -1,0 +1,35 @@
+id: wr-debug-actuator-beans
+
+info:
+  name: 'Spring actuator beans open'
+  author: webripper
+  severity: medium
+  description: 'Actuator beans lists every application bean and its dependencies to unauthenticated callers.'
+  tags:
+    - debug
+    - spring
+    - actuator
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for actuator endpoints beyond health and info.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/beans"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"contexts"'
+          - '"beans"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-actuator-beans"

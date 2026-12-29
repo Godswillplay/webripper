@@ -1,0 +1,35 @@
+id: wr-admin-django-login
+
+info:
+  name: 'Django admin login reachable'
+  author: webripper
+  severity: low
+  description: 'The Django administration login is reachable from this surface; confirm it is intended to be public.'
+  tags:
+    - admin
+    - django
+    - auth
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict admin access by network or SSO where possible and enforce MFA.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/admin/login/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'Django administration'
+          - 'id_username'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-django-login"

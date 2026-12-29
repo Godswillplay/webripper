@@ -1,0 +1,34 @@
+id: wr-exposed-package-lock
+
+info:
+  name: 'npm lock file readable'
+  author: webripper
+  severity: low
+  description: 'An npm lock file is downloadable, pinning exact dependency versions for vulnerability matching.'
+  tags:
+    - exposure
+    - supply-chain
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Block lock files from static serving or accept the version disclosure deliberately.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/package-lock.json"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"lockfileVersion"'
+          - '"node_modules/"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-package-lock"

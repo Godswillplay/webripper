@@ -1,0 +1,35 @@
+id: wr-debug-actuator-metrics
+
+info:
+  name: 'Spring actuator metrics open'
+  author: webripper
+  severity: medium
+  description: 'Actuator metrics enumerates JVM and application measurements for unauthenticated callers.'
+  tags:
+    - debug
+    - spring
+    - actuator
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for actuator endpoints beyond health and info.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/actuator/metrics"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"names"'
+          - 'jvm.memory'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-debug-actuator-metrics"

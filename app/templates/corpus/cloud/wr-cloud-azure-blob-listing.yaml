@@ -1,0 +1,36 @@
+id: wr-cloud-azure-blob-listing
+
+info:
+  name: 'Azure blob container listing public'
+  author: webripper
+  severity: high
+  description: 'An Azure blob container listing is public, enumerating stored blobs for download.'
+  tags:
+    - cloud
+    - azure
+    - storage
+    - exposure
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Set container public access to private and audit stored blobs.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/?resttype=container&comp=list"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '<EnumerationResults'
+          - '<Blobs>'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-azure-blob-listing"

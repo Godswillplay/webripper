@@ -1,0 +1,32 @@
+id: wr-misconfig-x-content-type-options-missing
+
+info:
+  name: 'X-Content-Type-Options header absent'
+  author: webripper
+  severity: low
+  description: 'No X-Content-Type-Options header was observed, allowing browsers to MIME-sniff responses.'
+  tags:
+    - misconfig
+    - headers
+  classification:
+    cwe-id: CWE-693
+  remediation: 'Send X-Content-Type-Options: nosniff on all responses.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'X-Content-Type-Options'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-x-content-type-options-missing"

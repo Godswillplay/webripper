@@ -1,0 +1,35 @@
+id: wr-misconfig-backup-directory-listing
+
+info:
+  name: 'Backup directory listing enabled'
+  author: webripper
+  severity: medium
+  description: 'A backup directory returns an index listing, enumerating downloadable backup files.'
+  tags:
+    - misconfig
+    - exposure
+    - backup
+  classification:
+    cwe-id: CWE-548
+  remediation: 'Disable directory listing and move backups outside the web root.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/backup/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Index of /backup'
+          - 'Parent Directory'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-backup-directory-listing"

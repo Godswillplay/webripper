@@ -1,0 +1,33 @@
+id: wr-misconfig-csp-unsafe-inline
+
+info:
+  name: 'CSP allows unsafe-inline scripts'
+  author: webripper
+  severity: medium
+  description: 'The Content-Security-Policy permits inline script execution, largely negating its XSS protection.'
+  tags:
+    - misconfig
+    - headers
+    - csp
+  classification:
+    cwe-id: CWE-693
+  remediation: 'Remove unsafe-inline and use nonces or hashes for required inline scripts.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'content-security-policy:.*''unsafe-inline'''
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-csp-unsafe-inline"

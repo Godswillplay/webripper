@@ -1,0 +1,35 @@
+id: wr-api-wsdl-exposed
+
+info:
+  name: 'SOAP WSDL exposed'
+  author: webripper
+  severity: low
+  description: 'A WSDL document is downloadable, mapping SOAP operations and message shapes.'
+  tags:
+    - api
+    - soap
+    - docs
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for WSDL retrieval where the service is not public.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/service?wsdl"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '<wsdl:definitions'
+          - 'targetNamespace'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-wsdl-exposed"

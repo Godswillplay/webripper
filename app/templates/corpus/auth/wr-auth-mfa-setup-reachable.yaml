@@ -1,0 +1,32 @@
+id: wr-auth-mfa-setup-reachable
+
+info:
+  name: 'MFA setup page reachable'
+  author: webripper
+  severity: medium
+  description: 'An MFA enrolment page answers without an obvious authentication challenge; verify it requires a signed-in session.'
+  tags:
+    - auth
+    - mfa
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Require an authenticated, recently verified session for MFA enrolment changes.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/account/mfa"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '(?i)two-factor|authenticator'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-mfa-setup-reachable"

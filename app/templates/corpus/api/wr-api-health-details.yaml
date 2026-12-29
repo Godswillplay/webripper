@@ -1,0 +1,33 @@
+id: wr-api-health-details
+
+info:
+  name: 'API health endpoint discloses internals'
+  author: webripper
+  severity: low
+  description: 'An API health endpoint discloses dependency, database or version detail beyond a simple status.'
+  tags:
+    - api
+    - debug
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Return only an overall status publicly; gate detail behind authentication.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/health"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"(uptime|dependencies|database|version)"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-health-details"

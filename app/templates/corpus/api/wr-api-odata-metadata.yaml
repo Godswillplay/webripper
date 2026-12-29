@@ -1,0 +1,35 @@
+id: wr-api-odata-metadata
+
+info:
+  name: 'OData metadata exposed'
+  author: webripper
+  severity: low
+  description: 'OData $metadata is downloadable, mapping entity sets and properties.'
+  tags:
+    - api
+    - odata
+    - docs
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for OData metadata where the service is not public.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/odata/$metadata"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '<edmx:Edmx'
+          - 'EntityContainer'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-odata-metadata"

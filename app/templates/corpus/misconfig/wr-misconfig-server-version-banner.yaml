@@ -1,0 +1,33 @@
+id: wr-misconfig-server-version-banner
+
+info:
+  name: 'Server header discloses version'
+  author: webripper
+  severity: low
+  description: 'The Server header includes a product version, simplifying vulnerability matching.'
+  tags:
+    - misconfig
+    - headers
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Suppress version tokens in the Server header.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: header
+        regex:
+          - 'server:\s*\S+/\d'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-server-version-banner"

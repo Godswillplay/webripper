@@ -1,0 +1,33 @@
+id: wr-api-users-list-unauthenticated
+
+info:
+  name: 'User list API answers unauthenticated'
+  author: webripper
+  severity: high
+  description: 'A user-listing API returns account identifiers such as emails or usernames without authentication.'
+  tags:
+    - api
+    - auth
+    - privacy
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Require authentication and authorization for user listing.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/users"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"(email|username)"\s*:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-users-list-unauthenticated"

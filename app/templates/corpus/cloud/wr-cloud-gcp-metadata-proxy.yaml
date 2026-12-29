@@ -1,0 +1,37 @@
+id: wr-cloud-gcp-metadata-proxy
+
+info:
+  name: 'Cloud metadata path proxied (GCP style)'
+  author: webripper
+  severity: critical
+  description: 'A GCP-style metadata path answers through this host, suggesting a proxy or SSRF route to cloud credentials.'
+  tags:
+    - cloud
+    - gcp
+    - ssrf-surface
+  classification:
+    cwe-id: CWE-918
+  remediation: 'Block metadata addresses at the proxy and require the metadata header server-side.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/computeMetadata/v1/"
+    headers:
+      Metadata-Flavor: 'Google'
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'instance/'
+          - 'project/'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-gcp-metadata-proxy"

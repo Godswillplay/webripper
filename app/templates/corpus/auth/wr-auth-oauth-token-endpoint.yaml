@@ -1,0 +1,37 @@
+id: wr-auth-oauth-token-endpoint
+
+info:
+  name: 'OAuth token endpoint reachable'
+  author: webripper
+  severity: low
+  description: 'An OAuth token endpoint answers, fingerprinting the grant surface; confirm grant types are restricted.'
+  tags:
+    - auth
+    - oauth
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable unused grant types, especially password and implicit flows.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/oauth/token"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 400
+          - 401
+          - 405
+      - type: word
+        part: body
+        condition: or
+        words:
+          - '"error"'
+          - 'unsupported_grant_type'
+          - 'invalid_request'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-oauth-token-endpoint"

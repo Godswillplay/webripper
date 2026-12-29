@@ -1,0 +1,33 @@
+id: wr-misconfig-referrer-policy-missing
+
+info:
+  name: 'Referrer-Policy header absent'
+  author: webripper
+  severity: low
+  description: 'No Referrer-Policy header was observed, so full URLs may leak to third-party origins.'
+  tags:
+    - misconfig
+    - headers
+    - privacy
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Send a Referrer-Policy such as strict-origin-when-cross-origin.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Referrer-Policy'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-referrer-policy-missing"

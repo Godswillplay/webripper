@@ -1,0 +1,36 @@
+id: wr-misconfig-robots-sensitive-paths
+
+info:
+  name: 'robots.txt advertises sensitive paths'
+  author: webripper
+  severity: info
+  description: 'robots.txt names administrative or private paths, handing enumerators a starting list.'
+  tags:
+    - misconfig
+    - exposure
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Do not rely on robots.txt for hiding paths; protect them with authentication instead.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/robots.txt"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Disallow: /admin'
+          - 'Disallow: /private'
+          - 'Disallow: /backup'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-robots-sensitive-paths"

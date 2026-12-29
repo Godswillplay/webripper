@@ -1,0 +1,36 @@
+id: wr-exposed-terraform-state
+
+info:
+  name: 'Terraform state file readable'
+  author: webripper
+  severity: critical
+  description: 'A Terraform state file is downloadable; state routinely contains resource attributes and plaintext secrets.'
+  tags:
+    - exposure
+    - cloud
+    - iac
+    - secrets
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Store state in a private remote backend and rotate secrets recorded in it.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/terraform.tfstate"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - '"terraform_version"'
+          - '"resources"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-terraform-state"

@@ -1,0 +1,33 @@
+id: wr-misconfig-coop-missing
+
+info:
+  name: 'Cross-Origin-Opener-Policy header absent'
+  author: webripper
+  severity: low
+  description: 'No Cross-Origin-Opener-Policy header was observed, weakening cross-origin window isolation.'
+  tags:
+    - misconfig
+    - headers
+    - isolation
+  classification:
+    cwe-id: CWE-693
+  remediation: 'Send Cross-Origin-Opener-Policy: same-origin where compatible.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Cross-Origin-Opener-Policy'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-coop-missing"

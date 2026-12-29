@@ -1,0 +1,32 @@
+id: wr-misconfig-x-powered-by
+
+info:
+  name: 'X-Powered-By header disclosed'
+  author: webripper
+  severity: low
+  description: 'An X-Powered-By header advertises the application stack to every visitor.'
+  tags:
+    - misconfig
+    - headers
+    - exposure
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Remove the X-Powered-By header at the framework or proxy.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'X-Powered-By'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-x-powered-by"

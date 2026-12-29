@@ -1,0 +1,35 @@
+id: wr-api-graphiql
+
+info:
+  name: 'GraphiQL IDE reachable'
+  author: webripper
+  severity: medium
+  description: 'The GraphiQL IDE is public, inviting schema exploration and query crafting.'
+  tags:
+    - api
+    - graphql
+    - docs
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Disable GraphiQL in production.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/graphiql"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'GraphiQL'
+          - 'graphiql'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-graphiql"

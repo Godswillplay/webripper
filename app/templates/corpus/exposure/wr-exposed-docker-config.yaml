@@ -1,0 +1,33 @@
+id: wr-exposed-docker-config
+
+info:
+  name: 'Docker registry auth config readable'
+  author: webripper
+  severity: critical
+  description: 'A Docker client config is downloadable and contains a base64 registry credential.'
+  tags:
+    - exposure
+    - docker
+    - secrets
+  classification:
+    cwe-id: CWE-522
+  remediation: 'Remove the file from web content and rotate the registry credential.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.docker/config.json"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        regex:
+          - '"auth"\s*:\s*"[A-Za-z0-9+/=]{8,}"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-docker-config"

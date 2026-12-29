@@ -1,0 +1,32 @@
+id: wr-misconfig-permissions-policy-missing
+
+info:
+  name: 'Permissions-Policy header absent'
+  author: webripper
+  severity: low
+  description: 'No Permissions-Policy header was observed, leaving powerful browser features enabled by default.'
+  tags:
+    - misconfig
+    - headers
+  classification:
+    cwe-id: CWE-693
+  remediation: 'Send a Permissions-Policy disabling features the site does not use.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: header
+        words:
+          - 'Permissions-Policy'
+        case-insensitive: true
+        negative: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-permissions-policy-missing"

@@ -685,6 +685,25 @@ def _render_universal_html(report: ReconReport) -> str:
         out += "<p>" + _esc(", ".join(f"{k}: {v}" for k, v in tiers.items())) + "</p>\n"
     for denied in universal.get("denied") or []:
         out += f"<p>Denied: {_esc(denied)}</p>\n"
+    live = universal.get("live_redteam") or {}
+    if live:
+        out += "<h3>Live-execution red-team core</h3>\n"
+        out += (f"<p>{'EXECUTE' if live.get('execute') else 'DRY-RUN'} "
+                f"mode; {len(live.get('actions') or [])} action(s); "
+                f"cleanup: {_esc((live.get('cleanup') or {}).get('counts') or {})}</p>\n")
+        actions = live.get("actions") or []
+        if actions:
+            out += ('<table class="wide-table"><thead><tr><th>At</th>'
+                    '<th>Action</th><th>Target</th><th>Status</th>'
+                    '<th>Detail</th><th>Cleanup</th></tr></thead><tbody>\n')
+            for a in actions[:200]:
+                out += (f"<tr><td class='mono'>{_esc(a.get('at', ''))}</td>"
+                        f"<td class='mono'>{_esc(a.get('action', ''))}</td>"
+                        f"<td class='mono'>{_esc(a.get('target', ''))}</td>"
+                        f"<td>{_esc(a.get('status', ''))}</td>"
+                        f"<td>{_esc(a.get('detail', ''))}</td>"
+                        f"<td class='mono'>{_esc(a.get('cleanup_id', ''))}</td></tr>\n")
+            out += "</tbody></table>\n"
     audit = (universal.get("audit_log") or {}).get("entries") or []
     if audit:
         out += ('<table class="wide-table"><thead><tr><th>At</th><th>Action</th>'

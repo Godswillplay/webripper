@@ -367,3 +367,20 @@ To ensure unhindered communication with upstream AI APIs (Claude, OpenAI, Gemini
   requests, and calibrate each host with a random-path baseline to suppress
   soft-404/catch-all template matches. Suppressed matches are recorded and
   reconciled as discarded candidates.
+
+## Live-execution red-team core
+
+- `--live-redteam` enables live lanes; they additionally require
+  `--redteam`, `--authorized`, a non-empty `--live-allowlist`, and the
+  state-changing approval gate. Dry-run is the default; only
+  `--live-execute` changes state. `--cleanup` rolls back the cleanup
+  registry (inverses registered before each change).
+- Actions (`--live-actions`): `session` (local/SSH/WinRM-stub managed
+  sessions with queue, timeouts, recording/replay), `privesc`,
+  `credentials` (redacted), `persistence`
+  (cron/systemd-user/shell-rc/authorized-keys under `--live-root`),
+  `lateral` (SSH, provided key), `c2` (loopback/private allowlisted
+  listener + agent, token auth, detection hooks), `evasion` (live
+  encoding-variant delivery to an allowlisted filter).
+- Reports carry `universal.live_redteam` with every action, outcome and
+  cleanup status. Denials are recorded, never silent.

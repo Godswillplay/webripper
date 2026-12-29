@@ -614,3 +614,33 @@ Unauthorized scanning, probing, or testing of third-party systems without prior 
 
 ---
 *WebRipper Recon 5.0 — Pure-CLI & Agent-Native Security Engineering.*
+
+## Live-execution red-team core
+
+For operator-owned, lab, or explicitly authorized systems. Live actions
+execute for real (managed shell sessions, persistence install/remove,
+privilege-escalation checks, credential-access audit, SSH lateral
+movement, lab C2 listener/agent, live evasion delivery) and are fenced
+in code: explicit `--live-allowlist` (hosts, `*.domains`, IPs, CIDRs,
+filesystem roots), `--redteam --authorized`, the state-changing approval
+gate, an audit log of every action, a kill switch, dry-run by default
+(`--live-execute` to run), and a cleanup registry that records the
+inverse of every state change before it happens (`--cleanup` rolls back).
+
+```bash
+# Plan only (dry-run):
+python -m app.main https://lab.example.com --mode redteam --redteam \
+  --authorized --live-redteam --live-allowlist "lab.example.com,/home/lab" \
+  --live-root /home/lab --live-actions session,privesc,persistence \
+  --live-persistence shell-rc --live-cleanup-registry cleanup.json
+# Execute, then roll back:
+#   ... same flags plus --live-execute
+python -m app.main https://lab.example.com --mode redteam --redteam \
+  --authorized --cleanup --live-execute \
+  --live-allowlist "lab.example.com,/home/lab" \
+  --live-cleanup-registry cleanup.json
+```
+
+WinRM is an interface stub (injectable transport, no bundled protocol).
+The lab C2 listener binds loopback/private allowlisted addresses only,
+and the agent refuses non-allowlisted controllers.

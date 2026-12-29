@@ -242,6 +242,28 @@ class RipperSettings:
     beacon_jitter: float = 0.0
     evasion_payload: str = ""
     evasion_target_url: str = ""  # operator's own fixture for evasion testing
+    # Live-execution red-team core (allowlist + dry-run default)
+    live_redteam: bool = False    # enable live lanes (needs redteam+authorized+allowlist)
+    live_execute: bool = False    # False = dry-run plan only (default)
+    live_cleanup: bool = False    # roll back registered live actions
+    live_allowlist: str = ""      # hosts/CIDRs/filesystem roots allowed for live actions
+    live_root: str = ""           # allowlisted filesystem root (fixture/home)
+    live_actions: str = ""        # comma list: session,privesc,credentials,persistence,lateral,c2,evasion
+    live_session_type: str = "local"  # local / ssh / winrm
+    live_host: str = ""           # allowlisted SSH/WinRM/lateral host
+    live_user: str = ""
+    live_ssh_port: int = 22
+    live_ssh_key: str = ""
+    live_command: str = ""        # session / C2 task command
+    live_persistence_types: str = ""  # cron,systemd-user,shell-rc,authorized-keys
+    live_persistence_command: str = ""
+    live_public_key: str = ""
+    live_cleanup_registry: str = ""   # JSON registry of inverse operations
+    live_recording_path: str = ""     # session recording JSONL
+    live_c2_host: str = "127.0.0.1"
+    live_c2_port: int = 0
+    live_c2_agent_id: str = "lab-agent"
+    live_c2_token: str = ""       # never serialized in to_dict
     enable_dedup: bool = True     # SimHash clustering and submission quality guard
     feedback_profile: str = ""    # Local feedback profile name (suppression & downranking)
     hypothesis_planner_enabled: bool = True   # deterministic hypothesis ledger + planner
@@ -369,6 +391,25 @@ class RipperSettings:
             "audit_log_path": self.audit_log_path,
             "kill_switch_file": self.kill_switch_file,
             "kill_switch": self.kill_switch,
+            "live_redteam": self.live_redteam,
+            "live_execute": self.live_execute,
+            "live_cleanup": self.live_cleanup,
+            "live_allowlist": self.live_allowlist,
+            "live_root": self.live_root,
+            "live_actions": self.live_actions,
+            "live_session_type": self.live_session_type,
+            "live_host": self.live_host,
+            "live_user": self.live_user,
+            "live_ssh_port": self.live_ssh_port,
+            "live_ssh_key": self.live_ssh_key,
+            "live_command": self.live_command,
+            "live_persistence_types": self.live_persistence_types,
+            "live_persistence_command": self.live_persistence_command,
+            "live_cleanup_registry": self.live_cleanup_registry,
+            "live_recording_path": self.live_recording_path,
+            "live_c2_host": self.live_c2_host,
+            "live_c2_port": self.live_c2_port,
+            "live_c2_agent_id": self.live_c2_agent_id,
             "enable_dedup": self.enable_dedup,
             "feedback_profile": self.feedback_profile,
             "hypothesis_planner_enabled": self.hypothesis_planner_enabled,

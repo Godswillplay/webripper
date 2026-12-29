@@ -165,6 +165,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--beacon-jitter", dest="beacon_jitter", type=float, default=0.0, help="Loopback beacon jitter fraction")
     p.add_argument("--evasion-payload", dest="evasion_payload", default="", help="Benign payload for filter evasion variant testing")
     p.add_argument("--evasion-target", dest="evasion_target_url", default="", help="Operator's own fixture URL for evasion testing")
+    p.add_argument("--live-redteam", dest="live_redteam", action="store_true", help="Enable live-execution red-team core (requires --redteam --authorized --live-allowlist; dry-run unless --live-execute)")
+    p.add_argument("--live-execute", dest="live_execute", action="store_true", help="Actually execute live actions (default: dry-run plan only)")
+    p.add_argument("--cleanup", dest="live_cleanup", action="store_true", help="Roll back registered live actions from the cleanup registry")
+    p.add_argument("--live-allowlist", dest="live_allowlist", default="", help="Comma-separated live target allowlist: hosts, *.domains, IPs, CIDRs, filesystem roots")
+    p.add_argument("--live-root", dest="live_root", default="", help="Allowlisted filesystem root for live persistence/credential lanes")
+    p.add_argument("--live-actions", dest="live_actions", default="", help="Comma list: session,privesc,credentials,persistence,lateral,c2,evasion")
+    p.add_argument("--live-session", dest="live_session_type", choices=["local", "ssh", "winrm"], default="local", help="Live session transport")
+    p.add_argument("--live-host", dest="live_host", default="", help="Allowlisted SSH/WinRM/lateral host")
+    p.add_argument("--live-user", dest="live_user", default="", help="Live session user")
+    p.add_argument("--live-ssh-port", dest="live_ssh_port", type=int, default=22, help="SSH port for live session/lateral")
+    p.add_argument("--live-ssh-key", dest="live_ssh_key", default="", help="SSH private key path for live session/lateral")
+    p.add_argument("--live-command", dest="live_command", default="", help="Command for live session / C2 task")
+    p.add_argument("--live-persistence", dest="live_persistence_types", default="", help="Comma list: cron,systemd-user,shell-rc,authorized-keys")
+    p.add_argument("--live-persistence-command", dest="live_persistence_command", default="", help="Command installed by persistence mechanisms")
+    p.add_argument("--live-public-key", dest="live_public_key", default="", help="Public key for authorized-keys persistence")
+    p.add_argument("--live-cleanup-registry", dest="live_cleanup_registry", default="", help="JSON cleanup registry path (inverse operations)")
+    p.add_argument("--live-recording", dest="live_recording_path", default="", help="Session recording JSONL path")
+    p.add_argument("--live-c2-host", dest="live_c2_host", default="127.0.0.1", help="Lab C2 listener host (loopback/private allowlisted only)")
+    p.add_argument("--live-c2-port", dest="live_c2_port", type=int, default=0, help="Lab C2 listener port (0 = ephemeral)")
+    p.add_argument("--live-c2-agent-id", dest="live_c2_agent_id", default="lab-agent", help="Lab C2 agent id")
     p.add_argument("--noise", dest="noise_profile", choices=["quiet", "normal", "loud"], default="normal", help="Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay")
     p.add_argument("--ua-rotation", dest="ua_rotation", action="store_true", help="Rotate User-Agent between requests (default: off, stable identity)")
     p.add_argument("--approval-policy", dest="approval_policy", default="", help="Approval policy per action class, e.g. 'active-probe=ask,state-changing=deny' (classes: passive, active-probe, state-changing; policies: auto, ask, deny)")
@@ -1301,6 +1321,26 @@ def _execute_whitebox_only(opts) -> int:
         beacon_jitter=float(getattr(opts, "beacon_jitter", 0.0) or 0.0),
         evasion_payload=getattr(opts, "evasion_payload", "") or "",
         evasion_target_url=getattr(opts, "evasion_target_url", "") or "",
+        live_redteam=bool(getattr(opts, "live_redteam", False)),
+        live_execute=bool(getattr(opts, "live_execute", False)),
+        live_cleanup=bool(getattr(opts, "live_cleanup", False)),
+        live_allowlist=getattr(opts, "live_allowlist", "") or "",
+        live_root=getattr(opts, "live_root", "") or "",
+        live_actions=getattr(opts, "live_actions", "") or "",
+        live_session_type=getattr(opts, "live_session_type", "local") or "local",
+        live_host=getattr(opts, "live_host", "") or "",
+        live_user=getattr(opts, "live_user", "") or "",
+        live_ssh_port=int(getattr(opts, "live_ssh_port", 22) or 22),
+        live_ssh_key=getattr(opts, "live_ssh_key", "") or "",
+        live_command=getattr(opts, "live_command", "") or "",
+        live_persistence_types=getattr(opts, "live_persistence_types", "") or "",
+        live_persistence_command=getattr(opts, "live_persistence_command", "") or "",
+        live_public_key=getattr(opts, "live_public_key", "") or "",
+        live_cleanup_registry=getattr(opts, "live_cleanup_registry", "") or "",
+        live_recording_path=getattr(opts, "live_recording_path", "") or "",
+        live_c2_host=getattr(opts, "live_c2_host", "127.0.0.1") or "127.0.0.1",
+        live_c2_port=int(getattr(opts, "live_c2_port", 0) or 0),
+        live_c2_agent_id=getattr(opts, "live_c2_agent_id", "lab-agent") or "lab-agent",
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",
@@ -1524,6 +1564,26 @@ def _scan_target(
         beacon_jitter=float(getattr(opts, "beacon_jitter", 0.0) or 0.0),
         evasion_payload=getattr(opts, "evasion_payload", "") or "",
         evasion_target_url=getattr(opts, "evasion_target_url", "") or "",
+        live_redteam=bool(getattr(opts, "live_redteam", False)),
+        live_execute=bool(getattr(opts, "live_execute", False)),
+        live_cleanup=bool(getattr(opts, "live_cleanup", False)),
+        live_allowlist=getattr(opts, "live_allowlist", "") or "",
+        live_root=getattr(opts, "live_root", "") or "",
+        live_actions=getattr(opts, "live_actions", "") or "",
+        live_session_type=getattr(opts, "live_session_type", "local") or "local",
+        live_host=getattr(opts, "live_host", "") or "",
+        live_user=getattr(opts, "live_user", "") or "",
+        live_ssh_port=int(getattr(opts, "live_ssh_port", 22) or 22),
+        live_ssh_key=getattr(opts, "live_ssh_key", "") or "",
+        live_command=getattr(opts, "live_command", "") or "",
+        live_persistence_types=getattr(opts, "live_persistence_types", "") or "",
+        live_persistence_command=getattr(opts, "live_persistence_command", "") or "",
+        live_public_key=getattr(opts, "live_public_key", "") or "",
+        live_cleanup_registry=getattr(opts, "live_cleanup_registry", "") or "",
+        live_recording_path=getattr(opts, "live_recording_path", "") or "",
+        live_c2_host=getattr(opts, "live_c2_host", "127.0.0.1") or "127.0.0.1",
+        live_c2_port=int(getattr(opts, "live_c2_port", 0) or 0),
+        live_c2_agent_id=getattr(opts, "live_c2_agent_id", "lab-agent") or "lab-agent",
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",

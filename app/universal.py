@@ -858,7 +858,9 @@ def run_universal_lanes(settings: Any,
     redteam = bool(getattr(settings, "redteam", False)) or mode == "redteam"
     if mode == "scanner" and not redteam and \
             not getattr(settings, "universal_input_file", "") and \
-            not getattr(settings, "snapshot_dir", ""):
+            not getattr(settings, "snapshot_dir", "") and \
+            not getattr(settings, "live_redteam", False) and \
+            not getattr(settings, "live_cleanup", False):
         return {}
     ctx = UniversalContext(
         mode=mode, redteam=redteam,
@@ -912,6 +914,16 @@ def run_universal_lanes(settings: Any,
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))
 
+    live: Dict[str, Any] = {}
+    if getattr(settings, "live_redteam", False) or \
+            getattr(settings, "live_cleanup", False):
+        try:
+            from .live_redteam import run_live_redteam
+            live = run_live_redteam(settings, approval_gate=approval_gate)
+            results.extend(live.pop("scan_results", []))
+            denied.extend(f"live:{d}" for d in live.get("denied") or [])
+        except Exception as exc:  # live lane must never crash the run
+            denied.append(f"live_redteam: {exc}")
     tiers: Dict[str, int] = {t: 0 for t in TIERS}
     for result in results:
         for finding in result.findings:
@@ -925,5 +937,6 @@ def run_universal_lanes(settings: Any,
         "denied": denied,
         "audit_log": ctx.audit.to_dict(),
         "kill_switch_engaged": ctx.kill_switch.engaged,
+        "live_redteam": live,
         "scan_results": results,
     }

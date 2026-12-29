@@ -926,6 +926,11 @@ def run_universal_lanes(settings: Any,
             from .iot_ot import analyze_iot_ot
             return analyze_iot_ot(data.get("iot_ot") or {}).to_scan_result()
         _run("iot_ot", _iot_ot_lane)
+    if data.get("wireless"):
+        def _wireless_lane() -> ScanResult:
+            from .wireless import analyze_wireless
+            return analyze_wireless(data.get("wireless") or {}).to_scan_result()
+        _run("wireless", _wireless_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

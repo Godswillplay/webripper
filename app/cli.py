@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import json
 import math
 import os
 import re
@@ -77,6 +78,7 @@ subcommands (run '<subcommand> --help' for details):
   intel update           Fetch intel updates and update the local intel DB
   intel feedback-stats   Show false-positive feedback statistics
   intel dismiss <id>     Dismiss a finding pattern locally
+  intel verify           Verify local intel DB integrity and freshness (offline)
 
 Exit codes:
   0  clean (no CRITICAL/HIGH findings)
@@ -1244,7 +1246,37 @@ def _handle_intel_subcommand(subargs: List[str]) -> int:
         print(_green(f"[*] Rule '{d_opts.rule_id}' dismissed locally."))
         return 0
 
-    print(_red("Error: Unknown intel subcommand. Expected one of: update, feedback-stats, dismiss"), file=sys.stderr)
+    if subcmd == "verify":
+        vp = ReconArgumentParser(
+            prog="WebRipperRecon intel verify",
+            description="Verify local intel DB integrity and freshness (offline, read-only)",
+        )
+        vp.add_argument("--db", default=None, help="Custom path to intel.db SQLite database")
+        vp.add_argument("--json", action="store_true", help="Emit machine-readable JSON result")
+        vp.add_argument("--deep", action="store_true",
+                        help="Full SQLite integrity_check instead of quick_check")
+        vp.add_argument("--max-age-days", type=int, default=14,
+                        help="Maximum intel age in days before it counts as stale (default: 14)")
+        v_opts = vp.parse_args(subargs[1:])
+        from .intelligence.updater import verify_intel_db
+        result = verify_intel_db(db_path=v_opts.db, max_age_days=v_opts.max_age_days,
+                                 deep=v_opts.deep)
+        stale = bool(result.get("freshness", {}).get("stale"))
+        if v_opts.json:
+            print(json.dumps(result, indent=2, default=str))
+        else:
+            status = "OK" if result["ok"] and not stale else "PROBLEMS FOUND"
+            print(_cyan(f"\n[*] Intel DB verification: {status}"))
+            print(f"    Database: {result['database_path']}")
+            for tbl, count in result.get("counts", {}).items():
+                print(f"      - {tbl}: {count:,}")
+            for entry in result.get("issues", []):
+                print(f"    [{entry['severity']}] {entry['check']}: {entry['message']}")
+            if not result.get("issues"):
+                print("    No integrity or freshness issues.")
+        return 0 if result["ok"] and not stale else 1
+
+    print(_red("Error: Unknown intel subcommand. Expected one of: update, feedback-stats, dismiss, verify"), file=sys.stderr)
     return 1
 
 

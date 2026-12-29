@@ -64,6 +64,8 @@ _DEFAULT_INTEL_DB = Path(__file__).resolve().parent / "intel.db"
 CISA_KEV_FEED_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 HACKERONE_FEED_URL = "https://raw.githubusercontent.com/webripper/intel-feed/main/h1_disclosures.json"
 NUCLEI_FEED_URL = "https://raw.githubusercontent.com/webripper/intel-feed/main/nuclei_templates.json"
+# FIRST EPSS API (refresh-time only; scans/reports never fetch it).
+EPSS_FEED_URL = "https://api.first.org/data/v1/epss?limit=100000"
 
 CORE_TABLES = [
     "scenarios",
@@ -72,6 +74,7 @@ CORE_TABLES = [
     "takeovers",
     "nuclei_templates",
     "portswigger_research",
+    "epss_scores",
 ]
 
 
@@ -137,11 +140,27 @@ def ensure_intel_schema(conn: sqlite3.Connection) -> None:
                 notes TEXT NOT NULL,
                 cwes TEXT NOT NULL,
                 date_added TEXT NOT NULL,
-                tech_stack TEXT NOT NULL
+                tech_stack TEXT NOT NULL,
+                due_date TEXT NOT NULL DEFAULT '',
+                ransomware TEXT NOT NULL DEFAULT ''
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cisa_vendor ON cisa_kev(vendor)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cisa_product ON cisa_kev(product)")
+        kev_cols = {r[1] for r in conn.execute("PRAGMA table_info(cisa_kev)")}
+        if "due_date" not in kev_cols:
+            conn.execute("ALTER TABLE cisa_kev ADD COLUMN due_date TEXT NOT NULL DEFAULT ''")
+        if "ransomware" not in kev_cols:
+            conn.execute("ALTER TABLE cisa_kev ADD COLUMN ransomware TEXT NOT NULL DEFAULT ''")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS epss_scores (
+                cve_id TEXT PRIMARY KEY,
+                epss REAL NOT NULL,
+                percentile REAL NOT NULL,
+                score_date TEXT NOT NULL
+            )
+        """)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS takeovers (
@@ -245,9 +264,34 @@ def count_table_rows(conn: sqlite3.Connection) -> Dict[str, int]:
         try:
             cur = conn.execute(f"SELECT COUNT(*) FROM {table}")
             counts[table] = cur.fetchone()[0]
-        except sqlite3.OperationalError:
+        except sqlite3.Error:
             counts[table] = 0
     return counts
+
+
+_NON_REFRESH_STATUSES = {"offline_sync", "fallback_offline"}
+
+
+def _previous_data_as_of(conn: sqlite3.Connection) -> Optional[str]:
+    """Best known 'data current as of' before a new stamp: explicit metadata,
+    else the latest stamp that actually refreshed data (legacy DBs)."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM intel_metadata WHERE key='data_as_of'").fetchone()
+        if row and str(row[0]).strip():
+            return str(row[0]).strip()
+    except sqlite3.Error:
+        pass
+    try:
+        rows = conn.execute(
+            "SELECT updated_at, source_status FROM intel_version ORDER BY id DESC"
+        ).fetchall()
+        for updated_at, status in rows:
+            if status not in _NON_REFRESH_STATUSES and updated_at:
+                return str(updated_at)
+    except sqlite3.Error:
+        pass
+    return None
 
 
 def stamp_intel_version(
@@ -255,11 +299,22 @@ def stamp_intel_version(
     version: Optional[str] = None,
     source_status: str = "ok",
     details: Optional[Dict[str, Any]] = None,
+    data_as_of: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Record DB version, per-table record counts, and timestamp into intel_version and intel_metadata."""
+    """Record DB version, per-table counts and timestamp.
+
+    ``data_as_of`` is when the *data* was last actually refreshed, as
+    opposed to when this stamp was written. Offline/fallback stamps (and
+    an explicit ``data_as_of=""``) preserve the previous value instead of
+    advancing it, so re-stamping stale data cannot make it look fresh.
+    """
     ensure_intel_schema(conn)
 
     timestamp = datetime.now(timezone.utc).isoformat()
+    if data_as_of is None:
+        data_as_of = ("" if source_status in _NON_REFRESH_STATUSES else timestamp)
+    if not data_as_of:
+        data_as_of = _previous_data_as_of(conn)
     if not version:
         version = f"5.0.0-{datetime.now(timezone.utc).strftime('%Y.%m.%d')}"
 
@@ -276,6 +331,7 @@ def stamp_intel_version(
         meta_entries = [
             ("version", version),
             ("last_updated", timestamp),
+            ("data_as_of", data_as_of or ""),
             ("source_status", source_status),
             ("table_counts", json.dumps(counts)),
             ("total_records", str(total_records)),
@@ -292,6 +348,7 @@ def stamp_intel_version(
     return {
         "version": version,
         "updated_at": timestamp,
+        "data_as_of": data_as_of,
         "table_counts": counts,
         "total_records": total_records,
         "source_status": source_status,
@@ -300,44 +357,92 @@ def stamp_intel_version(
 
 
 def get_intel_metadata(db_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
-    """Read version, timestamp, and record counts from intel.db metadata tables."""
-    resolved_path = resolve_intel_db_path(db_path)
-    if not resolved_path.exists():
-        return {
-            "version": "uninitialized",
-            "updated_at": None,
-            "table_counts": {},
-            "total_records": 0,
-            "source_status": "missing_database",
-        }
+    """Read version, timestamp, and record counts from intel.db metadata tables.
 
-    conn = sqlite3.connect(str(resolved_path), timeout=10.0)
+    Read-only and total: missing/corrupt DBs and malformed JSON metadata
+    return a status dict instead of raising (freshness checks and report
+    generation must degrade to a warning, never crash a scan).
+    """
+    resolved_path = resolve_intel_db_path(db_path)
+    base = {
+        "version": "uninitialized",
+        "updated_at": None,
+        "data_as_of": None,
+        "table_counts": {},
+        "total_records": 0,
+        "source_status": "missing_database",
+        "details": {},
+        "database_path": str(resolved_path),
+    }
+    if not resolved_path.is_file():
+        return base
     try:
-        cur = conn.cursor()
+        conn = sqlite3.connect(f"file:{resolved_path}?mode=ro", uri=True, timeout=10.0)
+    except sqlite3.Error:
+        return {**base, "version": "unreadable", "source_status": "corrupt_database"}
+    try:
+        data_as_of = None
         try:
-            cur.execute(
+            row = conn.execute(
+                "SELECT value FROM intel_metadata WHERE key='data_as_of'").fetchone()
+            if row and str(row[0]).strip():
+                data_as_of = str(row[0]).strip()
+        except sqlite3.Error:
+            pass
+        try:
+            row = conn.execute(
                 "SELECT version, updated_at, table_counts, source_status, details "
                 "FROM intel_version ORDER BY id DESC LIMIT 1"
-            )
-            row = cur.fetchone()
-            if row:
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row:
+            try:
                 counts = json.loads(row[2]) if row[2] else {}
-                return {
-                    "version": row[0],
-                    "updated_at": row[1],
-                    "table_counts": counts,
-                    "total_records": sum(counts.values()),
-                    "source_status": row[3],
-                    "details": json.loads(row[4]) if row[4] else {},
-                    "database_path": str(resolved_path),
-                }
-        except sqlite3.OperationalError:
-            pass
-
+                if not isinstance(counts, dict):
+                    counts = {}
+            except (ValueError, TypeError):
+                counts = {}
+            counts = {str(k): int(v) for k, v in counts.items()
+                      if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            try:
+                details = json.loads(row[4]) if row[4] else {}
+                if not isinstance(details, dict):
+                    details = {}
+            except (ValueError, TypeError):
+                details = {}
+            if data_as_of is None and row[3] in _NON_REFRESH_STATUSES:
+                # Legacy DB re-stamped offline before data_as_of existed:
+                # the stamp time is not a refresh time.
+                try:
+                    prev = conn.execute(
+                        "SELECT updated_at FROM intel_version "
+                        "WHERE source_status NOT IN ('offline_sync', 'fallback_offline') "
+                        "ORDER BY id DESC LIMIT 1").fetchone()
+                    if prev and prev[0]:
+                        data_as_of = str(prev[0])
+                except sqlite3.Error:
+                    pass
+            return {
+                "version": row[0],
+                "updated_at": row[1],
+                "data_as_of": data_as_of,
+                "table_counts": counts,
+                "total_records": sum(counts.values()),
+                "source_status": row[3],
+                "details": details,
+                "database_path": str(resolved_path),
+            }
+        # No version row: distinguish a readable unversioned DB from garbage.
+        try:
+            conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+        except sqlite3.Error:
+            return {**base, "version": "unreadable", "source_status": "corrupt_database"}
         counts = count_table_rows(conn)
         return {
             "version": "5.0.0-unversioned",
             "updated_at": None,
+            "data_as_of": data_as_of,
             "table_counts": counts,
             "total_records": sum(counts.values()),
             "source_status": "unversioned",
@@ -357,9 +462,12 @@ def check_intel_freshness(
 ) -> Dict[str, Any]:
     """Check whether local intelligence data is older than ``max_age_days``.
 
-    Strictly offline — never downloads feeds. Inspects ``intel.db`` metadata
-    (``intel_version.updated_at``), the newest ``cisa_kev.date_added`` row, and
-    (when available) the bundled ``cisa_kev.json`` snapshot header.
+    Strictly offline — never downloads feeds. Prefers the ``data_as_of``
+    refresh timestamp (offline re-stamps do not advance it), falling back to
+    ``intel_version.updated_at``, the newest ``cisa_kev.date_added`` row, and
+    (when available) the bundled ``cisa_kev.json`` snapshot header. Future
+    timestamps and corrupt/missing databases are unverifiable (stale), and
+    EPSS scores older than the limit also mark the intel stale.
     """
     resolved_db = resolve_intel_db_path(db_path)
     is_default_db = resolved_db == _DEFAULT_INTEL_DB.resolve()
@@ -369,22 +477,31 @@ def check_intel_freshness(
 
     meta = get_intel_metadata(resolved_db)
     last_updated = meta.get("updated_at")
+    data_as_of = meta.get("data_as_of")
+    source_status = meta.get("source_status")
     kev_latest_date: Optional[str] = None
+    epss_latest_date: Optional[str] = None
     kev_version: Optional[str] = None
     kev_date_released: Optional[str] = None
 
-    if resolved_db.exists():
+    if resolved_db.is_file():
         try:
-            conn = sqlite3.connect(str(resolved_db), timeout=5.0)
+            conn = sqlite3.connect(f"file:{resolved_db}?mode=ro", uri=True, timeout=5.0)
             try:
-                row = conn.execute("SELECT MAX(date_added) FROM cisa_kev").fetchone()
-                if row and row[0]:
-                    kev_latest_date = str(row[0]).strip()
-            except sqlite3.OperationalError:
-                pass
+                for sql, attr in (("SELECT MAX(date_added) FROM cisa_kev", "kev"),
+                                  ("SELECT MAX(score_date) FROM epss_scores", "epss")):
+                    try:
+                        row = conn.execute(sql).fetchone()
+                    except sqlite3.Error:
+                        row = None
+                    if row and row[0]:
+                        if attr == "kev":
+                            kev_latest_date = str(row[0]).strip()
+                        else:
+                            epss_latest_date = str(row[0]).strip()
             finally:
                 conn.close()
-        except Exception:
+        except sqlite3.Error:
             pass
 
     json_candidate: Optional[Path] = None
@@ -429,9 +546,15 @@ def check_intel_freshness(
                 continue
         return None
 
-    # Primary freshness timestamp: intel_version.updated_at; fallback to CISA KEV dates
-    checked_source = "intel_version.updated_at"
-    checked_dt = _parse_iso_dt(last_updated)
+    # Primary freshness timestamp: when data was actually refreshed.
+    # An offline/fallback stamp with KEV rows but no refresh record falls
+    # back to KEV dates rather than trusting the re-stamp time.
+    checked_source = "data_as_of"
+    checked_dt = _parse_iso_dt(data_as_of)
+    if checked_dt is None and not (
+            source_status in _NON_REFRESH_STATUSES and kev_latest_date):
+        checked_source = "intel_version.updated_at"
+        checked_dt = _parse_iso_dt(last_updated)
     if checked_dt is None and kev_latest_date:
         checked_source = "cisa_kev.date_added"
         checked_dt = _parse_iso_dt(kev_latest_date)
@@ -446,8 +569,28 @@ def check_intel_freshness(
     age_days: Optional[int] = None
     stale = False
     warning: Optional[str] = None
+    epss_dt = _parse_iso_dt(epss_latest_date)
+    epss_age_days: Optional[int] = None
+    epss_stale = False
+    if epss_dt is not None:
+        epss_age_days = max(0, int((ref_now - epss_dt).total_seconds() / 86400.0))
+        epss_stale = (ref_now - epss_dt).total_seconds() / 86400.0 > float(max_age_days)
 
-    if checked_dt is None:
+    if source_status == "corrupt_database":
+        stale = True
+        warning = (
+            "Intel database is unreadable/corrupt; enrichment is unavailable. "
+            f"Run 'py -m app.main intel verify' to inspect it and '{refresh_command}' "
+            "to refresh (no auto-download during scans)."
+        )
+    elif checked_dt is not None and (checked_dt - ref_now).total_seconds() > 86400.0:
+        stale = True
+        warning = (
+            f"Intel data timestamp is in the future ({checked_dt.strftime('%Y-%m-%d')}); "
+            "freshness cannot be verified (clock skew or tampered metadata). "
+            f"Run '{refresh_command}' to refresh (no auto-download during scans)."
+        )
+    elif checked_dt is None:
         stale = True
         kev_part = f", CISA KEV {kev_label}" if kev_label else ""
         warning = (
@@ -467,11 +610,23 @@ def check_intel_freshness(
                 f"Run '{refresh_command}' to refresh (no auto-download during scans)."
             )
 
+    if epss_stale:
+        stale = True
+        epss_part = (f"EPSS scores are stale ({epss_age_days} days old, "
+                     f"latest {epss_latest_date}). "
+                     f"Run '{refresh_command}' to refresh (no auto-download during scans).")
+        warning = f"{warning} {epss_part}" if warning else f"Intel data is stale: {epss_part}"
+
     return {
         "stale": stale,
         "age_days": age_days,
         "max_age_days": max_age_days,
         "last_updated": last_updated,
+        "data_as_of": data_as_of,
+        "source_status": source_status,
+        "epss_latest_date": epss_latest_date,
+        "epss_age_days": epss_age_days,
+        "epss_stale": epss_stale,
         "checked_source": checked_source if checked_dt is not None else "missing",
         "kev_version": kev_version,
         "kev_latest_date": kev_latest_date,
@@ -482,22 +637,48 @@ def check_intel_freshness(
     }
 
 
+_CVE_ID_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+
+
+def _clean_date(value: Any) -> str:
+    text = str(value or "").strip()[:10]
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        return ""
+    return text
+
+
 def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[str, Any]]) -> int:
-    """Ingest new or updated CISA KEV entries into cisa_kev and FTS search index."""
+    """Ingest CISA KEV entries into cisa_kev and FTS index.
+
+    Rows with a malformed CVE ID are skipped and duplicates within the
+    payload counted once, so a corrupt feed cannot poison prioritization.
+    ``dueDate`` / ``knownRansomwareCampaignUse`` are preserved.
+    """
+    ensure_intel_schema(conn)
     cur = conn.cursor()
     count = 0
-    for v in vulnerabilities:
-        cve_id = (v.get("cveID") or v.get("cve_id") or "").strip().upper()
-        if not cve_id:
+    seen = set()
+    for v in vulnerabilities or []:
+        if not isinstance(v, dict):
             continue
+        cve_id = str(v.get("cveID") or v.get("cve_id") or "").strip().upper()
+        if not _CVE_ID_RE.fullmatch(cve_id) or cve_id in seen:
+            continue
+        seen.add(cve_id)
 
-        vendor = (v.get("vendorProject") or v.get("vendor") or "").strip()
-        product = (v.get("product") or "").strip()
-        vuln_name = (v.get("vulnerabilityName") or v.get("vuln_name") or "").strip()
-        short_desc = (v.get("shortDescription") or v.get("short_description") or "").strip()
-        action = (v.get("requiredAction") or v.get("required_action") or "").strip()
-        notes = (v.get("notes") or "").strip()
-        date_added = (v.get("dateAdded") or v.get("date_added") or "").strip()
+        vendor = str(v.get("vendorProject") or v.get("vendor") or "").strip()
+        product = str(v.get("product") or "").strip()
+        vuln_name = str(v.get("vulnerabilityName") or v.get("vuln_name") or "").strip()
+        short_desc = str(v.get("shortDescription") or v.get("short_description") or "").strip()
+        action = str(v.get("requiredAction") or v.get("required_action") or "").strip()
+        notes = str(v.get("notes") or "").strip()
+        date_added = _clean_date(v.get("dateAdded") or v.get("date_added"))
+        due_date = _clean_date(v.get("dueDate") or v.get("due_date"))
+        ransomware = str(
+            v.get("knownRansomwareCampaignUse") or v.get("ransomware") or ""
+        ).strip()
 
         cwes_raw = v.get("cwes", [])
         if isinstance(cwes_raw, list):
@@ -512,9 +693,9 @@ def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[s
 
         cur.execute("""
             INSERT OR REPLACE INTO cisa_kev
-            (cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added, tech_stack)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (cve_id, vendor, product, vuln_name, short_desc, action, notes, cwes, date_added, json.dumps(tech_stack)))
+            (cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added, tech_stack, due_date, ransomware)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (cve_id, vendor, product, vuln_name, short_desc, action, notes, cwes, date_added, json.dumps(tech_stack), due_date, ransomware))
 
         try:
             cur.execute("DELETE FROM intel_fts WHERE source = ? AND ref_id = ?", ("cisa_kev", cve_id))
@@ -534,6 +715,63 @@ def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[s
             pass
         count += 1
     return count
+
+
+def ingest_epss_delta(conn: sqlite3.Connection, rows: List[Dict[str, Any]]) -> int:
+    """Ingest FIRST EPSS scores (refresh-time only).
+
+    Accepts API rows ``{cve, epss, percentile, date}`` (strings or numbers).
+    Malformed CVE IDs, non-finite/out-of-range scores and bad dates are
+    skipped; duplicates keep the highest score deterministically.
+    """
+    ensure_intel_schema(conn)
+    best: Dict[str, tuple] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        cve_id = str(row.get("cve") or row.get("cve_id") or row.get("cveID") or "").strip().upper()
+        if not _CVE_ID_RE.fullmatch(cve_id):
+            continue
+        try:
+            epss = float(row.get("epss"))
+            percentile = float(row.get("percentile"))
+        except (TypeError, ValueError):
+            continue
+        if not (0.0 <= epss <= 1.0 and 0.0 <= percentile <= 1.0):
+            continue  # also rejects NaN/inf (comparisons are False)
+        score_date = _clean_date(row.get("date") or row.get("score_date"))
+        if not score_date:
+            continue
+        candidate = (score_date, epss, percentile)
+        if cve_id not in best or candidate > best[cve_id]:
+            best[cve_id] = candidate
+    cur = conn.cursor()
+    for cve_id in sorted(best):
+        score_date, epss, percentile = best[cve_id]
+        cur.execute(
+            "INSERT OR REPLACE INTO epss_scores (cve_id, epss, percentile, score_date) "
+            "VALUES (?, ?, ?, ?)", (cve_id, epss, percentile, score_date))
+    return len(best)
+
+
+def _parse_epss_payload(raw: Any) -> List[Dict[str, Any]]:
+    """Normalize EPSS feed payloads: API dict, bare list, or CSV text."""
+    if isinstance(raw, dict):
+        for key in ("data", "scores", "epss", "results"):
+            if isinstance(raw.get(key), list):
+                return raw[key]
+        return []
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str):
+        rows = []
+        for line in raw.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 4 and _CVE_ID_RE.fullmatch(parts[0]):
+                rows.append({"cve": parts[0], "epss": parts[1],
+                             "percentile": parts[2], "date": parts[3]})
+        return rows
+    return []
 
 
 def ingest_h1_delta(conn: sqlite3.Connection, reports: List[Dict[str, Any]]) -> int:
@@ -745,7 +983,7 @@ def update_intel(
         delta_counts: Dict[str, int] = {}
 
         if not offline:
-            selected_sources = sources or ["cisa_kev", "hackerone", "nuclei"]
+            selected_sources = sources or ["cisa_kev", "hackerone", "nuclei", "epss"]
 
             def _invoke_fetch(url: str) -> Any:
                 if custom_fetcher is None:
@@ -771,6 +1009,8 @@ def update_intel(
                     else:
                         vulns = []
 
+                    if not vulns:
+                        raise ValueError("empty CISA KEV payload")
                     with conn:
                         added = ingest_cisa_kev_delta(conn, vulns)
                     delta_counts["cisa_kev"] = added
@@ -814,6 +1054,19 @@ def update_intel(
                 except Exception as e:
                     source_report["nuclei"] = {"status": "offline_fallback", "error": str(e), "records_processed": 0}
 
+            # 4. Update FIRST EPSS scores (prioritization enrichment)
+            if "epss" in selected_sources:
+                try:
+                    rows = _parse_epss_payload(_invoke_fetch(EPSS_FEED_URL))
+                    if not rows:
+                        raise ValueError("empty EPSS payload")
+                    with conn:
+                        added = ingest_epss_delta(conn, rows)
+                    delta_counts["epss_scores"] = added
+                    source_report["epss"] = {"status": "updated", "records_processed": added}
+                except Exception as e:
+                    source_report["epss"] = {"status": "offline_fallback", "error": str(e), "records_processed": 0}
+
         # Determine overall source status
         if offline:
             overall_status = "offline_sync"
@@ -828,12 +1081,16 @@ def update_intel(
             "delta_counts": delta_counts,
         }
 
-        # Stamp version and per-table record counts
+        # Stamp version and per-table record counts. data_as_of only
+        # advances when the KEV catalog itself was actually refreshed;
+        # offline/fallback/partial updates preserve the previous value.
+        kev_refreshed = source_report.get("cisa_kev", {}).get("status") == "updated"
         meta = stamp_intel_version(
             conn=conn,
             version=version,
             source_status=overall_status,
             details=details,
+            data_as_of=None if kev_refreshed else "",
         )
 
         return {
@@ -841,6 +1098,7 @@ def update_intel(
             "offline_mode": offline,
             "version": meta["version"],
             "updated_at": meta["updated_at"],
+            "data_as_of": meta.get("data_as_of"),
             "table_counts": meta["table_counts"],
             "total_records": meta["total_records"],
             "deltas": delta_counts,
@@ -849,6 +1107,178 @@ def update_intel(
         }
     finally:
         conn.close()
+
+
+_REQUIRED_COLUMNS = {
+    "scenarios": {"id", "title", "tech_stack", "category", "cwe"},
+    "h1_disclosures": {"id", "program", "title"},
+    "cisa_kev": {"cve_id", "vendor", "product", "date_added"},
+    "takeovers": {"service", "cnames", "fingerprint"},
+    "nuclei_templates": {"id", "name", "severity"},
+    "portswigger_research": {"id", "title"},
+    "intel_version": {"version", "updated_at", "table_counts", "source_status"},
+    "intel_metadata": {"key", "value"},
+    "epss_scores": {"cve_id", "epss", "percentile", "score_date"},
+}
+_FTS_SOURCE_TABLES = {
+    "cisa_kev": "cisa_kev", "hackerone": "h1_disclosures",
+    "nuclei": "nuclei_templates", "portswigger": "portswigger_research",
+    "takeover": "takeovers",
+}
+
+
+def verify_intel_db(
+    db_path: Optional[Union[str, Path]] = None,
+    max_age_days: int = 14,
+    now: Optional[datetime] = None,
+    deep: bool = False,
+) -> Dict[str, Any]:
+    """Offline integrity check of the local intel DB (read-only, no network).
+
+    Checks SQLite integrity, required tables/columns, row-level sanity
+    (CVE IDs, dates, EPSS ranges, scenario JSON), FTS-vs-base drift,
+    metadata count drift and freshness. ``ok`` is False only on
+    error-severity issues; legacy DBs without EPSS warn instead.
+    """
+    resolved = resolve_intel_db_path(db_path)
+    issues: List[Dict[str, str]] = []
+
+    def issue(severity: str, check: str, message: str) -> None:
+        issues.append({"severity": severity, "check": check, "message": message})
+
+    freshness = check_intel_freshness(db_path=resolved, max_age_days=max_age_days, now=now)
+    result: Dict[str, Any] = {
+        "ok": False, "database_path": str(resolved), "deep": deep,
+        "counts": {}, "issues": issues, "freshness": freshness,
+    }
+    if not resolved.is_file():
+        issue("error", "missing_database", f"intel DB not found: {resolved}")
+        return result
+    try:
+        conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=10.0)
+    except sqlite3.Error as exc:
+        issue("error", "open_failed", str(exc))
+        return result
+    try:
+        try:
+            pragma = "integrity_check" if deep else "quick_check"
+            rows = [r[0] for r in conn.execute(f"PRAGMA {pragma}").fetchall()]
+            if rows != ["ok"]:
+                issue("error", "integrity_check", "; ".join(rows[:5]))
+        except sqlite3.Error as exc:
+            issue("error", "integrity_check", f"unreadable database: {exc}")
+            return result
+
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        for table, required in _REQUIRED_COLUMNS.items():
+            if table not in tables:
+                if table == "epss_scores":
+                    issue("warning", "epss_missing",
+                          "no epss_scores table (legacy DB); EPSS prioritization unavailable")
+                else:
+                    issue("error", "missing_table", f"required table missing: {table}")
+                continue
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            missing = sorted(required - cols)
+            if missing:
+                issue("error", "missing_column", f"{table} missing columns: {missing}")
+            if table == "cisa_kev" and not {"due_date", "ransomware"} <= cols:
+                issue("warning", "kev_columns_missing",
+                      "cisa_kev lacks due_date/ransomware (legacy DB)")
+
+        counts = {}
+        for table in CORE_TABLES:
+            if table in tables:
+                try:
+                    counts[table] = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                except sqlite3.Error as exc:
+                    issue("error", "count_failed", f"{table}: {exc}")
+        result["counts"] = counts
+
+        # Metadata count drift (warning: manual ingest without a stamp)
+        meta = get_intel_metadata(resolved)
+        for table, recorded in (meta.get("table_counts") or {}).items():
+            if table in counts and counts[table] != recorded:
+                issue("warning", "count_drift",
+                      f"{table}: metadata records {recorded}, actual {counts[table]}")
+
+        ref_now = now or datetime.now(timezone.utc)
+        if "cisa_kev" in tables:
+            bad = conn.execute(
+                "SELECT COUNT(*) FROM cisa_kev WHERE vendor='' OR product=''").fetchone()[0]
+            invalid = future = 0
+            for cve_id, date_added in conn.execute("SELECT cve_id, date_added FROM cisa_kev"):
+                if not _CVE_ID_RE.fullmatch(str(cve_id or "")):
+                    invalid += 1
+                cleaned = _clean_date(date_added)
+                if date_added and not cleaned:
+                    invalid += 1
+                elif cleaned and cleaned > (ref_now.date().isoformat()):
+                    # allow one day of timezone slack via string compare on +1d
+                    from datetime import timedelta as _td
+                    if cleaned > (ref_now.date() + _td(days=1)).isoformat():
+                        future += 1
+            if bad or invalid or future:
+                issue("error", "kev_rows",
+                      f"cisa_kev: {bad} empty vendor/product, {invalid} invalid cve/date, "
+                      f"{future} future-dated")
+        if "epss_scores" in tables:
+            bad = 0
+            for cve_id, epss, percentile, score_date in conn.execute(
+                    "SELECT cve_id, epss, percentile, score_date FROM epss_scores"):
+                try:
+                    ok_row = (bool(_CVE_ID_RE.fullmatch(str(cve_id or "")))
+                              and 0.0 <= float(epss) <= 1.0
+                              and 0.0 <= float(percentile) <= 1.0
+                              and bool(_clean_date(score_date)))
+                except (TypeError, ValueError):
+                    ok_row = False
+                if not ok_row:
+                    bad += 1
+            if bad:
+                issue("error", "epss_range", f"epss_scores: {bad} invalid row(s)")
+        if "scenarios" in tables:
+            bad = 0
+            for tech_stack, headers, statuses in conn.execute(
+                    "SELECT tech_stack, probe_headers, match_status FROM scenarios"):
+                for value in (tech_stack, headers, statuses):
+                    try:
+                        json.loads(value)
+                    except (ValueError, TypeError):
+                        bad += 1
+            if bad:
+                issue("error", "scenario_json", f"scenarios: {bad} invalid JSON field(s)")
+
+        # FTS drift: indexed rows must match base tables per source
+        if "intel_fts" in tables:
+            try:
+                fts_counts = dict(conn.execute(
+                    "SELECT source, COUNT(*) FROM intel_fts GROUP BY source").fetchall())
+                for source, table in _FTS_SOURCE_TABLES.items():
+                    if table in counts and fts_counts.get(source, 0) != counts[table]:
+                        issue("error", "fts_drift",
+                              f"intel_fts[{source}]={fts_counts.get(source, 0)} "
+                              f"but {table}={counts[table]}")
+            except sqlite3.Error as exc:
+                issue("error", "fts_drift", f"intel_fts unreadable: {exc}")
+        else:
+            issue("warning", "fts_missing", "intel_fts table missing; unified search degraded")
+        if "scenarios_fts" in tables and "scenarios" in counts:
+            try:
+                fts_n = conn.execute("SELECT COUNT(*) FROM scenarios_fts").fetchone()[0]
+                if fts_n != counts["scenarios"]:
+                    issue("error", "fts_drift",
+                          f"scenarios_fts={fts_n} but scenarios={counts['scenarios']}")
+            except sqlite3.Error as exc:
+                issue("error", "fts_drift", f"scenarios_fts unreadable: {exc}")
+    finally:
+        conn.close()
+
+    if freshness.get("stale"):
+        issue("warning", "stale_intel", freshness.get("warning") or "intel data is stale")
+    result["ok"] = not any(i["severity"] == "error" for i in issues)
+    return result
 
 
 def run_intel_update(

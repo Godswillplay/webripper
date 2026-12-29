@@ -198,7 +198,17 @@ def init_database(db_path: Path = _DB_PATH) -> sqlite3.Connection:
                 notes TEXT NOT NULL,
                 cwes TEXT NOT NULL,
                 date_added TEXT NOT NULL,
-                tech_stack TEXT NOT NULL
+                tech_stack TEXT NOT NULL,
+                due_date TEXT NOT NULL DEFAULT '',
+                ransomware TEXT NOT NULL DEFAULT ''
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS epss_scores (
+                cve_id TEXT PRIMARY KEY,
+                epss REAL NOT NULL,
+                percentile REAL NOT NULL,
+                score_date TEXT NOT NULL
             )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cisa_vendor ON cisa_kev(vendor)")
@@ -626,6 +636,8 @@ def ingest_cisa_kev(conn: sqlite3.Connection, json_path: Path) -> int:
         notes = item.get("notes", "").strip()
         cwes = ", ".join(item.get("cwes", []))
         date_added = item.get("dateAdded", "").strip()
+        due_date = str(item.get("dueDate", "") or "").strip()
+        ransomware = str(item.get("knownRansomwareCampaignUse", "") or "").strip()
 
         if not cve_id:
             continue
@@ -636,8 +648,8 @@ def ingest_cisa_kev(conn: sqlite3.Connection, json_path: Path) -> int:
 
         cur.execute("""
             INSERT OR REPLACE INTO cisa_kev
-            (cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added, tech_stack)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (cve_id, vendor, product, vuln_name, short_description, required_action, notes, cwes, date_added, tech_stack, due_date, ransomware)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             cve_id,
             vendor,
@@ -649,6 +661,8 @@ def ingest_cisa_kev(conn: sqlite3.Connection, json_path: Path) -> int:
             cwes,
             date_added,
             json.dumps(techs),
+            due_date,
+            ransomware,
         ))
 
         content = f"Vendor: {vendor} {product} | {desc} | Action: {action}"

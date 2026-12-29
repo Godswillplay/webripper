@@ -267,7 +267,7 @@ flowchart TD
 * **CORS Coverage (`app/scanners/cors.py`, `app/validation/cors.py`)**: Collects candidate URLs from captured network requests, prior `endpoints`/`paths` findings (excluding `graphql_operation`), direct JS/HTML route extraction, and crawled pages/files — prioritizing API/JSON paths, skipping static extensions, enforcing scope, and capping at 30 URLs. `CORSValidator` marks `VERIFIED` only when an untrusted `Origin` is dynamically reflected **and** `Access-Control-Allow-Credentials: true`.
 * **Endpoint & Passive Form/Schema Discovery (`app/scanners/endpoints.py`, `app/scanners/forms.py`)**: `EndpointScanner` extracts routes from JS/HTML, OpenAPI/Swagger JSON/YAML (with local `$ref` resolution), HTML `<form>` tags, link query params, response JSON keys, `Allow` headers, and inferred path params (`fetch_discovered=True` when `scan_paths=True` and `profile != "quick"`). `FormScanner` passively flags sensitive client-supplied fields in HTML forms and OpenAPI/JSON Schema documents without sending mutation requests. Cross-scanner duplicate header/cookie findings are collapsed by `deduplicate_scan_results()` when `enable_dedup=True`.
 * **External Tool Detector Honesty (`app/tools/detector.py`)**: `_probe_tool()` executes each tool's version command (5s timeout, interpreter resolution for `.py`/`.pl`/`.jar`/`.bat`/`.cmd`) and reports `installed=True` only on exit code `0`; failures populate `ToolStatus.reason`. Portable files without `check_args` only verify file existence.
-* **Intel Freshness (`app/intelligence/updater.py`)**: Scan startup runs `check_intel_freshness()` offline (never auto-downloading) and warns when intel metadata is missing or older than 14 days, printing `py -m app.main intel update`.
+* **Intel Freshness (`app/intelligence/updater.py`)**: Scan startup runs `check_intel_freshness()` offline (never auto-downloading) and warns when intel metadata is missing or older than 14 days, printing `py -m app.main intel update`. Freshness keys off `data_as_of` (actual refresh time; offline/fallback re-stamps preserve it), future/corrupt DBs are unverifiable, and stale EPSS scores also warn. `intel verify [--db PATH] [--json] [--deep] [--max-age-days N]` checks DB integrity offline (exit 1 on errors/stale). Reports enrich CVE findings with local KEV/EPSS `intel` + deterministic P1–P4 `priority` (ordering within confidence groups only) and a top-level `intel` status block; `WEBRIPPER_INTEL_DB` overrides the DB path everywhere.
 * **Report Confidence & Proof Enforcement (`app/report.py`, `app/cli.py`)**: HTML and JSON reports include a top-level findings summary grouped by confidence (`VERIFIED` first) with `proof_attached` indicators. Findings claiming `VERIFIED` without non-empty `metadata["proof"]` are downgraded to `POSSIBLE` in the report (`downgraded_from: "VERIFIED"`, `downgrade_reason: "missing_proof"`), and retained `VERIFIED` findings always carry both `proof` and non-empty `evidence` fields.
 
 ---
@@ -376,6 +376,7 @@ python -m app.main intel feedback-stats [--feedback-profile NAME]
 python -m app.main intel dismiss <rule_id> [--target T]
     [--action {suppress,dismiss,downrank}] [--rationale TEXT]
     [--pattern-type TYPE] [--feedback-profile NAME]
+python -m app.main intel verify [--db PATH] [--json] [--deep] [--max-age-days N]
 ```
 
 ### Exit codes

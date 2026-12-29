@@ -267,6 +267,70 @@ def _confidence_cache() -> Iterator[None]:
         _CONFIDENCE_CACHE.reset(token)
 
 
+# Offline EPSS/KEV enrichment cache, keyed by intel DB identity
+# (resolved path + mtime + size) so a refreshed DB is picked up while a
+# single report generation does one batch lookup. Read-only, no network.
+_INTEL_CACHE: contextvars.ContextVar = contextvars.ContextVar(
+    "webripper_intel_cache", default=None)
+
+
+def _intel_identity() -> tuple:
+    try:
+        from .intelligence.updater import resolve_intel_db_path
+        path = resolve_intel_db_path()
+        stat = path.stat()
+        # Date in the key so a long-lived process re-checks staleness daily.
+        return (str(path), stat.st_mtime_ns, stat.st_size,
+                datetime.now().date().isoformat())
+    except Exception:
+        return ("", 0, 0)
+
+
+def _intel_ctx() -> Dict[str, Any]:
+    identity = _intel_identity()
+    ctx = _INTEL_CACHE.get()
+    if ctx is None or ctx.get("identity") != identity:
+        ctx = {"identity": identity, "map": {}, "loaded": set(), "status": None}
+        _INTEL_CACHE.set(ctx)
+    return ctx
+
+
+def _intel_map_for(cve_ids: List[str]) -> Dict[str, Any]:
+    ctx = _intel_ctx()
+    missing = [c for c in cve_ids if c not in ctx["loaded"]]
+    if missing:
+        try:
+            from .intelligence.enrichment import load_cve_intel
+            ctx["map"].update(load_cve_intel(missing))
+        except Exception:
+            pass
+        ctx["loaded"].update(missing)
+    return ctx["map"]
+
+
+def _intel_status() -> Dict[str, Any]:
+    ctx = _intel_ctx()
+    if ctx["status"] is None:
+        try:
+            from .intelligence.enrichment import intel_report_status
+            ctx["status"] = intel_report_status()
+        except Exception:
+            ctx["status"] = {"stale": True, "warning": "Intel status unavailable."}
+    return ctx["status"]
+
+
+def _finding_intel(finding: Finding) -> Optional[Dict[str, Any]]:
+    """EPSS/KEV annotation for a CVE finding, else None. Never mutates."""
+    try:
+        from .intelligence.enrichment import enrich_cve_ids, extract_cve_ids
+        cve_ids = extract_cve_ids(finding)
+        if not cve_ids:
+            return None
+        return enrich_cve_ids(cve_ids, _sev_value(finding), _intel_map_for(cve_ids))
+    except Exception:
+        return None
+
+
 def _has_proof(finding: Finding) -> bool:
     """Return True when a finding carries a non-empty proof artifact in metadata."""
     meta = getattr(finding, "metadata", None)
@@ -395,6 +459,10 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
             item["exchange_ids"] = [_clean_text(x) for x in exchange_ids]
         else:
             item["exchange_ids"] = [_clean_text(exchange_ids)]
+    intel = _finding_intel(finding)
+    if intel is not None:
+        item["intel"] = intel
+        item["priority"] = intel["priority"]
     if receipt_verified is not None:
         item["receipt_verified"] = receipt_verified
     if downgraded:
@@ -404,11 +472,24 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
 
 
 def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
-    """Build top-level findings summary grouped by confidence (VERIFIED first)."""
+    """Build findings summary grouped by confidence (VERIFIED first).
+
+    Within a confidence group, findings order by deterministic offline
+    intel priority (severity + CISA KEV + EPSS), then severity, then
+    title. Confidence grouping/proof discipline is unchanged.
+    """
     _sev_rank = {"CRITICAL": 40, "HIGH": 20, "MEDIUM": 10, "LOW": 3, "INFO": 0}
     groups: Dict[str, List[Dict[str, Any]]] = {c: [] for c in _CONFIDENCE_ORDER}
     downgraded_count = 0
     proof_attached_count = 0
+    intel_counts = {"cve_findings": 0, "kev": 0, "epss_scored": 0,
+                    "ransomware": 0, "p1": 0}
+    # One batch lookup for every CVE in the report.
+    try:
+        from .intelligence.enrichment import extract_cve_ids
+        _intel_map_for(sorted({c for f in findings for c in extract_cve_ids(f)}))
+    except Exception:
+        pass
 
     for f in findings:
         norm = _normalize_finding_for_report(f)
@@ -428,6 +509,24 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
         }
         if "proof" in norm:
             entry["proof"] = norm["proof"]
+        if norm.get("intel") is not None:
+            entry["intel"] = norm["intel"]
+            entry["priority"] = norm["priority"]
+            intel_counts["cve_findings"] += 1
+            if norm["intel"].get("kev"):
+                intel_counts["kev"] += 1
+            if norm["intel"].get("epss") is not None:
+                intel_counts["epss_scored"] += 1
+            if norm["intel"].get("ransomware"):
+                intel_counts["ransomware"] += 1
+            if norm["priority"].get("band") == "P1":
+                intel_counts["p1"] += 1
+        else:
+            try:
+                from .intelligence.enrichment import intel_priority
+                entry["priority"] = intel_priority(norm["severity"], [])
+            except Exception:
+                entry["priority"] = {"score": 0, "band": "P4", "reasons": []}
         if norm.get("exchange_ids"):
             entry["exchange_ids"] = norm["exchange_ids"]
         if norm.get("downgraded_from"):
@@ -436,7 +535,9 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
         groups.setdefault(norm["confidence"], []).append(entry)
 
     for c in groups:
-        groups[c].sort(key=lambda x: (-_sev_rank.get(x["severity"], 0), x["title"]))
+        groups[c].sort(key=lambda x: (
+            -_safe_float(_as_dict(x.get("priority")).get("score")),
+            -_sev_rank.get(x["severity"], 0), x["title"]))
 
     tier_counts: Dict[str, int] = {}
     for group in groups.values():
@@ -450,6 +551,7 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
         "counts_by_confidence": {c: len(groups[c]) for c in _CONFIDENCE_ORDER},
         "proof_attached_count": proof_attached_count,
         "downgraded_count": downgraded_count,
+        "intel_counts": intel_counts,
         "groups": groups,
     }
 
@@ -1126,6 +1228,22 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
                     'padding:2px 6px;border-radius:3px;font-size:11px">'
                     'No Proof</span>'
                 )
+            intel_tag = ""
+            _intel = _as_dict(item.get("intel"))
+            if _intel:
+                _prio = _as_dict(item.get("priority"))
+                _bits = [f"{_esc(_prio.get('band', ''))} priority"]
+                if _intel.get("kev"):
+                    _bits.append("CISA KEV")
+                if _intel.get("ransomware"):
+                    _bits.append("ransomware")
+                if _intel.get("epss") is not None:
+                    _bits.append(f"EPSS {_safe_float(_intel.get('epss')):.3f}")
+                intel_tag = (
+                    " <span class='meta-badge' style='background:#7f1d1d;color:#fecaca;"
+                    "padding:1px 6px;border-radius:3px;font-size:10px'>"
+                    + _esc(" · ".join(_bits)) + "</span>"
+                )
             downgrade_tag = ""
             if item.get("downgraded_from"):
                 reason_lbl = _esc(item.get("downgrade_reason") or "missing_proof")
@@ -1148,7 +1266,7 @@ def _render_findings_summary_html(summary: Dict[str, Any]) -> str:
                 f"padding:2px 6px;border-radius:3px;font-size:0.7em;font-weight:bold'>{_esc(conf_label)}</span></td>"
                 f"<td>{proof_badge}</td>"
                 f"<td class='mono'>{_esc(item['category'])}</td>"
-                f"<td><strong>{_esc(item['title'])}</strong>{downgrade_tag}{url_line}</td>"
+                f"<td><strong>{_esc(item['title'])}</strong>{intel_tag}{downgrade_tag}{url_line}</td>"
                 f"<td><code class='evidence'>{_esc(ev_preview)}</code></td>"
                 f"</tr>\n"
             )
@@ -1781,6 +1899,15 @@ def _generate_html_report(report: ReconReport) -> str:
 </section>
 """
 
+    # Intel freshness banner: stale/corrupt local intel must be visible in
+    # the artifact itself, not only on scan stderr.
+    _intel_status_now = _intel_status()
+    if _intel_status_now.get("stale") and _intel_status_now.get("warning"):
+        html += (
+            '<section id="intel-status"><p class="section-note">⚠️ '
+            + _esc(_intel_status_now["warning"]) + "</p></section>\n"
+        )
+
     # Findings Summary grouped by confidence (VERIFIED first) with proof attached indicator
     html += _render_priority_queue_html(priority_queue)
     html += _render_trend_html(executive["trend"])
@@ -2295,6 +2422,7 @@ def _generate_json_report(report: ReconReport) -> str:
         "priority_queue": priority_queue,
         "trend": executive["trend"],
         "findings_summary": findings_summary,
+        "intel": _intel_status(),
         "anomaly_summary": anomaly_summary,
         "anomalies": anomaly_summary["items"],
         "settings": _redact_settings(raw.get("settings", {})),

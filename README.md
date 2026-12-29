@@ -188,6 +188,8 @@ python -m app.main --intel-query "Spring Boot Actuator"
 python -m app.main --intel-query "Next.js Server Actions"
 ```
 
+**EPSS/KEV prioritization (offline):** `intel update` also refreshes FIRST EPSS scores into the local DB (`epss_scores`) and preserves CISA KEV `dueDate` / `knownRansomwareCampaignUse`. Reports enrich CVE findings from the local DB only (read-only, never downloaded during a scan): each CVE finding carries an `intel` block (KEV membership, ransomware use, KEV due date, EPSS score/percentile) and a deterministic `priority` (P1–P4 from severity + KEV + ransomware + EPSS) that orders findings within each confidence group without changing severity, confidence or proof tier. The JSON report carries a top-level `intel` status block (freshness, KEV/EPSS coverage, stale warning) and the HTML report banners stale intel. Set `WEBRIPPER_INTEL_DB` to point scans, reports and `intel` commands at a custom intel DB.
+
 ---
 
 ## 5. Correlated Attack Chains (Chains 1–17)
@@ -596,6 +598,7 @@ python -m app.main intel feedback-stats [--feedback-profile NAME]
 python -m app.main intel dismiss <rule_id> [--target T]
     [--action {suppress,dismiss,downrank}] [--rationale TEXT]
     [--pattern-type TYPE] [--feedback-profile NAME]
+python -m app.main intel verify [--db PATH] [--json] [--deep] [--max-age-days N]
 ```
 
 `--allow-non-loopback` on `proxy` binds a non-loopback interface and creates an open-proxy risk; only use it on a trusted network. `intel update` without `--offline` fetches updates over the network; scans themselves never auto-download intel.
@@ -783,10 +786,16 @@ python -m app.main intel feedback-stats
 python -m app.main intel dismiss <rule_id>
 
 # Fetch live delta updates for local CVE and threat intelligence database
+# (CISA KEV incl. due date/ransomware, FIRST EPSS, HackerOne, Nuclei)
 python -m app.main intel update
+
+# Verify local intel DB integrity + freshness offline (read-only;
+# exit 1 on integrity errors or stale intel; --deep = full integrity_check,
+# --json = machine-readable, --max-age-days N = staleness limit, default 14)
+python -m app.main intel verify [--db PATH] [--json] [--deep] [--max-age-days N]
 ```
 
-> **Intel Freshness Warning**: At scan startup, WebRipper checks `intel.db` metadata (`intel_version.updated_at`), falling back to `cisa_kev.date_added` and the bundled `cisa_kev.json` snapshot header (`catalogVersion` / `dateReleased`). If the data is older than 14 days (or metadata is missing), scan startup emits a clear warning naming the refresh command (`py -m app.main intel update`) and **never auto-downloads** during scans.
+> **Intel Freshness Warning**: At scan startup, WebRipper checks when the intel data was actually refreshed (`data_as_of` — offline/fallback re-stamps do not advance it, so `intel update --offline` cannot make stale data look fresh), falling back to `intel_version.updated_at`, `cisa_kev.date_added` and the bundled `cisa_kev.json` snapshot header (`catalogVersion` / `dateReleased`). Future timestamps, a corrupt/missing DB, and EPSS scores older than the limit also count as stale/unverifiable. If the data is older than 14 days (or metadata is missing), scan startup emits a clear warning naming the refresh command (`py -m app.main intel update`), reports carry the same warning in their `intel` block/banner, and scans **never auto-download** intel. `intel verify` runs the full offline integrity check (SQLite integrity, required tables/columns, CVE/date/EPSS row sanity, FTS drift, metadata count drift, freshness).
 
 ---
 

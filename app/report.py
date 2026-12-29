@@ -1677,6 +1677,7 @@ def _generate_json_report(report: ReconReport) -> str:
         "privacy": raw.get("privacy", {}),
         "web3": raw.get("web3", {}),
         "database": raw.get("database", {}),
+        "email_security": raw.get("email_security", {}),
         "mode": raw.get("mode", "scanner"),
     }
     if raw.get("unreachable"):

@@ -1036,6 +1036,20 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("database lane", exc)
+        try:
+            for sr in recon.scan_results:
+                if str(getattr(sr, "scanner_name", "")).lower() == "email_security":
+                    meta = sr.metadata if isinstance(sr.metadata, dict) else {}
+                    if meta.get("summary"):
+                        recon.email_security = {
+                            "summary": meta.get("summary", {}),
+                            "mail_auth": meta.get("mail_auth", {}),
+                            "sources": meta.get("sources", []),
+                            "errors": meta.get("errors", []),
+                        }
+                    break
+        except Exception as exc:
+            _notice("email security lane", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1740,6 +1754,17 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Opt-in email/messaging lane: provided mail/chat data only.
+        if (getattr(cfg, "email_security_paths", None) or
+                active_set & {"email_security", "email-security",
+                              "messaging-security", "messaging", "bec",
+                              "mail"}):
+            try:
+                from .email_security import EmailSecurityScanner
+                scanners.append(EmailSecurityScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -1793,6 +1818,11 @@ class RipperWorker(threading.Thread):
                 "db": "database",
                 "sql": "database",
                 "nosql": "database",
+                "email-security": "email_security",
+                "messaging-security": "email_security",
+                "messaging": "email_security",
+                "bec": "email_security",
+                "mail": "email_security",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

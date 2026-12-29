@@ -252,10 +252,6 @@ def _first(kv: Dict[str, List[str]], *keys: str) -> Optional[str]:
     return None
 
 
-def _any_key(kv: Dict[str, List[str]], *needles: str) -> bool:
-    return any(any(n in key for n in needles) for key in kv)
-
-
 # --------------------------------------------------------------------------
 # Component versions
 # --------------------------------------------------------------------------

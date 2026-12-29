@@ -1833,6 +1833,7 @@ class RipperWorker(threading.Thread):
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
+                "api": "api_security",
                 "llm": "llmapp",
                 "mcp": "mcptarget",
                 "mcp-target": "mcptarget",

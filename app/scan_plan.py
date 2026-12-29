@@ -56,11 +56,16 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "scenarios": "active_vulns",
     "templates": "active_vulns",
     "graphql": "active_vulns",
+    "api_security": "active_vulns",
     "llmapp": "active_vulns",
     "mcptarget": "active_vulns",
     # Authorization differential testing
     "bola": "authz",
     "auth_session": "authz",
+    "access": "authz",
+    "business_logic": "authz",
+    "jwt": "authz",
+    "oauth": "authz",
     # Network & infrastructure
     "tls": "network",
     "portscan": "network",
@@ -70,6 +75,20 @@ SCANNER_FAMILIES: Dict[str, str] = {
     # External tool wrappers
     "zap": "external",
     "external_tools": "external",
+    # Universal simulation lanes (offline / provided-data analysis)
+    "c2_simulation": "passive",
+    "evasion_testing": "passive",
+    "network_posture": "passive",
+    "redteam_post_exploitation": "passive",
+    # Live red-team lanes (gated: authorized + allowlist + approval)
+    "live_session": "active_vulns",
+    "live_privesc": "active_vulns",
+    "live_credential_audit": "active_vulns",
+    "live_persistence": "active_vulns",
+    "live_lateral_ssh": "active_vulns",
+    "live_c2": "active_vulns",
+    "live_evasion": "active_vulns",
+    "live_cleanup": "active_vulns",
     # Non-scanner traffic sources recorded in the exchange ledger
     "crawler": "discovery",
     "validator": "other",
@@ -233,6 +252,15 @@ def _estimate_scanner_requests(
 
     if name == "graphql":
         return 12 if prof == "aggressive" else 6
+
+    if name == "api_security":
+        # Exposure GETs over up to 25 candidate endpoints, plus the
+        # bounded rate-limit burst (5 endpoints x 10) when authorized.
+        base = min(25, max(1, surface["captured_requests"]))
+        return base + 50 if getattr(settings, "authorized", False) else base
+
+    if name in ("access", "auth_session", "jwt", "oauth", "business_logic"):
+        return 8 if prof == "aggressive" else 4
 
     if name == "llmapp":
         return 10 if prof == "aggressive" else 5

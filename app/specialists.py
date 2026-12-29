@@ -65,12 +65,14 @@ def _default_lanes() -> List[SpecialistLane]:
         SpecialistLane(
             "auth", "Authentication, session and object-level authorization",
             frozenset({"auth-forms", "header-trust", "idor"}),
-            frozenset({"bola", "forms", "jwt", "oauth", "cookies", "access"})),
+            frozenset({"bola", "forms", "jwt", "oauth", "cookies", "access",
+                       "auth_session"})),
         SpecialistLane(
             "api", "API surface: CORS, GraphQL, contract and exposure checks",
             frozenset({"cors", "graphql"}),
             frozenset({"cors", "graphql", "endpoints", "templates",
-                       "llmapp", "mcptarget", "scenarios", "whitebox"})),
+                       "llmapp", "mcptarget", "scenarios", "whitebox",
+                       "api_security"})),
         SpecialistLane(
             "injection", "Server-side injection and request forgery",
             frozenset({"sqli", "command-injection", "deserialization",
@@ -80,7 +82,10 @@ def _default_lanes() -> List[SpecialistLane]:
             "client", "Client-side execution, reflection and secret exposure",
             frozenset({"xss", "stored-xss", "open-redirect", "secrets"}),
             frozenset({"javascript", "client_discovery", "secrets",
-                       "headers", "screenshots", "stored_xss"})),
+                       "headers", "screenshots", "stored_xss",
+                       # Provided-data modules on the user-facing surface
+                       "mobile", "privacy", "osint_defense",
+                       "email_security"})),
         SpecialistLane(
             "business", "Business logic and value-bearing workflows",
             frozenset({"business-logic"}),
@@ -89,7 +94,19 @@ def _default_lanes() -> List[SpecialistLane]:
             "infra", "Infrastructure, transport and known-vulnerability intel",
             frozenset({"known-cve", "exposed-path"}),
             frozenset({"paths", "cves", "tls", "dns", "subdomains",
-                       "portscan", "waf", "tech", "emails", "github_dork"})),
+                       "portscan", "waf", "tech", "emails", "github_dork",
+                       # Provided-data field modules + gated universal /
+                       # live red-team lanes (infrastructure posture)
+                       "cloud", "cloud_posture", "container_k8s",
+                       "crypto_tls", "network_ad", "supply_chain",
+                       "database", "forensics", "iot_ot", "wireless",
+                       "physical", "web3",
+                       "c2_simulation", "evasion_testing",
+                       "network_posture", "redteam_post_exploitation",
+                       "live_session", "live_privesc",
+                       "live_credential_audit", "live_persistence",
+                       "live_lateral_ssh", "live_c2", "live_evasion",
+                       "live_cleanup", "external_tools", "zap"})),
     ]
 
 

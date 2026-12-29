@@ -71,7 +71,7 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "scanners": {
                     "type": "string",
-                    "description": "Optional comma-separated list of scanners to run (e.g. 'secrets,headers,scenarios,cors,endpoints')"
+                    "description": "Optional comma-separated list of scanners to run (e.g. 'secrets,headers,scenarios,cors,endpoints,api_security'); validated against the CLI scanner names, unknown names are refused. Provided-data specialist inputs (cloud/mobile/database/...) and live specialist targets are CLI-only; see list_specialist_lanes"
                 },
                 "delay": {
                     "type": "number",
@@ -105,6 +105,16 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "Enable GraphQL schema & authorization auditor"
+                },
+                "scan_api_security": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable API security scanner (excessive data exposure / BOPLA and rate-limit absence; rate-limit burst requires authorized)"
+                },
+                "scan_auth_session": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable auth/session depth scanner (fixation, logout, reset, MFA, timing; active probes require authorized)"
                 },
                 "scan_jwt": {
                     "type": "boolean",
@@ -273,6 +283,14 @@ TOOLS: List[Dict[str, Any]] = [
         }
     },
     {
+        "name": "list_specialist_lanes",
+        "description": "List every specialist lane/module (provided-data field modules, hypothesis dispatch lanes, gated universal/live lanes) with its CLI input, report field and scan-plan family. Provided-data and live-target inputs are CLI-only by design (MCP clients must not point the server at arbitrary local files or live endpoints); this enumerates them so coverage is auditable.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    },
+    {
         "name": "get_feedback_stats",
         "description": "Retrieve statistics on local false-positive dismissals and profile tuning.",
         "inputSchema": {
@@ -339,6 +357,8 @@ def _handle_scan(args: Dict[str, Any]) -> str:
     scan_access = bool(args.get("scan_access", True))
     scan_business_logic = bool(args.get("scan_business_logic", False))
     scan_graphql = bool(args.get("scan_graphql", False))
+    scan_api_security = bool(args.get("scan_api_security", False))
+    scan_auth_session = bool(args.get("scan_auth_session", False))
     scan_jwt = bool(args.get("scan_jwt", True))
     scan_oauth = bool(args.get("scan_oauth", True))
     scan_llmapp = bool(args.get("scan_llmapp", False))
@@ -346,15 +366,27 @@ def _handle_scan(args: Dict[str, Any]) -> str:
     auth_cookie = str(args.get("cookie") or args.get("auth_cookie") or "")
     auth_token = str(args.get("token") or args.get("auth_token") or "")
 
-    active_scanners = [s.strip() for s in scanners_arg.split(",") if s.strip()] if scanners_arg else []
+    active_scanners = [s.strip().lower() for s in scanners_arg.split(",") if s.strip()] if scanners_arg else []
+    if active_scanners:
+        # Same names the CLI accepts; unknown names are refused here
+        # instead of being silently filtered out by the worker.
+        from ..cli import _VALID_SCANNERS
+        unknown = [s for s in active_scanners if s not in _VALID_SCANNERS]
+        if unknown:
+            return (f"Refused: Unknown scanner name(s): {', '.join(unknown)}. "
+                    f"Valid names are the CLI --scanners values; see "
+                    f"list_specialist_lanes for specialist lanes.")
 
     active_requested = (
         any(s in active_scanners for s in ("vulns", "bola", "mcptarget", "graphql", "llmapp",
-                                           "access", "business_logic", "business", "logic"))
+                                           "access", "business_logic", "business", "logic",
+                                           "api_security", "api", "auth_session"))
         or profile in ("standard", "aggressive")
         or scan_bola
         or scan_business_logic
         or scan_graphql
+        or scan_api_security
+        or scan_auth_session
         or scan_llmapp
         or scan_mcptarget
     )
@@ -388,6 +420,8 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             scan_access=scan_access,
             scan_business_logic=scan_business_logic,
             scan_graphql=scan_graphql,
+            scan_api_security=scan_api_security,
+            scan_auth_session=scan_auth_session,
             scan_jwt=scan_jwt,
             scan_oauth=scan_oauth,
             engagement_memory=False,
@@ -437,6 +471,7 @@ def _handle_scan(args: Dict[str, Any]) -> str:
         f"Profile: {profile.upper()} | Risk Grade: {report.risk_score}",
         f"Findings: {len(findings)} total ({crit_count} Critical, {high_count} High, {med_count} Medium, {low_count} Low)",
         f"Correlated Attack Chains: {len(chains)}",
+        _specialist_coverage_line(report),
         "\n--- High & Critical Findings ---"
     ]
 
@@ -459,6 +494,58 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             lines.append(f"⚡ [{c.severity.value}] {c.name}")
             lines.append(f"   Impact: {c.impact}")
 
+    return "\n".join(lines)
+
+
+def _specialist_coverage_line(report: Any) -> str:
+    """One-line specialist coverage accounting for MCP scan output."""
+    try:
+        from ..specialist_registry import build_specialist_coverage
+        coverage = getattr(report, "specialist_coverage", None) or \
+            build_specialist_coverage(report)
+        summary = coverage.get("summary", {})
+        ran = [r["id"] for r in coverage.get("modules", [])
+               if r.get("status") == "ran"]
+        return (f"Specialist modules: {summary.get('ran', 0)} ran"
+                f"{' (' + ', '.join(ran) + ')' if ran else ''}, "
+                f"{summary.get('skipped', 0)} skipped, "
+                f"{summary.get('no-input', 0)} no-input "
+                f"(of {summary.get('total', 0)}; provided-data inputs are "
+                f"CLI-only, see list_specialist_lanes)")
+    except Exception:
+        return "Specialist modules: coverage unavailable"
+
+
+def _handle_list_specialist_lanes(args: Dict[str, Any]) -> str:
+    """Enumerate every specialist lane across CLI/MCP/scan-plan/report."""
+    from ..scan_plan import get_scanner_family
+    from ..specialist_registry import SPECIALIST_MODULES
+    from ..specialists import default_registry
+
+    lines = ["=== WebRipper Specialist Lanes ===",
+             "",
+             "-- Provided-data specialist modules (CLI input; report field; "
+             "scan-plan family) --"]
+    for m in SPECIALIST_MODULES:
+        lines.append(
+            f"{m.id}: {m.title} | input: {', '.join(m.cli_flags)} "
+            f"({m.input_kind}) | report: {m.report_field} | "
+            f"family: {get_scanner_family(m.id)} | "
+            f"scanners: {', '.join(m.scanner_names)}")
+    lines += ["", "-- Hypothesis dispatch lanes (families; scanners) --"]
+    for lane in default_registry().lanes:
+        lines.append(
+            f"{lane.name}: {lane.description} | families: "
+            f"{', '.join(sorted(lane.families))} | scanners: "
+            f"{', '.join(sorted(lane.scanners))}")
+    lines += ["",
+              "Gated lanes (not --scanners names): universal simulation "
+              "(--universal-input) and live red-team (--live-actions, "
+              "authorized + allowlist + approval) results are accounted "
+              "in scan-plan families and tagged to the infra lane.",
+              "MCP note: provided-data paths and live specialist targets "
+              "are CLI-only inputs; MCP validates scanner names against "
+              "the CLI set and reports specialist coverage per scan."]
     return "\n".join(lines)
 
 
@@ -899,6 +986,8 @@ def process_request(request: Any) -> Optional[Union[Dict[str, Any], List[Dict[st
                 content_text = _handle_diff_scans(args)
             elif tool_name == "dismiss_finding":
                 content_text = _handle_dismiss_finding(args)
+            elif tool_name == "list_specialist_lanes":
+                content_text = _handle_list_specialist_lanes(args)
             elif tool_name == "get_feedback_stats":
                 content_text = _handle_get_feedback_stats(args)
             else:

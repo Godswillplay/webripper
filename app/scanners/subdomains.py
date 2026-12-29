@@ -138,11 +138,6 @@ def _get_takeover_entries() -> Dict[str, Dict[str, Any]]:
     return entries
 
 
-def _get_takeover_targets() -> Dict[str, str]:
-    """Retrieve mapping of CNAME patterns to service provider names from intelligence DB."""
-    return {k: v["service"] for k, v in _get_takeover_entries().items()}
-
-
 def _match_takeover_entry(cname_host: str, entries: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Match a CNAME hostname by case-insensitive domain suffix boundary (longest match wins)."""
     cname_norm = (cname_host or "").lower().strip(".")

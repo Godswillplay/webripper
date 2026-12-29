@@ -330,7 +330,10 @@ def download_seclists(
             else:
                 resp_ctx = urlopen(req, timeout=timeout)
             with resp_ctx as resp:
-                data = resp.read()
+                max_wl_bytes = 50 * 1024 * 1024  # 50MB safety cap per wordlist
+                data = resp.read(max_wl_bytes + 1)
+            if len(data) > max_wl_bytes:
+                raise ValueError(f"Wordlist {name} exceeds {max_wl_bytes} byte limit")
             if not data:
                 raise ValueError(f"Empty response downloading {name}")
             tmp_path.write_bytes(data)

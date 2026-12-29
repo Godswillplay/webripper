@@ -84,12 +84,30 @@ class BrowserManager:
                 else 0,
             )
 
-            for line in iter(process.stdout.readline, ""):
-                line = line.strip()
-                if line and progress_callback:
-                    progress_callback(line)
-
-            process.wait()
+            try:
+                if process.stdout is not None:
+                    for line in iter(process.stdout.readline, ""):
+                        line = line.strip()
+                        if line and progress_callback:
+                            progress_callback(line)
+                process.wait(timeout=600)
+            except Exception:
+                if process.poll() is None:
+                    try:
+                        process.terminate()
+                        process.wait(timeout=5)
+                    except Exception:
+                        try:
+                            process.kill()
+                        except Exception:
+                            pass
+                raise
+            finally:
+                if process.stdout is not None:
+                    try:
+                        process.stdout.close()
+                    except Exception:
+                        pass
 
             if process.returncode == 0:
                 # Write marker file

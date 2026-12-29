@@ -590,7 +590,7 @@ class CVEScanner(BaseScanner):
                 resp_ctx = recorded_urlopen(req, timeout=timeout)
 
             with resp_ctx as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                data = json.loads(resp.read(5 * 1024 * 1024).decode("utf-8", errors="ignore"))
 
             results = []
             for vuln in data.get("vulnerabilities", []):

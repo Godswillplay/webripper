@@ -201,6 +201,7 @@ class MCPTargetScanner(BaseScanner):
         })
         req_msg = f"{init_msg}\n{notify_msg}\n{list_msg}\n"
 
+        proc = None
         try:
             proc = subprocess.Popen(
                 args,
@@ -210,7 +211,19 @@ class MCPTargetScanner(BaseScanner):
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            stdout_data, _ = proc.communicate(input=req_msg, timeout=10)
+            try:
+                stdout_data, _ = proc.communicate(input=req_msg, timeout=10)
+            except subprocess.TimeoutExpired:
+                self._log(f"Stdio MCP query timed out for command '{cmd}' — killing process")
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                return []
             fallback_tools: List[Dict[str, Any]] = []
             for line in stdout_data.splitlines():
                 line = line.strip()
@@ -279,11 +292,11 @@ class MCPTargetScanner(BaseScanner):
             try:
                 with _open_req(req) as resp:
                     status = getattr(resp, "status", 200) or 200
-                    resp_body = resp.read().decode("utf-8", errors="ignore")
+                    resp_body = resp.read(5 * 1024 * 1024).decode("utf-8", errors="ignore")
                     return status, resp.headers, resp_body
             except HTTPError as he:
                 try:
-                    err_body = he.read().decode("utf-8", errors="ignore")
+                    err_body = he.read(5 * 1024 * 1024).decode("utf-8", errors="ignore")
                 except Exception:
                     err_body = ""
                 return he.code, he.headers, err_body

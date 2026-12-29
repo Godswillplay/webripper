@@ -13,6 +13,18 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
+_MAX_LLM_RESPONSE_BYTES = 10 * 1024 * 1024  # 10MB safety cap
+
+
+def _read_capped(resp: Any, max_bytes: int = _MAX_LLM_RESPONSE_BYTES) -> bytes:
+    """Read at most *max_bytes* from an HTTP response, supporting zero-arg stub readers."""
+    try:
+        data = resp.read(max_bytes)
+    except TypeError:
+        data = resp.read()
+    return data[:max_bytes] if isinstance(data, (bytes, bytearray)) else data
+
+
 class OllamaClient:
     """Synchronous client for Ollama and OpenAI-compatible local inference APIs."""
 
@@ -124,7 +136,7 @@ class OllamaClient:
             if self.is_ollama:
                 req = Request(f"{self.base_url}/api/tags", headers=self._build_headers())
                 with urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(_read_capped(resp, _MAX_LLM_RESPONSE_BYTES).decode("utf-8"))
                     for m in data.get("models", []):
                         name = m.get("name", "")
                         if name:
@@ -132,7 +144,7 @@ class OllamaClient:
             else:
                 req = Request(self._openai_url("models"), headers=self._build_headers())
                 with urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(_read_capped(resp, _MAX_LLM_RESPONSE_BYTES).decode("utf-8"))
                     for m in data.get("data", []):
                         mid = m.get("id", "")
                         if mid:
@@ -256,7 +268,7 @@ class OllamaClient:
 
         try:
             with urlopen(req, timeout=self.timeout) as resp:
-                raw_text = resp.read().decode("utf-8", errors="ignore")
+                raw_text = _read_capped(resp, _MAX_LLM_RESPONSE_BYTES).decode("utf-8", errors="ignore")
         except HTTPError as exc:
             raise RuntimeError(f"LLM API error ({exc.code}): {self._extract_error_detail(exc)}") from exc
 
@@ -307,7 +319,7 @@ class OllamaClient:
         req = Request(url, data=payload, headers=self._build_headers(include_json=True), method="POST")
         try:
             with urlopen(req, timeout=self.timeout) as resp:
-                raw_text = resp.read().decode("utf-8", errors="ignore")
+                raw_text = _read_capped(resp, _MAX_LLM_RESPONSE_BYTES).decode("utf-8", errors="ignore")
         except HTTPError as exc:
             raise RuntimeError(f"LLM API error ({exc.code}): {self._extract_error_detail(exc)}") from exc
 

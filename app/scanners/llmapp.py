@@ -347,17 +347,17 @@ class LLMAppScanner(BaseScanner):
                     if opener:
                         with recorded_urlopen(req, opener=opener, timeout=timeout) as resp:
                             status_code = resp.status
-                            resp_body = resp.read().decode("utf-8", errors="ignore")
+                            resp_body = resp.read(2 * 1024 * 1024).decode("utf-8", errors="ignore")
                             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                     else:
                         with recorded_urlopen(req, timeout=timeout, context=ctx) as resp:
                             status_code = resp.status
-                            resp_body = resp.read().decode("utf-8", errors="ignore")
+                            resp_body = resp.read(2 * 1024 * 1024).decode("utf-8", errors="ignore")
                             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 except HTTPError as e:
                     status_code = e.code
                     try:
-                        resp_body = e.read().decode("utf-8", errors="ignore")
+                        resp_body = e.read(2 * 1024 * 1024).decode("utf-8", errors="ignore")
                     except Exception:
                         resp_body = ""
                     resp_headers = {k.lower(): v for k, v in e.headers.items()}

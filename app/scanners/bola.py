@@ -1138,14 +1138,14 @@ class BOLAScanner(BaseScanner):
 
             with opener.open(req, timeout=timeout_sec) as resp:
                 status_code = resp.status
-                raw_bytes = resp.read()
+                raw_bytes = resp.read(5 * 1024 * 1024)
                 body = raw_bytes.decode("utf-8", errors="ignore")
                 for k, v in resp.headers.items():
                     resp_headers[k.lower()] = v
         except HTTPError as e:
             status_code = e.code
             try:
-                raw_bytes = e.read()
+                raw_bytes = e.read(5 * 1024 * 1024)
                 body = raw_bytes.decode("utf-8", errors="ignore")
             except Exception:
                 body = ""

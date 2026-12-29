@@ -22,6 +22,7 @@ from urllib.request import ProxyHandler, Request, build_opener, urlopen
 from packaging.version import InvalidVersion, Version
 
 from .base import BaseScanner
+from ..ledger import recorded_urlopen
 from ..models import Finding, ScanResult, Severity
 
 
@@ -574,9 +575,9 @@ class CVEScanner(BaseScanner):
             timeout = self._settings.timeout
             if proxy:
                 opener = build_opener(ProxyHandler({"http": proxy, "https": proxy}))
-                resp_ctx = opener.open(req, timeout=timeout)
+                resp_ctx = recorded_urlopen(req, opener=opener, timeout=timeout)
             else:
-                resp_ctx = urlopen(req, timeout=timeout)
+                resp_ctx = recorded_urlopen(req, timeout=timeout)
 
             with resp_ctx as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))

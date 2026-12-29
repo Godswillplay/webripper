@@ -23,16 +23,22 @@ STATES = (
     "exploited-or-confirmed",
     "blocked",
     "discarded",
+    # Terminal: a passive observation reported at POSSIBLE/LIKELY with
+    # no decisive confirmation step in the pipeline.  The scan is
+    # complete; the finding stands as reported, neither confirmed nor
+    # discarded, and must not make CI exit 6.
+    "reported-unconfirmed",
 )
 INCOMPLETE_STATES = frozenset({"queued", "testing", "blocked"})
 # Higher wins when several sources describe the same candidate.  Discarded is
 # deliberately weakest: one refuted hypothesis must not erase a live finding.
 _STATE_RANK = {
     "discarded": 0,
-    "blocked": 1,
-    "queued": 2,
-    "testing": 3,
-    "exploited-or-confirmed": 4,
+    "reported-unconfirmed": 1,
+    "blocked": 2,
+    "queued": 3,
+    "testing": 4,
+    "exploited-or-confirmed": 5,
 }
 _SEVERITY_RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
 _PASSIVE_CATEGORIES = {
@@ -315,8 +321,16 @@ def _is_candidate_finding(scanner_name: str, finding: Any) -> bool:
     return severity in {"MEDIUM", "HIGH", "CRITICAL"}
 
 
-def build_candidate_queue(recon: Any) -> Dict[str, Any]:
-    """Reconcile every lead currently attached to *recon* into one queue."""
+def build_candidate_queue(recon: Any, scan_complete: bool = False) -> Dict[str, Any]:
+    """Reconcile every lead currently attached to *recon* into one queue.
+
+    ``scan_complete`` is set by the worker at wrap-up of a finished
+    (not cancelled) scan: passive POSSIBLE/LIKELY observations then
+    terminalise as ``reported-unconfirmed`` instead of sitting queued
+    forever, while genuinely unresolved work (white-box candidates
+    awaiting dynamic confirmation, active POSSIBLE leads, blocked
+    templates, inconclusive hypotheses) stays incomplete.
+    """
     queue = CandidateQueue()
     scan_results = list(getattr(recon, "scan_results", []) or [])
     ran_scanners = {
@@ -340,6 +354,14 @@ def build_candidate_queue(recon: Any) -> Dict[str, Any]:
                 state, reason = "blocked", "static candidate has no target URL for dynamic confirmation"
             elif scanner_name == "whitebox":
                 state, reason = "queued", "static candidate awaiting dynamic confirmation"
+            elif scan_complete and (
+                    scanner_name in _PASSIVE_CATEGORIES
+                    or str(getattr(finding, "category", "") or "").lower()
+                    in _PASSIVE_CATEGORIES):
+                state, reason = (
+                    "reported-unconfirmed",
+                    "passive observation reported as-is; no decisive "
+                    "confirmation step exists in the pipeline")
             elif confidence == "LIKELY":
                 state, reason = "testing", "likely finding still lacks decisive proof"
             else:
@@ -455,6 +477,13 @@ def build_candidate_queue(recon: Any) -> Dict[str, Any]:
             elif scanner and scanner not in ran_scanners:
                 state = "discarded"
                 reason = reason or "check family not enabled in this run"
+            elif any(word in lowered for word in (
+                    "did not test", "not tested", "did not run",
+                    "not enabled")):
+                # The check never exercised this endpoint in this run;
+                # that is a settled negative-space record, not
+                # unfinished work blocking CI.
+                state = "discarded"
             else:
                 state = "blocked"
         else:

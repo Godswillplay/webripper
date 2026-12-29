@@ -1900,7 +1900,7 @@ def _scan_target(
                 from .candidates import build_candidate_queue, queue_is_incomplete
                 queue = getattr(report, "candidate_queue", None) or {}
                 if not queue:
-                    queue = build_candidate_queue(report)
+                    queue = build_candidate_queue(report, scan_complete=True)
                     report.candidate_queue = queue
                 if queue_is_incomplete(queue):
                     if not opts.quiet:

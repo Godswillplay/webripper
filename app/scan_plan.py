@@ -59,6 +59,12 @@ SCANNER_FAMILIES: Dict[str, str] = {
     # External tool wrappers
     "zap": "external",
     "external_tools": "external",
+    # Non-scanner traffic sources recorded in the exchange ledger
+    "crawler": "discovery",
+    "validator": "other",
+    "chains": "other",
+    "auth": "authz",
+    "imported": "discovery",
 }
 
 _FAMILY_ORDER = ("passive", "discovery", "active_vulns", "authz", "network", "external", "other")
@@ -350,8 +356,20 @@ def _extract_actual_requests(sr: ScanResult) -> int:
 def finalize_scan_plan(
     plan: Optional[Dict[str, Any]],
     scan_results: Iterable[ScanResult],
+    traffic_rows: Optional[Iterable[Any]] = None,
+    ledger_dropped: int = 0,
 ) -> Dict[str, Any]:
-    """Attach actual requests and elapsed time per scanner family to *plan*."""
+    """Attach actual requests and elapsed time per scanner family to *plan*.
+
+    Request counts are reconciled against the exchange ledger: a
+    scanner's actual is the larger of its self-reported metadata count
+    and the exchanges recorded under its name, and non-scanner traffic
+    (crawler, validator, chain verification, auth probes, imported
+    surface) is counted under its own source.  Self-reported metadata
+    alone undercounted true target traffic badly (most scanners report
+    nothing), so the ledger is the floor and the reconciled total is
+    what the report shows.
+    """
     result_plan = dict(plan) if isinstance(plan, dict) else {
         "profile": "",
         "surface": {},
@@ -360,42 +378,67 @@ def finalize_scan_plan(
     }
 
     by_scanner: Dict[str, Dict[str, Any]] = {}
-    by_family: Dict[str, Dict[str, Any]] = {}
-    total_reqs = 0
+    metadata_by_scanner: Dict[str, int] = {}
     total_time = 0.0
 
     for sr in scan_results:
         name = (getattr(sr, "scanner_name", "") or "").strip().lower()
         if not name:
             continue
-        fam = get_scanner_family(name)
-        act_reqs = _extract_actual_requests(sr)
         act_time = round(max(0.0, float(getattr(sr, "scan_time", 0.0) or 0.0)), 3)
+        metadata_by_scanner[name] = metadata_by_scanner.get(name, 0) + \
+            _extract_actual_requests(sr)
+        entry = by_scanner.setdefault(name, {
+            "family": get_scanner_family(name),
+            "actual_requests": 0,
+            "actual_time_seconds": 0.0,
+        })
+        entry["actual_time_seconds"] = round(
+            entry["actual_time_seconds"] + act_time, 3)
+        total_time += act_time
 
-        if name not in by_scanner:
-            by_scanner[name] = {
-                "family": fam,
-                "actual_requests": act_reqs,
-                "actual_time_seconds": act_time,
-            }
-        else:
-            by_scanner[name]["actual_requests"] += act_reqs
-            by_scanner[name]["actual_time_seconds"] = round(
-                by_scanner[name]["actual_time_seconds"] + act_time, 3
-            )
+    # Exchange-ledger counts per source: the floor for every scanner and
+    # the only count for non-scanner traffic (crawler/validator/chains/
+    # auth/imported), which metadata-only actuals silently dropped.
+    ledger_by_source: Dict[str, int] = {}
+    ledger_total = 0
+    for row in traffic_rows or ():
+        source = str(getattr(row, "source", "") or "unknown").strip().lower()
+        ledger_by_source[source] = ledger_by_source.get(source, 0) + 1
+        ledger_total += 1
+    for source in ledger_by_source:
+        by_scanner.setdefault(source, {
+            "family": get_scanner_family(source),
+            "actual_requests": 0,
+            "actual_time_seconds": 0.0,
+        })
 
-        fam_entry = by_family.setdefault(fam, {
+    by_family: Dict[str, Dict[str, Any]] = {}
+    total_reqs = 0
+    metadata_total = 0
+    for name, entry in by_scanner.items():
+        metadata_reqs = metadata_by_scanner.get(name, 0)
+        ledger_reqs = ledger_by_source.get(name, 0)
+        # Larger of the two: metadata catches unrecorded network probes
+        # (portscan), the ledger catches everything metadata forgot.
+        entry["actual_requests"] = max(metadata_reqs, ledger_reqs)
+        entry["metadata_requests"] = metadata_reqs
+        entry["ledger_requests"] = ledger_reqs
+        metadata_total += metadata_reqs
+        total_reqs += entry["actual_requests"]
+        fam_entry = by_family.setdefault(entry["family"], {
             "scanners": [],
             "actual_requests": 0,
             "actual_time_seconds": 0.0,
         })
-        if name not in fam_entry["scanners"]:
-            fam_entry["scanners"].append(name)
-        fam_entry["actual_requests"] += act_reqs
-        fam_entry["actual_time_seconds"] = round(fam_entry["actual_time_seconds"] + act_time, 3)
+        fam_entry["scanners"].append(name)
+        fam_entry["actual_requests"] += entry["actual_requests"]
+        fam_entry["actual_time_seconds"] = round(
+            fam_entry["actual_time_seconds"] + entry["actual_time_seconds"], 3)
 
-        total_reqs += act_reqs
-        total_time += act_time
+    # Rows dropped over the ledger cap were still real requests.
+    dropped = max(0, int(ledger_dropped or 0))
+    total_reqs += dropped
 
     ordered_families = {
         fam: by_family[fam]
@@ -406,14 +449,28 @@ def finalize_scan_plan(
         if fam not in ordered_families:
             ordered_families[fam] = val
 
+    # Traffic no in-process ledger can see: subprocess external tools and
+    # the ZAP daemon make their own requests.  Name them instead of
+    # presenting the reconciled total as exact when they ran.
+    unrecorded = sorted(
+        name for name in ("external_tools", "zap")
+        if name in metadata_by_scanner and not ledger_by_source.get(name))
+
     result_plan["actual"] = {
         "total_requests": total_reqs,
         "total_time_seconds": round(total_time, 3),
         "by_family": ordered_families,
         "by_scanner": by_scanner,
+        "reconciliation": {
+            "ledger_requests": ledger_total,
+            "ledger_dropped_over_cap": dropped,
+            "metadata_requests": metadata_total,
+            "reconciled_total_requests": total_reqs,
+            "by_source": dict(sorted(ledger_by_source.items())),
+            "unrecorded_sources": unrecorded,
+        },
     }
     return result_plan
-
 
 def format_scan_plan_estimate(plan: Dict[str, Any]) -> str:
     """Format pre-scan estimate per scanner family for CLI/log output."""

@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from .hypothesis import FAMILIES
+from .hypothesis import _FAMILY_KEYWORDS as _FINDING_FAMILY_KEYWORDS
 from .ledger import redact_url
 
 LANE_NAMES = ("auth", "api", "injection", "client", "business", "infra")
@@ -216,6 +217,11 @@ class LaneContext:
     authorized: bool = False
     auth_context: str = ""
     param: str = ""
+    # True when the objective was already terminal at dispatch time
+    # (generated from findings after its scanner ran): assigned for
+    # accounting so lane outcomes reconcile with the hypothesis
+    # ledger, but it never consumed lane budget or execution.
+    accounting_only: bool = False
     scratch: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -229,7 +235,8 @@ class LaneContext:
                 "lane_budget_remaining": self.lane_budget_remaining,
                 "scope_host": self.scope_host,
                 "authorized": self.authorized,
-                "auth_context": self.auth_context, "param": self.param}
+                "auth_context": self.auth_context, "param": self.param,
+                "accounting_only": self.accounting_only}
 
 
 @dataclass
@@ -302,9 +309,8 @@ class SpecialistOrchestrator:
                 if not objective_id or objective_id in self._assignments \
                         or objective_id in self._skipped:
                     continue
-                if str(getattr(hyp, "state", "pending")) not in (
-                        "pending", "testing"):
-                    continue
+                state = str(getattr(hyp, "state", "pending"))
+                accounting_only = state not in ("pending", "testing")
                 lane = self.registry.lane_for_family(
                     str(getattr(hyp, "check_family", "")))
                 if lane is None:
@@ -316,7 +322,9 @@ class SpecialistOrchestrator:
                 planned_req = self._lane_planned_requests.get(lane.name, 0)
                 planned_sec = self._lane_planned_seconds.get(lane.name, 0.0)
                 reason = ""
-                if lane.request_budget and \
+                if accounting_only:
+                    pass  # already settled: no budget gate, no execution
+                elif lane.request_budget and \
                         planned_req + est_requests > lane.request_budget:
                     reason = f"{lane.name} lane request budget exhausted"
                 elif lane.time_budget_seconds and \
@@ -337,10 +345,11 @@ class SpecialistOrchestrator:
                             priority=float(hyp.priority or 0.0))
                         self.lease_store.cancel(objective_id, reason=reason)
                     continue
-                self._lane_planned_requests[lane.name] = planned_req + est_requests
-                self._lane_planned_seconds[lane.name] = planned_sec + est_seconds
+                if not accounting_only:
+                    self._lane_planned_requests[lane.name] = planned_req + est_requests
+                    self._lane_planned_seconds[lane.name] = planned_sec + est_seconds
                 remaining = (lane.request_budget - planned_req - est_requests
-                             if lane.request_budget else None)
+                             if lane.request_budget and not accounting_only else None)
                 context = LaneContext(
                     lane=lane.name, objective_id=objective_id,
                     endpoint=redact_url(str(getattr(hyp, "endpoint", ""))),
@@ -357,7 +366,8 @@ class SpecialistOrchestrator:
                     authorized=bool(getattr(self.settings, "authorized", False)),
                     auth_context=str(getattr(
                         self.settings, "auth_context_name", "") or ""),
-                    param=str(getattr(hyp, "param", "") or ""))
+                    param=str(getattr(hyp, "param", "") or ""),
+                    accounting_only=accounting_only)
                 self._assignments[objective_id] = DispatchAssignment(
                     context=context, hypothesis=hyp)
                 assigned += 1
@@ -366,15 +376,36 @@ class SpecialistOrchestrator:
                         objective_id, "objective", lane=lane.name,
                         payload=context.to_dict(),
                         priority=context.priority)
+                    if accounting_only:
+                        # Settle the lease to match the hypothesis outcome
+                        # so the queue never shows phantom unfinished work.
+                        if state == "skipped":
+                            self.lease_store.cancel(
+                                objective_id,
+                                reason=str(getattr(hyp, "outcome_reason", "")
+                                           or "skipped"))
+                        else:
+                            owner = f"{lane.name}:{context.scanner}"
+                            if self.lease_store.claim_item(
+                                    objective_id, owner,
+                                    lease_seconds=self.lease_seconds):
+                                self.lease_store.complete(
+                                    objective_id, owner,
+                                    result={"scanner": context.scanner,
+                                            "lane": lane.name,
+                                            "outcome": state,
+                                            "accounting_only": True})
         return {"assigned": assigned, "skipped": skipped,
                 "total_assigned": len(self._assignments),
                 "total_skipped": len(self._skipped)}
 
-    def assignments_for_scanner(self, scanner: str) -> List[DispatchAssignment]:
+    def assignments_for_scanner(self, scanner: str,
+                                executable_only: bool = False) -> List[DispatchAssignment]:
         name = str(scanner or "").lower()
         return sorted(
             (a for a in self._assignments.values()
-             if a.context.scanner == name),
+             if a.context.scanner == name
+             and not (executable_only and a.context.accounting_only)),
             key=lambda a: (-a.context.priority, a.context.objective_id))
 
     def scanner_blocked(self, scanner: str) -> Optional[str]:
@@ -397,7 +428,7 @@ class SpecialistOrchestrator:
         never inherits another run's scratch state.
         """
         contexts: List[LaneContext] = []
-        for assignment in self.assignments_for_scanner(scanner):
+        for assignment in self.assignments_for_scanner(scanner, executable_only=True):
             base = assignment.context
             if self.lease_store is not None:
                 owner = f"{base.lane}:{base.scanner}"
@@ -423,7 +454,7 @@ class SpecialistOrchestrator:
         done = 0
         if self.lease_store is None:
             return 0
-        for assignment in self.assignments_for_scanner(scanner):
+        for assignment in self.assignments_for_scanner(scanner, executable_only=True):
             owner = f"{assignment.context.lane}:{assignment.context.scanner}"
             if self.lease_store.complete(
                     assignment.context.objective_id, owner,
@@ -436,7 +467,7 @@ class SpecialistOrchestrator:
         done = 0
         if self.lease_store is None:
             return 0
-        for assignment in self.assignments_for_scanner(scanner):
+        for assignment in self.assignments_for_scanner(scanner, executable_only=True):
             owner = f"{assignment.context.lane}:{assignment.context.scanner}"
             if self.lease_store.fail(
                     assignment.context.objective_id, owner,
@@ -449,7 +480,7 @@ class SpecialistOrchestrator:
         done = 0
         if self.lease_store is None:
             return 0
-        for assignment in self.assignments_for_scanner(scanner):
+        for assignment in self.assignments_for_scanner(scanner, executable_only=True):
             if self.lease_store.cancel(assignment.context.objective_id,
                                        reason=reason):
                 done += 1
@@ -468,6 +499,76 @@ class SpecialistOrchestrator:
 
     # -- result merge through the proof gate --------------------------------
 
+    def _finding_family(self, finding: Any) -> str:
+        """Classify a finding into a check family for lane attribution.
+
+        Lane ownership is by family, not by scanner: the access scanner
+        produces both header-trust (auth lane) and SSRF (injection lane)
+        findings, so falling back to the scanner's primary lane
+        misattributed every SSRF finding to auth.
+        """
+        meta = finding.metadata if isinstance(
+            getattr(finding, "metadata", None), dict) else {}
+        for value in (meta.get("check_family"), meta.get("candidate_kind"),
+                      meta.get("type"), getattr(finding, "category", "")):
+            family = str(value or "").strip().lower().replace("_", "-")
+            if family in FAMILIES:
+                return family
+        text = (f"{getattr(finding, 'category', '')} "
+                f"{getattr(finding, 'title', '')} "
+                f"{meta.get('type', '')}").lower()
+        # Longest keyword first so "stored xss" beats "xss" and
+        # "server-side request" beats generic "header" style matches.
+        best_family, best_len = "", 0
+        for family, keywords in _FINDING_FAMILY_KEYWORDS.items():
+            for keyword in keywords:
+                if keyword in text and len(keyword) > best_len:
+                    best_family, best_len = family, len(keyword)
+        return best_family
+
+    def _tag_finding(self, scanner: str, finding: Any,
+                     assignments: Sequence[DispatchAssignment],
+                     primary: Optional[SpecialistLane],
+                     enforce_receipt_gate: Any) -> Tuple[str, bool]:
+        if not isinstance(getattr(finding, "metadata", None), dict):
+            finding.metadata = {}
+        meta = finding.metadata
+        finding_path = urlsplit(str(getattr(finding, "url", "") or "")).path
+        family = self._finding_family(finding)
+        # Prefer objectives matching both endpoint and family; then any
+        # objective for the family on this endpoint from another scanner
+        # (late accounting assignments included); then path-only.
+        matched = [a for a in assignments
+                   if urlsplit(a.context.endpoint).path == finding_path
+                   and (not family or a.context.check_family == family)]
+        if not matched and family:
+            matched = [a for a in self._assignments.values()
+                       if urlsplit(a.context.endpoint).path == finding_path
+                       and a.context.check_family == family]
+        if not matched:
+            matched = [a for a in assignments
+                       if urlsplit(a.context.endpoint).path == finding_path]
+        family_lane = self.registry.lane_for_family(family) if family else None
+        lane_name = matched[0].context.lane if matched else (
+            family_lane.name if family_lane else (
+                primary.name if primary else "unassigned"))
+        meta["specialist_lane"] = lane_name
+        if family:
+            meta.setdefault("check_family", family)
+        if matched:
+            meta["objective_ids"] = [a.context.objective_id for a in matched]
+        downgraded = False
+        if enforce_receipt_gate is not None:
+            effective, reason, receipt_verified = enforce_receipt_gate(
+                finding, mutate=False)
+            meta["proof_gate"] = {
+                "effective_confidence": effective,
+                "downgrade_reason": reason,
+                "receipt_verified": receipt_verified,
+            }
+            downgraded = bool(reason)
+        return lane_name, downgraded
+
     def merge_result(self, scanner: str, result: Any) -> Dict[str, Any]:
         """Tag a scanner result's findings with lane/objectives + proof gate.
 
@@ -482,28 +583,10 @@ class SpecialistOrchestrator:
         except Exception:  # pragma: no cover - gate is in-tree
             enforce_receipt_gate = None  # type: ignore
         for finding in getattr(result, "findings", []) or []:
-            if not isinstance(getattr(finding, "metadata", None), dict):
-                finding.metadata = {}
-            meta = finding.metadata
-            finding_path = urlsplit(str(getattr(finding, "url", "") or "")).path
-            matched = [a for a in assignments
-                       if urlsplit(a.context.endpoint).path == finding_path]
-            lane_name = matched[0].context.lane if matched else (
-                primary.name if primary else "unassigned")
-            meta.setdefault("specialist_lane", lane_name)
-            if matched:
-                meta.setdefault("objective_ids",
-                                [a.context.objective_id for a in matched])
-            if enforce_receipt_gate is not None:
-                effective, reason, receipt_verified = enforce_receipt_gate(
-                    finding, mutate=False)
-                meta["proof_gate"] = {
-                    "effective_confidence": effective,
-                    "downgrade_reason": reason,
-                    "receipt_verified": receipt_verified,
-                }
-                if reason:
-                    downgraded += 1
+            lane_name, was_downgraded = self._tag_finding(
+                scanner, finding, assignments, primary, enforce_receipt_gate)
+            if was_downgraded:
+                downgraded += 1
             with self._lock:
                 self._lane_findings[lane_name] = \
                     self._lane_findings.get(lane_name, 0) + 1
@@ -512,6 +595,35 @@ class SpecialistOrchestrator:
                 "objectives": len(assignments),
                 "findings": len(getattr(result, "findings", []) or []),
                 "proof_gate_downgrades": downgraded}
+
+    def retag_findings(self, recon: Any) -> int:
+        """Re-tag every finding after final dispatch + validation.
+
+        Findings produced before their objective existed (late
+        hypotheses generated from findings) and findings whose
+        confidence changed in validation get correct lane/objective/
+        proof-gate metadata; lane finding counts are rebuilt from
+        scratch so nothing double-counts.
+        """
+        try:
+            from .validation.receipt import enforce_receipt_gate
+        except Exception:  # pragma: no cover - gate is in-tree
+            enforce_receipt_gate = None  # type: ignore
+        counts: Dict[str, int] = {}
+        tagged = 0
+        for result in getattr(recon, "scan_results", []) or []:
+            scanner = str(getattr(result, "scanner_name", "") or "").lower()
+            assignments = self.assignments_for_scanner(scanner)
+            primary = self.registry.lane_for_scanner(scanner)
+            for finding in getattr(result, "findings", []) or []:
+                lane_name, _ = self._tag_finding(
+                    scanner, finding, assignments, primary,
+                    enforce_receipt_gate)
+                counts[lane_name] = counts.get(lane_name, 0) + 1
+                tagged += 1
+        with self._lock:
+            self._lane_findings = counts
+        return tagged
 
     # -- summary -------------------------------------------------------------
 
@@ -543,6 +655,8 @@ class SpecialistOrchestrator:
                 "description": lane.description,
                 "families": sorted(lane.families),
                 "objectives": len(assigned),
+                "accounting_only_objectives": len(
+                    [a for a in assigned if a.context.accounting_only]),
                 "outcomes": dict(sorted(outcomes.items())),
                 "planned_requests": self._lane_planned_requests.get(lane.name, 0),
                 "planned_seconds": round(

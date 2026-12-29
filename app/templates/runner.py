@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 
+from ..ledger import recorded_urlopen
 from ..models import Finding, ProgressEvent, RipReport, RipperSettings, ScanResult, Severity
 from ..scanners.base import BaseScanner
 from ..validation.receipt import enforce_receipt_gate
@@ -519,7 +520,7 @@ class TemplateRunner:
         error_msg = ""
 
         try:
-            with opener.open(req, timeout=self.timeout) as resp:
+            with recorded_urlopen(req, opener=opener, timeout=self.timeout) as resp:
                 status_code = int(resp.status)
                 raw_bytes = resp.read(2 * 1024 * 1024)
                 for k, v in resp.headers.items():

@@ -25,6 +25,7 @@ from ..models import (
     ScanResult,
     Severity,
 )
+from ..ledger import aiohttp_trace_configs
 from .base import BaseScanner
 
 
@@ -254,6 +255,7 @@ class StoredXSSRescanner(BaseScanner):
         reported_keys: Set[tuple] = set()
 
         async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,
             headers=headers,

@@ -121,6 +121,9 @@ class ExposedFilesValidator(BaseValidator):
 
         if not sig_verified:
             finding.confidence = "POSSIBLE"
+            # Existence was observed; exposure was not proven.
+            finding.metadata["verified"] = False
+            finding.metadata["existence_only"] = True
             finding.metadata["validation_note"] = (
                 f"Path returned HTTP 200 but failed authentic content signature verification ({sig_detail})."
             )
@@ -293,8 +296,23 @@ class ExposedFilesValidator(BaseValidator):
         if dir_snippet:
             return True, "Directory Listing (Autoindex)", dir_snippet
 
-        # 7. Generic Sensitive File
-        if not is_html and len(body_stripped) > 20:
-            return True, "Non-HTML Plain Content", f"Size: {len(body_stripped)} bytes"
+        # 7. Specific sensitive-content signatures, any path: private
+        # keys, credential material and config secrets are proof of
+        # exposure wherever they appear.
+        secret_match = re.search(
+            r"(-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----|"
+            r"aws_secret_access_key\s*=|AKIA[0-9A-Z]{16}|"
+            r"(?:DB_PASS(?:WORD)?|SECRET_KEY|API_SECRET|PRIVATE_KEY)\s*[:=]\s*\S+|"
+            r"^[^:\s]+:\$(?:apr1|1|5|6|2[aby])\$[^:\s]+)",
+            body, re.IGNORECASE | re.MULTILINE)
+        if secret_match:
+            return True, "Sensitive Credential Material", secret_match.group(0)[:40]
 
-        return False, "Generic Path", "Generic HTML or empty content returned"
+        # 8. Endpoint existence is NOT a vulnerability proof.  A generic
+        # non-HTML 200 (e.g. an ordinary JSON API endpoint such as
+        # /checkout or /profile) only proves the endpoint exists, so it
+        # must never be upgraded to VERIFIED without a sensitive
+        # signature above.
+        return False, "Endpoint Existence Only", (
+            "Path returned HTTP 200 but no sensitive-content signature; "
+            "existence alone is not an exposed-file proof")

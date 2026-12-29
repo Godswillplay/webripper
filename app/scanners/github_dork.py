@@ -16,6 +16,7 @@ from urllib.parse import quote, urlparse
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from .base import BaseScanner, extract_base_domain
+from ..ledger import recorded_urlopen
 from ..models import Finding, ScanResult, Severity
 
 
@@ -205,9 +206,9 @@ class GitHubDorkScanner(BaseScanner):
         try:
             if proxy:
                 opener = build_opener(ProxyHandler({"http": proxy, "https": proxy}))
-                resp_ctx = opener.open(req, timeout=timeout)
+                resp_ctx = recorded_urlopen(req, opener=opener, timeout=timeout)
             else:
-                resp_ctx = urlopen(req, timeout=timeout)
+                resp_ctx = recorded_urlopen(req, timeout=timeout)
             with resp_ctx as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 return data.get("total_count", 0), data.get("items", []), False

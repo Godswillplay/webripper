@@ -425,7 +425,7 @@ def _render_candidate_queue_html(report: ReconReport) -> str:
         counts = summary.get("counts") or {}
         pills = "".join(
             f'<span class="badge" style="background:#334155">{_esc(state)}: {counts.get(state, 0)}</span>'
-            for state in ("queued", "testing", "exploited-or-confirmed", "blocked", "discarded"))
+            for state in ("queued", "testing", "exploited-or-confirmed", "blocked", "discarded", "reported-unconfirmed"))
         status = "complete" if summary.get("complete") else "INCOMPLETE — not a clean result"
         out += (
             '<p class="section-note">Static, template, scanner and hypothesis leads '

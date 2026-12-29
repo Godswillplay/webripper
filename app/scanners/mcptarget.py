@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 
+from ..ledger import recorded_urlopen
 from .base import BaseScanner
 from ..models import (
     Finding,
@@ -241,8 +242,8 @@ class MCPTargetScanner(BaseScanner):
 
         def _open_req(req: urllib.request.Request):
             if opener:
-                return opener.open(req, timeout=timeout)
-            return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+                return recorded_urlopen(req, opener=opener, timeout=timeout)
+            return recorded_urlopen(req, timeout=timeout, context=ctx)
 
         def _post_jsonrpc(
             post_url: str,

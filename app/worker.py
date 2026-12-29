@@ -708,7 +708,8 @@ class RipperWorker(threading.Thread):
                             vc_kwargs["auth_token"] = self.settings.auth_token
                         if "custom_cookies" in vc_sig.parameters:
                             vc_kwargs["custom_cookies"] = self.settings.custom_cookies
-                        chains = verify_attack_chains(chains, **vc_kwargs)
+                        with ledger_context(getattr(self, "_traffic_ledger", None), "chains"):
+                            chains = verify_attack_chains(chains, **vc_kwargs)
                     except Exception as vc_err:
                         self._on_progress(ProgressEvent(
                             event_type=EventType.LOG,
@@ -920,9 +921,24 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("white-box lane", exc)
+        # Scan-plan actuals are first finalized after the scanner phase,
+        # but validation / chain verification / external tools send more
+        # traffic afterwards.  Re-reconcile against the full ledger so
+        # the report total matches recorded exchanges.
+        try:
+            from .scan_plan import finalize_scan_plan
+            recon.scan_plan = finalize_scan_plan(
+                getattr(recon, "scan_plan", None),
+                recon.scan_results,
+                traffic_rows=getattr(ledger, "rows", []) or [],
+                ledger_dropped=getattr(ledger, "dropped", 0) or 0,
+            )
+        except Exception as exc:
+            _notice("scan plan reconciliation", exc)
         try:
             from .candidates import build_candidate_queue
-            recon.candidate_queue = build_candidate_queue(recon)
+            recon.candidate_queue = build_candidate_queue(
+                recon, scan_complete=not self._is_cancelled)
         except Exception as exc:
             _notice("candidate queue", exc)
         try:
@@ -953,6 +969,10 @@ class RipperWorker(threading.Thread):
                         planner.ledger.hypotheses, target_url=recon.url)
                 orchestrator.cancel_unfinished(
                     "cancelled" if self._is_cancelled else "scan complete")
+                # Late objectives (generated from findings) are now
+                # assigned; re-tag findings so lane/objective/proof-gate
+                # metadata matches the final ledger state.
+                orchestrator.retag_findings(recon)
             except Exception as exc:
                 _notice("specialist wrap-up", exc)
             try:
@@ -1059,10 +1079,11 @@ class RipperWorker(threading.Thread):
         active = self._auth_manager.active
         if not active.probe_url:
             return
-        is_valid, reauthed = self._auth_manager.ensure_valid(
-            active.name,
-            timeout=max(5.0, float(getattr(target_settings, "timeout", 10) or 10)),
-        )
+        with ledger_context(getattr(self, "_traffic_ledger", None), "auth"):
+            is_valid, reauthed = self._auth_manager.ensure_valid(
+                active.name,
+                timeout=max(5.0, float(getattr(target_settings, "timeout", 10) or 10)),
+            )
         if reauthed and is_valid:
             active.apply_to_settings(target_settings)
             self._on_progress(ProgressEvent(
@@ -1753,7 +1774,8 @@ class RipperWorker(threading.Thread):
                         probes=stored_probes,
                         recon=recon,
                     )
-                    rescan_result = rescanner.scan()
+                    with ledger_context(getattr(self, "_traffic_ledger", None), "stored_xss"):
+                        rescan_result = rescanner.scan()
                     recon.scan_results.append(rescan_result)
                     self._on_progress(ProgressEvent(
                         event_type=EventType.SCAN_COMPLETE,
@@ -1771,9 +1793,12 @@ class RipperWorker(threading.Thread):
         # Finalize scan plan with actual requests/time per scanner family
         try:
             from .scan_plan import finalize_scan_plan, format_scan_plan_actual
+            _ledger = getattr(self, "_traffic_ledger", None)
             recon.scan_plan = finalize_scan_plan(
                 getattr(recon, "scan_plan", None),
                 recon.scan_results,
+                traffic_rows=getattr(_ledger, "rows", []) or [],
+                ledger_dropped=getattr(_ledger, "dropped", 0) or 0,
             )
             if self._session_store is not None and self._session_id:
                 self._session_store.save_scan_plan(self._session_id, recon.scan_plan)

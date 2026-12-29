@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urlparse
 
+from ..ledger import record_exchange
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
 
@@ -315,6 +316,27 @@ class ScreenshotScanner(BaseScanner):
                     await context.set_extra_http_headers(extra_headers)
 
                 page = await context.new_page()
+
+                def _record_browser_response(resp: Any) -> None:
+                    # Browser traffic is target traffic too: count every
+                    # response in the exchange ledger (headers redacted
+                    # by the ledger itself).
+                    try:
+                        record_exchange(
+                            method=str(resp.request.method or "GET"),
+                            url=str(resp.url or ""),
+                            status=int(resp.status or 0),
+                            response_headers=dict(resp.headers or {}),
+                        )
+                    except Exception:
+                        pass
+
+                try:
+                    _on_result = page.on("response", _record_browser_response)
+                    if asyncio.iscoroutine(_on_result):
+                        _on_result.close()
+                except Exception:
+                    pass
 
                 # Scope Authorization header strictly to the target origin (avoid leaking to CDNs)
                 if auth_header_value and target_origin[0] and target_origin[1]:

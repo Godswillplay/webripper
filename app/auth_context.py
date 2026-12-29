@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
+from .ledger import recorded_urlopen
 from .models import Finding, RipperSettings
 
 VALID_AUTH_TYPES = frozenset({"none", "cookie", "header", "basic", "bearer"})
@@ -35,7 +36,7 @@ def _default_probe_fetcher(url: str, headers: Dict[str, str], timeout: float) ->
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with recorded_urlopen(req, timeout=timeout, context=ctx, source="auth") as resp:
             status = int(getattr(resp, "status", 200) or 200)
             resp_headers = {k: v for k, v in resp.headers.items()}
             body = resp.read().decode("utf-8", errors="replace")

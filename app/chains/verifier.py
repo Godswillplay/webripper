@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urljoin, urlparse
 
+from app.ledger import recorded_urlopen
 from app.models import AttackChain, AttackChainStep, Confidence, Finding, Severity
 
 
@@ -351,7 +352,7 @@ class ChainVerifier:
             opener = urllib.request.build_opener(*handlers)
             req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=safe_method)
 
-            with opener.open(req, timeout=self.timeout) as resp:
+            with recorded_urlopen(req, opener=opener, timeout=self.timeout, source="chains") as resp:
                 resp_obj.status = resp.status
                 resp_obj.final_url = resp.geturl() or url
                 resp_obj.headers = {k.lower(): v for k, v in resp.headers.items()}

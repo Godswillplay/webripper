@@ -795,9 +795,15 @@ class IntentPlanner:
                 endpoint_rows = [r for r in traffic_rows
                                  if r.source == hyp.scanner
                                  and _path_of(r.url) == _path_of(hyp.endpoint)]
-                endpoint_anomalies = [a for a in anomalies
-                                      if _path_of(getattr(a, "url", ""))
-                                      == _path_of(hyp.endpoint)]
+                # Anomalies only count against this hypothesis when its
+                # own scanner produced them; a 5xx from another scanner's
+                # probing (e.g. vulns hitting /item) must not strand a
+                # stored-xss/forms hypothesis as inconclusive.
+                endpoint_anomalies = [
+                    a for a in anomalies
+                    if _path_of(getattr(a, "url", "")) == _path_of(hyp.endpoint)
+                    and str(getattr(a, "scanner", "") or "").lower()
+                    in (hyp.scanner, f"validator:{hyp.scanner}")]
                 if endpoint_rows and all(r.status >= 500 or r.error
                                          for r in endpoint_rows):
                     hyp.state = "inconclusive"

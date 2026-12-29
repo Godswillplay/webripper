@@ -374,6 +374,134 @@ def record_exchange(**kwargs: Any) -> Optional[str]:
         return None
 
 
+class _RecordingResponse:
+    """urllib response wrapper that feeds the exchange ledger.
+
+    The row is recorded as soon as response headers arrive (so the
+    request is counted even if the caller never reads the body) and
+    body facts are amended as the caller reads, mirroring the aiohttp
+    trace behaviour.  All other attributes pass through untouched.
+    """
+
+    def __init__(self, resp: Any, row_id: Optional[str], started: float) -> None:
+        object.__setattr__(self, "_resp", resp)
+        object.__setattr__(self, "_row_id", row_id)
+        object.__setattr__(self, "_started", started)
+        object.__setattr__(self, "_hash", hashlib.sha256())
+        object.__setattr__(self, "_snippet", bytearray())
+        object.__setattr__(self, "_resp_bytes", 0)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_resp"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_resp"), name, value)
+
+    def __enter__(self) -> "_RecordingResponse":
+        resp = object.__getattribute__(self, "_resp")
+        if hasattr(resp, "__enter__"):
+            resp.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> Any:
+        self.close()
+        return False
+
+    def _amend(self) -> None:
+        ledger = current_ledger()
+        row_id = object.__getattribute__(self, "_row_id")
+        if ledger is not None and row_id:
+            ledger.amend_body(
+                row_id,
+                response_bytes=object.__getattribute__(self, "_resp_bytes"),
+                body_sha256=object.__getattribute__(self, "_hash").hexdigest()
+                if object.__getattribute__(self, "_resp_bytes") else "",
+                snippet=bytes(object.__getattribute__(self, "_snippet")),
+            )
+
+    def read(self, *args: Any, **kwargs: Any) -> Any:
+        data = object.__getattribute__(self, "_resp").read(*args, **kwargs)
+        if isinstance(data, (bytes, bytearray)) and data:
+            object.__setattr__(self, "_resp_bytes",
+                               object.__getattribute__(self, "_resp_bytes") + len(data))
+            object.__getattribute__(self, "_hash").update(bytes(data))
+            snippet = object.__getattribute__(self, "_snippet")
+            if len(snippet) < MAX_SNIPPET_CHARS:
+                snippet += bytes(data)[: MAX_SNIPPET_CHARS - len(snippet)]
+            self._amend()
+        return data
+
+    def close(self) -> None:
+        self._amend()
+        resp = object.__getattribute__(self, "_resp")
+        if hasattr(resp, "close"):
+            resp.close()
+
+
+def recorded_urlopen(req: Any, *, opener: Any = None, timeout: Any = None,
+                     context: Any = None, source: str = "",
+                     urlopen_fn: Any = None) -> Any:
+    """``urlopen``/``opener.open`` that records the exchange in the ledger.
+
+    Drop-in replacement for the urllib call sites (scanners, templates,
+    chain verifier, auth probe) that previously bypassed the ledger and
+    made request totals undercount true target traffic.  HTTPError /
+    URLError semantics are preserved exactly: the exchange is recorded
+    and the exception re-raised.
+    """
+    import urllib.error
+    import urllib.request
+
+    url = str(getattr(req, "full_url", "") or req or "")
+    method = "GET"
+    req_headers: Dict[str, Any] = {}
+    req_body = None
+    try:
+        method = str(req.get_method() or "GET")
+    except Exception:
+        pass
+    try:
+        req_headers = dict(req.header_items())
+    except Exception:
+        pass
+    req_body = getattr(req, "data", None)
+    started = time.perf_counter()
+
+    def _record(status: int, resp_headers: Any, error: str = "") -> Optional[str]:
+        headers: Dict[str, Any] = {}
+        try:
+            headers = dict(resp_headers.items()) if resp_headers is not None else {}
+        except Exception:
+            headers = {}
+        return record_exchange(
+            method=method, url=url, status=status, source=source,
+            request_body=req_body, request_headers=req_headers,
+            response_headers=headers,
+            elapsed_ms=(time.perf_counter() - started) * 1000.0,
+            error=error,
+        )
+
+    try:
+        if opener is not None:
+            resp = opener.open(req, timeout=timeout)
+        elif context is not None:
+            resp = (urlopen_fn or urllib.request.urlopen)(
+                req, timeout=timeout, context=context)
+        else:
+            resp = (urlopen_fn or urllib.request.urlopen)(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        _record(int(getattr(exc, "code", 0) or 0), getattr(exc, "headers", None))
+        raise
+    except Exception as exc:
+        _record(0, None, error=str(getattr(exc, "reason", exc))[:256])
+        raise
+    row_id = _record(int(getattr(resp, "status", 0) or 0),
+                     getattr(resp, "headers", None))
+    if current_ledger() is None:
+        return resp
+    return _RecordingResponse(resp, row_id, started)
+
+
 def aiohttp_trace_configs() -> list:
     """Trace configs that feed every aiohttp exchange into the ledger.
 

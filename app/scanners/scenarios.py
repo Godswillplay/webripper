@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 from .base import BaseScanner
 from ..cvss import CVSSScore
 from ..intelligence import get_engine, ScenarioRecipe
+from ..ledger import recorded_urlopen
 from ..models import Finding, ScanResult, Severity
 
 
@@ -117,12 +118,12 @@ class ScenarioScanner(BaseScanner):
                     if proxy:
                         proxy_handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
                         opener = urllib.request.build_opener(proxy_handler, urllib.request.HTTPSHandler(context=ctx))
-                        with opener.open(req, timeout=self._settings.timeout) as resp:
+                        with recorded_urlopen(req, opener=opener, timeout=self._settings.timeout) as resp:
                             status_code = resp.status
                             body = resp.read().decode("utf-8", errors="ignore")[:65536]
                             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                     else:
-                        with urlopen(req, timeout=self._settings.timeout, context=ctx) as resp:
+                        with recorded_urlopen(req, timeout=self._settings.timeout, context=ctx, urlopen_fn=urlopen) as resp:
                             status_code = resp.status
                             body = resp.read().decode("utf-8", errors="ignore")[:65536]
                             resp_headers = {k.lower(): v for k, v in resp.headers.items()}

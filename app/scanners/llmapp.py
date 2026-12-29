@@ -24,6 +24,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 import uuid
 
+from ..ledger import recorded_urlopen
 from .base import BaseScanner
 from ..models import (
     Finding,
@@ -321,12 +322,12 @@ class LLMAppScanner(BaseScanner):
                 t0 = time.perf_counter()
                 try:
                     if opener:
-                        with opener.open(req, timeout=timeout) as resp:
+                        with recorded_urlopen(req, opener=opener, timeout=timeout) as resp:
                             status_code = resp.status
                             resp_body = resp.read().decode("utf-8", errors="ignore")
                             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                     else:
-                        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                        with recorded_urlopen(req, timeout=timeout, context=ctx) as resp:
                             status_code = resp.status
                             resp_body = resp.read().decode("utf-8", errors="ignore")
                             resp_headers = {k.lower(): v for k, v in resp.headers.items()}

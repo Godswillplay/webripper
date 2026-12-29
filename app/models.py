@@ -706,6 +706,7 @@ class ReconReport:
     tool_commands: Dict[str, str] = field(default_factory=dict)  # tool -> manual command
     ai_summary: str = ""                                         # AI-generated threat narrative
     anomalies: List[Anomaly] = field(default_factory=list)       # non-vuln operational anomalies
+    scan_plan: Dict[str, Any] = field(default_factory=dict)      # estimated & actual requests/time per family
     unreachable: bool = False
     exchange_ledger: dict = field(default_factory=dict)
     coverage_ledger: dict = field(default_factory=dict)
@@ -796,6 +797,8 @@ class ReconReport:
         all_anom = self.all_anomalies
         if all_anom:
             d["anomalies"] = [a.to_dict() for a in all_anom]
+        if getattr(self, "scan_plan", None):
+            d["scan_plan"] = self.scan_plan
         return d
 
     def to_json(self, indent: int = 2) -> str:

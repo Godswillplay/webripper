@@ -149,6 +149,16 @@ class XSSValidator(BaseValidator):
         desc = (finding.description or "").lower()
         vuln_type = str(meta.get("vuln_type", "") or "").lower()
 
+        # Stored/permanent XSS is verified by post-submission render rescanning, not reflected GET replay
+        if (
+            meta.get("stored_xss") is True
+            or "stored" in vuln_type
+            or "persistent" in vuln_type
+            or "permanent xss" in vuln_type
+            or title.startswith("stored xss")
+        ):
+            return False
+
         if cat == "vulns":
             if vuln_type:
                 return "xss" in vuln_type or "cross-site scripting" in vuln_type

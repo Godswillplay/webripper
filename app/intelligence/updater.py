@@ -348,6 +348,140 @@ def get_intel_metadata(db_path: Optional[Union[str, Path]] = None) -> Dict[str, 
         conn.close()
 
 
+def check_intel_freshness(
+    db_path: Optional[Union[str, Path]] = None,
+    max_age_days: int = 14,
+    now: Optional[datetime] = None,
+    kev_json_path: Optional[Union[str, Path]] = None,
+    refresh_command: str = "py -m app.main intel update",
+) -> Dict[str, Any]:
+    """Check whether local intelligence data is older than ``max_age_days``.
+
+    Strictly offline — never downloads feeds. Inspects ``intel.db`` metadata
+    (``intel_version.updated_at``), the newest ``cisa_kev.date_added`` row, and
+    (when available) the bundled ``cisa_kev.json`` snapshot header.
+    """
+    resolved_db = resolve_intel_db_path(db_path)
+    is_default_db = resolved_db == _DEFAULT_INTEL_DB.resolve()
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    meta = get_intel_metadata(resolved_db)
+    last_updated = meta.get("updated_at")
+    kev_latest_date: Optional[str] = None
+    kev_version: Optional[str] = None
+    kev_date_released: Optional[str] = None
+
+    if resolved_db.exists():
+        try:
+            conn = sqlite3.connect(str(resolved_db), timeout=5.0)
+            try:
+                row = conn.execute("SELECT MAX(date_added) FROM cisa_kev").fetchone()
+                if row and row[0]:
+                    kev_latest_date = str(row[0]).strip()
+            except sqlite3.OperationalError:
+                pass
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    json_candidate: Optional[Path] = None
+    if kev_json_path is not None:
+        json_candidate = Path(kev_json_path)
+    elif is_default_db:
+        json_candidate = _DEFAULT_INTEL_DB.resolve().parent / "data" / "cisa_kev.json"
+
+    if json_candidate is not None and json_candidate.is_file():
+        try:
+            # Read only the top header fields to avoid loading the full catalog JSON
+            with open(json_candidate, "r", encoding="utf-8", errors="ignore") as fh:
+                head = fh.read(1024)
+            ver_m = re.search(r'"catalogVersion"\s*:\s*"([^"]+)"', head)
+            if ver_m:
+                kev_version = ver_m.group(1).strip()
+            rel_m = re.search(r'"dateReleased"\s*:\s*"([^"]+)"', head)
+            if rel_m:
+                kev_date_released = rel_m.group(1).strip()
+        except Exception:
+            pass
+
+    def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
+        if not value:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            if raw.endswith("Z"):
+                raw = raw[:-1] + "+00:00"
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d", "%Y.%m.%d"):
+            try:
+                return datetime.strptime(raw[:10], fmt).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+        return None
+
+    # Primary freshness timestamp: intel_version.updated_at; fallback to CISA KEV dates
+    checked_source = "intel_version.updated_at"
+    checked_dt = _parse_iso_dt(last_updated)
+    if checked_dt is None and kev_latest_date:
+        checked_source = "cisa_kev.date_added"
+        checked_dt = _parse_iso_dt(kev_latest_date)
+    if checked_dt is None and kev_date_released:
+        checked_source = "cisa_kev.json.dateReleased"
+        checked_dt = _parse_iso_dt(kev_date_released)
+    if checked_dt is None and kev_version:
+        checked_source = "cisa_kev.json.catalogVersion"
+        checked_dt = _parse_iso_dt(kev_version)
+
+    kev_label = kev_version or kev_latest_date or ""
+    age_days: Optional[int] = None
+    stale = False
+    warning: Optional[str] = None
+
+    if checked_dt is None:
+        stale = True
+        kev_part = f", CISA KEV {kev_label}" if kev_label else ""
+        warning = (
+            f"Intel data freshness could not be verified (missing/unversioned metadata{kev_part}). "
+            f"Run '{refresh_command}' to refresh (no auto-download during scans)."
+        )
+    else:
+        delta_days = (ref_now - checked_dt).total_seconds() / 86400.0
+        age_days = max(0, int(delta_days))
+        if delta_days > float(max_age_days):
+            stale = True
+            date_str = checked_dt.strftime("%Y-%m-%d")
+            kev_part = f", CISA KEV {kev_label}" if kev_label else ""
+            warning = (
+                f"Intel data is stale ({age_days} days old, max recommended {max_age_days} days; "
+                f"last updated {date_str}{kev_part}). "
+                f"Run '{refresh_command}' to refresh (no auto-download during scans)."
+            )
+
+    return {
+        "stale": stale,
+        "age_days": age_days,
+        "max_age_days": max_age_days,
+        "last_updated": last_updated,
+        "checked_source": checked_source if checked_dt is not None else "missing",
+        "kev_version": kev_version,
+        "kev_latest_date": kev_latest_date,
+        "kev_date_released": kev_date_released,
+        "refresh_command": refresh_command,
+        "database_path": str(resolved_db),
+        "warning": warning,
+    }
+
+
 def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[str, Any]]) -> int:
     """Ingest new or updated CISA KEV entries into cisa_kev and FTS search index."""
     cur = conn.cursor()

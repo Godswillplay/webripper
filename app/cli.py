@@ -100,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--identity-b-token", default="", help="Identity B bearer token for dual-identity BOLA testing")
     p.add_argument("--identity-a-tenant-marker", dest="identity_a_tenant_marker", default="", help="Tenant marker for Identity A in BOLA/BFLA checks")
     p.add_argument("--identity-b-tenant-marker", dest="identity_b_tenant_marker", default="", help="Tenant marker for Identity B in BOLA/BFLA checks")
+    p.add_argument("--bola", action="store_true", help="Enable BOLA/IDOR and BFLA authorization scanner (adjacent-ID checks run even without identities)")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
     p.add_argument("--llm", "--llmapp", dest="llmapp", action="store_true", help="Enable AI/LLM prompt injection canary scanner")
     p.add_argument("--mcp-target", dest="mcptarget", action="store_true", help="Enable MCP target auditor")
@@ -827,7 +828,13 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         identity_b_token=getattr(opts, "identity_b_token", "") or "",
         identity_a_tenant_marker=getattr(opts, "identity_a_tenant_marker", "") or "",
         identity_b_tenant_marker=getattr(opts, "identity_b_tenant_marker", "") or "",
-        scan_bola=bool(getattr(opts, "identity_a_cookie", "") or getattr(opts, "identity_a_token", "") or getattr(opts, "identity_b_cookie", "") or getattr(opts, "identity_b_token", "")),
+        scan_bola=bool(
+            getattr(opts, "bola", False)
+            or getattr(opts, "identity_a_cookie", "")
+            or getattr(opts, "identity_a_token", "")
+            or getattr(opts, "identity_b_cookie", "")
+            or getattr(opts, "identity_b_token", "")
+        ),
         scan_graphql=bool(getattr(opts, "graphql", False)),
         scan_llmapp=bool(getattr(opts, "llmapp", False)),
         scan_mcptarget=bool(getattr(opts, "mcptarget", False)),
@@ -882,6 +889,29 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
             "timestamp": time.time(),
         })
 
+        # Offline intel freshness check (never auto-downloads during scans)
+        intel_warning_printed = False
+        try:
+            from .intelligence.updater import check_intel_freshness
+            freshness = check_intel_freshness()
+            if freshness.get("stale") and freshness.get("warning"):
+                intel_warn_msg = freshness["warning"]
+                emit_stream({
+                    "event": "intel_stale",
+                    "target": url,
+                    "age_days": freshness.get("age_days"),
+                    "max_age_days": freshness.get("max_age_days"),
+                    "kev_version": freshness.get("kev_version"),
+                    "refresh_command": freshness.get("refresh_command"),
+                    "warning": intel_warn_msg,
+                    "timestamp": time.time(),
+                })
+                if not opts.quiet:
+                    print(_yellow(f"[!] WARNING: {intel_warn_msg}"), file=sys.stderr)
+                    intel_warning_printed = True
+        except Exception:
+            pass
+
         worker = RipperWorker(settings)
 
         # Track WAF and rate limit indicators
@@ -931,7 +961,7 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
             if event.event_type == EventType.PHASE_CHANGE:
                 print(f"\n{_bold(_cyan(f'[{event.phase}]'))}")
             elif event.event_type == EventType.LOG:
-                if opts.verbose:
+                if opts.verbose and not (intel_warning_printed and "intel data is stale" in (event.message or "").lower()):
                     print(f"  {_dim(event.message)}")
             elif event.event_type == EventType.SCAN_FINDING:
                 f = event.finding
@@ -1037,7 +1067,8 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                         break
 
         if not opts.quiet:
-            verified_findings = [f for f in all_findings if getattr(f, "confidence", "") == "VERIFIED"]
+            from .report import _effective_confidence
+            verified_findings = [f for f in all_findings if _effective_confidence(f)[0] == "VERIFIED"]
             print(f"\n{_bold('Scan Complete')} ({elapsed:.1f}s)")
             print(f"  {_red(f'CRITICAL: {crit}')}  {_red(f'HIGH: {high}')}  "
                   f"{_yellow(f'MEDIUM: {med}')}  LOW: {low}  INFO: {info}")
@@ -1077,6 +1108,7 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         # Generate JSON report
         if out_json:
             import json as json_mod
+            from .report import _normalize_finding_for_report, build_findings_summary
             os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
             risk_score_val = getattr(report, "risk_score", "N/A")
             if not isinstance(risk_score_val, (str, int, float, bool)):
@@ -1089,36 +1121,22 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                 elif isinstance(ch, dict):
                     chains_export.append(ch)
 
+            findings_summary = build_findings_summary(all_findings)
             exported_findings = []
             for f in all_findings:
+                item = _normalize_finding_for_report(f, evidence_max_len=500)
                 meta_clean = {}
-                for k, v in (f.metadata or {}).items():
+                for k, v in (item.get("metadata") or {}).items():
                     if k == "proof":
                         continue
                     if isinstance(v, (str, int, float, bool, dict, list)):
                         meta_clean[k] = v
-
-                item = {
-                    "severity": f.severity.value,
-                    "category": f.category,
-                    "title": f.title,
-                    "description": f.description,
-                    "evidence": f.evidence[:500] if f.evidence else "",
-                    "url": getattr(f, "url", "") or "",
-                    "file_path": getattr(f, "file_path", "") or "",
-                    "line_number": int(getattr(f, "line_number", 0) or 0),
-                    "remediation": getattr(f, "remediation", "") or "",
-                    "poc_curl": getattr(f, "poc_curl", "") or "",
-                    "confidence": f.confidence.value if hasattr(f.confidence, "value") else str(getattr(f, "confidence", "POSSIBLE")),
-                    "metadata": meta_clean,
-                }
-                # Preserve proof artifact for verified findings
-                if f.metadata and "proof" in f.metadata:
-                    item["proof"] = f.metadata["proof"]
-                    item["proof_attached"] = True
-                    meta_clean["proof"] = f.metadata["proof"]
+                if "proof" in item:
+                    meta_clean["proof"] = item["proof"]
                     meta_clean["proof_attached"] = True
-
+                else:
+                    meta_clean["proof_attached"] = False
+                item["metadata"] = meta_clean
                 exported_findings.append(item)
 
             data = {
@@ -1127,10 +1145,8 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                 "elapsed_seconds": round(elapsed, 1),
                 "risk_score": risk_score_val,
                 "finding_count": len(all_findings),
-                "verified_count": sum(
-                    1 for f in all_findings
-                    if (f.confidence.value if hasattr(f.confidence, "value") else str(getattr(f, "confidence", ""))) == "VERIFIED"
-                ),
+                "verified_count": findings_summary["counts_by_confidence"]["VERIFIED"],
+                "findings_summary": findings_summary,
                 "attack_chains": chains_export,
                 "findings": exported_findings,
             }

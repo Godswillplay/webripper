@@ -86,6 +86,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional Bearer token for authenticated reconnaissance"
                 },
+                "scan_bola": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable BOLA/IDOR and BFLA authorization scanner (adjacent-ID checks run even without identities)"
+                },
                 "scan_graphql": {
                     "type": "boolean",
                     "default": False,
@@ -312,6 +317,7 @@ def _handle_scan(args: Dict[str, Any]) -> str:
         depth = 1 if profile == "quick" else (3 if profile == "aggressive" else 2)
 
     authorized = bool(args.get("authorized", False) or args.get("explicit_authorization", False))
+    scan_bola = bool(args.get("scan_bola", False))
     scan_graphql = bool(args.get("scan_graphql", False))
     scan_llmapp = bool(args.get("scan_llmapp", False))
     scan_mcptarget = bool(args.get("scan_mcptarget", False))
@@ -323,6 +329,7 @@ def _handle_scan(args: Dict[str, Any]) -> str:
     active_requested = (
         any(s in active_scanners for s in ("vulns", "bola", "mcptarget", "graphql", "llmapp"))
         or profile in ("standard", "aggressive")
+        or scan_bola
         or scan_graphql
         or scan_llmapp
         or scan_mcptarget
@@ -352,6 +359,7 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             authorized=authorized,
             auth_cookie=auth_cookie,
             auth_token=auth_token,
+            scan_bola=scan_bola,
             scan_graphql=scan_graphql,
             scan_llmapp=scan_llmapp,
             scan_mcptarget=scan_mcptarget,

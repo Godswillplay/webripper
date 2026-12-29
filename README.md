@@ -119,24 +119,24 @@ WebRipper Recon 5.0 executes 24 specialized Python audit scanners plus external 
 | **01** | `scenarios.py` | Intelligence | Targeted bug bounty canary probes via FTS5 database matching detected tech stacks. |
 | **02** | `tech.py` | Perimeter | Fingerprints CMSs, web frameworks, CDNs, servers, and passive Favicon MD5 hashes. |
 | **03** | `secrets.py` | AppSec | Shannon entropy analysis & 30+ regexes for AWS, Google, GitHub, JWT, Stripe, SSH keys. |
-| **04** | `endpoints.py` | API Recon | Discovers REST, GraphQL, WebSocket, and Next.js routes in minified JS and source files. |
+| **04** | `endpoints.py` | API Recon | Discovers REST, GraphQL, WebSocket, and Next.js routes plus OpenAPI/Swagger (JSON/YAML with local `$ref`), HTML form actions/fields, link query params, response JSON keys, `Allow` methods, and inferred path params. Fetches discovered endpoints when `scan_paths` is enabled on non-`quick` profiles. |
 | **05** | `javascript.py` | Client-Side | Static taint analysis for DOM XSS sinks (`eval`, `innerHTML`, `document.write`). |
-| **06** | `forms.py` | Auth / CSRF | Audits HTML `<form>` tags for plaintext transmission, missing CSRF tokens, weak inputs. |
+| **06** | `forms.py` | Auth / CSRF | Audits HTML `<form>` tags for plaintext transmission, missing CSRF tokens, file uploads, external actions, and hidden/readonly sensitive fields; passively inspects downloaded OpenAPI/Swagger and JSON Schema documents for client-supplied price/total/amount/role-like fields (no mutation requests). |
 | **07** | `cookies.py` | Session Sec | Verifies `Set-Cookie` attributes (`HttpOnly`, `Secure`, `SameSite`, prefix rules). |
 | **08** | `cves.py` | Known CVEs | Cross-references identified software versions with public CVE and exploit databases. |
 | **09** | `headers.py` | Perimeter | Evaluates `HSTS`, `CSP`, `X-Frame-Options`, `Permissions-Policy`, and security headers. |
-| **10** | `cors.py` | Origin Audit | Probes origin reflection with credentials (`Origin: https://evil.com` and `null`). |
+| **10** | `cors.py` | Origin Audit | Discovers candidate URLs from captured requests, prior `endpoints`/`paths` findings, direct JS/HTML route extraction, and crawled pages (prioritizing API/JSON paths, skipping static extensions, scope-guarded, capped at 30 URLs). Probes attacker and `null` `Origin` headers; `CORSValidator` marks `VERIFIED` only on dynamic origin reflection with `Access-Control-Allow-Credentials: true`. |
 | **11** | `tls.py` | Cryptography | Checks certificate expiration, self-signed chains, and deprecated TLS 1.0/1.1 protocols. |
 | **12** | `dns.py` | DNS / OSINT | Resolves A, AAAA, MX, TXT, SPF, CNAME records; detects dangling CNAME pointers. |
 | **13** | `portscan.py` | TCP Perimeter | Non-blocking socket port scanner (ports 21–8443) with HTTP active banner grabbing. |
 | **14** | `waf.py` | WAF Profiling | Fingerprints Cloudflare, AWS WAF, Akamai, Imperva, ModSecurity, and Fastly. |
 | **15** | `subdomains.py`| Host Discovery| Resolves curated high-value subdomains (`api`, `dev`, `stage`, `admin`, `vpn`, `auth`). |
-| **16** | `paths.py` | Sensitive Paths| Probes for exposed `.env`, `.git`, `backup.sql`, `phpinfo.php`, `/admin`, `.DS_Store`. |
+| **16** | `paths.py` | Sensitive Paths| Probes for exposed `.env`, `.git`, `backup.sql`, `phpinfo.php`, `/admin`, `.DS_Store` with soft-404/SPA catch-all filtering; detects web server directory listings (`Index of /`, `Directory listing for /`, `Parent Directory` links) in both active probes and crawled HTML pages (ignoring JSON bodies). |
 | **17** | `vulns.py` | Active Injections| Non-destructive canary injection probes for Reflected XSS, SQLi errors, Open Redirects, SSRF. |
 | **18** | `github_dork.py`| OSINT | Generates targeted GitHub search dork URLs to locate external repository leaks. |
 | **19** | `emails.py` | OSINT | Extracts corporate email addresses, author metadata, and contact directories. |
 | **20** | `screenshots.py`| Visual Recon | Captures high-resolution full-page PNG screenshots via Playwright. |
-| **21** | `bola.py` | AuthZ / IDOR | Dual-identity differential replay for BOLA/IDOR and BFLA (`--identity-a-*`/`--identity-b-*`). |
+| **21** | `bola.py` | AuthZ / IDOR | Dual-identity differential replay for BOLA/IDOR and BFLA (`--identity-a-*`/`--identity-b-*`), plus adjacent numeric ID (`id-1`/`id+1`) checking against a not-found baseline (runs when `--bola`/`scan_bola=True` even without configured identities; capped at 25 path shapes). |
 | **22** | `graphql.py` | API Security | GraphQL introspection, field-suggestion schema recovery, depth & batching checks. |
 | **23** | `llmapp.py` | AI Security | Prompt injection canary verification (`WR_CANARY_*`) on LLM/chat endpoints (`--llm`). |
 | **24** | `mcptarget.py` | Agent Sec | Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`). |
@@ -305,8 +305,13 @@ python -m app.mcp
 | `--timeout` | Integer | `30` | Socket and HTTP request timeout in seconds. |
 | `--delay` | Float | `0.0` | Injected delay between requests (seconds) for rate limit evasion. |
 | `--scanners` | Comma-List | All | Filter scanners (e.g. `secrets,headers,scenarios,endpoints`). |
+| `--bola` | Flag | `False` | Enables BOLA/IDOR & BFLA scanner (`bola.py`); runs adjacent-ID check even without identities. |
+| `--graphql` | Flag | `False` | Enables GraphQL schema & authorization auditor (`graphql.py`). |
+| `--llm`, `--llmapp` | Flag | `False` | Enables AI/LLM prompt injection canary scanner (`llmapp.py`). |
+| `--mcp-target` | Flag | `False` | Enables Model Context Protocol target auditor (`mcptarget.py`). |
 | `--no-scenarios` | Flag | `False` | Disables Scanner #21 (vulnerability scenario canary probes). |
 | `--no-tools` | Flag | `False` | Disables external tool execution (Nmap, Nuclei, SQLmap). |
+| `--no-dedup` | Flag | `False` | Disables SimHash clustering and cross-scanner header/cookie deduplication. |
 | `--cookie` | String | None | Session cookie string for authenticated audits. |
 | `--token` | String | None | Bearer token for authenticated API audits. |
 | `--header` | String | None | Custom HTTP header (format `'Name: Value'`, repeatable). |
@@ -395,6 +400,11 @@ Every verified finding contains a machine-checkable proof object:
 }
 ```
 
+### Report Quality & External Tool Detector Honesty
+* **Confidence-Grouped Report Summary**: Both HTML (`#findings-summary`) and JSON (`findings_summary`) reports start with a summary grouped by confidence (`VERIFIED` → `LIKELY` → `POSSIBLE` → `INFO`) with an explicit `proof_attached` indicator on every entry.
+* **Proof Enforcement at Report Time**: A finding is reported as `VERIFIED` only when a non-empty `metadata["proof"]` artifact is attached (and `VERIFIED` findings always include both `proof` and non-empty `evidence` fields). Any finding claiming `VERIFIED` without proof is downgraded to `POSSIBLE` in the report with `downgraded_from: "VERIFIED"` and `downgrade_reason: "missing_proof"`.
+* **Honest External Tool Detection (`app/tools/detector.py`)**: Tools with a `check_args` version command are reported as `installed` **only** when that version command executes and exits with code `0` within 5 seconds (resolving interpreters for `.py`/`.pl`/`.jar`/`.bat`/`.cmd` scripts). Failures (missing binary, timeout, missing interpreter, non-zero exit) record the exact reason in `ToolStatus.reason`. Portable files without `check_args` (e.g., Burp JAR) only verify file existence.
+
 ### Validator Capabilities:
 * **XSS**: Headless DOM canary execution verification. Degrades gracefully to `POSSIBLE` when headless browser is unavailable.
 * **SQLi**: Two-stage validation combining database dialect syntax error delta and deterministic boolean-blind timing differential ($\ge 2.5\times$ baseline threshold).
@@ -412,7 +422,8 @@ Eliminates repetitive finding spam across templated paths using a deterministic 
 
 1. **Normalized URL Shapes**: Converts `/users/123/profile` and `/users/456/profile` to normalized structural shapes (`/users/{num}/profile`).
 2. **Hamming Distance $\le 4$ Clustering**: Groups similar parameter variants across thousands of pages into a single finding with all URLs indexed under `metadata["grouped_locations"]`.
-3. **Duplicate Risk Scorer**: Queries local `intel.db` FTS5 tables across HackerOne disclosures, CVEs, and known public templates. Flags findings with `HIGH_DUPLICATE_RISK` and warns when unverified (`NO_PROOF_ATTACHED`).
+3. **Cross-Scanner Header/Cookie Deduplication**: `deduplicate_scan_results()` removes duplicate security-header and cookie findings referring to the same URL and issue across `ScanResult` objects when `enable_dedup=True`.
+4. **Duplicate Risk Scorer**: Queries local `intel.db` FTS5 tables across HackerOne disclosures, CVEs, and known public templates. Flags findings with `HIGH_DUPLICATE_RISK` and warns when unverified (`NO_PROOF_ATTACHED`).
 
 ---
 
@@ -429,6 +440,7 @@ python -m app.main https://target.com \
 ```
 
 * **Object Replay**: Crawls application objects as Identity A (numeric IDs, UUIDs, tenant routes) and replays identical requests as Identity B and Unauthenticated.
+* **Adjacent-ID Check (No Dual Identities Required)**: When `--bola` (`scan_bola=True` or `--scanners bola`) is enabled without identity credentials, `BOLAScanner` skips identity-based BOLA/BFLA replay and runs only the adjacent numeric ID check (`id-1`/`id+1` compared against an `orig_id + 999999999` not-found baseline, capped at 25 deduplicated `<resource>/{id}` path shapes).
 * **Leakage Detection**: Flags BOLA when Identity B successfully reads Identity A's data, verified by body similarity ($\ge 85\%$) and tenant marker leakage.
 * **BFLA Auditing**: Replays Identity A's privileged/admin routes as Identity B to verify broken function-level authorization.
 
@@ -493,6 +505,8 @@ python -m app.main intel dismiss <rule_id>
 # Fetch live delta updates for local CVE and threat intelligence database
 python -m app.main intel update
 ```
+
+> **Intel Freshness Warning**: At scan startup, WebRipper checks `intel.db` metadata (`intel_version.updated_at`), falling back to `cisa_kev.date_added` and the bundled `cisa_kev.json` snapshot header (`catalogVersion` / `dateReleased`). If the data is older than 14 days (or metadata is missing), scan startup emits a clear warning naming the refresh command (`py -m app.main intel update`) and **never auto-downloads** during scans.
 
 ---
 

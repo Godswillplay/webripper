@@ -710,6 +710,15 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Business-logic checks are state-changing (cart/profile): opt-in only.
+        if getattr(cfg, "scan_business_logic", False) or \
+                active_set & {"business_logic", "business", "logic"}:
+            try:
+                from .scanners.business import BusinessLogicScanner
+                scanners.append(BusinessLogicScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         if cfg.scan_javascript:
             try:
                 from .scanners.javascript import JavaScriptScanner
@@ -864,6 +873,8 @@ class RipperWorker(threading.Thread):
                 "mcp": "mcptarget",
                 "mcp-target": "mcptarget",
                 "ports": "portscan",
+                "business": "business_logic",
+                "logic": "business_logic",
             }
             normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [

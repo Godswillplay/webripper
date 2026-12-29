@@ -3,6 +3,7 @@
 Local fixtures only: temp dirs, loopback servers, fake SSH transport.
 """
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -12,10 +13,11 @@ from app.approvals import ApprovalGate, classify_action
 from app.ledger import TrafficLedger
 from app.live_redteam import (
     C2Agent, C2Listener, CleanupRegistry, LiveContext, LocalSession,
-    SSHSession, TargetAllowlist, WinRMSession, encoding_chains,
-    install_persistence, parse_privesc_output, remove_persistence,
-    run_credential_audit, run_lateral_ssh, run_live_evasion,
-    run_live_redteam, run_privesc_checks,
+    SSHSession, TargetAllowlist, WinRMSession, _default_live_command,
+    _default_shell, _privesc_commands_for, _shell_argv, _shell_kind,
+    encoding_chains, install_persistence, parse_privesc_output,
+    remove_persistence, run_credential_audit, run_lateral_ssh,
+    run_live_evasion, run_live_redteam, run_privesc_checks,
 )
 from app.models import RipperSettings
 from app.universal import KillSwitch, KillSwitchEngaged, run_universal_lanes
@@ -83,25 +85,48 @@ def test_dry_run_is_default_and_plans_only(tmp_path):
 
 # --- sessions ---------------------------------------------------------------
 
+def _shell_commands(session, target):
+    """(cd, pwd, set-var, echo-var, sleep) in the session's dialect."""
+    if session.shell_kind == "powershell":
+        return (f"Set-Location '{target}'", "(Get-Location).Path",
+                "$exit_code_check = 3", "echo $exit_code_check",
+                "Start-Sleep -Seconds 5")
+    if session.shell_kind == "cmd":
+        return (f'cd /d "{target}"', "cd", "set exit_code_check=3",
+                "echo %exit_code_check%", "timeout /t 5 /nobreak >nul")
+    return (f"cd {target} && pwd", "pwd", "exit_code_check=3",
+            "echo $exit_code_check", "sleep 5")
+
+
 def test_local_session_persistent_recording_replay(tmp_path):
     ctx = live_ctx(tmp_path)
     ledger = TrafficLedger()
     recording = tmp_path / "rec.jsonl"
     session = LocalSession(ctx, cwd=str(tmp_path), ledger=ledger,
                            recording_path=str(recording))
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    cd_cmd, pwd_cmd, set_cmd, echo_cmd, _ = _shell_commands(
+        session, subdir)
     try:
-        assert session.execute("cd /tmp && pwd").stdout.strip() == "/tmp"
+        session.execute(cd_cmd)
         # state persists across commands (tmux-like)
-        assert session.execute("pwd").stdout.strip() == "/tmp"
-        result = session.execute("echo hello; exit_code_check=3; "
-                                 "echo $exit_code_check")
+        out = session.execute(pwd_cmd).stdout.strip()
+        assert os.path.normcase(out) == os.path.normcase(str(subdir))
+        session.execute(set_cmd)
+        result = session.execute("echo hello")
         assert "hello" in result.stdout and result.exit_code == 0
+        assert session.execute(echo_cmd).stdout.strip() == "3"
         queued = session.submit("echo queued")
         assert "queued" in queued.get(timeout=10).stdout
         replayed = session.replay([{"command": "echo replayed"}])
         assert "replayed" in replayed[0].stdout
+        # shell death is recovered transparently on the next command
+        session.execute("exit")
+        assert "back" in session.execute("echo back").stdout
     finally:
         session.close()
+        session.close()  # close is idempotent, never raises
     assert recording.exists()
     lines = recording.read_text().strip().splitlines()
     assert len(lines) >= 4
@@ -112,8 +137,11 @@ def test_local_session_timeout_and_dry_run(tmp_path):
     ctx = live_ctx(tmp_path)
     session = LocalSession(ctx, cwd=str(tmp_path))
     try:
-        result = session.execute("sleep 5", timeout=0.3)
+        sleep_cmd = _shell_commands(session, tmp_path)[4]
+        result = session.execute(sleep_cmd, timeout=0.3)
         assert result.timed_out
+        # session recovers after a timeout kill
+        assert "alive" in session.execute("echo alive").stdout
     finally:
         session.close()
     dry = LocalSession(live_ctx(tmp_path, dry_run=True), cwd=str(tmp_path))
@@ -329,6 +357,98 @@ def test_live_evasion_against_fixture(tmp_path):
         server.server_close()
 
 
+# --- Windows compatibility ---------------------------------------------------
+
+def test_default_shell_never_picks_wsl_bash_on_windows():
+    found = {
+        "bash": r"C:\Windows\System32\bash.exe",
+        "powershell": r"C:\Windows\System32\WindowsPowerShell"
+                      r"\v1.0\powershell.exe",
+    }
+    shell, kind = _default_shell("nt", which=found.get, environ={})
+    assert kind == "powershell" and shell.endswith("powershell.exe")
+    # pwsh preferred over Windows PowerShell
+    shell, kind = _default_shell(
+        "nt", which=lambda c: r"C:\Program Files\PowerShell\7\pwsh.exe"
+        if c == "pwsh" else found.get(c), environ={})
+    assert kind == "powershell" and shell.endswith("pwsh.exe")
+    # no PowerShell -> cmd.exe via COMSPEC, still never bash
+    shell, kind = _default_shell(
+        "nt", which=lambda c: found.get("bash") if c == "bash" else None,
+        environ={"COMSPEC": r"C:\Windows\System32\cmd.exe"})
+    assert (shell, kind) == (r"C:\Windows\System32\cmd.exe", "cmd")
+    # POSIX unchanged
+    assert _default_shell("posix", which=lambda c: "/bin/" + c,
+                          environ={}) == ("/bin/bash", "posix")
+    assert _shell_kind(r"C:\Windows\System32\cmd.exe") == "cmd"
+    assert _shell_kind("/usr/bin/pwsh") == "powershell"
+    assert _shell_kind("/bin/bash") == "posix"
+    argv = _shell_argv("powershell.exe", "powershell")
+    assert "-EncodedCommand" in argv and "-NoProfile" in argv
+    assert _shell_argv("cmd.exe", "cmd") == ["cmd.exe", "/Q"]
+    assert _default_live_command("winrm") == "whoami; hostname"
+    assert _default_live_command("ssh") == "id; hostname"
+
+
+def test_windows_privesc_commands_and_parsers(tmp_path):
+    ctx = live_ctx(tmp_path)
+    for shell, kind in ((r"C:\Windows\System32\WindowsPowerShell"
+                         r"\v1.0\powershell.exe", "powershell"),
+                        (r"C:\Windows\System32\cmd.exe", "cmd")):
+        session = LocalSession(ctx, cwd=str(tmp_path), shell=shell)
+        assert session.shell_kind == kind
+        assert session.platform == "windows"
+        commands = _privesc_commands_for(session)
+        assert "whoami /priv" in commands.values()
+        assert not any("sudo" in c or "uname" in c
+                       for c in commands.values())
+        session.close()
+    assert parse_privesc_output(
+        "privileges",
+        "SeImpersonatePrivilege  Impersonate a client  Enabled\n"
+        "SeDebugPrivilege  Debug programs  Disabled")
+    assert not parse_privesc_output(
+        "privileges", "SeDebugPrivilege  Debug programs  Disabled")
+    assert parse_privesc_output(
+        "groups", r"BUILTIN\Administrators  Alias  S-1-5-32-544")
+    assert parse_privesc_output(
+        "writable",
+        "C:\\Program Files BUILTIN\\Users:(I)(OI)(CI)(RX)\n"
+        "                  Everyone:(OI)(CI)(M)")
+    assert not parse_privesc_output(
+        "writable",
+        r"C:\Program Files BUILTIN\Users:(I)(OI)(CI)(RX)")
+    assert parse_privesc_output(
+        "alwaysinstallelevated",
+        "    AlwaysInstallElevated    REG_DWORD    0x1")
+    assert parse_privesc_output(
+        "stored_credentials", "    Target: Domain:target=server")
+    assert parse_privesc_output(
+        "services", r"VulnSvc :: C:\Program Files\Vuln App\svc.exe")
+
+
+def test_windows_privesc_live_fake_session(tmp_path):
+    outputs = {
+        "whoami /priv": "SeImpersonatePrivilege  Impersonate  Enabled",
+        "whoami /groups": r"BUILTIN\Administrators  Alias  S-1-5-32-544",
+    }
+    seen = []
+
+    def fake(argv, timeout):
+        seen.append(argv[-1])
+        return 0, outputs.get(argv[-1], ""), ""
+
+    ctx = live_ctx(tmp_path)
+    session = WinRMSession(ctx, "lab.example.com", transport_fn=fake)
+    result = run_privesc_checks(
+        ctx, session, checks=("privileges", "groups", "sudo"))
+    titles = [f.title for f in result.findings]
+    assert any("Dangerous token privileges" in t for t in titles)
+    assert any("Administrators" in t for t in titles)
+    assert result.metadata["platform"] == "windows"
+    assert "sudo -n -l 2>&1" not in seen  # POSIX check skipped on Windows
+
+
 # --- orchestration -------------------------------------------------------------
 
 def test_run_live_redteam_settings_dry_and_execute(tmp_path):
@@ -381,3 +501,63 @@ def test_universal_lanes_include_live(tmp_path):
     # token never serialized
     settings.live_c2_token = "super-secret-token"
     assert "super-secret-token" not in json.dumps(settings.to_dict())
+
+
+@pytest.mark.skipif(os.name == "nt",
+                    reason="fake shell scripts use POSIX shebangs; "
+                           "real PowerShell/cmd are exercised on Windows")
+def test_windows_shell_protocols_via_fake_shells(tmp_path):
+    """Python-side marker protocol for PowerShell wrapper + cmd.exe."""
+    ctx = live_ctx(tmp_path)
+    fake_ps = tmp_path / "powershell.exe"
+    fake_ps.write_text(
+        "#!/usr/bin/env python3\n"
+        "import base64, subprocess, sys\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == '__WR_EXIT__':\n"
+        "        break\n"
+        "    if line.startswith('__WR_EXEC__:'):\n"
+        "        marker, payload = line[12:].split(':', 1)\n"
+        "        cmd = base64.b64decode(payload).decode()\n"
+        "        r = subprocess.run(['bash', '-c', cmd],\n"
+        "                           capture_output=True, text=True)\n"
+        "        sys.stdout.write(r.stdout)\n"
+        "        sys.stdout.write(f'{marker}:{r.returncode}\\n')\n"
+        "        sys.stdout.flush()\n")
+    fake_ps.chmod(0o755)
+    session = LocalSession(ctx, cwd=str(tmp_path), shell=str(fake_ps))
+    try:
+        assert session.shell_kind == "powershell"
+        result = session.execute("echo ps-hello")
+        assert "ps-hello" in result.stdout and result.exit_code == 0
+        assert session.execute("false").exit_code == 1
+    finally:
+        session.close()
+
+    fake_cmd = tmp_path / "cmd.exe"
+    fake_cmd.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, sys\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if line == 'exit':\n"
+        "        break\n"
+        "    if line.startswith('echo __WR_DONE_'):\n"
+        "        marker = line.split()[1].split(':')[0]\n"
+        "        print(os.environ.get('PROMPT', '') + marker + ':0')\n"
+        "        sys.stdout.flush()\n"
+        "        continue\n"
+        "    r = subprocess.run(['bash', '-c', line],\n"
+        "                       capture_output=True, text=True)\n"
+        "    sys.stdout.write(r.stdout)\n"
+        "    sys.stdout.flush()\n")
+    fake_cmd.chmod(0o755)
+    session = LocalSession(ctx, cwd=str(tmp_path), shell=str(fake_cmd))
+    try:
+        assert session.shell_kind == "cmd"
+        result = session.execute("echo cmd-hello")
+        assert "cmd-hello" in result.stdout and result.exit_code == 0
+        assert "__WRP__" not in result.stdout
+    finally:
+        session.close()

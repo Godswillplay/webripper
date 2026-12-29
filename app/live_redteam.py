@@ -436,6 +436,9 @@ class BaseSession:
     """Managed session: queue, timeouts, recording, ledger capture."""
 
     transport = "base"
+    # Shell dialect of the far end; drives marker protocol + privesc set.
+    shell_kind = "posix"  # posix | powershell | cmd
+    platform = "posix"    # posix | windows
 
     def __init__(self, ctx: LiveContext, target: str, *,
                  name: str = "", ledger: Any = None,
@@ -534,8 +537,120 @@ class BaseSession:
                 for e in recording if e.get("command")]
 
 
+def _shell_kind(shell: str) -> str:
+    """Dialect of a shell executable path: posix | powershell | cmd."""
+    name = re.split(r"[\\/]", str(shell or ""))[-1].lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    if name in ("powershell", "pwsh"):
+        return "powershell"
+    if name == "cmd":
+        return "cmd"
+    return "posix"
+
+
+def _default_shell(platform_name: Optional[str] = None,
+                   which: Optional[Callable[[str], Optional[str]]] = None,
+                   environ: Optional[Dict[str, str]] = None
+                   ) -> Tuple[str, str]:
+    """Default local shell for this OS.
+
+    Windows: PowerShell (pwsh, then Windows PowerShell), else cmd.exe
+    via COMSPEC.  Never ``bash``: on Windows that resolves to the WSL
+    launcher (System32\\bash.exe), which fails outright when no distro
+    is installed.  POSIX: bash, else sh.
+    """
+    platform_name = os.name if platform_name is None else platform_name
+    which = shutil.which if which is None else which
+    environ = dict(os.environ) if environ is None else environ
+    if platform_name == "nt":
+        for candidate in ("pwsh", "powershell"):
+            found = which(candidate)
+            if found:
+                return found, "powershell"
+        return environ.get("COMSPEC") or which("cmd") or "cmd.exe", "cmd"
+    for candidate in ("bash", "sh"):
+        found = which(candidate)
+        if found:
+            return found, "posix"
+    return "sh", "posix"
+
+
+# PowerShell reading commands from a redirected stdin consumes the whole
+# stream as one script (no line-by-line execution), so a persistent
+# session needs an explicit REPL loop.  Protocol: one ASCII line per
+# command, ``__WR_EXEC__:<marker>:<base64-utf8 command>``; the wrapper
+# Invoke-Expressions it in its own top-level scope (variables and
+# location persist across commands) and prints ``<marker>:<exit code>``.
+_PS_WRAPPER = r"""
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+try { $OutputEncoding = [Text.Encoding]::UTF8 } catch {}
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    if ($line -eq '__WR_EXIT__') { break }
+    if (-not $line.StartsWith('__WR_EXEC__:')) { continue }
+    $rest = $line.Substring(12)
+    $sep = $rest.IndexOf(':')
+    if ($sep -lt 0) { continue }
+    $marker = $rest.Substring(0, $sep)
+    $payload = $rest.Substring($sep + 1)
+    $command = [Text.Encoding]::UTF8.GetString(
+        [Convert]::FromBase64String($payload))
+    $global:LASTEXITCODE = $null
+    $code = 0
+    try {
+        Invoke-Expression $command
+        $ok = $?
+        if ($null -ne $global:LASTEXITCODE) {
+            $code = [int]$global:LASTEXITCODE
+        } elseif (-not $ok) {
+            $code = 1
+        }
+    } catch {
+        Write-Output $_.Exception.Message
+        $code = 1
+    }
+    Write-Output ($marker + ':' + $code)
+    [Console]::Out.Flush()
+}
+"""
+
+# cmd.exe prompt sentinel: set as PROMPT so any prompt the shell prints
+# to a redirected stdout can be stripped from captured output.
+_CMD_PROMPT = "__WRP__"
+
+
+def _shell_argv(shell: str, kind: str) -> List[str]:
+    if kind == "powershell":
+        encoded = base64.b64encode(
+            _PS_WRAPPER.encode("utf-16le")).decode("ascii")
+        return [shell, "-NoLogo", "-NoProfile", "-NonInteractive",
+                "-EncodedCommand", encoded]
+    if kind == "cmd":
+        return [shell, "/Q"]
+    return [shell]
+
+
+def _default_live_command(session_type: str = "local") -> str:
+    """Platform-appropriate identity command for a fresh session."""
+    if session_type == "winrm":
+        return "whoami; hostname"
+    if session_type == "local" and os.name == "nt":
+        _, kind = _default_shell()
+        return "whoami & hostname" if kind == "cmd" else "whoami; hostname"
+    return "id; hostname"
+
+
 class LocalSession(BaseSession):
-    """Persistent local shell (tmux-like): state survives across commands."""
+    """Persistent local shell (tmux-like): state survives across commands.
+
+    Cross-platform: bash/sh on POSIX; PowerShell (REPL wrapper) or
+    cmd.exe on Windows.  An explicit ``shell=`` is honoured and its
+    dialect inferred from the executable name.
+    """
 
     transport = "local"
 
@@ -544,26 +659,95 @@ class LocalSession(BaseSession):
         super().__init__(ctx, cwd or "localhost", **kw)
         self.target_kind = "path" if cwd else "host"
         self.cwd = cwd
-        self.shell = shell or shutil.which("bash") or shutil.which("sh") or "sh"
+        if shell:
+            self.shell, self.shell_kind = shell, _shell_kind(shell)
+        else:
+            self.shell, self.shell_kind = _default_shell()
+        self.platform = ("windows" if self.shell_kind in
+                         ("powershell", "cmd") else "posix")
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
 
+    # -- process lifecycle ----------------------------------------------
+    @staticmethod
+    def _close_streams(proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _terminate(self, proc: Optional[subprocess.Popen]) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+        self._close_streams(proc)
+        if self._proc is proc:
+            self._proc = None
+
     def _ensure(self) -> subprocess.Popen:
-        if self._proc is None or self._proc.poll() is not None:
+        if self._proc is not None and self._proc.poll() is not None:
+            self._close_streams(self._proc)
+            self._proc = None
+        if self._proc is None:
+            env = None
+            if self.shell_kind == "cmd":
+                env = {**os.environ, "PROMPT": _CMD_PROMPT}
+            kwargs: Dict[str, Any] = {}
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0)
             self._proc = subprocess.Popen(
-                [self.shell], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, cwd=self.cwd or None)
+                _shell_argv(self.shell, self.shell_kind),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                errors="replace", bufsize=1, cwd=self.cwd or None,
+                env=env, **kwargs)
         return self._proc
+
+    def _payload(self, command: str, marker: str) -> str:
+        if self.shell_kind == "powershell":
+            encoded = base64.b64encode(command.encode("utf-8")).decode()
+            return f"__WR_EXEC__:{marker}:{encoded}\n"
+        if self.shell_kind == "cmd":
+            return f"{command}\r\necho {marker}:%ERRORLEVEL%\r\n"
+        return f"{command}\n echo {marker}:$?\n"
 
     def _run(self, command: str, timeout: float) -> CommandResult:
         with self._lock:
-            proc = self._ensure()
             marker = f"__WR_DONE_{uuid.uuid4().hex}__"
-            assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(
-                f"{command}\n echo {marker}:$?\n")
-            proc.stdin.flush()
+            proc: Optional[subprocess.Popen] = None
+            last_error: Optional[BaseException] = None
+            # A shell can die between poll() and write(); retry once on
+            # a fresh process instead of surfacing a raw OSError.
+            for _attempt in range(2):
+                proc = self._ensure()
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write(self._payload(command, marker))
+                    proc.stdin.flush()
+                    last_error = None
+                    break
+                except (OSError, ValueError) as exc:
+                    last_error = exc
+                    self._terminate(proc)
+                    proc = None
+            if proc is None or last_error is not None:
+                return CommandResult(
+                    command=command, exit_code=None,
+                    stderr=f"local shell write failed: {last_error}")
+            assert proc.stdout is not None
             lines: List[str] = []
             exit_code: Optional[int] = None
             deadline = time.time() + timeout
@@ -588,21 +772,33 @@ class LocalSession(BaseSession):
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     timed_out = True
-                    proc.kill()
-                    self._proc = None
+                    self._terminate(proc)
                     break
                 try:
                     line = got.get(timeout=min(remaining, 0.5))
                 except queue.Empty:
                     continue
-                if line is None:
+                if line is None:  # shell exited / EOF
+                    self._terminate(proc)
                     break
+                if self.shell_kind == "cmd" and \
+                        line.startswith(_CMD_PROMPT):
+                    line = line[len(_CMD_PROMPT):]
+                    if not line.strip():
+                        continue
                 if marker in line:
-                    m = re.search(re.escape(marker) + r":(\d+)", line)
+                    m = re.search(re.escape(marker) + r":(-?\d+)", line)
                     exit_code = int(m.group(1)) if m else None
+                    # Keep any real output sharing the marker line.
+                    prefix = line.split(marker)[0].strip()
+                    if prefix:
+                        lines.append(prefix + "\n")
                     break
                 lines.append(line)
                 if sum(len(x) for x in lines) > _MAX_OUTPUT:
+                    # Shell is still producing; kill it so a stale
+                    # marker cannot pollute the next command.
+                    self._terminate(proc)
                     break
             return CommandResult(command=command,
                                  stdout="".join(lines)[:_MAX_OUTPUT],
@@ -610,14 +806,37 @@ class LocalSession(BaseSession):
 
     def close(self) -> None:
         super().close()
-        if self._proc is not None and self._proc.poll() is None:
+        with self._lock:
+            proc, self._proc = self._proc, None
+            if proc is None:
+                return
             try:
-                self._proc.stdin.write("exit\n")  # type: ignore[union-attr]
-                self._proc.stdin.flush()  # type: ignore[union-attr]
-                self._proc.wait(timeout=3)
-            except Exception:
-                self._proc.kill()
-        self._proc = None
+                if proc.poll() is None:
+                    exit_line = ("__WR_EXIT__\n"
+                                 if self.shell_kind == "powershell"
+                                 else "exit\n")
+                    try:
+                        if proc.stdin is not None:
+                            proc.stdin.write(exit_line)
+                            proc.stdin.flush()
+                    except (OSError, ValueError):
+                        pass
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        try:
+                            proc.wait(timeout=3)
+                        except Exception:
+                            pass
+            finally:
+                # Closing streams explicitly (suppressing the Windows
+                # Errno 22 on flush-of-dead-pipe) avoids unraisable
+                # exceptions when the Popen object is collected.
+                self._close_streams(proc)
 
 
 # Transport callable: (argv, timeout) -> (exit_code, stdout, stderr)
@@ -628,6 +847,7 @@ def _subprocess_transport(argv: List[str],
                           timeout: float) -> Tuple[Optional[int], str, str]:
     try:
         done = subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
                               timeout=timeout)
         return done.returncode, done.stdout[:_MAX_OUTPUT], done.stderr[:_MAX_OUTPUT]
     except subprocess.TimeoutExpired as exc:
@@ -675,6 +895,8 @@ class WinRMSession(BaseSession):
     """
 
     transport = "winrm"
+    shell_kind = "powershell"
+    platform = "windows"
 
     def __init__(self, ctx: LiveContext, host: str, *, user: str = "",
                  port: int = 5985, use_tls: bool = False,
@@ -849,7 +1071,7 @@ def remove_persistence(ctx: LiveContext, root: str, kind: str) -> Dict[str, Any]
             "detail": detail}
 
 
-_PRIVESC_COMMANDS = {
+_PRIVESC_COMMANDS_POSIX = {
     "identity": "id; hostname; uname -a",
     "sudo": "sudo -n -l 2>&1",
     "suid": "find /usr/bin /usr/sbin /bin /sbin -perm -4000 -type f 2>/dev/null | head -50",
@@ -858,6 +1080,68 @@ _PRIVESC_COMMANDS = {
     "docker": "ls -l /var/run/docker.sock 2>&1; id",
     "cron": "ls -la /etc/cron.d /etc/cron.daily 2>&1 | head -40",
 }
+# Back-compat alias (POSIX set was the only set before Windows support).
+_PRIVESC_COMMANDS = _PRIVESC_COMMANDS_POSIX
+
+_PRIVESC_COMMANDS_POWERSHELL = {
+    "identity": "whoami; hostname; [Environment]::OSVersion.VersionString",
+    "privileges": "whoami /priv",
+    "groups": "whoami /groups",
+    "admins": "net localgroup administrators",
+    "services": (
+        "Get-CimInstance Win32_Service | Where-Object { $_.PathName -and "
+        "$_.PathName.Trim() -notmatch '^\"' -and "
+        "$_.PathName.Trim() -match '\\s' } | "
+        "ForEach-Object { $_.Name + ' :: ' + $_.PathName }"),
+    "writable": (
+        "icacls 'C:\\Program Files'; "
+        "icacls 'C:\\Program Files (x86)'; "
+        "icacls 'C:\\Windows\\System32'"),
+    "alwaysinstallelevated": (
+        "reg query 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows"
+        "\\Installer' /v AlwaysInstallElevated; "
+        "reg query 'HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows"
+        "\\Installer' /v AlwaysInstallElevated"),
+    "stored_credentials": "cmdkey /list",
+    "scheduled_tasks": (
+        "Get-ScheduledTask -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Principal.RunLevel -eq 'Highest' } | "
+        "ForEach-Object { $_.TaskPath + $_.TaskName }"),
+}
+
+_PRIVESC_COMMANDS_CMD = {
+    "identity": "whoami & hostname & ver",
+    "privileges": "whoami /priv",
+    "groups": "whoami /groups",
+    "admins": "net localgroup administrators",
+    "writable": (
+        'icacls "C:\\Program Files" & '
+        'icacls "C:\\Program Files (x86)" & '
+        'icacls "C:\\Windows\\System32"'),
+    "alwaysinstallelevated": (
+        'reg query "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows'
+        '\\Installer" /v AlwaysInstallElevated & '
+        'reg query "HKCU\\SOFTWARE\\Policies\\Microsoft\\Windows'
+        '\\Installer" /v AlwaysInstallElevated'),
+    "stored_credentials": "cmdkey /list",
+}
+
+
+def _privesc_commands_for(session: BaseSession) -> Dict[str, str]:
+    kind = getattr(session, "shell_kind", "posix")
+    if kind == "powershell":
+        return _PRIVESC_COMMANDS_POWERSHELL
+    if kind == "cmd":
+        return _PRIVESC_COMMANDS_CMD
+    return _PRIVESC_COMMANDS_POSIX
+
+
+_DANGEROUS_PRIVILEGES = (
+    "SeImpersonatePrivilege", "SeAssignPrimaryTokenPrivilege",
+    "SeDebugPrivilege", "SeBackupPrivilege", "SeRestorePrivilege",
+    "SeTakeOwnershipPrivilege", "SeLoadDriverPrivilege",
+    "SeCreateTokenPrivilege",
+)
 
 
 def parse_privesc_output(check: str, output: str) -> List[Finding]:
@@ -896,12 +1180,33 @@ def parse_privesc_output(check: str, output: str) -> List[Finding]:
             "Binaries carry Linux capabilities on the live host.",
             evidence=text, check=check))
     elif check == "writable":
-        paths = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        if paths:
-            findings.append(_finding(
-                Severity.HIGH, "Writable privileged paths (live)",
-                "Writable paths under /etc or /usr/local/bin: "
-                + ", ".join(paths[:10]), evidence=text, check=check))
+        # Windows icacls output vs POSIX find output.
+        if "icacls" in text.lower() or "BUILTIN\\" in text or \
+                "NT AUTHORITY\\" in text or "Everyone:" in text:
+            risky = []
+            for line in text.splitlines():
+                m = re.search(
+                    r"(Everyone|BUILTIN\\Users|"
+                    r"NT AUTHORITY\\Authenticated Users)\s*:(.*)$",
+                    line.strip())
+                if not m:
+                    continue
+                perms = re.findall(r"\(([^)]*)\)", m.group(2))
+                if any(p in ("F", "M", "W") for p in perms):
+                    risky.append(line.strip())
+            if risky:
+                findings.append(_finding(
+                    Severity.HIGH, "Writable privileged paths (live)",
+                    "Low-privilege principals can write to privileged "
+                    "directories: " + "; ".join(risky[:10]),
+                    evidence=text, check=check))
+        else:
+            paths = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if paths:
+                findings.append(_finding(
+                    Severity.HIGH, "Writable privileged paths (live)",
+                    "Writable paths under /etc or /usr/local/bin: "
+                    + ", ".join(paths[:10]), evidence=text, check=check))
     elif check == "docker" and "docker.sock" in text and \
             "No such file" not in text:
         findings.append(_finding(
@@ -913,18 +1218,85 @@ def parse_privesc_output(check: str, output: str) -> List[Finding]:
             Severity.INFO, "Live session identity",
             "Identity enumerated on the live host.",
             confidence="INFO", evidence=text, check=check))
+    elif check == "privileges":
+        enabled = [name for name in _DANGEROUS_PRIVILEGES
+                   if re.search(re.escape(name) + r"\b[^\n]*\bEnabled\b",
+                                text)]
+        if enabled:
+            findings.append(_finding(
+                Severity.HIGH, "Dangerous token privileges enabled (live)",
+                "Enabled privileges with known escalation paths: "
+                + ", ".join(enabled), evidence=text, check=check))
+    elif check == "groups":
+        if "BUILTIN\\Administrators" in text:
+            findings.append(_finding(
+                Severity.HIGH, "Member of local Administrators (live)",
+                "Current token is in BUILTIN\\Administrators.",
+                evidence=text, check=check))
+        else:
+            notable = [g for g in ("BUILTIN\\Backup Operators",
+                                   "BUILTIN\\Remote Desktop Users",
+                                   "BUILTIN\\Server Operators",
+                                   "BUILTIN\\Account Operators")
+                       if g in text]
+            if notable:
+                findings.append(_finding(
+                    Severity.MEDIUM, "Privileged group membership (live)",
+                    "Token belongs to: " + ", ".join(notable),
+                    evidence=text, check=check))
+    elif check == "admins" and text.strip():
+        findings.append(_finding(
+            Severity.INFO, "Local administrators enumerated (live)",
+            "Members of the local Administrators group listed.",
+            confidence="INFO", evidence=text, check=check))
+    elif check == "services":
+        lines = [ln.strip() for ln in text.splitlines()
+                 if "::" in ln and ln.strip()]
+        if lines:
+            findings.append(_finding(
+                Severity.HIGH, "Unquoted service paths (live)",
+                "Services with unquoted paths containing spaces: "
+                + "; ".join(lines[:10]), evidence=text, check=check))
+    elif check == "alwaysinstallelevated":
+        if re.search(r"AlwaysInstallElevated\s+REG_DWORD\s+0x1\b", text):
+            findings.append(_finding(
+                Severity.HIGH, "AlwaysInstallElevated enabled (live)",
+                "Windows Installer always installs elevated; MSI "
+                "packages run as SYSTEM.", evidence=text, check=check))
+    elif check == "stored_credentials":
+        targets = re.findall(r"(?im)^\s*Target:\s*(.+)$", text)
+        if targets:
+            findings.append(_finding(
+                Severity.MEDIUM, "Stored Windows credentials (live)",
+                f"{len(targets)} credential(s) in Credential Manager: "
+                + ", ".join(t.strip() for t in targets[:10]),
+                evidence=text, check=check))
+    elif check == "scheduled_tasks":
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if lines:
+            findings.append(_finding(
+                Severity.INFO, "Highest-privilege scheduled tasks (live)",
+                f"{len(lines)} task(s) run with highest privileges.",
+                confidence="INFO", evidence=text, check=check))
     return findings
 
 
 def run_privesc_checks(ctx: LiveContext, session: BaseSession, *,
-                       checks: Sequence[str] = tuple(_PRIVESC_COMMANDS),
+                       checks: Optional[Sequence[str]] = None,
                        timeout: float = 30.0) -> ScanResult:
-    """Execute privesc checks live through a managed session."""
+    """Execute privesc checks live through a managed session.
+
+    The command set follows the session's shell dialect: POSIX for
+    bash/sh and SSH, Windows sets for PowerShell/cmd/WinRM.
+    """
     started = time.time()
+    commands = _privesc_commands_for(session)
+    if checks is None:
+        checks = tuple(commands)
     findings: List[Finding] = []
     outputs: Dict[str, Any] = {}
     for check in checks:
-        command = _PRIVESC_COMMANDS.get(check)
+        command = commands.get(check)
         if command is None:
             continue
         result = session.execute(command, timeout=timeout)
@@ -936,6 +1308,10 @@ def run_privesc_checks(ctx: LiveContext, session: BaseSession, *,
                       description="Live privilege-escalation checks",
                       scan_time=time.time() - started, findings=findings,
                       metadata={"live": True, "dry_run": ctx.dry_run,
+                                "platform": getattr(session, "platform",
+                                                    "posix"),
+                                "shell_kind": getattr(session, "shell_kind",
+                                                      "posix"),
                                 "outputs": outputs})
 
 
@@ -1445,7 +1821,8 @@ def run_live_redteam(settings: Any,
         if getattr(settings, "live_cleanup", False):
             _run("cleanup", lambda: _cleanup_result(ctx))
         if "session" in actions:
-            command = getattr(settings, "live_command", "") or "id; hostname"
+            command = getattr(settings, "live_command", "") or \
+                _default_live_command(session_type)
             _run("session", lambda: _session_result(ctx, make_session(),
                                                     command))
         if "privesc" in actions:
@@ -1565,7 +1942,8 @@ def _c2_result(settings: Any, ctx: LiveContext) -> ScanResult:
                 interval=float(getattr(settings, "beacon_interval", 0.05)
                                or 0.05),
                 jitter=float(getattr(settings, "beacon_jitter", 0.0) or 0.0))
-            command = getattr(settings, "live_command", "") or "id"
+            command = getattr(settings, "live_command", "") or \
+                ("whoami" if os.name == "nt" else "id")
             listener.queue_task(agent.agent_id, command)
             agent_result = agent.run(cycles=2)
             findings.append(_finding(

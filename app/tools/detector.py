@@ -237,68 +237,135 @@ def _find_tool(name: str) -> Optional[str]:
     return shutil.which(name)
 
 
-def _get_version(tool_path: str, check_args: List[str]) -> str:
-    """Try to get version string from tool."""
-    if not check_args:
-        if tool_path.endswith(".jar"):
-            return "Community (Portable JAR)"
-        return "installed"
+_VERSION_TIMEOUT = 5.0
 
-    is_zap = any(k in tool_path.lower() for k in ("zaproxy", "zed attack proxy", "zap.bat", "zap.sh", "zap.jar", "zap.exe")) or tool_path.lower().endswith("zap")
+
+def _is_zap_path(tool_path: str) -> bool:
+    lower = tool_path.lower()
+    return (
+        any(k in lower for k in ("zaproxy", "zed attack proxy", "zap.bat", "zap.sh", "zap.jar", "zap.exe"))
+        or lower.endswith("zap")
+    )
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*[mGKF]", "", text)
+
+
+def _first_line(text: str, limit: int = 160) -> str:
+    for line in _strip_ansi(text).splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned[:limit]
+    return ""
+
+
+def _probe_tool(
+    tool_path: str,
+    check_args: List[str],
+    timeout: float = _VERSION_TIMEOUT,
+) -> tuple[bool, str, str]:
+    """Run a tool's version command and return (installed, version, reason).
+
+    A tool is only reported as installed if its version command actually
+    executes and exits with return code 0 within ``timeout`` seconds.
+    Tools without ``check_args`` (e.g. portable Burp JAR) only verify that
+    the file exists.
+    """
+    if not tool_path:
+        return False, "", "not found in PATH or tools directory"
+
+    if not check_args:
+        if not os.path.isfile(tool_path):
+            return False, "", f"file not found: {tool_path}"
+        if tool_path.lower().endswith(".jar"):
+            return True, "Community (Portable JAR)", ""
+        return True, "installed", ""
+
+    is_zap = _is_zap_path(tool_path)
 
     try:
         flags = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
         cmd = [tool_path] + check_args
-        if tool_path.endswith(".py"):
+        lower_path = tool_path.lower()
+        if lower_path.endswith(".py"):
             if getattr(sys, "frozen", False):
                 py_bin = shutil.which("python") or shutil.which("python3")
                 if not py_bin:
-                    return "installed (python required)"
+                    return False, "", "missing interpreter: python not found"
                 cmd = [py_bin, tool_path] + check_args
             else:
                 cmd = [sys.executable, tool_path] + check_args
-        elif tool_path.endswith(".pl"):
+        elif lower_path.endswith(".pl"):
             perl = shutil.which("perl")
-            if perl:
-                cmd = [perl, tool_path] + check_args
-            else:
-                return "installed (perl required)"
-        elif tool_path.lower().endswith((".bat", ".cmd")) and platform.system() == "Windows":
+            if not perl:
+                return False, "", "missing interpreter: perl not found"
+            cmd = [perl, tool_path] + check_args
+        elif lower_path.endswith(".jar"):
+            java = shutil.which("java")
+            if not java:
+                return False, "", "missing interpreter: java not found"
+            cmd = [java, "-jar", tool_path] + check_args
+        elif lower_path.endswith((".bat", ".cmd")) and platform.system() == "Windows":
             cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/c", tool_path] + check_args
 
         result = subprocess.run(
             cmd,
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, timeout=timeout,
             creationflags=flags, shell=False,
             stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
         )
-        output = (result.stdout + result.stderr).strip()
-        # Clean ANSI color escape sequences
-        clean_output = re.sub(r"\x1b\[[0-9;]*[mGKF]", "", output)
-        m = re.search(r"(?:version|v)?\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[\w.]+)?)\b", clean_output, re.IGNORECASE)
-        if m:
-            return m.group(1)
+    except subprocess.TimeoutExpired:
+        return False, "", f"version command timed out after {timeout}s"
+    except PermissionError as exc:
+        return False, "", f"permission denied: {exc}"
+    except FileNotFoundError as exc:
+        return False, "", f"failed to execute: {exc}"
+    except OSError as exc:
+        return False, "", f"failed to execute: {exc}"
+    except Exception as exc:
+        return False, "", f"version check failed: {exc}"
 
-        if is_zap:
-            try:
-                from .zap import ZAPManager
-                zap_info = ZAPManager().detect_zap()
-                if zap_info.get("version"):
-                    return zap_info["version"]
-            except Exception:
-                pass
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode != 0:
+        detail = _first_line(result.stderr) or _first_line(result.stdout)
+        reason = f"version command exited with code {result.returncode}"
+        if detail:
+            reason = f"{reason}: {detail}"
+        return False, "", reason
 
-        return "installed"
-    except Exception:
-        if is_zap:
-            try:
-                from .zap import ZAPManager
-                zap_info = ZAPManager().detect_zap()
-                if zap_info.get("version"):
-                    return zap_info["version"]
-            except Exception:
-                pass
-        return ""
+    clean_output = _strip_ansi(output)
+    m = re.search(r"(?:version|v)?\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[\w.]+)?)\b", clean_output, re.IGNORECASE)
+    if m:
+        return True, m.group(1), ""
+
+    if is_zap:
+        try:
+            from .zap import ZAPManager
+            zap_info = ZAPManager().detect_zap()
+            if zap_info.get("version"):
+                return True, zap_info["version"], ""
+        except Exception:
+            pass
+
+    return True, "installed", ""
+
+
+def _get_version(tool_path: str, check_args: List[str]) -> str:
+    """Try to get version string from tool."""
+    ok, version, _reason = _probe_tool(tool_path, check_args)
+    if ok:
+        return version
+
+    if _is_zap_path(tool_path):
+        try:
+            from .zap import ZAPManager
+            zap_info = ZAPManager().detect_zap()
+            if zap_info.get("version"):
+                return zap_info["version"]
+        except Exception:
+            pass
+    return ""
 
 
 def detect_all_tools() -> List[ToolStatus]:
@@ -306,10 +373,11 @@ def detect_all_tools() -> List[ToolStatus]:
     results = []
     for name, info in _TOOL_DEFS.items():
         path = _find_tool(name)
-        installed = path is not None
+        installed = False
         version = ""
-        if installed and path:
-            version = _get_version(path, info["check_args"])
+        reason = "not found in PATH or tools directory"
+        if path:
+            installed, version, reason = _probe_tool(path, info["check_args"])
 
         results.append(ToolStatus(
             name=info["display"],
@@ -319,6 +387,7 @@ def detect_all_tools() -> List[ToolStatus]:
             installable=info["installable"],
             install_size=info["size"],
             install_url=info["url"],
+            reason=reason,
         ))
     return results
 

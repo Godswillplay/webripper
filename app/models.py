@@ -632,9 +632,10 @@ class ToolStatus:
     installable: bool = False   # can WebRipper auto-install it?
     install_size: str = ""      # estimated download size
     install_url: str = ""       # download URL
+    reason: str = ""            # why not installed / execution failure reason
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "name": self.name,
             "installed": self.installed,
             "version": self.version,
@@ -642,6 +643,9 @@ class ToolStatus:
             "installable": self.installable,
             "install_size": self.install_size,
         }
+        if self.reason:
+            d["reason"] = self.reason
+        return d
 
 
 # ---------------------------------------------------------------------------

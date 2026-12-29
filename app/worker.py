@@ -943,9 +943,11 @@ class RipperWorker(threading.Thread):
                     message=f"  ● {t.name} {t.version} — {t.path}",
                 ))
             for t in not_installed:
+                reason_suffix = f" ({t.reason})" if getattr(t, "reason", "") else ""
+                dl_suffix = " (downloadable)" if t.installable else ""
                 self._on_progress(ProgressEvent(
                     event_type=EventType.LOG,
-                    message=f"  ○ {t.name} — not installed" + (f" (downloadable)" if t.installable else ""),
+                    message=f"  ○ {t.name} — not installed{reason_suffix}{dl_suffix}",
                 ))
 
         except Exception as exc:

@@ -79,8 +79,8 @@ EXTERNAL_FLAGS = {
 # those lanes does not fail docs tests before a follow-up docs pass
 # documents them.  They are NOT documented as existing here; remove each
 # exemption once the corresponding docs land.
-INCOMING_FLAGS = {"--api-security"}
-INCOMING_MCP_TOOLS = {"list_specialist_lanes"}
+INCOMING_FLAGS = set()  # round10 merged: --api-security documented
+INCOMING_MCP_TOOLS = set()  # round10 merged: list_specialist_lanes documented
 
 MAJOR_FLAGS = """
 --mode --redteam --authorized --sarif --sarif-all --renderers-dir

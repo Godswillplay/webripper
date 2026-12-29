@@ -75,7 +75,7 @@ WebRipper Recon 5.0 implements a production-grade, zero-dependency **Model Conte
 
 ## 3. Tool Specifications & Schemas
 
-WebRipper Recon 5.0 exposes **9 MCP tools** in `app/mcp/server.py`.
+WebRipper Recon 5.0 exposes **10 MCP tools** in `app/mcp/server.py`.
 
 ### 3.1 `webripper_scan`
 Executes a reconnaissance and vulnerability audit against an authorized target URL. Active modules (`vulns`, `bola`, `mcptarget`, `graphql`, `llmapp`) and `standard`/`aggressive` profiles require `"authorized": true`.
@@ -167,6 +167,16 @@ Executes a reconnaissance and vulnerability audit against an authorized target U
           "type": "boolean",
           "default": false,
           "description": "Enable Model Context Protocol target auditor"
+        },
+        "scan_api_security": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable API excessive-data-exposure/BOPLA and rate-limit-absence checks (burst requires authorized)"
+        },
+        "scan_auth_session": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable auth/session depth checks (requires authorized)"
         },
         "noise_profile": {
           "type": "string",
@@ -407,6 +417,23 @@ Retrieves statistics on local false-positive dismissals and profile tuning.
   {
     "name": "get_feedback_stats",
     "description": "Retrieve statistics on local false-positive dismissals and profile tuning.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+  ```
+
+---
+
+### 3.10 `list_specialist_lanes`
+Enumerates specialist lanes (provided-data registry, dispatch lanes, gated universal/live lanes) and how each is reached. Provided-data artifact paths and live specialist targets are CLI-only inputs; MCP enumerates lanes, validates scanner names, and reports coverage instead.
+
+* **Schema**:
+  ```json
+  {
+    "name": "list_specialist_lanes",
+    "description": "Enumerate specialist lanes and how each is reached.",
     "inputSchema": {
       "type": "object",
       "properties": {}

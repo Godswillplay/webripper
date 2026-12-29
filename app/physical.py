@@ -1,0 +1,1063 @@
+"""Physical / hardware lane over operator-provided exports.
+
+Everything here analyses configuration exports and inventories the
+operator already has -- badge/access-control controller config, USB
+device policy exports (GPO/registry text, udev, USBGuard), BIOS/UEFI
+setup exports, disk-encryption status text (BitLocker/LUKS/FileVault)
+and endpoint physical-security policy.  Nothing is probed: no device
+is contacted, no reader/controller/endpoint is interacted with, and
+no credential is tried.  Findings are tiered ``observed`` -- they are
+observations from provided data and are never dressed up as VERIFIED
+from provided data alone.  Evidence snippets are redacted (passwords,
+recovery keys, credential keys, tokens) and length-bounded; inputs
+are bounded in files, bytes, lines and findings.
+
+Absence findings (e.g. no screen-lock setting in an endpoint-policy
+export, no BIOS admin-password line in a BIOS export) are only raised
+when the provided document is recognisably that kind of export, and
+are confidence ``POSSIBLE`` with wording that says the setting was
+not present in the provided export -- a partial export can explain
+the absence.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from .forensics import redact_text as _forensics_redact
+from .models import Finding, ScanResult, Severity
+
+MAX_LINES = 200_000
+MAX_LINE_CHARS = 8192
+MAX_FINDINGS = 1000
+MAX_FILE_BYTES = 5_000_000
+MAX_FILES = 200
+MAX_FLATTEN_NODES = 50_000
+EVIDENCE_CHARS = 400
+
+TIER = "observed"
+CATEGORY = "physical"
+
+AREAS = ("access-control", "usb", "bios-uefi", "disk-encryption", "endpoint")
+
+_REMEDIATION = {
+    "access-control": "Move readers to OSDP Secure Channel with modern "
+                      "credentials (e.g. DESFire EV3 / SEOS with diversified "
+                      "keys), enable anti-passback and door/tamper alarms, "
+                      "and rotate any controller credentials found in config.",
+    "usb": "Enforce a USB device allowlist (block mass storage and "
+           "unapproved HID by default), disable autorun/autoplay, and "
+           "enable Thunderbolt DMA protection.",
+    "bios-uefi": "Set a BIOS/UEFI admin password, enable Secure Boot with "
+                 "factory keys, disable external/PXE/legacy boot, enable "
+                 "the TPM, and update firmware to at least the baseline.",
+    "disk-encryption": "Enable full-volume encryption on every volume, "
+                       "resume any suspended protection, escrow recovery "
+                       "keys, and prefer XTS-AES 256 with TPM+PIN.",
+    "endpoint": "Enforce a short screen-lock timeout with password on "
+                "resume, disable auto-login and guest/blank-password "
+                "logon, and lock down kiosk escape paths.",
+}
+
+
+# --------------------------------------------------------------------------
+# Redaction (forensics redactor + physical-lane secrets)
+# --------------------------------------------------------------------------
+
+_RECOVERY_KEY_RE = re.compile(r"\b(?:\d{6}-){7}\d{6}\b")
+_HEX_KEY_RE = re.compile(r"\b[0-9A-Fa-f]{12,64}\b")
+_PASSWORD_KV_RE = re.compile(
+    r"(?i)([\w-]*(?:password|passwd|pwd|passphrase|secret|token))"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
+_PIN_KV_RE = re.compile(
+    r"(?i)\b(pin|facility[_ -]?code|card[_ -]?(?:number|no|id)|badge[_ -]?(?:number|no|id))"
+    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
+
+
+def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
+    """Redact secrets from a snippet and bound its length.
+
+    Covers controller/auto-login passwords (via the forensics
+    redactor), BitLocker-style recovery keys, long hex credential
+    keys, and PIN / badge-number values.
+    """
+    text = str(value or "")
+    text = _RECOVERY_KEY_RE.sub("[redacted-recovery-key]", text)
+    text = _PASSWORD_KV_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+    text = _PIN_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+    text = _HEX_KEY_RE.sub("[redacted-key]", text)
+    return _forensics_redact(text, max_chars)
+
+
+# --------------------------------------------------------------------------
+# Input normalisation: text / dict / list -> (source, line_no, text) lines
+# --------------------------------------------------------------------------
+
+Line = Tuple[str, int, str]
+
+
+def _flatten(data: Any, prefix: str, out: List[str], budget: List[int]) -> None:
+    if budget[0] <= 0:
+        return
+    budget[0] -= 1
+    if isinstance(data, dict):
+        for key, val in list(data.items())[:2000]:
+            name = f"{prefix}.{key}" if prefix else str(key)
+            _flatten(val, name, out, budget)
+    elif isinstance(data, (list, tuple)):
+        for idx, val in enumerate(list(data)[:2000]):
+            _flatten(val, f"{prefix}[{idx}]", out, budget)
+    elif isinstance(data, str):
+        if "\n" in data:
+            out.extend(data.splitlines())
+        elif prefix:
+            out.append(f"{prefix} = {data}")
+        else:
+            out.append(data)
+    elif isinstance(data, bool):
+        out.append(f"{prefix} = {str(data).lower()}")
+    elif data is None:
+        out.append(f"{prefix} = none")
+    elif isinstance(data, (int, float)):
+        out.append(f"{prefix} = {data}")
+    else:
+        out.append(f"{prefix} = {data}")
+
+
+def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
+    """Normalise provided data to bounded lines; errors instead of raising."""
+    errors: List[str] = []
+    raw: List[str] = []
+    if isinstance(data, str):
+        text = data.strip()
+        if text[:1] in ("{", "["):
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                doc = None
+            if isinstance(doc, (dict, list)):
+                _flatten(doc, "", raw, [MAX_FLATTEN_NODES])
+            else:
+                raw = data.splitlines()
+        else:
+            raw = data.splitlines()
+    elif isinstance(data, (dict, list, tuple)):
+        _flatten(data, "", raw, [MAX_FLATTEN_NODES])
+    else:
+        errors.append(f"unsupported physical input: {type(data).__name__}")
+        return [], errors
+    lines: List[Line] = []
+    for idx, line in enumerate(raw[:MAX_LINES], start=1):
+        text = str(line)[:MAX_LINE_CHARS].rstrip()
+        if text.strip():
+            lines.append((source, idx, text))
+    return lines, errors
+
+
+def _finding(sev: Severity, area: str, kind: str, title: str,
+             description: str, *, evidence: str = "",
+             confidence: str = "LIKELY", source: str = "",
+             line_no: int = 0, **meta: Any) -> Finding:
+    metadata: Dict[str, Any] = {"tier": TIER, "mode_lane": CATEGORY,
+                                "kind": kind, "area": area,
+                                "source": source, "line": line_no}
+    metadata.update(meta)
+    return Finding(severity=sev, category=CATEGORY, title=title,
+                   description=description,
+                   evidence=redact_text(evidence),
+                   file_path=source, line_number=line_no,
+                   confidence=confidence, metadata=metadata, tier=TIER,
+                   remediation=_REMEDIATION.get(area, ""))
+
+
+# --------------------------------------------------------------------------
+# Shared line helpers
+# --------------------------------------------------------------------------
+
+_NEGATED_RE = re.compile(
+    r"(?i)\b(disabled|not used|not in use|prohibited|blocked|denied|"
+    r"not allowed|not permitted|removed|decommissioned|not present|absent)\b")
+_OFF_WORDS = r"(?:disabled|off|false|no|none|not set|unset|not configured|never)"
+_ON_WORDS = r"(?:enabled|on|true|yes|allowed|required)"
+
+
+def _negated(line: str) -> bool:
+    """True when the line says the mentioned feature is off/not used."""
+    return bool(_NEGATED_RE.search(line))
+
+
+def _key_off(line: str, key_pattern: str) -> bool:
+    return bool(re.search(
+        rf"(?i){key_pattern}\s*(?:[:=]|is|was)?\s*{_OFF_WORDS}\b", line))
+
+
+def _key_on(line: str, key_pattern: str) -> bool:
+    return bool(re.search(
+        rf"(?i){key_pattern}\s*(?:[:=]|is|was)?\s*{_ON_WORDS}\b", line))
+
+
+def _value_after(line: str) -> str:
+    m = re.search(r"[:=]\s*(.+)$", line)
+    return m.group(1).strip().strip("\"'") if m else ""
+
+
+def _dedupe(findings: List[Finding]) -> List[Finding]:
+    seen = set()
+    out: List[Finding] = []
+    for f in findings:
+        key = (f.metadata.get("kind"), f.file_path, f.evidence)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    return out[:MAX_FINDINGS]
+
+
+# --------------------------------------------------------------------------
+# Badge / RFID / access-control config
+# --------------------------------------------------------------------------
+
+_DEFAULT_PASSWORDS = {
+    "admin", "admin123", "administrator", "password", "password1",
+    "1234", "12345", "123456", "12345678", "0000", "1111", "default",
+    "changeme", "change-me", "letmein", "root", "supervisor",
+    "installer", "pass123", "panel", "controller", "access",
+    "mercury", "hid", "lenel", "genetec", "honeywell",
+}
+_PASSWORD_PLACEHOLDERS = {
+    "set", "enabled", "configured", "redacted", "[redacted]", "***",
+    "none", "not set", "unset", "required", "policy", "true", "false",
+    "yes", "no", "on", "off", "changed", "custom", "strong",
+}
+
+
+def analyze_access_control(data: Any, *, source: str = "provided"
+                           ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _access_control_lines(lines)
+
+
+def _access_control_lines(lines: List[Line]) -> List[Finding]:
+    area = "access-control"
+    findings: List[Finding] = []
+    doc = "\n".join(t for _, _, t in lines).lower()
+    osdp_lines = [(s, n, t) for s, n, t in lines
+                  if re.search(r"(?i)\bosdp\b", t) and not re.search(
+                      r"(?i)osdp\s*(?:[:=]|is)?\s*"
+                      r"(?:disabled|off|not used|prohibited)", t)]
+    secure_channel_off = re.search(
+        r"(?i)secure[_ -]?channel\s*(?:[:=]|is)?\s*"
+        r"(?:disabled|off|false|no|none|not configured|not enabled)\b", doc)
+    secure_channel_on = re.search(
+        r"(?i)secure[_ -]?channel\s*(?:[:=]|is)?\s*"
+        r"(?:enabled|on|true|yes|aes)", doc)
+    osdp_insecure_mode = re.search(
+        r"(?i)osdp[^.\n]*(?:plaintext|plain text|install(?:ation)? mode|"
+        r"unencrypted|no secure channel|without secure channel)", doc)
+    if osdp_lines and (secure_channel_off or osdp_insecure_mode):
+        s, n, t = osdp_lines[0]
+        findings.append(_finding(
+            Severity.HIGH, area, "physical-osdp-no-secure-channel",
+            "OSDP reader link without Secure Channel",
+            "The provided access-control config shows OSDP with the "
+            "Secure Channel disabled/not configured (or plaintext/install "
+            "mode), so reader traffic is not authenticated/encrypted.",
+            evidence=t, source=s, line_no=n))
+    elif osdp_lines and not secure_channel_on:
+        s, n, t = osdp_lines[0]
+        findings.append(_finding(
+            Severity.MEDIUM, area, "physical-osdp-no-secure-channel",
+            "OSDP in config with no Secure Channel setting",
+            "The provided config mentions OSDP but contains no Secure "
+            "Channel setting; a partial export may explain the absence.",
+            evidence=t, confidence="POSSIBLE", source=s, line_no=n))
+
+    for src, no, line in lines:
+        low = line.lower()
+
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if re.search(r"(?i)wiegand[^.\n]*26|26[- ]?bit[^.\n]*"
+                     r"(?:wiegand|credential|format|card)", line) \
+                and not _negated(line):
+            add(Severity.HIGH, "physical-wiegand-26bit",
+                "Wiegand 26-bit reader format",
+                "Wiegand 26-bit is unencrypted and unauthenticated with a "
+                "small credential space; badges are trivially clonable "
+                "and the reader link can be tapped/replayed.")
+        elif re.search(r"(?i)\bwiegand\b", line) and not _negated(line) \
+                and re.search(r"(?i)reader|protocol|interface|format", line):
+            add(Severity.MEDIUM, "physical-wiegand-unencrypted",
+                "Wiegand reader interface",
+                "Wiegand is an unencrypted, unauthenticated reader "
+                "interface; the reader-to-panel link can be tapped or "
+                "replayed.")
+        if re.search(r"(?i)125\s?khz|hid\s+prox|proxcard|em4100|em4200|"
+                     r"indala|awid", line) and not _negated(line):
+            add(Severity.HIGH, "physical-prox-125khz",
+                "Unencrypted 125 kHz prox credential",
+                "125 kHz prox credentials carry a static, unencrypted ID "
+                "that can be read and cloned at distance.")
+        if re.search(r"(?i)mifare\s+classic", line) and not _negated(line):
+            add(Severity.HIGH, "physical-mifare-classic",
+                "MIFARE Classic credential",
+                "MIFARE Classic's Crypto1 is broken and cards are "
+                "clonable; the config still accepts Classic credentials.")
+        if re.search(r"(?i)(?:mifare|desfire|iclass|credential|card|reader)"
+                     r"[^.\n]*default\s+(?:keys?|aes)|default\s+keys?\b"
+                     r"[^.\n]*(?:mifare|desfire|iclass|credential|card)",
+                     line) and not _negated(line):
+            add(Severity.HIGH, "physical-default-credential-keys",
+                "Default credential keys indicated",
+                "The config indicates default (non-diversified) credential "
+                "keys, so anyone with the well-known keys can read/clone "
+                "badges.")
+        if re.search(r"(?i)\b(?:uid|csn)[- ]only\b|auth\w*\s*(?:[:=]|is)\s*"
+                     r"(?:uid|csn)\b|serial[- ]number[- ]only", line) \
+                and not _negated(line):
+            add(Severity.HIGH, "physical-uid-only-auth",
+                "UID/CSN-only badge authentication",
+                "Accepting the card UID/CSN alone means any card or "
+                "emulator presenting that number is accepted; the UID is "
+                "not a secret.")
+        if _key_off(line, r"anti[-_ ]?passback"):
+            add(Severity.MEDIUM, "physical-anti-passback-disabled",
+                "Anti-passback disabled",
+                "Anti-passback is disabled, so one badge can be passed "
+                "back and reused for repeated entry.")
+        if _key_off(line, r"(?:door[-_ ]?forced|forced[-_ ]?door)"
+                          r"(?:[-_ ]?alarm)?"):
+            add(Severity.MEDIUM, "physical-door-forced-alarm-disabled",
+                "Door-forced alarm disabled",
+                "Forced-door alarms are disabled, so a door opened "
+                "without a valid credential raises no alarm.")
+        if _key_off(line, r"(?:door[-_ ]?(?:held|propped)|held[-_ ]?door|"
+                          r"propped[-_ ]?door)(?:[-_ ]?alarm)?"):
+            add(Severity.MEDIUM, "physical-door-held-alarm-disabled",
+                "Door-held/propped alarm disabled",
+                "Door-held alarms are disabled, so a propped-open door "
+                "raises no alarm.")
+        if _key_off(line, r"tamper(?:[-_ ]?alarm)?"):
+            add(Severity.MEDIUM, "physical-tamper-alarm-disabled",
+                "Reader/panel tamper alarm disabled",
+                "Tamper alarms are disabled, so opening a reader or "
+                "panel enclosure raises no alarm.")
+        if re.search(r"(?i)offline[^.\n]*(?:grant|allow|unlock|fail[- ]open)"
+                     r"|fail[- ]open[^.\n]*offline", line) \
+                and not re.search(r"(?i)\bdeny\b|\bblock\b", line):
+            add(Severity.HIGH, "physical-offline-grant-access",
+                "Access granted while controller offline",
+                "The config grants access when the controller/reader is "
+                "offline, so disconnecting it can open doors.")
+        if re.search(r"(?i)card[- ]only|badge[- ]only|no\s+pin\s+required|"
+                     r"pin\s*(?:[:=]|is)\s*(?:disabled|off|not required)",
+                     line) and re.search(
+                         r"(?i)auth|card|badge|pin|reader|door", line) \
+                and not _negated(line):
+            add(Severity.LOW, "physical-card-only-auth",
+                "Card-only authentication (no PIN)",
+                "Doors accept a badge alone with no PIN/second factor, "
+                "so a cloned or stolen badge is sufficient.")
+        # Controller/panel passwords present in config (never echoed).
+        if re.search(r"(?i)controller|panel|reader|access", line) and \
+                re.search(r"(?i)password|passwd|pwd", line):
+            value = _value_after(line).strip(",;").strip()
+            # value may be "x, other=..." in flattened text; take first token
+            token = value.split()[0].strip(",;\"'") if value.split() else ""
+            if re.search(r"(?i)default\s+password", line) or \
+                    token.lower() in _DEFAULT_PASSWORDS:
+                add(Severity.HIGH, "physical-controller-default-password",
+                    "Default controller password in config",
+                    "The provided config contains a default/well-known "
+                    "controller password (redacted in evidence).")
+            elif token and token.lower() not in _PASSWORD_PLACEHOLDERS \
+                    and len(token) >= 4:
+                add(Severity.MEDIUM,
+                    "physical-controller-plaintext-password",
+                    "Controller password stored in plaintext config",
+                    "The provided config contains a plaintext controller "
+                    "password (redacted in evidence); anyone with the "
+                    "export has the credential.")
+    return _dedupe(findings)
+
+
+# --------------------------------------------------------------------------
+# USB device policy
+# --------------------------------------------------------------------------
+
+def analyze_usb_policy(data: Any, *, source: str = "provided"
+                       ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _usb_lines(lines)
+
+
+def _usb_lines(lines: List[Line]) -> List[Finding]:
+    area = "usb"
+    findings: List[Finding] = []
+    doc = "\n".join(t for _, _, t in lines).lower()
+    has_allowlist = bool(re.search(
+        r"(?i)allowlist|whitelist|approved\s+(?:usb\s+)?devices?|"
+        r"device\s+allow|vid:pid\s+list|usbguard", doc))
+    is_policy_export = bool(re.search(
+        r"(?i)\[\s*usb|usb[_ -]?policy|usb\s+device\s+policy|"
+        r"removable\s+storage\s+access|group\s+policy", doc))
+    allow_all = False
+
+    for src, no, line in lines:
+        low = line.lower()
+
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        mass_allowed = bool(re.search(
+            r"(?i)(?:usb\s+)?(?:mass[- ]storage|removable\s+storage|"
+            r"usb\s+storage|removable\s+drives?)[^.\n]*"
+            r"(?:allowed|enabled|permitted|unrestricted|read[/ ]write)", line)) \
+            or bool(re.search(
+                r"(?i)removable\s+storage[^.\n]*deny[^.\n]*"
+                r"(?:disabled|not configured|off)", line)) \
+            or _key_on(line, r"(?:usb\s+)?mass[-_ ]?storage")
+        if mass_allowed and not re.search(
+                r"(?i)blocked|denied|read[- ]only", line):
+            add(Severity.MEDIUM, "physical-usb-mass-storage-allowed",
+                "USB mass storage allowed",
+                "The provided USB policy allows mass-storage devices, "
+                "enabling data exfiltration and malware introduction "
+                "via removable media.")
+        if re.search(r"(?i)(?:usb\s+)?hid[^.\n]*"
+                     r"(?:allowed|unrestricted|permitted|enabled)", line) \
+                and not re.search(r"(?i)allowlist|approved|blocked|denied",
+                                  line):
+            add(Severity.MEDIUM, "physical-usb-hid-allowed",
+                "USB HID devices allowed without restriction",
+                "Unrestricted USB HID lets a plugged-in device pose as a "
+                "keyboard/mouse and inject keystrokes.")
+        if _key_on(line, r"auto[-_ ]?run") or _key_on(line, r"auto[-_ ]?play"):
+            add(Severity.MEDIUM, "physical-autorun-enabled",
+                "Autorun/autoplay enabled",
+                "Autorun/autoplay is enabled, so removable media can "
+                "launch content on insertion.")
+        if re.search(r"(?i)thunderbolt[^.\n]*(?:security|level)[^.\n]*"
+                     r"(?:none|off|disabled|0)\b", line) or \
+                _key_off(line, r"(?:kernel\s+)?dma\s+protection") or \
+                re.search(r"(?i)dma\s+protection\s*(?:[:=]|is)\s*"
+                          r"(?:off|disabled|none)", line):
+            add(Severity.HIGH, "physical-thunderbolt-dma-none",
+                "Thunderbolt/DMA protection disabled",
+                "Thunderbolt security level is none and/or kernel DMA "
+                "protection is off, allowing DMA attacks from a "
+                "plugged-in device.")
+        if re.search(r"(?i)device\s+installation\s*(?:[:=]|is)\s*"
+                     r"(?:unrestricted|allowed|enabled)", line) or \
+                re.search(r"(?i)allow\s+all\s+usb\s+devices", line):
+            allow_all = True
+            add(Severity.MEDIUM, "physical-usb-allow-all",
+                "USB device installation unrestricted",
+                "Any USB device can be installed/used; there is no "
+                "device-class or allowlist restriction in the policy.")
+        if re.search(r"(?i)^\s*allow\s*$", line) or \
+                re.search(r"(?i)usbguard[^.\n]*\ballow\s*$", line):
+            allow_all = True
+            add(Severity.HIGH, "physical-usbguard-allow-all",
+                "USBGuard allow-all rule",
+                "A bare USBGuard 'allow' rule permits every USB device.")
+        if re.search(r"(?i)subsystem==\"usb\"|kernel==\"sd", line) and \
+                re.search(r"(?i)mode\s*=\s*\"?0?666", line):
+            add(Severity.MEDIUM, "physical-udev-world-writable",
+                "World-writable USB/block device node (udev)",
+                "A udev rule makes USB/block device nodes world-writable "
+                "(0666), so any local user can access raw devices.")
+        if re.search(r"(?i)(?:mtp|ptp|media\s+transfer)[^.\n]*"
+                     r"(?:allowed|enabled|permitted)", line) \
+                and not _negated(line):
+            add(Severity.LOW, "physical-usb-mtp-allowed",
+                "USB media-transfer (MTP/PTP) allowed",
+                "MTP/PTP is allowed, which can bypass mass-storage "
+                "controls for file transfer.")
+    if is_policy_export and not has_allowlist:
+        src, no, line = lines[0] if lines else ("provided", 0, "")
+        findings.append(_finding(
+            Severity.LOW, area, "physical-usb-no-allowlist",
+            "No USB device allowlist in provided policy",
+            "The provided USB policy export contains no device "
+            "allowlist/approved-device restriction; a partial export "
+            "may explain the absence.",
+            evidence=line, confidence="POSSIBLE", source=src, line_no=no))
+    return _dedupe(findings)
+
+
+# --------------------------------------------------------------------------
+# BIOS / UEFI posture
+# --------------------------------------------------------------------------
+
+def _version_tuple(text: str) -> Tuple[int, ...]:
+    parts = []
+    for chunk in re.split(r"[.\-_]", str(text).strip()):
+        m = re.match(r"(\d+)", chunk)
+        parts.append(int(m.group(1)) if m else 0)
+    return tuple(parts) or (0,)
+
+
+def analyze_bios_uefi(data: Any, *, source: str = "provided"
+                      ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _bios_lines(lines)
+
+
+def _bios_lines(lines: List[Line]) -> List[Finding]:
+    area = "bios-uefi"
+    findings: List[Finding] = []
+    doc = "\n".join(t for _, _, t in lines)
+    low_doc = doc.lower()
+    is_bios_export = bool(re.search(
+        r"(?i)\[\s*(?:bios|uefi|firmware)|bios[_ -]|uefi[_ -]|secure[_ -]?boot|"
+        r"boot[_ -]?order|firmware[_ -]?version|setup[_ -]?export", low_doc))
+    has_admin_pw = bool(re.search(
+        r"(?i)(?:bios|uefi|admin|supervisor|setup)[-_ ]?password", low_doc))
+    has_secure_boot = "secure" in low_doc and "boot" in low_doc
+    firmware = baseline = ""
+    firmware_line: Optional[Line] = None
+
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if re.search(r"(?i)(?:bios|uefi|admin|supervisor|setup)[-_ ]?"
+                     r"password\s*(?:[:=]|is)?\s*"
+                     r"(?:not set|unset|none|disabled|off|empty|blank|no)\b",
+                     line):
+            add(Severity.HIGH, "physical-bios-admin-password-unset",
+                "BIOS/UEFI admin password not set",
+                "No BIOS/UEFI admin/supervisor password is set, so "
+                "anyone with physical access can change boot and "
+                "security settings.")
+        if _key_off(line, r"secure[-_ ]?boot"):
+            add(Severity.HIGH, "physical-secure-boot-disabled",
+                "Secure Boot disabled",
+                "Secure Boot is disabled, so unsigned bootloaders/rootkits "
+                "can persist below the OS.")
+        if re.search(r"(?i)secure[-_ ]?boot[^.\n]*(?:setup mode|audit mode|"
+                     r"custom keys|custom db|test keys|pk\s*(?:[:=])?\s*none)",
+                     line) and not _negated(line):
+            add(Severity.MEDIUM, "physical-secure-boot-custom-keys",
+                "Secure Boot in setup/audit mode or custom keys",
+                "Secure Boot is in setup/audit mode or uses custom keys, "
+                "weakening the chain of trust (enrolled keys should be "
+                "reviewed).")
+        if re.search(r"(?i)boot[-_ ]?order", line):
+            value = _value_after(line)
+            first = re.split(r"[,;>]", value)[0].strip().lower() if value else ""
+            if re.search(r"\b(?:usb|network|pxe|cd|dvd|external|removable)\b",
+                         first):
+                add(Severity.MEDIUM, "physical-boot-external-first",
+                    "External/network device first in boot order",
+                    "The boot order tries USB/network/optical media "
+                    "before the internal disk, enabling boot from "
+                    "attacker media.")
+        if _key_on(line, r"boot\s+from\s+usb") or \
+                _key_on(line, r"usb\s+boot") or \
+                _key_on(line, r"pxe\s+boot") or \
+                _key_on(line, r"network\s+boot") or \
+                re.search(r"(?i)external\s+boot\s*(?:[:=]|is)\s*"
+                          r"(?:enabled|allowed|on)", line):
+            add(Severity.MEDIUM, "physical-boot-external-first",
+                "External/network boot enabled",
+                "Booting from USB/PXE/network media is enabled in the "
+                "provided firmware config.")
+        if re.search(r"(?i)\btpm\b[^.\n]*(?:disabled|off|deactivated)\b|"
+                     r"tpm\s*(?:[:=]|is)\s*(?:disabled|off|false)", line):
+            add(Severity.MEDIUM, "physical-tpm-disabled",
+                "TPM disabled",
+                "The TPM is disabled, removing measured-boot and "
+                "disk-encryption key protection.")
+        elif re.search(r"(?i)\btpm\b[^.\n]*(?:absent|not present|none|"
+                       r"not found|missing)", line):
+            add(Severity.MEDIUM, "physical-tpm-absent",
+                "TPM absent",
+                "No TPM is present according to the provided export.")
+        if _key_on(line, r"csm") or _key_on(line, r"legacy[-_ ]?boot") or \
+                re.search(r"(?i)boot\s+mode\s*(?:[:=]|is)\s*legacy", line):
+            add(Severity.MEDIUM, "physical-legacy-boot-csm",
+                "Legacy boot / CSM enabled",
+                "Legacy/CSM boot bypasses UEFI Secure Boot protections.")
+        if _key_off(line, r"chassis\s+intrusion(?:\s+detection)?"):
+            add(Severity.LOW, "physical-chassis-intrusion-disabled",
+                "Chassis intrusion detection disabled",
+                "Chassis intrusion detection is disabled, so opening "
+                "the case raises no event.")
+        if re.search(r"(?i)password\s+on\s+boot\s*(?:[:=]|is)\s*"
+                     r"(?:disabled|off|not required|no)", line):
+            add(Severity.LOW, "physical-bios-boot-password-not-required",
+                "No password required at boot",
+                "The firmware does not require a password at boot "
+                "(distinct from the admin/setup password).")
+        m = re.search(r"(?i)(?:^|[.\s])(?:bios|uefi|firmware)[-_ ]?version"
+                      r"\s*[:=]\s*([0-9][\w.\-]*)", line)
+        if m and not re.search(r"(?i)baseline|minimum|required|target", line):
+            firmware, firmware_line = m.group(1), (src, no, line)
+        m = re.search(r"(?i)(?:baseline|minimum|required|target)[-_ ]?"
+                      r"(?:bios|uefi|firmware)?[-_ ]?version\s*[:=]\s*"
+                      r"([0-9][\w.\-]*)", line)
+        if m:
+            baseline = m.group(1)
+
+    if firmware and baseline and \
+            _version_tuple(firmware) < _version_tuple(baseline):
+        src, no, line = firmware_line or ("provided", 0, "")
+        findings.append(_finding(
+            Severity.MEDIUM, area, "physical-firmware-below-baseline",
+            "Firmware version below provided baseline",
+            f"Firmware {firmware} is older than the provided baseline "
+            f"{baseline}; firmware updates often fix physical-access "
+            "and DMA vulnerabilities.",
+            evidence=line, source=src, line_no=no,
+            firmware_version=firmware,
+            baseline_firmware_version=baseline))
+    if is_bios_export and not has_admin_pw:
+        src, no, line = lines[0] if lines else ("provided", 0, "")
+        findings.append(_finding(
+            Severity.MEDIUM, area, "physical-bios-admin-password-absent",
+            "No BIOS admin-password setting in provided export",
+            "The provided BIOS/UEFI export contains no admin/supervisor "
+            "password setting; a partial export may explain the absence.",
+            evidence=line, confidence="POSSIBLE", source=src, line_no=no))
+    if is_bios_export and not has_secure_boot:
+        src, no, line = lines[0] if lines else ("provided", 0, "")
+        findings.append(_finding(
+            Severity.MEDIUM, area, "physical-secure-boot-absent",
+            "No Secure Boot setting in provided export",
+            "The provided BIOS/UEFI export contains no Secure Boot "
+            "setting; a partial export may explain the absence.",
+            evidence=line, confidence="POSSIBLE", source=src, line_no=no))
+    return _dedupe(findings)
+
+
+# --------------------------------------------------------------------------
+# Disk encryption status
+# --------------------------------------------------------------------------
+
+def analyze_disk_encryption(data: Any, *, source: str = "provided"
+                            ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _disk_lines(lines)
+
+
+def _disk_lines(lines: List[Line]) -> List[Finding]:
+    area = "disk-encryption"
+    findings: List[Finding] = []
+    volume = ""
+    for src, no, line in lines:
+        m = re.search(r"(?i)^\s*volume\s+([A-Za-z]:|/[\w./-]+)\s*:?\s*$", line) \
+            or re.search(r"(?i)volume\s+([A-Za-z]:)\b", line)
+        if m:
+            volume = m.group(1)
+
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            if volume:
+                meta.setdefault("volume", volume)
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if re.search(r"(?i)protection\s+status\s*:\s*protection\s+off", line) \
+                or re.search(r"(?i)(?:bitlocker|filevault|disk\s+encryption)"
+                             r"\s*(?:[:=]|is)\s*(?:off|disabled|not enabled)",
+                             line) \
+                or re.search(r"(?i)encryption\s+method\s*:\s*none", line):
+            add(Severity.HIGH, "physical-disk-protection-off",
+                "Disk encryption protection off"
+                + (f" (volume {volume})" if volume else ""),
+                "The provided status shows encryption protection off / "
+                "no encryption method, so the volume is readable if "
+                "the disk is removed.")
+        if re.search(r"(?i)protection\s+(?:on\s*)?\(?suspended|"
+                     r"bitlocker[^.\n]*suspended|protection\s+suspended",
+                     line):
+            add(Severity.HIGH, "physical-disk-protection-suspended",
+                "Disk encryption protection suspended"
+                + (f" (volume {volume})" if volume else ""),
+                "Protection is suspended: the clear key is exposed and "
+                "the volume can be unlocked without the protector.")
+        if re.search(r"(?i)xts-aes\s*128|aes-xts[^.\n]*\b256-bit|"
+                     r"encryption\s+method\s*:\s*aes\s*128", line):
+            add(Severity.INFO, "physical-disk-weak-cipher",
+                "XTS-AES 128 disk encryption (info)",
+                "The volume uses XTS-AES 128 rather than 256; noted "
+                "as info -- many baselines require 256.")
+        m = re.search(r"(?i)percentage\s+encrypted\s*:\s*([\d.]+)\s*%", line)
+        if m:
+            try:
+                pct = float(m.group(1))
+            except ValueError:
+                pct = 100.0
+            if pct < 100.0:
+                add(Severity.MEDIUM, "physical-disk-encryption-incomplete",
+                    "Disk encryption incomplete"
+                    + (f" (volume {volume})" if volume else ""),
+                    f"Encryption is only {pct:g}% complete in the "
+                    "provided status; the rest of the volume is "
+                    "plaintext.")
+        if re.search(r"(?i)recovery\s+key\s+escrow\s*(?:[:=]|is)\s*"
+                     r"(?:not escrowed|none|disabled|off|no|missing)", line) \
+                or re.search(r"(?i)(?:escrow|backup\s+to\s+(?:ad|directory|"
+                             r"azure|entra))[^.\n]*"
+                             r"(?:disabled|not configured|off|none)", line) \
+                or re.search(r"(?i)recovery\s+key\s+not\s+escrowed", line):
+            add(Severity.MEDIUM, "physical-recovery-key-not-escrowed",
+                "Recovery key not escrowed",
+                "Recovery keys are not escrowed to a directory/service, "
+                "risking permanent data loss (and ad-hoc key handling).")
+        if _RECOVERY_KEY_RE.search(line) or re.search(
+                r"(?i)recovery\s+(?:password|key)\s*[:=]\s*\S+", line):
+            if not re.search(r"(?i)escrow", line):
+                add(Severity.HIGH, "physical-recovery-key-plaintext",
+                    "Recovery key present in plaintext export",
+                    "A recovery key/password appears in the provided "
+                    "export (redacted in evidence); anyone with the "
+                    "export can unlock the volume.")
+        if re.search(r"(?i)(?:bitlocker\s+)?protector\s*(?:[:=]|is)\s*"
+                     r"tpm\s+only|tpm\s+only\s*,\s*no\s+pin|"
+                     r"protector[^.\n]*\btpm\b[^.\n]*no\s+pin", line):
+            add(Severity.LOW, "physical-bitlocker-tpm-only",
+                "BitLocker TPM-only protector (no PIN)",
+                "TPM-only unlock means a stolen powered-off device "
+                "boots to the OS logon without a pre-boot PIN.")
+        if _key_on(line, r"auto[-_ ]?unlock"):
+            add(Severity.LOW, "physical-disk-auto-unlock",
+                "Disk auto-unlock enabled",
+                "Auto-unlock is enabled for a data volume, so it "
+                "unlocks automatically with the OS volume.")
+        if re.search(r"(?i)unencrypted\s+volumes?\s*[:=]", line) or \
+                re.search(r"(?i)(?:luks|filevault)[^.\n]*"
+                          r"(?:not encrypted|no luks header|inactive|off\b)",
+                          line) or \
+                re.search(r"(?i)/dev/[\w/]+\s+not\s+encrypted", line):
+            add(Severity.HIGH, "physical-unencrypted-volume",
+                "Unencrypted volume in provided inventory",
+                "The provided inventory lists volume(s) without "
+                "encryption (BitLocker/LUKS/FileVault off or absent).")
+    return _dedupe(findings)
+
+
+# --------------------------------------------------------------------------
+# Endpoint physical security
+# --------------------------------------------------------------------------
+
+def analyze_endpoint_physical(data: Any, *, source: str = "provided"
+                              ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _endpoint_lines(lines)
+
+
+def _endpoint_lines(lines: List[Line]) -> List[Finding]:
+    area = "endpoint"
+    findings: List[Finding] = []
+    doc = "\n".join(t for _, _, t in lines).lower()
+    is_endpoint_export = bool(re.search(
+        r"(?i)\[\s*endpoint|endpoint[_ -]?policy|endpoint[_ -]?physical|"
+        r"gpo\s+export|group\s+policy\s+export", doc))
+    has_screen_lock = bool(re.search(
+        r"(?i)screen[-_ ]?lock|lock\s+screen|inactivity\s+limit|"
+        r"machine\s+inactivity", doc))
+    kiosk = bool(re.search(r"(?i)kiosk\s+mode\s*(?:[:=]|is)\s*"
+                           r"(?:enabled|on|true|yes)", doc))
+
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if re.search(r"(?i)screen[-_ ]?lock|inactivity", line):
+            if re.search(r"(?i)(?:timeout|limit)?\s*(?:[:=]|is)\s*"
+                         r"(?:never|disabled|off|none|0)\b", line) or \
+                    _key_off(line, r"screen[-_ ]?lock"):
+                add(Severity.HIGH, "physical-screen-lock-disabled",
+                    "Screen lock disabled / never locks",
+                    "The screen never locks automatically, leaving an "
+                    "unattended session exposed.")
+            else:
+                m = re.search(r"(?i)(?:timeout|limit|after)[^0-9]*"
+                              r"(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|"
+                              r"minutes?|mins?|m|hours?|h)?\b", line) \
+                    or re.search(r"[:=]\s*(\d+(?:\.\d+)?)\s*"
+                                 r"(seconds?|minutes?|hours?)?\b", line)
+                if m and re.search(r"(?i)timeout|limit|after|seconds|"
+                                   r"minutes|hours", line):
+                    value = float(m.group(1))
+                    unit = (m.group(2) or "").lower()
+                    if not unit:
+                        unit = "seconds" if "second" in line.lower() else \
+                            "minutes" if "minute" in line.lower() else \
+                            "seconds"
+                    minutes = value / 60.0 if unit.startswith("s") else \
+                        value * 60.0 if unit.startswith("h") else value
+                    if minutes > 15:
+                        add(Severity.HIGH if minutes >= 60
+                            else Severity.MEDIUM,
+                            "physical-screen-lock-timeout-long",
+                            "Long screen-lock timeout",
+                            f"Screen lock timeout is {minutes:g} minutes "
+                            "in the provided policy (over the common "
+                            "15-minute baseline).",
+                            timeout_minutes=minutes)
+            if re.search(r"(?i)requires?\s+password\s*(?:[:=]|is)\s*"
+                         r"(?:no|false|disabled|off)", line) or \
+                    re.search(r"(?i)password\s+on\s+resume\s*(?:[:=]|is)\s*"
+                              r"(?:no|false|disabled|off)", line):
+                add(Severity.MEDIUM, "physical-screen-lock-no-password",
+                    "Screen lock does not require password on resume",
+                    "Unlocking/resuming does not require a password, so "
+                    "the lock screen is only cosmetic.")
+        if _key_on(line, r"auto[-_ ]?log(?:in|on)") or \
+                re.search(r"(?i)autologon\s*(?:[:=]|is)\s*"
+                          r"(?:enabled|on|true|yes|1)", line):
+            add(Severity.HIGH, "physical-auto-login-enabled",
+                "Auto-login enabled",
+                "Auto-login is enabled, so powering on the device "
+                "reaches a logged-in session with no credential.")
+        if _key_on(line, r"guest\s+account"):
+            add(Severity.MEDIUM, "physical-guest-account-enabled",
+                "Guest account enabled",
+                "The guest account is enabled, allowing unauthenticated "
+                "local logon.")
+        if re.search(r"(?i)blank\s+passwords?(?:\s+allowed)?\s*[:=]\s*"
+                     r"(?:yes|true|enabled|allowed)\b", line) \
+                or re.search(r"(?i)blank\s+passwords?\s+allowed\s*$", line):
+            add(Severity.MEDIUM, "physical-blank-password-allowed",
+                "Blank passwords allowed",
+                "Local accounts may have blank passwords.")
+        if re.search(r"(?i)ctrl\+alt\+del[^.\n]*"
+                     r"(?:not required|disabled|off)", line):
+            add(Severity.LOW, "physical-ctrl-alt-del-not-required",
+                "Ctrl+Alt+Del not required at logon",
+                "Secure attention sequence is not required, easing "
+                "fake-logon credential capture at the console.")
+        m = re.search(r"(?i)(?:minimum\s+)?password\s+length\s*(?:[:=]|is)\s*"
+                      r"(\d+)", line)
+        if m and int(m.group(1)) < 8:
+            add(Severity.LOW, "physical-weak-password-length",
+                "Minimum password length below 8",
+                "The provided policy allows very short local passwords.")
+        if kiosk:
+            escape = None
+            if re.search(r"(?i)kiosk\s+shell\s*(?:[:=]|is)\s*explorer\.exe",
+                         line):
+                escape = "kiosk runs the full Explorer shell"
+            elif re.search(r"(?i)kiosk[^.\n]*task\s+manager[^.\n]*"
+                           r"(?:yes|enabled|allowed|true)", line):
+                escape = "Task Manager is available in kiosk mode"
+            elif re.search(r"(?i)kiosk[^.\n]*(?:address\s+bar|file://|"
+                           r"alt[- ]tab|windows\s+key|run\s+dialog)"
+                           r"[^.\n]*(?:visible|allowed|enabled|yes)", line):
+                escape = "browser/OS escape surface is exposed in kiosk mode"
+            elif re.search(r"(?i)sticky\s+keys\s*(?:[:=]|is)\s*"
+                           r"(?:enabled|on|true|yes)", line):
+                escape = "Sticky Keys is enabled on a kiosk device"
+            if escape:
+                add(Severity.MEDIUM, "physical-kiosk-escape",
+                    "Kiosk escape indicator",
+                    f"The provided kiosk config shows an escape path: "
+                    f"{escape}.")
+    if is_endpoint_export and not has_screen_lock:
+        src, no, line = lines[0] if lines else ("provided", 0, "")
+        findings.append(_finding(
+            Severity.MEDIUM, area, "physical-screen-lock-absent",
+            "No screen-lock policy in provided export",
+            "The provided endpoint-policy export contains no screen-lock "
+            "setting; a partial export may explain the absence.",
+            evidence=line, confidence="POSSIBLE", source=src, line_no=no))
+    return _dedupe(findings)
+
+
+# --------------------------------------------------------------------------
+# Orchestration
+# --------------------------------------------------------------------------
+
+@dataclass
+class PhysicalResult:
+    findings: List[Finding] = field(default_factory=list)
+    summary: Dict[str, Any] = field(default_factory=dict)
+    errors: List[str] = field(default_factory=list)
+    sources: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "summary": self.summary,
+            "sources": list(self.sources),
+            "errors": list(self.errors),
+            "findings": [
+                {"severity": f.severity.value, "category": f.category,
+                 "title": f.title, "description": f.description,
+                 "evidence": f.evidence, "file_path": f.file_path,
+                 "confidence": f.confidence, "tier": f.tier,
+                 "metadata": f.metadata}
+                for f in self.findings],
+        }
+
+    def to_scan_result(self) -> ScanResult:
+        return ScanResult(
+            scanner_name="physical",
+            description="Physical/hardware analysis of provided "
+                        "access-control, USB, BIOS/UEFI, disk-encryption "
+                        "and endpoint exports (observed tier, offline)",
+            findings=list(self.findings),
+            metadata={"summary": self.summary,
+                      "sources": list(self.sources),
+                      "errors": list(self.errors)})
+
+
+_SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
+              Severity.LOW: 3, Severity.INFO: 4}
+
+_AREA_MARKERS = {
+    "access-control": r"access[_ -]?control|reader|controller|wiegand|osdp|badge",
+    "usb": r"usb|autorun|thunderbolt|usbguard|udev",
+    "bios-uefi": r"bios|uefi|secure[_ -]?boot|firmware|tpm",
+    "disk-encryption": r"bitlocker|luks|filevault|disk[_ -]?encryption|"
+                       r"protection status",
+    "endpoint": r"endpoint|screen[-_ ]?lock|auto[-_ ]?log|kiosk",
+}
+
+
+def _finalize(findings: List[Finding], lines: List[Line],
+              sources: List[str], errors: List[str]) -> PhysicalResult:
+    unique = _dedupe(findings)
+    unique.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9),
+                               str(f.metadata.get("area")),
+                               str(f.metadata.get("kind"))))
+    unique = unique[:MAX_FINDINGS]
+    doc = "\n".join(t for _, _, t in lines).lower()
+    summary = {
+        "lines": len(lines),
+        "findings": len(unique),
+        "by_severity": dict(Counter(f.severity.value for f in unique)),
+        "by_kind": dict(Counter(str(f.metadata.get("kind"))
+                                for f in unique)),
+        "by_area": dict(Counter(str(f.metadata.get("area"))
+                                for f in unique)),
+        "areas_present": [a for a, pat in _AREA_MARKERS.items()
+                          if re.search(pat, doc)],
+        "sources": list(sources),
+        "tier": TIER,
+    }
+    return PhysicalResult(findings=unique, summary=summary,
+                          errors=errors, sources=sources)
+
+
+def _analyze_lines(lines: List[Line], sources: List[str],
+                   errors: List[str]) -> PhysicalResult:
+    findings = (_access_control_lines(lines) + _usb_lines(lines) +
+                _bios_lines(lines) + _disk_lines(lines) +
+                _endpoint_lines(lines))
+    return _finalize(findings, lines, sources, errors)
+
+
+def analyze_physical(data: Any) -> PhysicalResult:
+    """Analyse a provided bundle.
+
+    Accepted shapes: raw export text (one or several sections), a JSON
+    string, or a dict/list config (nested keys are flattened to
+    ``path.key = value`` lines; multiline string values are treated
+    as export text).  Section keys such as ``access_control``,
+    ``usb``, ``bios``, ``disk_encryption`` and ``endpoint`` are
+    recognised but not required -- detectors key off content.
+    """
+    lines, errors = _to_lines(data, "provided")
+    return _analyze_lines(lines, ["provided"], errors)
+
+
+def analyze_physical_paths(paths: Sequence[str]) -> PhysicalResult:
+    """Analyse provided files/directories of physical/hardware exports.
+
+    Bounded: at most MAX_FILES files, MAX_FILE_BYTES each.  Unreadable
+    paths are recorded in ``errors`` rather than raising.  ``.json``
+    files are parsed and flattened; everything else is read as text.
+    """
+    files: List[str] = []
+    errors: List[str] = []
+    for raw in paths or []:
+        path = str(raw)
+        if os.path.isdir(path):
+            for root, dirs, names in os.walk(path):
+                dirs.sort()
+                for name in sorted(names):
+                    if len(files) >= MAX_FILES:
+                        break
+                    files.append(os.path.join(root, name))
+        elif os.path.isfile(path):
+            files.append(path)
+        else:
+            errors.append(f"{path}: not found")
+    lines: List[Line] = []
+    sources: List[str] = []
+    for path in files[:MAX_FILES]:
+        name = os.path.basename(path)
+        try:
+            if os.path.getsize(path) > MAX_FILE_BYTES:
+                errors.append(f"{name}: skipped, exceeds size cap")
+                continue
+            with open(path, encoding="utf-8", errors="ignore") as fh:
+                text = fh.read()
+        except OSError as exc:
+            errors.append(f"{name}: {exc.strerror or exc}")
+            continue
+        sources.append(name)
+        file_lines, _ = _to_lines(text, name)
+        lines.extend(file_lines)
+        if len(lines) > MAX_LINES:
+            lines = lines[:MAX_LINES]
+            break
+    result = _analyze_lines(lines, sources, errors)
+    result.summary["files"] = len(files[:MAX_FILES])
+    return result
+
+
+class PhysicalScanner:
+    """Scanner wrapper (same shape as the forensics/container lanes)."""
+
+    def __init__(self, rip_report: Any = None, settings: Any = None,
+                 progress_callback: Any = None, recon: Any = None) -> None:
+        self._report = rip_report
+        self._settings = settings
+        self._callback = progress_callback or (lambda e: None)
+        self._recon = recon
+
+    @property
+    def name(self) -> str:
+        return "physical"
+
+    @property
+    def description(self) -> str:
+        return ("Physical/hardware analysis of provided access-control, "
+                "USB, BIOS/UEFI, disk-encryption and endpoint exports "
+                "(observed tier, offline)")
+
+    def scan(self) -> ScanResult:
+        start = time.time()
+        paths = list(getattr(self._settings, "physical_paths", []) or [])
+        if not paths:
+            result = ScanResult(scanner_name="physical",
+                                description=self.description,
+                                metadata={"enabled": False})
+            result.scan_time = time.time() - start
+            return result
+        analysis = analyze_physical_paths(paths)
+        scan = analysis.to_scan_result()
+        scan.scan_time = time.time() - start
+        scan.metadata["enabled"] = True
+        return scan

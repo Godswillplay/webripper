@@ -15,6 +15,29 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
+_FTS5_RESERVED = frozenset({"AND", "OR", "NOT", "NEAR"})
+
+
+def _tokenize_tech_stack(tech_stack: Optional[List[str]]) -> set[str]:
+    """Normalize technology names (e.g. 'Next.js 14.1.0' -> {'nextjs', 'next', 'js'})."""
+    tokens: set[str] = set()
+    if not tech_stack:
+        return tokens
+    for raw in tech_stack:
+        if not raw:
+            continue
+        s = str(raw).lower().strip()
+        # Strip trailing version suffix such as "14.1.0", "v2.4", "/1.2"
+        base = re.sub(r"[\s/]+v?\d+(?:\.\d+)*.*$", "", s).strip() or s
+        collapsed = re.sub(r"[.\-_\s]+", "", base)
+        if len(collapsed) >= 2 and not collapsed.isdigit():
+            tokens.add(collapsed)
+        for part in re.findall(r"[a-z0-9]+", base):
+            if len(part) >= 2 and not part.isdigit():
+                tokens.add(part)
+    return tokens
+
+
 class DuplicateRiskScorer:
     """Evaluates the risk that a discovered finding is a known duplicate based on intel.db."""
 
@@ -61,34 +84,69 @@ class DuplicateRiskScorer:
             conn = sqlite3.connect(self.db_path, timeout=5.0)
             cur = conn.cursor()
 
-            # Clean tokens for FTS / query
-            clean_tokens = [w for w in re.findall(r"\w+", (title or "").lower()) if len(w) > 2]
-            safe_tokens = [w for w in clean_tokens if w.upper() not in {"AND", "OR", "NOT"}]
-            fts_query = " OR ".join(safe_tokens[:6])
+            # Clean tokens for FTS / query (escape FTS5 reserved operators & hyphens)
+            clean_tokens = [w for w in re.findall(r"[A-Za-z0-9_]+", (title or "").lower()) if len(w) > 2]
+            safe_tokens = [w for w in clean_tokens if w.upper() not in _FTS5_RESERVED]
+            fts_query = " OR ".join(f'"{tok}"' for tok in safe_tokens[:8])
 
             similar_reports: List[Dict[str, Any]] = []
             max_score = 0.0
 
             if fts_query:
-                rows: List[tuple] = []
+                rows_by_id: Dict[str, tuple] = {}
+                prog_filter = (program or "").strip().lower()
                 try:
-                    # Attempt SQLite FTS5 query with intel_fts
+                    # Query program-specific matches first so LIMIT does not clip them
+                    if prog_filter:
+                        cur.execute(
+                            """
+                            SELECT h.id, h.program, h.title, h.bounty, h.cwe, h.tech_stack, h.link
+                            FROM h1_disclosures h
+                            JOIN intel_fts f ON h.id = f.ref_id
+                            WHERE f.source = 'hackerone'
+                              AND intel_fts MATCH ?
+                              AND lower(h.program) LIKE ?
+                            ORDER BY rank
+                            LIMIT 25
+                            """,
+                            (fts_query, f"%{prog_filter}%"),
+                        )
+                        for r in cur.fetchall():
+                            rows_by_id[r[0]] = r
+
+                    # Attempt SQLite FTS5 query with intel_fts scoped to hackerone source
                     cur.execute(
                         """
                         SELECT h.id, h.program, h.title, h.bounty, h.cwe, h.tech_stack, h.link
                         FROM h1_disclosures h
                         JOIN intel_fts f ON h.id = f.ref_id
-                        WHERE intel_fts MATCH ?
+                        WHERE f.source = 'hackerone'
+                          AND intel_fts MATCH ?
                         ORDER BY rank
-                        LIMIT 25
+                        LIMIT 50
                         """,
                         (fts_query,),
                     )
-                    rows = cur.fetchall()
+                    for r in cur.fetchall():
+                        rows_by_id.setdefault(r[0], r)
                 except sqlite3.OperationalError:
                     # Fallback to direct LIKE queries on h1_disclosures
                     try:
                         like_tokens = safe_tokens[:4]
+                        if prog_filter and like_tokens:
+                            where_clause = " OR ".join(["h.title LIKE ?"] * len(like_tokens))
+                            params = [f"%{prog_filter}%"] + [f"%{tok}%" for tok in like_tokens]
+                            cur.execute(
+                                f"""
+                                SELECT h.id, h.program, h.title, h.bounty, h.cwe, h.tech_stack, h.link
+                                FROM h1_disclosures h
+                                WHERE lower(h.program) LIKE ? AND ({where_clause})
+                                LIMIT 25
+                                """,
+                                params,
+                            )
+                            for r in cur.fetchall():
+                                rows_by_id[r[0]] = r
                         if like_tokens:
                             where_clause = " OR ".join(["h.title LIKE ?"] * len(like_tokens))
                             params = [f"%{tok}%" for tok in like_tokens]
@@ -97,30 +155,37 @@ class DuplicateRiskScorer:
                                 SELECT h.id, h.program, h.title, h.bounty, h.cwe, h.tech_stack, h.link
                                 FROM h1_disclosures h
                                 WHERE {where_clause}
-                                LIMIT 25
+                                LIMIT 50
                                 """,
                                 params,
                             )
-                            rows = cur.fetchall()
+                            for r in cur.fetchall():
+                                rows_by_id.setdefault(r[0], r)
                     except Exception:
-                        rows = []
+                        rows_by_id.clear()
 
+                rows = list(rows_by_id.values())
                 finding_words = set(clean_tokens)
+                curr_t_set = _tokenize_tech_stack(tech_stack)
+                cwe_norm = (cwe or "").lower().strip()
+
                 for row in rows:
                     ref_id, h1_prog, h1_title, bounty, h1_cwe, h1_tech, link = row
-                    h1_words = set(re.findall(r"\w+", (h1_title or "").lower()))
+                    h1_words = {
+                        w for w in re.findall(r"[A-Za-z0-9_]+", (h1_title or "").lower()) if len(w) > 2
+                    }
                     jaccard = len(finding_words & h1_words) / max(1, len(finding_words | h1_words))
 
-                    cwe_score = 1.0 if (cwe and h1_cwe and cwe.lower().strip() == h1_cwe.lower().strip()) else 0.2
+                    h1_cwe_norm = (h1_cwe or "").lower().strip()
+                    cwe_score = 1.0 if (cwe_norm and h1_cwe_norm and cwe_norm == h1_cwe_norm) else 0.0
                     tech_overlap = 0.0
-                    if tech_stack and h1_tech:
-                        h1_t_set = set(t.lower() for t in re.findall(r"\w+", h1_tech))
-                        curr_t_set = set(t.lower() for t in tech_stack)
+                    if curr_t_set and h1_tech:
+                        h1_t_set = _tokenize_tech_stack([h1_tech])
                         if h1_t_set & curr_t_set:
                             tech_overlap = 1.0
 
                     score = (0.50 * jaccard) + (0.30 * cwe_score) + (0.20 * tech_overlap)
-                    if program and h1_prog and program.lower() in h1_prog.lower():
+                    if prog_filter and h1_prog and prog_filter in h1_prog.lower():
                         score = min(1.0, score + 0.25)
 
                     if score > max_score:
@@ -199,16 +264,26 @@ class DuplicateRiskScorer:
         risk = self.calculate_risk(title=title, cwe=cwe, tech_stack=tech_stack, program=program)
         finding.metadata["duplicate_risk"] = risk
 
-        # Proof inspection: check proof_attached or presence of proof artifact
-        has_proof = bool(
-            finding.metadata.get("proof_attached") is True
-            or finding.metadata.get("proof")
-            or getattr(finding, "confidence", "") == "VERIFIED"
-        )
+        # Proof inspection: respect explicit proof_attached=False (e.g. BOLA_SUSPECTED),
+        # and do not flag purely informational (INFO) findings as NO_PROOF_ATTACHED.
+        sev = getattr(finding, "severity", None)
+        sev_val = getattr(sev, "value", str(sev or "")).upper()
+        conf_val = str(getattr(finding, "confidence", "") or "").upper()
+        is_info = (sev_val == "INFO" or conf_val == "INFO")
+
+        proof_attached_flag = finding.metadata.get("proof_attached")
+        if proof_attached_flag is False:
+            has_proof = (conf_val == "VERIFIED")
+        else:
+            has_proof = bool(
+                proof_attached_flag is True
+                or finding.metadata.get("proof")
+                or conf_val == "VERIFIED"
+            )
         is_high_duplicate_risk = (risk.get("risk_level") == "HIGH")
 
         flags: List[str] = []
-        if not has_proof:
+        if not has_proof and not is_info:
             flags.append("NO_PROOF_ATTACHED")
         if is_high_duplicate_risk:
             flags.append("HIGH_DUPLICATE_RISK")

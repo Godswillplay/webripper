@@ -32,18 +32,28 @@ class OpenRedirectValidator(BaseValidator):
     name = "redirect"
 
     def can_validate(self, finding: Finding) -> bool:
-        """Match redirect candidates."""
-        title = finding.title.lower()
-        desc = finding.description.lower()
-        cat = finding.category.lower()
-        vuln_type = str(finding.metadata.get("vuln_type", "")).lower()
+        """Match redirect candidates without hijacking unrelated vulnerability types."""
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        title = (finding.title or "").lower()
+        desc = (finding.description or "").lower()
+        cat = (finding.category or "").lower()
+        vuln_type = str(meta.get("vuln_type", "") or "").lower()
+
+        if cat == "vulns":
+            if vuln_type:
+                return "redirect" in vuln_type
+            if any(other in title for other in ("ssrf", "lfi", "sqli", "sql injection", "xss", "xxe", "ssti", "rce", "command injection")):
+                return False
+            return "open redirect" in title or "open redirect" in desc or title.startswith("redirect")
+
+        if cat in ("headers", "paths", "exposed_files", "secrets", "cookies", "forms", "endpoints", "javascript", "cors", "tech", "emails", "waf"):
+            return False
 
         return (
-            "redirect" in title
+            cat == "redirect"
+            or "open redirect" in title
             or "open redirect" in desc
             or "redirect" in vuln_type
-            or cat == "redirect"
-            or ("vulns" in cat and "redirect" in title)
         )
 
     def validate(self, finding: Finding) -> Finding:
@@ -57,16 +67,25 @@ class OpenRedirectValidator(BaseValidator):
             return finding
 
         parsed = urlparse(target_url)
+        if not parsed.scheme or not parsed.netloc:
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = "Invalid or schemeless target URL for open redirect verification."
+            return finding
+
         params = parse_qs(parsed.query, keep_blank_values=True)
         if not param and params:
             common_redirect_names = (
-                "redirect", "url", "next", "return", "returnto", "goto",
-                "continue", "dest", "destination", "redir", "return_url",
-                "callback", "forward", "out", "view", "target", "rurl",
+                "redirect", "redirect_uri", "redirect_url", "redirect_to",
+                "url", "next", "next_url", "return", "returnto", "return_to",
+                "returnurl", "return_url", "goto", "continue", "continue_url",
+                "dest", "destination", "redir", "callback", "callback_url",
+                "forward", "out", "view", "target", "rurl", "success_url",
+                "back", "ref",
             )
+            params_lower = {k.lower(): k for k in params}
             for cp in common_redirect_names:
-                if cp in params:
-                    param = cp
+                if cp in params_lower:
+                    param = params_lower[cp]
                     break
             if not param:
                 param = list(params.keys())[0]
@@ -88,7 +107,9 @@ class OpenRedirectValidator(BaseValidator):
         test_payloads = []
         candidate_payload = finding.metadata.get("payload") or finding.metadata.get("redirect_to")
         if candidate_payload and isinstance(candidate_payload, str):
-            test_payloads.append(candidate_payload.strip())
+            cp = candidate_payload.strip()
+            if cp.startswith(("http://", "https://", "//")):
+                test_payloads.append(cp)
 
         param_orig = params.get(param, [""])[0]
         if param_orig and (param_orig.startswith("http://") or param_orig.startswith("https://") or param_orig.startswith("//")):
@@ -99,6 +120,7 @@ class OpenRedirectValidator(BaseValidator):
             if default_p not in test_payloads:
                 test_payloads.append(default_p)
 
+        origin_netloc = parsed.netloc.lower()
         for payload in test_payloads:
             probe_params = dict(params)
             probe_params[param] = [payload]
@@ -107,19 +129,16 @@ class OpenRedirectValidator(BaseValidator):
             probe = self.send_request(probe_url, method="GET", allow_redirects=False)
             probe_loc = probe.header("location").strip()
 
-            # Verification check: HTTP 3xx and Location matches external host
+            # Verification check: HTTP 3xx and Location strictly redirects to external attacker domain
             if probe.status in (301, 302, 303, 307, 308) and probe_loc:
                 loc_parsed = urlparse(probe_loc)
                 loc_netloc = loc_parsed.netloc.lower()
                 target_netloc = urlparse(payload).netloc.lower()
 
-                # Strictly matching external redirection target
-                is_external_target = (
-                    (target_netloc and loc_netloc == target_netloc)
+                is_external_target = bool(loc_netloc) and (loc_netloc != origin_netloc) and (
+                    (target_netloc and (loc_netloc == target_netloc or loc_netloc.endswith(f".{target_netloc}")))
                     or loc_netloc == _EXTERNAL_HOST
-                    or probe_loc.startswith(payload)
-                    or probe_loc.startswith(_EXTERNAL_TARGET)
-                    or probe_loc.startswith(_SCHEME_RELATIVE)
+                    or loc_netloc.endswith(f".{_EXTERNAL_HOST}")
                 )
                 location_changed = probe_loc != baseline_loc
 

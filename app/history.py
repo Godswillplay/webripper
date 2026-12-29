@@ -8,7 +8,9 @@ and JSON archives, providing fast indexing, historical search, and scan diffing.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field, asdict
@@ -16,6 +18,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -84,6 +88,7 @@ def _ensure_db_initialized() -> None:
             return
         conn = sqlite3.connect(db_path, timeout=30.0)
         try:
+            conn.execute("PRAGMA busy_timeout = 30000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys = ON")
             with conn:
@@ -97,7 +102,8 @@ def _ensure_db_initialized() -> None:
                         critical_count INTEGER NOT NULL,
                         high_count INTEGER NOT NULL,
                         medium_count INTEGER NOT NULL,
-                        json_path TEXT NOT NULL
+                        json_path TEXT NOT NULL,
+                        attack_chains_json TEXT
                     )
                 """)
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_scans_domain ON scans(domain)")
@@ -115,6 +121,9 @@ def _ensure_db_initialized() -> None:
                         remediation TEXT,
                         metadata TEXT,
                         url TEXT,
+                        confidence TEXT,
+                        file_path TEXT,
+                        line_number INTEGER,
                         FOREIGN KEY(scan_id) REFERENCES scans(id) ON DELETE CASCADE
                     )
                 """)
@@ -122,10 +131,17 @@ def _ensure_db_initialized() -> None:
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_category ON findings(category)")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_severity ON findings(severity)")
 
-                try:
-                    conn.execute("ALTER TABLE findings ADD COLUMN url TEXT")
-                except sqlite3.OperationalError:
-                    pass
+                for col_ddl in (
+                    "ALTER TABLE scans ADD COLUMN attack_chains_json TEXT",
+                    "ALTER TABLE findings ADD COLUMN url TEXT",
+                    "ALTER TABLE findings ADD COLUMN confidence TEXT",
+                    "ALTER TABLE findings ADD COLUMN file_path TEXT",
+                    "ALTER TABLE findings ADD COLUMN line_number INTEGER",
+                ):
+                    try:
+                        conn.execute(col_ddl)
+                    except sqlite3.OperationalError:
+                        pass
             _initialized_dbs.add(db_path)
         finally:
             conn.close()
@@ -135,10 +151,14 @@ def _get_connection() -> sqlite3.Connection:
     """Return an active connection with 30s busy timeout, schema initialized."""
     _ensure_db_initialized()
     conn = sqlite3.connect(_get_db_path(), timeout=30.0)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 30000")
-    return conn
+    try:
+        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 _init_db = _get_connection
@@ -159,6 +179,31 @@ def _finding_key(f: Any) -> str:
     return f"{cat}|{title}|{url}|{ev}"
 
 
+def _sanitize_domain_filename(domain: str) -> str:
+    """Return a cross-platform filesystem-safe representation of a hostname/IPv6 literal."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", domain or "").strip("._")
+    return cleaned or "unknown"
+
+
+def _serialize_metadata(raw_meta: Any) -> Dict[str, Any]:
+    """Convert finding metadata (including nested dicts/lists/Enums) to JSON-safe primitives."""
+    if not isinstance(raw_meta, dict) or not raw_meta:
+        return {}
+    try:
+        serialized = json.dumps(
+            raw_meta,
+            default=lambda o: o.value if hasattr(o, "value") else str(o),
+        )
+        parsed = json.loads(serialized)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {
+            k: (v.value if hasattr(v, "value") else v)
+            for k, v in raw_meta.items()
+            if isinstance(v, (str, int, float, bool, Enum))
+        }
+
+
 def save_scan(
     findings: list,
     target_url: str,
@@ -167,8 +212,9 @@ def save_scan(
 ) -> str:
     """Save scan findings and attack chains to history (both JSON and SQLite). Returns the saved JSON file path."""
     domain = urlparse(target_url).hostname or "unknown"
+    safe_domain = _sanitize_domain_filename(domain)
     ts_file = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    filename = f"{domain}_{ts_file}.json"
+    filename = f"{safe_domain}_{ts_file}.json"
     path = os.path.join(_get_history_dir(), filename)
     iso_ts = datetime.now().isoformat()
 
@@ -199,7 +245,10 @@ def save_scan(
     findings_for_db = []
     for f in findings:
         sev_val = f.severity.value if hasattr(f.severity, "value") else str(f.severity)
-        f_url = getattr(f, "url", "")
+        f_url = getattr(f, "url", "") or ""
+        f_file_path = getattr(f, "file_path", "") or ""
+        f_line_number = int(getattr(f, "line_number", 0) or 0)
+        f_conf = f.confidence.value if hasattr(f.confidence, "value") else str(getattr(f, "confidence", "POSSIBLE") or "POSSIBLE")
         f_dict = {
             "severity": sev_val,
             "category": f.category,
@@ -208,15 +257,12 @@ def save_scan(
             "evidence": f.evidence[:1000] if f.evidence else "",
             "remediation": f.remediation,
             "url": f_url,
-            "confidence": f.confidence.value if hasattr(f.confidence, "value") else str(getattr(f, "confidence", "POSSIBLE")),
+            "file_path": f_file_path,
+            "line_number": f_line_number,
+            "confidence": f_conf,
         }
-        meta_dict = {}
-        if getattr(f, "metadata", None):
-            meta_dict = {
-                k: (v.value if hasattr(v, "value") else v)
-                for k, v in f.metadata.items()
-                if isinstance(v, (str, int, float, bool, Enum))
-            }
+        meta_dict = _serialize_metadata(getattr(f, "metadata", None))
+        if meta_dict:
             f_dict["metadata"] = meta_dict
 
         data["findings"].append(f_dict)
@@ -229,6 +275,9 @@ def save_scan(
             f.remediation,
             json.dumps(meta_dict, default=str) if meta_dict else "",
             f_url,
+            f_conf,
+            f_file_path,
+            f_line_number,
         ))
 
     # Write JSON file
@@ -236,23 +285,27 @@ def save_scan(
         json.dump(data, fh, indent=2, default=str)
 
     # Insert into SQLite
+    chains_json = json.dumps(chains_data, default=str) if chains_data else "[]"
     conn = None
     try:
         conn = _init_db()
         with conn:
             cur = conn.cursor()
             cur.execute("""
-                INSERT INTO scans (domain, target_url, timestamp, finding_count, critical_count, high_count, medium_count, json_path)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (domain, target_url, iso_ts, len(findings), crit_count, high_count, med_count, path))
+                INSERT INTO scans (domain, target_url, timestamp, finding_count, critical_count, high_count, medium_count, json_path, attack_chains_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (domain, target_url, iso_ts, len(findings), crit_count, high_count, med_count, path, chains_json))
             scan_id = cur.lastrowid
             if findings_for_db and scan_id:
                 cur.executemany("""
-                    INSERT INTO findings (scan_id, category, title, severity, description, evidence, remediation, metadata, url)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO findings (
+                        scan_id, category, title, severity, description, evidence,
+                        remediation, metadata, url, confidence, file_path, line_number
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, [(scan_id, *fb) for fb in findings_for_db])
-    except Exception:
-        pass  # Gracefully fall back if SQLite is locked or unavailable
+    except Exception as exc:
+        logger.warning("Failed to persist scan history to SQLite: %s", exc)
     finally:
         if conn:
             try:
@@ -267,6 +320,8 @@ def list_scans(domain: Optional[str] = None, limit: Optional[int] = None) -> Lis
     """List saved scans, optionally filtered by domain and limited by count."""
     records: List[ScanRecord] = []
     conn = None
+    sqlite_ok = False
+    tracked_paths: set[str] = set()
 
     # Attempt fast SQLite lookup first
     try:
@@ -287,6 +342,7 @@ def list_scans(domain: Optional[str] = None, limit: Optional[int] = None) -> Lis
 
         cur.execute(query, tuple(params))
         rows = cur.fetchall()
+        sqlite_ok = True
 
         if rows:
             for r in rows:
@@ -300,8 +356,13 @@ def list_scans(domain: Optional[str] = None, limit: Optional[int] = None) -> Lis
                     medium_count=r[6],
                 ))
             return records
-    except Exception:
+
+        cur.execute("SELECT json_path FROM scans")
+        tracked_paths = {os.path.abspath(r[0]) for r in cur.fetchall() if r[0]}
+    except Exception as exc:
+        logger.warning("SQLite list_scans failed, falling back to JSON: %s", exc)
         records.clear()
+        sqlite_ok = False
     finally:
         if conn:
             try:
@@ -309,7 +370,7 @@ def list_scans(domain: Optional[str] = None, limit: Optional[int] = None) -> Lis
             except Exception:
                 pass
 
-    # Fallback to filesystem JSON scanning if SQLite not yet populated
+    # Fallback to filesystem JSON scanning only when SQLite failed or untracked JSON files exist
     history_dir = _get_history_dir()
     for fname in sorted(os.listdir(history_dir), reverse=True):
         if not fname.endswith(".json"):
@@ -317,6 +378,8 @@ def list_scans(domain: Optional[str] = None, limit: Optional[int] = None) -> Lis
         if limit is not None and limit > 0 and len(records) >= limit:
             break
         fpath = os.path.join(history_dir, fname)
+        if sqlite_ok and os.path.abspath(fpath) in tracked_paths:
+            continue
         try:
             with open(fpath, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -325,7 +388,7 @@ def list_scans(domain: Optional[str] = None, limit: Optional[int] = None) -> Lis
             if domain and domain.lower() not in scan_domain.lower():
                 continue
 
-            findings = data.get("findings", [])
+            findings = _extract_findings_from_dict(data)
             records.append(ScanRecord(
                 path=fpath,
                 domain=scan_domain,
@@ -341,23 +404,75 @@ def list_scans(domain: Optional[str] = None, limit: Optional[int] = None) -> Lis
     return records
 
 
-def load_scan(path: str) -> List[Dict]:
-    """Load findings from a saved scan file or SQLite record."""
+def _extract_findings_from_dict(data: Any) -> List[Dict]:
+    """Extract findings from either flat history JSON or ReconReport scans[*].findings."""
+    if isinstance(data, list):
+        return [f for f in data if isinstance(f, dict)]
+    if not isinstance(data, dict):
+        return []
+    top_findings = data.get("findings")
+    if isinstance(top_findings, list) and top_findings:
+        return [f for f in top_findings if isinstance(f, dict)]
+    scans = data.get("scans")
+    if isinstance(scans, list):
+        extracted: List[Dict] = []
+        for sr in scans:
+            if isinstance(sr, dict):
+                sr_findings = sr.get("findings")
+                if isinstance(sr_findings, list):
+                    extracted.extend(f for f in sr_findings if isinstance(f, dict))
+        if extracted:
+            return extracted
+    return [f for f in top_findings if isinstance(f, dict)] if isinstance(top_findings, list) else []
+
+
+def load_scan_full(path: str) -> Dict[str, Any]:
+    """Load full scan dictionary (findings + attack_chains + metadata) from JSON or SQLite."""
+    empty: Dict[str, Any] = {
+        "target_url": "",
+        "domain": "",
+        "timestamp": "",
+        "attack_chains": [],
+        "findings": [],
+    }
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        return data.get("findings", [])
+        findings = _extract_findings_from_dict(data)
+        if isinstance(data, dict):
+            chains = data.get("attack_chains", [])
+            return {
+                "target_url": data.get("target_url", data.get("url", "")) or "",
+                "domain": data.get("domain", "") or "",
+                "timestamp": data.get("timestamp", "") or "",
+                "attack_chains": chains if isinstance(chains, list) else [],
+                "findings": findings,
+            }
+        empty["findings"] = findings
+        return empty
 
     # If file was moved, try loading by path lookup in SQLite
     conn = None
     try:
         conn = _init_db()
         cur = conn.cursor()
-        cur.execute("SELECT id FROM scans WHERE json_path = ?", (path,))
+        cur.execute(
+            "SELECT id, domain, target_url, timestamp, attack_chains_json FROM scans WHERE json_path = ?",
+            (path,),
+        )
         row = cur.fetchone()
         if row:
+            attack_chains: List[Any] = []
+            if len(row) > 4 and row[4]:
+                try:
+                    parsed_chains = json.loads(row[4])
+                    if isinstance(parsed_chains, list):
+                        attack_chains = parsed_chains
+                except Exception:
+                    pass
             cur.execute("""
-                SELECT category, title, severity, description, evidence, remediation, metadata, url
+                SELECT category, title, severity, description, evidence, remediation, metadata,
+                       url, confidence, file_path, line_number
                 FROM findings WHERE scan_id = ?
             """, (row[0],))
             loaded = []
@@ -377,10 +492,19 @@ def load_scan(path: str) -> List[Dict]:
                     "remediation": f_row[5],
                     "metadata": meta,
                     "url": f_row[7] if len(f_row) > 7 and f_row[7] else "",
+                    "confidence": f_row[8] if len(f_row) > 8 and f_row[8] else "POSSIBLE",
+                    "file_path": f_row[9] if len(f_row) > 9 and f_row[9] else "",
+                    "line_number": f_row[10] if len(f_row) > 10 and f_row[10] is not None else 0,
                 })
-            return loaded
-    except Exception:
-        pass
+            return {
+                "target_url": row[2] or "",
+                "domain": row[1] or "",
+                "timestamp": row[3] or "",
+                "attack_chains": attack_chains,
+                "findings": loaded,
+            }
+    except Exception as exc:
+        logger.warning("SQLite load_scan_full failed: %s", exc)
     finally:
         if conn:
             try:
@@ -388,7 +512,12 @@ def load_scan(path: str) -> List[Dict]:
             except Exception:
                 pass
 
-    return []
+    return empty
+
+
+def load_scan(path: str) -> List[Dict]:
+    """Load findings from a saved scan file or SQLite record."""
+    return load_scan_full(path)["findings"]
 
 
 def search_history(keyword: str = "", domain: Optional[str] = None, limit: int = 100) -> List[Dict]:

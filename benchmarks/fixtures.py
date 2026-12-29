@@ -617,6 +617,15 @@ def get_simulated_findings_for_testbed(testbed_key: str) -> List[Finding]:
 
             is_verified = item.id not in ("JUICE-CRYP-002", "JUICE-INFO-001")
             conf = "VERIFIED" if is_verified else "LIKELY"
+            meta = {
+                "ground_truth_id": item.id,
+                "vulnerability_class": item.vuln_class,
+                "cwe": item.cwe,
+                "testbed": item.testbed,
+                "verified": is_verified,
+            }
+            if is_verified:
+                meta["proof"] = f"Machine-checkable HTTP differential proof for {item.id} ({item.endpoint})"
 
             f = Finding(
                 severity=Severity[item.severity],
@@ -626,13 +635,7 @@ def get_simulated_findings_for_testbed(testbed_key: str) -> List[Finding]:
                 url=f"http://127.0.0.1:3000{item.endpoint}",
                 evidence=f"Deterministic proof for {item.id}",
                 confidence=conf,
-                metadata={
-                    "ground_truth_id": item.id,
-                    "vulnerability_class": item.vuln_class,
-                    "cwe": item.cwe,
-                    "testbed": item.testbed,
-                    "verified": is_verified,
-                },
+                metadata=meta,
             )
             findings.append(f)
 
@@ -662,6 +665,15 @@ def get_simulated_findings_for_testbed(testbed_key: str) -> List[Finding]:
 
             is_verified = item.id not in ("GOAT-INFO-001", "GOAT-INFO-002")
             conf = "VERIFIED" if is_verified else ("INFO" if item.severity == "LOW" else "LIKELY")
+            meta = {
+                "ground_truth_id": item.id,
+                "vulnerability_class": item.vuln_class,
+                "cwe": item.cwe,
+                "testbed": item.testbed,
+                "verified": is_verified,
+            }
+            if is_verified:
+                meta["proof"] = f"Machine-checkable HTTP differential proof for {item.id} ({item.endpoint})"
 
             f = Finding(
                 severity=Severity[item.severity],
@@ -671,13 +683,7 @@ def get_simulated_findings_for_testbed(testbed_key: str) -> List[Finding]:
                 url=f"http://127.0.0.1:8080{item.endpoint}",
                 evidence=f"Deterministic proof for {item.id}",
                 confidence=conf,
-                metadata={
-                    "ground_truth_id": item.id,
-                    "vulnerability_class": item.vuln_class,
-                    "cwe": item.cwe,
-                    "testbed": item.testbed,
-                    "verified": is_verified,
-                },
+                metadata=meta,
             )
             findings.append(f)
 
@@ -707,6 +713,15 @@ def get_simulated_findings_for_testbed(testbed_key: str) -> List[Finding]:
 
             is_verified = item.id != "CRAPI-INFO-001"
             conf = "VERIFIED" if is_verified else "LIKELY"
+            meta = {
+                "ground_truth_id": item.id,
+                "vulnerability_class": item.vuln_class,
+                "cwe": item.cwe,
+                "testbed": item.testbed,
+                "verified": is_verified,
+            }
+            if is_verified:
+                meta["proof"] = f"Machine-checkable HTTP differential proof for {item.id} ({item.endpoint})"
 
             f = Finding(
                 severity=Severity[item.severity],
@@ -716,13 +731,7 @@ def get_simulated_findings_for_testbed(testbed_key: str) -> List[Finding]:
                 url=f"http://127.0.0.1:8888{item.endpoint}",
                 evidence=f"Deterministic proof for {item.id}",
                 confidence=conf,
-                metadata={
-                    "ground_truth_id": item.id,
-                    "vulnerability_class": item.vuln_class,
-                    "cwe": item.cwe,
-                    "testbed": item.testbed,
-                    "verified": is_verified,
-                },
+                metadata=meta,
             )
             findings.append(f)
 

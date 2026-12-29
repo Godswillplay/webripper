@@ -11,6 +11,7 @@ import json
 import os
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from .models import Finding, ReconReport, ScanResult, Severity, _format_size
 from .cvss import score_finding, CVSSScore
@@ -91,6 +92,11 @@ def generate_html_report(report: ReconReport) -> str:
   {"<a href='#vulns' style='color:#dc2626'>⚡ Active Vulns</a>" if "vulns" in scans and scans["vulns"].findings else ""}
   {"<a href='#cves'>🔍 CVEs</a>" if "cves" in scans and scans["cves"].findings else ""}
   {"<a href='#scenarios' style='color:#a78bfa'>🎯 Scenario Intel</a>" if "scenarios" in scans and scans["scenarios"].findings else ""}
+  {"<a href='#bola'>🔐 BOLA / BFLA</a>" if "bola" in scans and scans["bola"].findings else ""}
+  {"<a href='#graphql'>◈ GraphQL</a>" if "graphql" in scans and scans["graphql"].findings else ""}
+  {"<a href='#llmapp'>🤖 AI / LLM</a>" if "llmapp" in scans and scans["llmapp"].findings else ""}
+  {"<a href='#mcptarget'>🔌 MCP Surface</a>" if "mcptarget" in scans and scans["mcptarget"].findings else ""}
+  {"<a href='#zap'>🛡️ OWASP ZAP</a>" if "zap" in scans and scans["zap"].findings else ""}
   {"<a href='#tools'>🔧 Tools</a>" if report.tool_status else ""}
   <a href="#compliance">📋 OWASP Compliance</a>
   <a href="#attack-graph">🕸️ Attack Graph</a>
@@ -163,13 +169,15 @@ def generate_html_report(report: ReconReport) -> str:
 """
         for f in sorted(all_verified, key=lambda x: x.severity.weight, reverse=True):
             proof_box = _render_proof_artifact(f)
+            dedup_badges = _dedup_badges(f)
             url_line = f"<br><span class='mono dim' style='font-size:11px'>{_esc(f.url)}</span>" if f.url else ""
+            desc_str = str(f.description or "")[:200]
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
                 f"<td>{_conf_badge(f)}</td>"
                 f"<td class='mono'>{_esc(f.category)}</td>"
-                f"<td><strong>{_esc(f.title)}</strong><br><span class='dim'>{_esc(f.description[:200])}</span>{url_line}</td>"
+                f"<td><strong>{_esc(f.title)}</strong>{dedup_badges}<br><span class='dim'>{_esc(desc_str)}</span>{url_line}</td>"
                 f"<td>{proof_box}</td>"
                 f"<td class='remediation'>{_esc(f.remediation)}</td>"
                 f"</tr>\n"
@@ -224,11 +232,11 @@ def generate_html_report(report: ReconReport) -> str:
         for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
             fname = os.path.basename(f.file_path) if f.file_path else ""
             full_path = f.file_path or ""
-            context = f.metadata.get("context", "")
+            context = str((f.metadata or {}).get("context") or "")
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
-                f"<td>{_esc(f.title)}</td>"
+                f"<td>{_esc(f.title)}{_dedup_badges(f)}</td>"
                 f"<td class='mono' title='{_esc(full_path)}'>{_esc(fname)}</td>"
                 f"<td>{f.line_number}</td>"
                 f"<td><code class='evidence'>{_esc(f.evidence)}</code></td>"
@@ -249,19 +257,24 @@ def generate_html_report(report: ReconReport) -> str:
 <tbody>
 """
         for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            status = f.metadata.get("status_code", "")
-            ct = f.metadata.get("content_type", "")
-            cl = f.metadata.get("content_length", 0)
+            meta = f.metadata or {}
+            status = meta.get("status_code", "")
+            ct = meta.get("content_type", "")
+            cl = meta.get("content_length", 0)
             full_url = f.url or ""
-            size_str = _format_size(cl) if cl else ""
-            redir = f.metadata.get("response_url", "")
-            desc = f.description
+            try:
+                cl_int = int(cl) if cl not in (None, "") else 0
+            except (TypeError, ValueError):
+                cl_int = 0
+            size_str = _format_size(cl_int) if cl_int > 0 else ""
+            redir = meta.get("response_url", "")
+            desc = str(f.description or "")
             if redir:
                 desc += f" → Redirects to: {redir}"
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
-                f"<td class='mono'><strong>{_esc(f.title)}</strong></td>"
+                f"<td class='mono'><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}</td>"
                 f"<td class='mono'><a href='{_safe_href(full_url)}' target='_blank' rel='noopener noreferrer'>{_esc(full_url)}</a></td>"
                 f"<td class='status-{_esc(status)}'>{_esc(status)}</td>"
                 f"<td class='mono'>{_esc(ct)}</td>"
@@ -283,17 +296,18 @@ def generate_html_report(report: ReconReport) -> str:
 <tbody>
 """
         for f in sr.findings:
-            method = f.metadata.get("method", "UNKNOWN")
-            sources = f.metadata.get("source_files", [])
-            sources_str = ", ".join(os.path.basename(s) for s in sources[:5])
+            meta = f.metadata or {}
+            method = str(meta.get("method") or "UNKNOWN")
+            sources = meta.get("source_files") or []
+            sources_str = ", ".join(os.path.basename(str(s)) for s in sources[:5])
             if len(sources) > 5:
                 sources_str += f" +{len(sources) - 5} more"
             method_class = f"method-{method.lower()}" if method in ("GET", "POST", "PUT", "DELETE", "PATCH") else ""
-            evidence = f.evidence or ""
+            evidence = str(f.evidence or "")
             html += (
                 f"<tr>"
                 f"<td><span class='method {method_class}'>{_esc(method)}</span></td>"
-                f"<td class='mono'><strong>{_esc(f.title)}</strong></td>"
+                f"<td class='mono'><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}</td>"
                 f"<td class='mono'>{_esc(sources_str)}</td>"
                 f"<td class='mono evidence-cell'><code>{_esc(evidence[:150])}</code></td>"
                 f"</tr>\n"
@@ -319,13 +333,15 @@ def generate_html_report(report: ReconReport) -> str:
             html += f"""<details><summary>{_esc(ext)} — {len(files)} files ({_format_size(total)})</summary><table class="asset-table">
 <thead><tr><th>File</th><th>URL</th><th>Size</th><th>Content-Type</th></tr></thead><tbody>"""
             for f in files[:100]:
-                fname = os.path.basename(f.local_path or f.url)
+                fname = os.path.basename(f.local_path or f.url or "")
+                f_url = str(f.url or "")
+                f_ct = str(f.content_type or "")
                 html += (
                     f"<tr>"
                     f"<td class='mono'>{_esc(fname)}</td>"
-                    f"<td class='mono'><a href='{_safe_href(f.url)}' target='_blank' rel='noopener noreferrer'>{_esc(f.url[:80])}</a></td>"
+                    f"<td class='mono'><a href='{_safe_href(f_url)}' target='_blank' rel='noopener noreferrer'>{_esc(f_url[:80])}</a></td>"
                     f"<td>{_format_size(f.size)}</td>"
-                    f"<td class='mono'>{_esc(f.content_type[:40])}</td>"
+                    f"<td class='mono'>{_esc(f_ct[:40])}</td>"
                     f"</tr>\n"
                 )
             if len(files) > 100:
@@ -351,6 +367,7 @@ def generate_html_report(report: ReconReport) -> str:
         ("emails", "emails", "Harvested Email Addresses"),
         ("screenshots", "screenshots", "Captured Screenshots"),
         ("github_dork", "github_dork", "GitHub Recon & Leaks"),
+        ("zap", "zap", "OWASP ZAP Passive Findings"),
         ("nmap", "nmap", "nmap Results"),
         ("nikto", "nikto", "nikto Results"),
         ("nuclei", "nuclei", "nuclei Results"),
@@ -365,10 +382,13 @@ def generate_html_report(report: ReconReport) -> str:
             html += f'<section id="{section_id}"><h2>{_esc(section_title)} ({len(sr.findings)})</h2>\n'
             html += '<table class="wide-table"><thead><tr><th>Severity</th><th>Finding</th><th>Evidence</th><th>How an Attacker Exploits This</th><th>Impact</th><th>Remediation</th><th>Ref</th></tr></thead><tbody>\n'
             for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-                exploit_text = f.metadata.get("exploit", "")
-                impact_text = f.metadata.get("impact", "")
-                cwe = f.metadata.get("cwe", "")
-                owasp = f.metadata.get("owasp", "")
+                meta = f.metadata or {}
+                exploit_text = str(meta.get("exploit") or "")
+                impact_text = str(meta.get("impact") or "")
+                cwe = meta.get("cwe", "")
+                owasp = meta.get("owasp", "")
+                desc_str = str(f.description or "")[:200]
+                ev_str = str(f.evidence or "")[:300]
                 ref_parts = []
                 if cwe:
                     ref_parts.append(_esc(cwe))
@@ -378,8 +398,8 @@ def generate_html_report(report: ReconReport) -> str:
                 html += (
                     f"<tr>"
                     f"<td>{_sev_badge(f.severity)}</td>"
-                    f"<td><strong>{_esc(f.title)}</strong><br><span class='dim'>{_esc(f.description[:200])}</span></td>"
-                    f"<td><code class='evidence'>{_esc(f.evidence[:300])}</code></td>"
+                    f"<td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}<br><span class='dim'>{_esc(desc_str)}</span></td>"
+                    f"<td><code class='evidence'>{_esc(ev_str)}</code></td>"
                     f"<td class='exploit-cell'>{_esc(exploit_text[:400])}</td>"
                     f"<td class='impact-cell'>{_esc(impact_text[:200])}</td>"
                     f"<td class='remediation'>{_esc(f.remediation)}</td>"
@@ -402,17 +422,20 @@ def generate_html_report(report: ReconReport) -> str:
 <tbody>
 """
         for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            param = f.metadata.get("parameter", "")
-            exploit_text = f.metadata.get("exploit", "")
+            meta = f.metadata or {}
+            param = str(meta.get("parameter") or "")
+            exploit_text = str(meta.get("exploit") or "")
+            desc_str = str(f.description or "")[:200]
+            ev_str = str(f.evidence or "")[:300]
             proof_box = _render_proof_artifact(f) if getattr(f, "confidence", "") == "VERIFIED" else ""
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
                 f"<td>{_conf_badge(f)}</td>"
                 f"<td>{_cvss_badge(f)}</td>"
-                f"<td><strong>{_esc(f.title)}</strong><br><span class='dim'>{_esc(f.description[:200])}</span></td>"
+                f"<td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}<br><span class='dim'>{_esc(desc_str)}</span></td>"
                 f"<td class='mono'>{_esc(param)}</td>"
-                f"<td><code class='evidence'>{_esc(f.evidence[:300])}</code>{proof_box}</td>"
+                f"<td><code class='evidence'>{_esc(ev_str)}</code>{proof_box}</td>"
                 f"<td class='exploit-cell'>{_esc(exploit_text[:400])}</td>"
                 f"<td class='remediation'>{_esc(f.remediation)}</td>"
                 f"</tr>\n"
@@ -431,18 +454,20 @@ def generate_html_report(report: ReconReport) -> str:
 <tbody>
 """
         for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            cvss_score = f.metadata.get("cvss_score", 0)
-            fix_ver = f.metadata.get("fix_version", "")
-            lib = f.metadata.get("library", "")
-            det_ver = f.metadata.get("detected_version", "")
-            cve_id = f.title.split(":")[0] if ":" in f.title else f.title
+            meta = f.metadata or {}
+            fix_ver = meta.get("fix_version", "")
+            lib = meta.get("library", "")
+            det_ver = meta.get("detected_version", "")
+            cve_id = str(f.title or "").split(":")[0] if ":" in str(f.title or "") else str(f.title or "")
+            cve_href = quote(cve_id.strip(), safe="")
+            desc_str = str(f.description or "")[:200]
             html += (
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
                 f"<td>{_cvss_badge(f)}</td>"
-                f"<td class='mono'><a href='https://nvd.nist.gov/vuln/detail/{_esc(cve_id)}' target='_blank'>{_esc(cve_id)}</a></td>"
+                f"<td class='mono'><a href='https://nvd.nist.gov/vuln/detail/{cve_href}' target='_blank' rel='noopener noreferrer'>{_esc(cve_id)}</a></td>"
                 f"<td class='mono'>{_esc(lib)} {_esc(det_ver)}</td>"
-                f"<td>{_esc(f.description[:200])}</td>"
+                f"<td>{_esc(desc_str)}</td>"
                 f"<td class='mono' style='color:#22c55e'>→ {_esc(fix_ver)}</td>"
                 f"</tr>\n"
             )
@@ -460,9 +485,10 @@ def generate_html_report(report: ReconReport) -> str:
 <tbody>
 """
         for f in sorted(sr.findings, key=lambda x: x.severity.weight, reverse=True):
-            bounty_ref = f.metadata.get("bounty_reference", "")
-            sc_id = f.metadata.get("scenario_id", "")
-            insight = f.metadata.get("author_insight", f.description[:200])
+            meta = f.metadata or {}
+            bounty_ref = meta.get("bounty_reference", "")
+            sc_id = meta.get("scenario_id", "")
+            insight = str(meta.get("author_insight") or f.description or "")
             poc_curl = f.poc_curl
             curl_cell = f"<details><summary style='cursor:pointer;color:#a78bfa'>PoC Command</summary><pre class='cmd-block' style='font-size:11px;margin-top:4px'>{_esc(poc_curl)}</pre></details>" if poc_curl else ""
             sc_badge = f"<br><span class='dim mono' style='font-size:10px'>{_esc(sc_id)}</span>" if sc_id else ""
@@ -470,7 +496,7 @@ def generate_html_report(report: ReconReport) -> str:
                 f"<tr>"
                 f"<td>{_sev_badge(f.severity)}</td>"
                 f"<td>{_cvss_badge(f)}</td>"
-                f"<td><strong>{_esc(f.title)}</strong>{sc_badge}</td>"
+                f"<td><strong>{_esc(f.title)}</strong>{_dedup_badges(f)}{sc_badge}</td>"
                 f"<td><span style='color:#38bdf8'>{_esc(bounty_ref)}</span></td>"
                 f"<td class='mono'><a href='{_safe_href(f.url)}' target='_blank' rel='noopener noreferrer'>{_esc(f.url)}</a></td>"
                 f"<td class='exploit-cell'>{_esc(insight[:300])}</td>"
@@ -509,7 +535,8 @@ def generate_html_report(report: ReconReport) -> str:
         html += '<table><thead><tr><th>Tool</th><th>Status</th><th>Version</th><th>Path</th></tr></thead><tbody>\n'
         for t in report.tool_status:
             status_str = f"<span style='color:#44aa44'>● INSTALLED</span>" if t.installed else f"<span style='color:#ff6600'>○ Not installed</span>{' (downloadable)' if t.installable else ''}"
-            html += f"<tr><td><strong>{_esc(t.name)}</strong></td><td>{status_str}</td><td class='mono'>{_esc(t.version)}</td><td class='mono dim'>{_esc(t.path[:80])}</td></tr>\n"
+            t_path = str(t.path or "")[:80]
+            html += f"<tr><td><strong>{_esc(t.name)}</strong></td><td>{status_str}</td><td class='mono'>{_esc(t.version)}</td><td class='mono dim'>{_esc(t_path)}</td></tr>\n"
         html += '</tbody></table>\n'
 
         if report.tool_commands:
@@ -647,6 +674,63 @@ def _conf_badge(finding: Finding) -> str:
     return f'<span class="conf-badge" style="background:{color};color:#fff;padding:2px 6px;border-radius:3px;font-size:0.7em;font-weight:bold">{_esc(label)}</span>'
 
 
+def _dedup_badges(finding: Finding) -> str:
+    """Render cluster/dedup and submission readiness metadata badges when present."""
+    meta = getattr(finding, "metadata", None)
+    if not isinstance(meta, dict) or not meta:
+        return ""
+    badges: List[str] = []
+
+    grouped = meta.get("grouped_locations")
+    cluster_size = meta.get("cluster_size")
+    loc_count = 0
+    if isinstance(cluster_size, int) and cluster_size > 1:
+        loc_count = cluster_size
+    elif isinstance(grouped, list) and len(grouped) > 1:
+        loc_count = len(grouped)
+    if loc_count > 1:
+        loc_preview = ""
+        if isinstance(grouped, list):
+            parts = []
+            for item in grouped[:5]:
+                if isinstance(item, dict):
+                    parts.append(str(item.get("url") or item.get("file_path") or ""))
+                else:
+                    parts.append(str(item))
+            loc_preview = ", ".join(p for p in parts if p)
+        title_attr = f" title='{_esc(loc_preview)}'" if loc_preview else ""
+        badges.append(
+            f"<span class='meta-badge' style='background:#334155;color:#e2e8f0;padding:1px 6px;border-radius:3px;font-size:10px;margin-left:6px'{title_attr}>"
+            f"Grouped ({loc_count})</span>"
+        )
+
+    dup_risk = meta.get("duplicate_risk")
+    if isinstance(dup_risk, dict) and dup_risk.get("risk_level"):
+        level = str(dup_risk.get("risk_level")).upper()
+        risk_color = {"HIGH": "#dc2626", "MEDIUM": "#d97706", "LOW": "#2563eb"}.get(level, "#475569")
+        badges.append(
+            f"<span class='meta-badge' style='background:{risk_color};color:#fff;padding:1px 6px;border-radius:3px;font-size:10px;margin-left:4px'>"
+            f"Dup Risk: {_esc(level)}</span>"
+        )
+
+    if "submission_ready" in meta:
+        if meta.get("submission_ready"):
+            badges.append(
+                "<span class='meta-badge' style='background:#16a34a;color:#fff;padding:1px 6px;border-radius:3px;font-size:10px;margin-left:4px'>"
+                "Submission Ready</span>"
+            )
+        else:
+            flags = meta.get("submission_flags") or []
+            flags_str = ", ".join(str(fl) for fl in flags[:3]) if isinstance(flags, list) else str(flags)
+            title_attr = f" title='{_esc(flags_str)}'" if flags_str else ""
+            badges.append(
+                f"<span class='meta-badge' style='background:#92400e;color:#fde68a;padding:1px 6px;border-radius:3px;font-size:10px;margin-left:4px'{title_attr}>"
+                f"Needs Review</span>"
+            )
+
+    return "".join(badges)
+
+
 def _render_proof_artifact(finding: Finding) -> str:
     """Render machine-checkable proof artifact HTML for verified findings."""
     proof = (finding.metadata or {}).get("proof")
@@ -738,20 +822,20 @@ def _build_owasp_compliance(findings: List[Finding]) -> str:
     # PCI DSS 4.0 compliance
     pci_map = {
         "1": {"name": "Network Security Controls", "cats": ["portscan", "waf", "subdomains"], "rec": "Install and maintain network security controls (firewalls, WAF)"},
-        "2": {"name": "Secure Configurations", "cats": ["headers", "paths", "tls"], "rec": "Apply secure configurations to all system components"},
+        "2": {"name": "Secure Configurations", "cats": ["headers", "paths", "tls", "graphql", "mcptarget"], "rec": "Apply secure configurations to all system components"},
         "3": {"name": "Protect Stored Data", "cats": ["secrets"], "rec": "Protect stored account data with encryption"},
         "4": {"name": "Encrypt Transmissions", "cats": ["tls", "cookies"], "rec": "Protect cardholder data with strong cryptography during transmission"},
-        "5": {"name": "Malware Protection", "cats": ["tech"], "rec": "Protect systems from malware with regularly updated anti-malware"},
-        "6": {"name": "Secure Development", "cats": ["forms", "endpoints", "javascript", "cors"], "rec": "Develop and maintain secure systems and software"},
-        "7": {"name": "Restrict Access", "cats": ["paths", "endpoints"], "rec": "Restrict access to cardholder data by business need-to-know"},
-        "8": {"name": "Identify & Auth Users", "cats": ["secrets", "cookies"], "rec": "Identify users and authenticate access to system components"},
+        "5": {"name": "Malware Protection", "cats": ["tech", "cves"], "rec": "Protect systems from malware with regularly updated anti-malware"},
+        "6": {"name": "Secure Development", "cats": ["forms", "endpoints", "javascript", "cors", "vulns", "cves", "scenarios", "graphql", "llmapp", "mcptarget"], "rec": "Develop and maintain secure systems and software"},
+        "7": {"name": "Restrict Access", "cats": ["paths", "endpoints", "bola", "bfla"], "rec": "Restrict access to cardholder data by business need-to-know"},
+        "8": {"name": "Identify & Auth Users", "cats": ["secrets", "cookies", "bola", "bfla"], "rec": "Identify users and authenticate access to system components"},
     }
     html += '<h3 style="margin-top:24px">PCI DSS 4.0 Compliance</h3>\n'
     html += '<table class="compliance-table">\n'
     html += '<tr><th>Req</th><th>Status</th><th>Findings</th><th>Worst</th><th>Recommendation</th></tr>\n'
     pci_pass = 0
     for req, info in pci_map.items():
-        matched = [f for f in findings if f.category in info["cats"]]
+        matched = [f for f in findings if str(getattr(f, "category", "") or "").lower() in info["cats"]]
         count = len(matched)
         if count == 0:
             status = '<span class="compliance-status status-pass">PASS</span>'
@@ -849,6 +933,50 @@ def _build_attack_graph(findings: List[Finding], attack_chains: list) -> str:
   const d={gd_safe};
   if(!d.nodes.length)return;
   const c=document.getElementById('attack-graph-canvas'),w=c.clientWidth||900,h=500;
+  if(typeof d3 === 'undefined'){{
+    const ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg');
+    svg.setAttribute('width',String(w));
+    svg.setAttribute('height',String(h));
+    svg.style.background='#0d1117';
+    const pos={{}};
+    const cols=Math.max(1,Math.ceil(Math.sqrt(d.nodes.length)));
+    const rows=Math.max(1,Math.ceil(d.nodes.length/cols));
+    d.nodes.forEach((n,idx)=>{{
+      const col=idx%cols,row=Math.floor(idx/cols);
+      const x=Math.round((col+0.5)*(w/cols));
+      const y=Math.round((row+0.5)*(h/rows));
+      pos[n.id]={{x,y,node:n}};
+    }});
+    d.links.forEach((l)=>{{
+      const a=pos[l.source],b=pos[l.target];
+      if(!a||!b)return;
+      const line=document.createElementNS(ns,'line');
+      line.setAttribute('x1',String(a.x));line.setAttribute('y1',String(a.y));
+      line.setAttribute('x2',String(b.x));line.setAttribute('y2',String(b.y));
+      line.setAttribute('stroke','#475569');line.setAttribute('stroke-width','1.5');
+      svg.appendChild(line);
+    }});
+    d.nodes.forEach((n)=>{{
+      const p=pos[n.id];
+      const circ=document.createElementNS(ns,'circle');
+      circ.setAttribute('cx',String(p.x));circ.setAttribute('cy',String(p.y));
+      circ.setAttribute('r',String(Math.max(6,(n.size||10)/3)));
+      circ.setAttribute('fill',sanitizeColor(n.color));
+      circ.setAttribute('stroke','#fff');circ.setAttribute('stroke-width','1');
+      const titleEl=document.createElementNS(ns,'title');
+      titleEl.textContent=String(n.severity||'')+': '+String(n.title||'');
+      circ.appendChild(titleEl);
+      svg.appendChild(circ);
+      const txt=document.createElementNS(ns,'text');
+      txt.setAttribute('x',String(p.x+10));txt.setAttribute('y',String(p.y+4));
+      txt.setAttribute('font-size','9px');txt.setAttribute('fill','#94a3b8');
+      txt.textContent=n.label.length>20?n.label.substring(0,20)+'...':n.label;
+      svg.appendChild(txt);
+    }});
+    c.appendChild(svg);
+    return;
+  }}
   const s=d3.select('#attack-graph-canvas').append('svg').attr('width',w).attr('height',h).style('background','#0d1117');
   const sim=d3.forceSimulation(d.nodes).force('link',d3.forceLink(d.links).id(n=>n.id).distance(80)).force('charge',d3.forceManyBody().strength(-200)).force('center',d3.forceCenter(w/2,h/2)).force('collision',d3.forceCollide().radius(n=>Math.max(8,n.size/2+5)));
   const lnk=s.append('g').selectAll('line').data(d.links).join('line').attr('stroke','#333').attr('stroke-width',1.5);

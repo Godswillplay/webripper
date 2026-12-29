@@ -24,8 +24,9 @@ def _install_excepthook():
         import traceback
         log_path = os.path.join(os.getcwd(), "webripper_crash.log")
         try:
+            tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
             with open(log_path, "a", encoding="utf-8") as f:
-                f.write(f"\n--- CRASH: {traceback.format_exc()} ---\n")
+                f.write(f"\n--- CRASH: {tb_text} ---\n")
         except Exception:
             pass
         sys.__excepthook__(exc_type, exc_value, exc_traceback)

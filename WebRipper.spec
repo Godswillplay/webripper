@@ -1,11 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 datas = []
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('playwright')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+hiddenimports += collect_submodules('app')
 
 # Include the app icon and offline intelligence database
 datas += [
@@ -20,6 +21,7 @@ a = Analysis(
     datas=datas,
     hiddenimports=hiddenimports + [
         'app',
+        'app.main',
         'app.worker',
         'app.ripper',
         'app.dependencies',
@@ -31,8 +33,12 @@ a = Analysis(
         'app.intelligence.models',
         'app.intelligence.catalog',
         'app.intelligence.engine',
+        'app.intelligence.builder',
+        'app.intelligence.feedback',
+        'app.intelligence.updater',
         'app.scanners',
         'app.scanners.base',
+        'app.scanners.bola',
         'app.scanners.scenarios',
         'app.scanners.secrets',
         'app.scanners.headers',
@@ -51,6 +57,9 @@ a = Analysis(
         'app.scanners.emails',
         'app.scanners.screenshots',
         'app.scanners.github_dork',
+        'app.scanners.graphql',
+        'app.scanners.llmapp',
+        'app.scanners.mcptarget',
         'app.scanners.cves',
         'app.scanners.vulns',
         'app.tools',
@@ -59,6 +68,27 @@ a = Analysis(
         'app.tools.runner',
         'app.tools.installer',
         'app.tools.burp',
+        'app.tools.zap',
+        'app.chains',
+        'app.chains.verifier',
+        'app.dedup',
+        'app.dedup.cluster',
+        'app.dedup.simhash',
+        'app.dedup.submission',
+        'app.validation',
+        'app.validation.base',
+        'app.validation.canaries',
+        'app.validation.cors',
+        'app.validation.engine',
+        'app.validation.exposed_files',
+        'app.validation.redirect',
+        'app.validation.secrets',
+        'app.validation.sqli',
+        'app.validation.xss',
+        'app.watch',
+        'app.watch.__main__',
+        'app.watch.diff',
+        'app.watch.engine',
         'app.ai',
         'app.ai.agent',
         'app.ai.client',

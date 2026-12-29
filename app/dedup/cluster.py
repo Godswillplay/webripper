@@ -9,7 +9,7 @@ metadata["grouped_locations"] with details of all clustered instances.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 from .simhash import (
     compute_finding_simhash,
     extract_endpoint_shape,
@@ -17,13 +17,34 @@ from .simhash import (
 )
 
 
+_CONFIDENCE_RANK = {
+    "VERIFIED": 3,
+    "LIKELY": 2,
+    "POSSIBLE": 1,
+    "INFO": 0,
+}
+
+
+def _rep_rank(f: Any) -> Tuple[int, int, int, int]:
+    """Rank cluster candidate representatives: VERIFIED > proof_attached > severity > confidence."""
+    conf = str(getattr(f, "confidence", "") or "").strip().upper()
+    is_verified = 1 if conf == "VERIFIED" else 0
+    meta = getattr(f, "metadata", {}) if isinstance(getattr(f, "metadata", None), dict) else {}
+    has_proof = 1 if (meta.get("proof_attached") is True or bool(meta.get("proof"))) else 0
+    sev = getattr(f, "severity", None)
+    sev_weight = getattr(sev, "weight", 0) if sev is not None else 0
+    conf_tier = _CONFIDENCE_RANK.get(conf, 1)
+    return (is_verified, has_proof, sev_weight, conf_tier)
+
+
 class _FindingCluster:
     """Internal cluster container."""
 
-    def __init__(self, rep: Any, rep_hash: int, shape: str):
+    def __init__(self, rep: Any, rep_hash: int, shape: str, category: str):
         self.rep = rep
         self.rep_hash = rep_hash
         self.shape = shape
+        self.category = category
         self.members: List[Any] = [rep]
         self.member_hashes: List[int] = [rep_hash]
 
@@ -95,7 +116,10 @@ def cluster_findings(
         best_cluster: Optional[_FindingCluster] = None
         best_dist = max_distance + 1
 
+        cat_norm = (category or "").lower().strip()
         for c in clusters:
+            if c.category != cat_norm:
+                continue
             # Check distance to representative
             dist = simhash_hamming_distance(f_hash, c.rep_hash)
             # Also check if matching any member
@@ -112,34 +136,47 @@ def cluster_findings(
             best_cluster.members.append(f)
             best_cluster.member_hashes.append(f_hash)
         else:
-            clusters.append(_FindingCluster(rep=f, rep_hash=f_hash, shape=shape))
+            clusters.append(_FindingCluster(rep=f, rep_hash=f_hash, shape=shape, category=cat_norm))
 
     # Assemble deduplicated findings
     deduplicated: List[Any] = []
     for c in clusters:
-        rep = c.rep
+        rep = max(c.members, key=_rep_rank)
         if not hasattr(rep, "metadata") or not isinstance(rep.metadata, dict):
             rep.metadata = {}
 
-        # Collect all locations from cluster members
+        # Collect and deduplicate all locations from cluster members
         locations: List[Dict[str, Any]] = []
+        seen_locs: Set[Tuple[str, str, str, str]] = set()
         for m in c.members:
             m_meta = getattr(m, "metadata", {}) if isinstance(getattr(m, "metadata", None), dict) else {}
             if "grouped_locations" in m_meta and isinstance(m_meta["grouped_locations"], list):
-                locations.extend(m_meta["grouped_locations"])
+                member_locs = m_meta["grouped_locations"]
             else:
-                locations.append(_extract_location(m))
+                member_locs = [_extract_location(m)]
+            for loc in member_locs:
+                if not isinstance(loc, dict):
+                    continue
+                loc_key = (
+                    str(loc.get("url", "")),
+                    str(loc.get("method", "GET")),
+                    str(loc.get("parameter", "")),
+                    str(loc.get("evidence", "")),
+                )
+                if loc_key not in seen_locs:
+                    seen_locs.add(loc_key)
+                    locations.append(loc)
 
         if len(c.members) > 1 or len(locations) > 1:
             rep.metadata["grouped_locations"] = locations
             rep.metadata["cluster_size"] = len(locations)
 
-        # Ensure parameter attribute exists on rep if available
-        if not hasattr(rep, "parameter") and locations:
-            try:
-                rep.parameter = locations[0]["parameter"]
-            except Exception:
-                pass
+        # Store parameter info cleanly in metadata (without monkey-patching Finding attributes)
+        params = sorted({str(loc["parameter"]) for loc in locations if loc.get("parameter")})
+        if params:
+            if not rep.metadata.get("parameter"):
+                rep.metadata["parameter"] = params[0]
+            rep.metadata["parameters"] = params
 
         deduplicated.append(rep)
 

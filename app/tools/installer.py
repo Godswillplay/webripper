@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -52,16 +53,27 @@ def _get_platform_info() -> Tuple[str, str]:
 def _get_github_asset_pattern(tool: str) -> str:
     """Return platform-appropriate asset glob pattern for GitHub tool."""
     sys_plat, arch = _get_platform_info()
-    is_win = (sys_plat == "windows")
     is_arm = (arch == "arm64")
 
-    if is_win:
+    if sys_plat == "windows":
+        arch_pd = "arm64" if is_arm else "amd64"
+        arch_go = "arm64" if is_arm else "x86_64"
         patterns = {
-            "nuclei": "nuclei_*_windows_amd64.zip",
-            "gobuster": "gobuster_*_windows_x86_64.zip",
-            "httpx": "httpx_*_windows_amd64.zip",
-            "subfinder": "subfinder_*_windows_amd64.zip",
-            "sslscan": "sslscan_*_windows64.zip",
+            "nuclei": f"nuclei_*_windows_{arch_pd}.zip",
+            "gobuster": f"gobuster_*_windows_{arch_go}.zip",
+            "httpx": f"httpx_*_windows_{arch_pd}.zip",
+            "subfinder": f"subfinder_*_windows_{arch_pd}.zip",
+            "sslscan": "sslscan*win*64*.zip",
+        }
+    elif sys_plat == "darwin":
+        arch_pd = "arm64" if is_arm else "amd64"
+        arch_go = "arm64" if is_arm else "x86_64"
+        patterns = {
+            "nuclei": f"nuclei_*_macOS_{arch_pd}.zip",
+            "gobuster": f"gobuster_*_Darwin_{arch_go}.tar.gz",
+            "httpx": f"httpx_*_macOS_{arch_pd}.zip",
+            "subfinder": f"subfinder_*_macOS_{arch_pd}.zip",
+            "sslscan": "",
         }
     else:
         arch_pd = "arm64" if is_arm else "amd64"
@@ -71,7 +83,7 @@ def _get_github_asset_pattern(tool: str) -> str:
             "gobuster": f"gobuster_*_Linux_{arch_go}.tar.gz",
             "httpx": f"httpx_*_linux_{arch_pd}.zip",
             "subfinder": f"subfinder_*_linux_{arch_pd}.zip",
-            "sslscan": "sslscan_*_linux*.tar.gz",
+            "sslscan": "",
         }
     return patterns.get(tool, f"{tool}_*_{sys_plat}*.zip")
 
@@ -98,7 +110,7 @@ _GITHUB_TOOLS = {
     "gobuster":  ("OJ",               "gobuster",  "gobuster_*_windows_x86_64.zip"),
     "httpx":     ("projectdiscovery", "httpx",     "httpx_*_windows_amd64.zip"),
     "subfinder": ("projectdiscovery", "subfinder", "subfinder_*_windows_amd64.zip"),
-    "sslscan":   ("rbsec",            "sslscan",   "sslscan_*_windows64.zip"),
+    "sslscan":   ("rbsec",            "sslscan",   "sslscan*win*64*.zip"),
 }
 
 _PIP_TOOLS = {
@@ -117,10 +129,12 @@ COMMON_NMAP_PATHS = [
 
 
 def _safe_extract_zip(zf: zipfile.ZipFile, target_dir: str) -> None:
-    """Extract zip archive safely, preventing Zip Slip directory traversal attacks."""
+    """Extract zip archive safely, preventing Zip Slip directory traversal and symlink attacks."""
     target_path = Path(target_dir).resolve()
     target_path.mkdir(parents=True, exist_ok=True)
     for member in zf.infolist():
+        if stat.S_ISLNK(member.external_attr >> 16):
+            raise RuntimeError(f"Zip Slip symlink attempt detected in archive member: {member.filename}")
         # Resolve target destination
         member_dest = (target_path / member.filename).resolve()
         if not member_dest.is_relative_to(target_path):
@@ -370,6 +384,19 @@ class ToolInstaller:
 
     def _install_github(self, name: str, owner: str, repo: str, pattern: str) -> bool:
         """Download tool from GitHub releases safely."""
+        sys_plat, arch = _get_platform_info()
+        if name == "sslscan" and sys_plat != "windows":
+            if sys_plat == "darwin":
+                self._progress("sslscan on macOS requires Homebrew installation: brew install sslscan")
+            else:
+                pkg_mgr = get_linux_package_manager()
+                if pkg_mgr:
+                    _, install_cmd = pkg_mgr
+                    self._progress(f"sslscan on Linux requires system package installation: {install_cmd} sslscan")
+                else:
+                    self._progress("Please install sslscan via your Linux package manager (e.g. sudo apt install sslscan).")
+            return False
+
         try:
             self._progress(f"Fetching latest {name} release from {owner}/{repo}...")
             url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
@@ -391,8 +418,8 @@ class ToolInstaller:
                     asset_name = asset["name"]
                     break
 
-            if not download_url:
-                # Try provided default pattern
+            if not download_url and sys_plat == "windows":
+                # Try provided default pattern only on Windows
                 for asset in release.get("assets", []):
                     a_name = asset["name"].lower()
                     if fnmatch.fnmatch(a_name, pattern.lower()):
@@ -402,11 +429,13 @@ class ToolInstaller:
 
             if not download_url:
                 # Platform fallback
-                sys_plat, arch = _get_platform_info()
                 arch_tokens = ["amd64", "x86_64", "x64"] if arch == "amd64" else ["arm64", "aarch64"]
                 if sys_plat == "windows":
                     plat_tokens = ["windows", "win"]
                     exts = (".zip",)
+                elif sys_plat == "darwin":
+                    plat_tokens = ["darwin", "macos", "osx"]
+                    exts = (".tar.gz", ".tgz", ".zip")
                 else:
                     plat_tokens = ["linux"]
                     exts = (".tar.gz", ".tgz", ".zip")
@@ -466,18 +495,19 @@ class ToolInstaller:
 
     def _update_nuclei_templates(self, tool_dir: str) -> None:
         """Run nuclei -update-templates if nuclei binary exists."""
-        for f in os.listdir(tool_dir):
-            if f.lower() in ("nuclei.exe", "nuclei"):
-                try:
-                    self._progress("Updating Nuclei vulnerability templates...")
-                    flags = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
-                    subprocess.run(
-                        [os.path.join(tool_dir, f), "-update-templates"],
-                        capture_output=True, timeout=90, creationflags=flags,
-                    )
-                except Exception:
-                    pass
-                break
+        for root, _, files in os.walk(tool_dir):
+            for f in files:
+                if f.lower() in ("nuclei.exe", "nuclei"):
+                    try:
+                        self._progress("Updating Nuclei vulnerability templates...")
+                        flags = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
+                        subprocess.run(
+                            [os.path.join(root, f), "-update-templates"],
+                            capture_output=True, timeout=90, creationflags=flags,
+                        )
+                    except Exception:
+                        pass
+                    return
 
     def _install_pip(self, name: str, package: str) -> bool:
         """Install Python package to tools dir."""
@@ -485,25 +515,55 @@ class ToolInstaller:
             tool_dir = os.path.join(self._tools_dir, name)
             os.makedirs(tool_dir, exist_ok=True)
 
+            if getattr(sys, "frozen", False):
+                py_exec = shutil.which("python") or shutil.which("python3")
+                if not py_exec:
+                    self._progress(
+                        f"✗ Cannot pip-install {package} inside frozen executable without Python on PATH."
+                    )
+                    return False
+            else:
+                py_exec = sys.executable
+
             self._progress(f"Installing {package} via pip...")
             result = subprocess.run(
-                [sys.executable, "-m", "pip", "install", "--target", tool_dir, package],
+                [py_exec, "-m", "pip", "install", "--target", tool_dir, package],
                 capture_output=True, text=True, timeout=180,
             )
             if result.returncode == 0:
                 self._progress(f"✓ {name} installed to {tool_dir}")
                 return True
-            else:
-                self._progress(f"✗ {name}: {result.stderr[:200]}")
+
+            err = (result.stderr or result.stdout or "").strip()
+            if "no module named pip" in err.lower():
+                uv_bin = shutil.which("uv")
+                if uv_bin:
+                    uv_res = subprocess.run(
+                        [uv_bin, "pip", "install", "--python", py_exec, "--target", tool_dir, package],
+                        capture_output=True, text=True, timeout=180,
+                    )
+                    if uv_res.returncode == 0:
+                        self._progress(f"✓ {name} installed to {tool_dir}")
+                        return True
+                self._progress(
+                    f"✗ {name}: pip is unavailable in {py_exec}. Run 'python -m ensurepip' or install {package} manually."
+                )
                 return False
+
+            self._progress(f"✗ {name}: {err[:200]}")
+            return False
 
         except Exception as e:
             self._progress(f"✗ {name} install failed: {e}")
             return False
 
     def _install_nmap(self) -> bool:
-        """Download official Nmap Windows installer or provide Linux distro package instructions."""
-        if platform.system() != "Windows":
+        """Download official Nmap Windows installer or provide macOS/Linux package instructions."""
+        sys_plat = platform.system()
+        if sys_plat == "Darwin":
+            self._progress("Nmap on macOS requires Homebrew installation: brew install nmap")
+            return False
+        if sys_plat != "Windows":
             pkg_mgr = get_linux_package_manager()
             if pkg_mgr:
                 mgr_name, install_cmd = pkg_mgr
@@ -530,7 +590,11 @@ class ToolInstaller:
 
     def _install_zap(self) -> bool:
         """Provide installation instructions for OWASP ZAP (requires system installation)."""
-        if platform.system() != "Windows":
+        sys_plat = platform.system()
+        if sys_plat == "Darwin":
+            self._progress("OWASP ZAP on macOS requires Homebrew installation: brew install --cask owasp-zap")
+            return False
+        if sys_plat != "Windows":
             pkg_mgr = get_linux_package_manager()
             if pkg_mgr:
                 mgr_name, install_cmd = pkg_mgr

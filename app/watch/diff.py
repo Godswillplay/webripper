@@ -122,11 +122,14 @@ def extract_proof_status(finding: Any) -> Tuple[bool, str]:
     proof_sig = ""
 
     if "proof" in meta and meta["proof"]:
-        has_proof = True
         p = meta["proof"]
         if isinstance(p, dict):
-            proof_sig = f"{p.get('validator', '')}:{p.get('observed_delta', '')}"
+            validator = str(p.get("validator") or "proof").strip()
+            verified = bool(p.get("verified", True))
+            has_proof = verified
+            proof_sig = f"{validator}:{verified}"
         else:
+            has_proof = True
             proof_sig = str(p)
     elif meta.get("poc_verified") is True:
         has_proof = True
@@ -365,14 +368,14 @@ class WatchDiffBriefing:
                 "",
             ])
             for i, f in enumerate(self.new_findings, 1):
-                sev = f.get("severity", "INFO")
-                title = f.get("title", "Untitled Finding")
-                cat = f.get("category", "general")
+                sev = f.get("severity") or "INFO"
+                title = f.get("title") or "Untitled Finding"
+                cat = f.get("category") or "general"
                 url = f.get("url") or f.get("file_path") or "Target root"
-                conf = f.get("confidence", "POSSIBLE")
-                desc = f.get("description", "").strip()
-                evidence = f.get("evidence", "").strip()
-                remediation = f.get("remediation", "").strip()
+                conf = f.get("confidence") or "POSSIBLE"
+                desc = str(f.get("description") or "").strip()
+                evidence = str(f.get("evidence") or "").strip()
+                remediation = str(f.get("remediation") or "").strip()
 
                 lines.append(f"### {i}. [{sev}] {title}")
                 lines.append(f"- **Category:** `{cat}`")
@@ -454,25 +457,25 @@ class WatchDiffBriefing:
             if self.new_attack_chains:
                 lines.append("### 🚨 New Correlated Attack Chains")
                 for c in self.new_attack_chains:
-                    name = c.get("name", "Unnamed Chain")
-                    sev = c.get("severity", "HIGH")
-                    impact = c.get("impact", "")
-                    steps = c.get("steps", [])
+                    name = c.get("name") or "Unnamed Chain"
+                    sev = c.get("severity") or "HIGH"
+                    impact = str(c.get("impact") or "")
+                    steps = c.get("steps") or []
                     lines.append(f"- **[{sev}] {name}**")
                     if impact:
                         lines.append(f"  - *Impact:* {impact}")
                     if steps:
                         lines.append(f"  - *Steps ({len(steps)}):*")
                         for s in steps:
-                            desc = s.get("description", "") if isinstance(s, dict) else getattr(s, "description", "")
+                            desc = (s.get("description") or "") if isinstance(s, dict) else (getattr(s, "description", "") or "")
                             lines.append(f"    1. {desc}")
                 lines.append("")
 
             if self.resolved_attack_chains:
                 lines.append("### ✅ Resolved Attack Chains")
                 for c in self.resolved_attack_chains:
-                    name = c.get("name", "Unnamed Chain")
-                    sev = c.get("severity", "HIGH")
+                    name = c.get("name") or "Unnamed Chain"
+                    sev = c.get("severity") or "HIGH"
                     lines.append(f"- **[{sev}] {name}** — Remediated (chain links broken)")
                 lines.append("")
 
@@ -512,47 +515,51 @@ class HistoricalDiffEngine:
 
         # Case 1: String path to JSON file or raw JSON string
         if isinstance(scan_input, str):
+            stripped = scan_input.strip()
             if os.path.isfile(scan_input):
                 with open(scan_input, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     return HistoricalDiffEngine._extract_findings(data)
-            try:
-                data = json.loads(scan_input)
+            if stripped.startswith(("{", "[")):
+                data = json.loads(stripped)
                 return HistoricalDiffEngine._extract_findings(data)
-            except Exception:
-                pass
+            if stripped:
+                raise FileNotFoundError(f"Scan file not found: {scan_input}")
+            return [], [], "", ""
 
         # Case 2: ReconReport instance
         if isinstance(scan_input, ReconReport):
             target_url = scan_input.url
             timestamp = scan_input.end_time or scan_input.start_time
-            raw_findings = scan_input.all_findings
-            raw_chains = [c.to_dict() if hasattr(c, "to_dict") else c for c in scan_input.attack_chains]
+            raw_findings = scan_input.all_findings or []
+            raw_chains = [c.to_dict() if hasattr(c, "to_dict") else c for c in (scan_input.attack_chains or [])]
 
         # Case 3: Dictionary (deserialized JSON report)
         elif isinstance(scan_input, dict):
             target_url = scan_input.get("target_url") or scan_input.get("url") or scan_input.get("target") or ""
             timestamp = scan_input.get("timestamp") or scan_input.get("end_time") or scan_input.get("start_time") or ""
-            raw_chains = scan_input.get("attack_chains", [])
+            raw_chains = scan_input.get("attack_chains") or []
 
             if "findings" in scan_input:
-                raw_findings = scan_input["findings"]
+                raw_findings = scan_input.get("findings") or []
             elif "scans" in scan_input:
                 # Top-level recon report structure
-                for sr in scan_input.get("scans", []):
-                    raw_findings.extend(sr.get("findings", []))
+                for sr in (scan_input.get("scans") or []):
+                    if isinstance(sr, dict):
+                        raw_findings.extend(sr.get("findings") or [])
             elif "scan_results" in scan_input:
-                for sr in scan_input.get("scan_results", []):
-                    raw_findings.extend(sr.get("findings", []))
+                for sr in (scan_input.get("scan_results") or []):
+                    if isinstance(sr, dict):
+                        raw_findings.extend(sr.get("findings") or [])
 
         # Case 4: Flat list of Finding objects or dictionaries
         elif isinstance(scan_input, (list, tuple)):
             raw_findings = list(scan_input)
 
-        standardized_findings = [finding_to_dict(f) for f in raw_findings]
+        standardized_findings = [finding_to_dict(f) for f in (raw_findings or [])]
 
         standardized_chains: List[Dict[str, Any]] = []
-        for c in raw_chains:
+        for c in (raw_chains or []):
             if hasattr(c, "to_dict"):
                 standardized_chains.append(c.to_dict())
             elif isinstance(c, dict):
@@ -575,50 +582,41 @@ class HistoricalDiffEngine:
 
         target_url = target or curr_target or prev_target or "unknown_target"
 
-        # Index previous findings by fingerprint
-        prev_map: Dict[str, Dict[str, Any]] = {}
+        # Group findings by base fingerprint to prevent silent overwrite on collisions
+        prev_groups: Dict[str, List[Dict[str, Any]]] = {}
         for pf in prev_findings:
-            fp = pf["fingerprint"]
-            prev_map[fp] = pf
+            prev_groups.setdefault(pf["fingerprint"], []).append(pf)
 
-        # Index current findings by fingerprint
-        curr_map: Dict[str, Dict[str, Any]] = {}
+        curr_groups: Dict[str, List[Dict[str, Any]]] = {}
         for cf in curr_findings:
-            fp = cf["fingerprint"]
-            curr_map[fp] = cf
+            curr_groups.setdefault(cf["fingerprint"], []).append(cf)
 
-        prev_keys: Set[str] = set(prev_map.keys())
-        curr_keys: Set[str] = set(curr_map.keys())
-
-        new_keys = curr_keys - prev_keys
-        resolved_keys = prev_keys - curr_keys
-        common_keys = curr_keys & prev_keys
-
-        new_findings = [curr_map[k] for k in sorted(new_keys)]
-        resolved_findings = [prev_map[k] for k in sorted(resolved_keys)]
-
+        new_findings: List[Dict[str, Any]] = []
+        resolved_findings: List[Dict[str, Any]] = []
         changed_findings: List[Dict[str, Any]] = []
         unchanged_count = 0
 
-        for k in sorted(common_keys):
-            old_f = prev_map[k]
-            new_f = curr_map[k]
+        def _secondary_key(item: Dict[str, Any]) -> Tuple[int, str, str]:
+            return (
+                int(item.get("line_number") or 0),
+                str(item.get("evidence") or "")[:120],
+                str(item.get("description") or "")[:120],
+            )
 
+        def _compare_pair(fp_key: str, old_f: Dict[str, Any], new_f: Dict[str, Any]) -> None:
+            nonlocal unchanged_count
             changes: Dict[str, Dict[str, Any]] = {}
 
-            # 1. Severity check
             old_sev = _normalize_severity_str(old_f.get("severity"))
             new_sev = _normalize_severity_str(new_f.get("severity"))
             if old_sev != new_sev:
                 changes["severity"] = {"old": old_sev, "new": new_sev}
 
-            # 2. Confidence check
             old_conf = _normalize_confidence_str(old_f.get("confidence"))
             new_conf = _normalize_confidence_str(new_f.get("confidence"))
             if old_conf != new_conf:
                 changes["confidence"] = {"old": old_conf, "new": new_conf}
 
-            # 3. Proof status check
             old_has_proof, old_proof_sig = extract_proof_status(old_f)
             new_has_proof, new_proof_sig = extract_proof_status(new_f)
             if old_has_proof != new_has_proof or (old_has_proof and new_has_proof and old_proof_sig != new_proof_sig):
@@ -631,7 +629,7 @@ class HistoricalDiffEngine:
 
             if changes:
                 changed_obj = ChangedFinding(
-                    fingerprint=k,
+                    fingerprint=fp_key,
                     title=new_f.get("title", ""),
                     category=new_f.get("category", ""),
                     url=new_f.get("url", ""),
@@ -643,6 +641,51 @@ class HistoricalDiffEngine:
                 changed_findings.append(changed_obj.to_dict())
             else:
                 unchanged_count += 1
+
+        for fp in sorted(set(prev_groups.keys()) | set(curr_groups.keys())):
+            p_list = prev_groups.get(fp, [])
+            c_list = curr_groups.get(fp, [])
+
+            if not p_list:
+                for idx, cf in enumerate(c_list):
+                    if len(c_list) > 1:
+                        cf = dict(cf)
+                        ev_digest = hashlib.sha256(repr(_secondary_key(cf)).encode("utf-8")).hexdigest()[:6]
+                        cf["fingerprint"] = f"{fp}#{ev_digest}_{idx}"
+                    new_findings.append(cf)
+            elif not c_list:
+                for idx, pf in enumerate(p_list):
+                    if len(p_list) > 1:
+                        pf = dict(pf)
+                        ev_digest = hashlib.sha256(repr(_secondary_key(pf)).encode("utf-8")).hexdigest()[:6]
+                        pf["fingerprint"] = f"{fp}#{ev_digest}_{idx}"
+                    resolved_findings.append(pf)
+            elif len(p_list) == 1 and len(c_list) == 1:
+                _compare_pair(fp, p_list[0], c_list[0])
+            else:
+                # Bucket matching for colliding base fingerprints
+                p_by_sec: Dict[Tuple[int, str, str], List[Dict[str, Any]]] = {}
+                for pf in p_list:
+                    p_by_sec.setdefault(_secondary_key(pf), []).append(pf)
+                c_by_sec: Dict[Tuple[int, str, str], List[Dict[str, Any]]] = {}
+                for cf in c_list:
+                    c_by_sec.setdefault(_secondary_key(cf), []).append(cf)
+
+                for sec_key in sorted(set(p_by_sec.keys()) | set(c_by_sec.keys())):
+                    p_sub = p_by_sec.get(sec_key, [])
+                    c_sub = c_by_sec.get(sec_key, [])
+                    paired = min(len(p_sub), len(c_sub))
+                    ev_digest = hashlib.sha256(repr(sec_key).encode("utf-8")).hexdigest()[:6]
+                    for i in range(paired):
+                        _compare_pair(f"{fp}#{ev_digest}_{i}", p_sub[i], c_sub[i])
+                    for i in range(paired, len(c_sub)):
+                        cf = dict(c_sub[i])
+                        cf["fingerprint"] = f"{fp}#{ev_digest}_{i}"
+                        new_findings.append(cf)
+                    for i in range(paired, len(p_sub)):
+                        pf = dict(p_sub[i])
+                        pf["fingerprint"] = f"{fp}#{ev_digest}_{i}"
+                        resolved_findings.append(pf)
 
         # Diff attack chains
         def _chain_key(c: Dict[str, Any]) -> str:

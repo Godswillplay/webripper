@@ -34,7 +34,7 @@ An AI agent can interact with WebRipper Recon through four distinct interfaces:
 
 ## 3. Model Context Protocol (MCP) Tool Reference
 
-WebRipper Recon exposes an embedded stdio MCP server (`python -m app.mcp` or `app/mcp/server.py`). The server adheres to JSON-RPC 2.0 and supplies 5 core tools:
+WebRipper Recon exposes an embedded stdio MCP server (`python -m app.mcp` or `app/mcp/server.py`). The server adheres to JSON-RPC 2.0 and supplies 9 tools plus 2 read-only resources (`recon://intelligence/stats`, `recon://history/recent`):
 
 ### Tool 1: `webripper_scan`
 Runs an automated reconnaissance and vulnerability audit against an authorized target.
@@ -42,11 +42,11 @@ Runs an automated reconnaissance and vulnerability audit against an authorized t
 * **Parameters**:
   ```json
   {
-    "target": { "type": "string", "description": "Target domain or base URL (e.g. 'https://staging.example.com')" },
-    "profile": { "type": "string", "enum": ["quick", "standard", "aggressive"], "default": "standard" },
-    "depth": { "type": "integer", "default": 2, "description": "Crawler recursion depth" },
+    "url": { "type": "string", "description": "Target base URL (e.g. 'https://staging.example.com')" },
+    "profile": { "type": "string", "enum": ["quick", "standard", "aggressive"], "default": "quick" },
     "scanners": { "type": "string", "description": "Comma-separated scanner filter (e.g. 'secrets,headers,scenarios')" },
-    "delay": { "type": "number", "default": 0.0, "description": "Delay between requests in seconds" }
+    "delay": { "type": "number", "default": 0.0, "description": "Delay between requests in seconds" },
+    "authorized": { "type": "boolean", "default": false, "description": "Required true for active modules / standard / aggressive profiles" }
   }
   ```
 * **Return Schema**:
@@ -84,14 +84,14 @@ Runs an automated reconnaissance and vulnerability audit against an authorized t
   ```
 
 ### Tool 2: `lookup_vulnerability_intelligence`
-Instantly searches 30,297 records across Nuclei templates, HackerOne bug bounty writeups, CISA KEV entries, and PortSwigger research recipes using SQLite FTS5.
+Instantly searches 30,296 records across Nuclei templates, HackerOne bug bounty writeups, CISA KEV entries, and PortSwigger research recipes using SQLite FTS5.
 
 * **Parameters**:
   ```json
   {
-    "query": { "type": "string", "description": "Keywords or search term (e.g. 'Next.js Server Actions', 'Spring Actuator', 'Shopify GraphQL')" },
-    "tech_stack": { "type": "string", "description": "Optional framework filter (e.g. 'nextjs', 'spring', 'django', 'wordpress')" },
-    "limit": { "type": "integer", "default": 10 }
+    "query": { "type": "string", "description": "Keywords or search term (e.g. 'Next.js', 'Spring Boot', 'Request Smuggling')" },
+    "tech_stack": { "type": "string", "description": "Optional framework filter (e.g. 'nextjs', 'spring', 'rails')" },
+    "limit": { "type": "integer", "default": 5 }
   }
   ```
 * **Return Schema**:
@@ -118,17 +118,13 @@ Instantly searches 30,297 records across Nuclei templates, HackerOne bug bounty 
   ```
 
 ### Tool 3: `run_canary_probe`
-Executes a targeted, non-destructive HTTP verification request against an authorized endpoint to confirm whether a vulnerability exists.
+Executes a focused, non-destructive HTTP verification check for a specific `scenario_id` on a `target_url` without running a full crawl.
 
 * **Parameters**:
   ```json
   {
-    "target_url": { "type": "string", "description": "Full URL endpoint to probe" },
-    "method": { "type": "string", "enum": ["GET", "POST", "PUT", "OPTIONS", "HEAD"], "default": "GET" },
-    "headers": { "type": "object", "description": "Custom HTTP request headers" },
-    "body": { "type": "string", "description": "Optional request body string" },
-    "match_regex": { "type": "string", "description": "Regex pattern indicating vulnerability existence" },
-    "expected_status": { "type": "integer", "description": "Expected HTTP response status code" }
+    "target_url": { "type": "string", "description": "Target website base URL" },
+    "scenario_id": { "type": "string", "description": "Scenario canary recipe ID (e.g. 'H1-NEXTJS-001', 'H1-SPRING-001')" }
   }
   ```
 * **Return Schema**:
@@ -159,9 +155,21 @@ Lists historical scans, timestamps, finding severities, and overall risk grades.
 * **Parameters**:
   ```json
   {
-    "limit": { "type": "integer", "default": 20 }
+    "limit": { "type": "integer", "default": 10 }
   }
   ```
+
+### Tool 6: `webripper_watch_poll`
+Polls continuous watch mode for an authorized target (`target`, `authorized`).
+
+### Tool 7: `webripper_diff_scans`
+Computes a change-only differential briefing between two scan JSON files (`baseline_path`, `current_path`).
+
+### Tool 8: `dismiss_finding`
+Dismisses a false-positive rule ID locally (`rule_id`, optional `target`, `rationale`).
+
+### Tool 9: `get_feedback_stats`
+Retrieves statistics on local false-positive dismissals and profile tuning.
 
 ---
 
@@ -181,25 +189,26 @@ async def run_agent_audit(target: str) -> ReconReport:
     # 1. Configure settings
     settings = RipperSettings(
         url=target,
-        max_depth=2,
+        depth=2,
         max_files=200,
-        request_delay=0.1,
+        delay=0.1,
         active_scanners=["secrets", "headers", "endpoints", "scenarios"],
-        headless=True,
+        dynamic_capture=False,
     )
 
     # 2. Execute crawling and extraction
     ripper = WebRipper(settings, progress_callback=lambda event: None)
-    crawl_result = await ripper.rip()
+    rip_report = await ripper.run()
 
     # 3. Correlate attack chains
-    attack_chains = correlate(crawl_result)
+    recon = ReconReport(url=target, rip_report=rip_report)
+    recon.attack_chains = correlate(recon)
 
     # 4. Query offline intelligence for detected technologies
     intel = ScenarioEngine()
-    recipes = intel.find_applicable_scenarios(crawl_result.detected_tech)
+    recipes = intel.find_scenarios_for_tech(["nextjs"])
 
-    return crawl_result
+    return recon
 ```
 
 ---

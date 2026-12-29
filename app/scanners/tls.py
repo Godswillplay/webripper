@@ -34,17 +34,20 @@ class TLSScanner(BaseScanner):
 
     def scan(self) -> ScanResult:
         start = time.time()
-        parsed = urlparse(self._settings.url)
+        target_url = self._settings.url or ""
+        parsed = urlparse(target_url)
+        scheme = (parsed.scheme or "http").lower()
         hostname = parsed.hostname or ""
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        port = parsed.port or (443 if scheme == "https" else 80)
 
-        if parsed.scheme != "https":
+        if scheme != "https":
             self._add_finding(Finding(
                 severity=Severity.HIGH,
                 category="tls",
                 title="Site uses HTTP (no encryption)",
                 description="Target URL uses unencrypted HTTP. All data transmitted in plaintext.",
-                evidence=self._settings.url,
+                evidence=target_url,
+                url=target_url,
                 remediation="Enable HTTPS with a valid TLS certificate. Use Let's Encrypt for free certificates. Redirect all HTTP to HTTPS.",
                 metadata={
                     "exploit": "Attacker on the same network runs Wireshark/tcpdump or uses ARP spoofing (Bettercap/Ettercap) to intercept ALL traffic: credentials, session cookies, personal data, API responses — everything is visible in plaintext.",
@@ -65,61 +68,175 @@ class TLSScanner(BaseScanner):
         self._log(f"TLS scan complete: {len(self._findings)} findings")
         return self._build_result(start, hostname=hostname, port=port)
 
-    def _check_certificate(self, hostname: str, port: int) -> None:
+    def _get_timeout(self) -> float:
         try:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
+            t = float(getattr(self._settings, "timeout", 10) or 10)
+            return max(1.0, t)
+        except (TypeError, ValueError):
+            return 10.0
 
-            with socket.create_connection((hostname, port), timeout=10) as sock:
-                with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
-                    cert = ssock.getpeercert(binary_form=False)
-                    cipher = ssock.cipher()
-                    version = ssock.version()
-                    der_cert = ssock.getpeercert(binary_form=True)
-
-            if not cert:
-                # Try verifying with trusted context
-                ctx2 = ssl.create_default_context()
+    def _open_connection(self, hostname: str, port: int, timeout: float) -> socket.socket:
+        """Open a TCP socket, tunneling through HTTP CONNECT proxy if configured."""
+        proxy = self._get_proxy()
+        if proxy:
+            pp = urlparse(proxy)
+            if pp.scheme.lower() in ("http", "https") and pp.hostname:
+                proxy_port = pp.port or (443 if pp.scheme.lower() == "https" else 8080)
+                sock = socket.create_connection((pp.hostname, proxy_port), timeout=timeout)
                 try:
-                    with socket.create_connection((hostname, port), timeout=10) as sock2:
-                        with ctx2.wrap_socket(sock2, server_hostname=hostname) as ssock2:
-                            cert = ssock2.getpeercert()
-                except ssl.SSLCertVerificationError as e:
-                    self._add_finding(Finding(
-                        severity=Severity.HIGH,
-                        category="tls",
-                        title="Certificate verification failed",
-                        description=str(e),
-                        evidence=str(e),
-                        remediation="Fix the certificate issue: obtain a valid certificate from a trusted CA.",
-                        metadata={
-                            "exploit": "Invalid certificates trigger browser warnings. Users who click 'proceed anyway' are vulnerable to MITM attacks. Automated tools and APIs that skip verification are directly exploitable.",
-                            "impact": "Man-in-the-middle attacks — attacker intercepts and modifies all HTTPS traffic",
-                            "cwe": "CWE-295", "owasp": "A02:2021 Cryptographic Failures",
-                            "time_to_exploit": "~5 minutes with MITM proxy",
-                        },
-                    ))
+                    connect_req = (
+                        f"CONNECT {hostname}:{port} HTTP/1.1\r\n"
+                        f"Host: {hostname}:{port}\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(connect_req)
+                    buf = b""
+                    while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                        chunk = sock.recv(1024)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    status_line = buf.split(b"\r\n", 1)[0]
+                    if b" 200 " not in status_line and not status_line.endswith(b" 200"):
+                        raise OSError(f"Proxy CONNECT failed: {status_line.decode('ascii', errors='replace')}")
+                    return sock
                 except Exception:
+                    sock.close()
+                    raise
+        return socket.create_connection((hostname, port), timeout=timeout)
+
+    @staticmethod
+    def _decode_der_cert(der_cert: Optional[bytes]) -> dict:
+        """Best-effort decode of a DER certificate when verification failed."""
+        if not der_cert:
+            return {}
+        decode_fn = getattr(getattr(ssl, "_ssl", None), "_test_decode_cert", None)
+        if not callable(decode_fn):
+            return {}
+        tf_path = ""
+        try:
+            pem = ssl.DER_cert_to_PEM_cert(der_cert)
+            with tempfile.NamedTemporaryFile("w", delete=False, suffix=".pem") as tf:
+                tf.write(pem)
+                tf_path = tf.name
+            return decode_fn(tf_path) or {}
+        except Exception:
+            return {}
+        finally:
+            if tf_path:
+                try:
+                    os.unlink(tf_path)
+                except OSError:
                     pass
 
-                # If cert is still empty but we have der_cert, decode it directly
-                if not cert and der_cert:
-                    try:
-                        pem = ssl.DER_cert_to_PEM_cert(der_cert)
-                        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".pem") as tf:
-                            tf.write(pem)
-                            tf_path = tf.name
-                        try:
-                            if hasattr(ssl, "_ssl") and hasattr(ssl._ssl, "_test_decode_cert"):
-                                cert = ssl._ssl._test_decode_cert(tf_path)
-                        finally:
-                            try:
-                                os.unlink(tf_path)
-                            except OSError:
-                                pass
-                    except Exception as dec_err:
-                        self._log(f"Could not decode DER certificate: {dec_err}")
+    def _probe_legacy_protocols(
+        self, hostname: str, port: int, timeout: float, primary_version: Optional[str],
+    ) -> None:
+        """Probe whether the server still accepts deprecated TLSv1.0 / TLSv1.1."""
+        probes = []
+        if hasattr(ssl, "TLSVersion"):
+            if hasattr(ssl.TLSVersion, "TLSv1"):
+                probes.append((
+                    ssl.TLSVersion.TLSv1,
+                    "TLSv1.0",
+                    Severity.HIGH,
+                    "Weak TLS version: TLSv1.0",
+                    "Server supports TLSv1.0, which has known vulnerabilities (BEAST, POODLE).",
+                    "Disable TLS 1.0 and 1.1. Configure server to use TLS 1.2+ only.",
+                    "Attacker performs protocol downgrade attack using tools like tlsattacker. TLSv1.0 is vulnerable to BEAST (CBC cipher attacks) and POODLE (padding oracle).",
+                    "~30 minutes for BEAST, ~15 minutes for POODLE",
+                ))
+            if hasattr(ssl.TLSVersion, "TLSv1_1"):
+                probes.append((
+                    ssl.TLSVersion.TLSv1_1,
+                    "TLSv1.1",
+                    Severity.MEDIUM,
+                    "Deprecated TLS version: TLSv1.1",
+                    "Server supports TLS 1.1, which is deprecated by all major browsers since 2020.",
+                    "Disable TLS 1.1. Use TLS 1.2 or 1.3 only.",
+                    "Server allows downgrade to deprecated TLS 1.1 cipher suites.",
+                    "N/A currently",
+                ))
+
+        pv = primary_version or ""
+        probe_timeout = min(timeout, 5.0)
+        for proto_enum, label, sev, title, desc, rem, exploit, tte in probes:
+            if label in pv:
+                continue
+            try:
+                pctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                pctx.check_hostname = False
+                pctx.verify_mode = ssl.CERT_NONE
+                try:
+                    pctx.set_ciphers("ALL:@SECLEVEL=0")
+                except ssl.SSLError:
+                    pass
+                pctx.minimum_version = proto_enum
+                pctx.maximum_version = proto_enum
+                with self._open_connection(hostname, port, probe_timeout) as psock:
+                    with pctx.wrap_socket(psock, server_hostname=hostname) as pssock:
+                        neg = pssock.version() or label
+                        self._add_finding(Finding(
+                            severity=sev,
+                            category="tls",
+                            title=title,
+                            description=desc,
+                            evidence=f"Legacy protocol accepted: {neg}",
+                            url=self._settings.url,
+                            remediation=rem,
+                            metadata={
+                                "exploit": exploit,
+                                "impact": "Session cookie decryption or weakened transport security",
+                                "cwe": "CWE-326", "owasp": "A02:2021 Cryptographic Failures",
+                                "time_to_exploit": tte,
+                            },
+                        ))
+            except (ssl.SSLError, ValueError, OSError, socket.timeout):
+                pass
+
+    def _check_certificate(self, hostname: str, port: int) -> None:
+        timeout_val = self._get_timeout()
+        target_url = self._settings.url
+        cert: dict = {}
+        cipher = None
+        version: Optional[str] = None
+        der_cert: Optional[bytes] = None
+
+        try:
+            # Single verifying handshake first — avoids double handshake on valid certs
+            ctx_verified = ssl.create_default_context()
+            try:
+                with self._open_connection(hostname, port, timeout_val) as sock:
+                    with ctx_verified.wrap_socket(sock, server_hostname=hostname) as ssock:
+                        cert = ssock.getpeercert(binary_form=False) or {}
+                        cipher = ssock.cipher()
+                        version = ssock.version()
+                        der_cert = ssock.getpeercert(binary_form=True)
+            except ssl.SSLCertVerificationError as e:
+                self._add_finding(Finding(
+                    severity=Severity.HIGH,
+                    category="tls",
+                    title="Certificate verification failed",
+                    description=str(e),
+                    evidence=str(e),
+                    url=target_url,
+                    remediation="Fix the certificate issue: obtain a valid certificate from a trusted CA.",
+                    metadata={
+                        "exploit": "Invalid certificates trigger browser warnings. Users who click 'proceed anyway' are vulnerable to MITM attacks. Automated tools and APIs that skip verification are directly exploitable.",
+                        "impact": "Man-in-the-middle attacks — attacker intercepts and modifies all HTTPS traffic",
+                        "cwe": "CWE-295", "owasp": "A02:2021 Cryptographic Failures",
+                        "time_to_exploit": "~5 minutes with MITM proxy",
+                    },
+                ))
+                # Fallback unverified handshake only when verification failed
+                ctx_unverified = ssl.create_default_context()
+                ctx_unverified.check_hostname = False
+                ctx_unverified.verify_mode = ssl.CERT_NONE
+                with self._open_connection(hostname, port, timeout_val) as sock2:
+                    with ctx_unverified.wrap_socket(sock2, server_hostname=hostname) as ssock2:
+                        cipher = ssock2.cipher()
+                        version = ssock2.version()
+                        der_cert = ssock2.getpeercert(binary_form=True)
+                cert = self._decode_der_cert(der_cert)
 
             # TLS version
             if version:
@@ -130,6 +247,7 @@ class TLSScanner(BaseScanner):
                         title=f"Weak TLS version: {version}",
                         description=f"Server uses {version}, which has known vulnerabilities (BEAST, POODLE).",
                         evidence=f"Negotiated: {version}",
+                        url=target_url,
                         remediation="Disable TLS 1.0 and 1.1. Configure server to use TLS 1.2+ only.",
                         metadata={
                             "exploit": f"Attacker performs protocol downgrade attack using tools like tlsattacker. {version} is vulnerable to BEAST (CBC cipher attacks) and POODLE (padding oracle). Attacker on the network can decrypt session cookies byte-by-byte.",
@@ -145,6 +263,7 @@ class TLSScanner(BaseScanner):
                         title=f"Deprecated TLS version: {version}",
                         description="TLS 1.1 is deprecated by all major browsers since 2020.",
                         evidence=f"Negotiated: {version}",
+                        url=target_url,
                         remediation="Disable TLS 1.1. Use TLS 1.2 or 1.3 only.",
                         metadata={
                             "exploit": "While no practical attacks exist for TLS 1.1 specifically, it uses older cipher suites and is rejected by modern browsers, breaking compatibility.",
@@ -160,8 +279,12 @@ class TLSScanner(BaseScanner):
                         title=f"TLS version: {version}",
                         description=f"Server negotiated {version}.",
                         evidence=f"Version: {version}",
+                        url=target_url,
                         metadata={"cwe": "", "owasp": ""},
                     ))
+
+            # Probe whether legacy TLSv1.0/1.1 protocols are also enabled
+            self._probe_legacy_protocols(hostname, port, timeout_val, version)
 
             # Cipher suite
             if cipher:
@@ -173,6 +296,7 @@ class TLSScanner(BaseScanner):
                         title=f"Weak cipher: {cipher_name} ({bits}-bit)",
                         description=f"Cipher {cipher_name} uses only {bits}-bit encryption.",
                         evidence=f"Cipher: {cipher_name}, Protocol: {proto}, Bits: {bits}",
+                        url=target_url,
                         remediation="Disable weak ciphers. Use AES-256-GCM or ChaCha20-Poly1305.",
                         metadata={
                             "exploit": f"A {bits}-bit cipher can be brute-forced with moderate computing resources. Attacker captures encrypted traffic and decrypts offline.",
@@ -188,6 +312,7 @@ class TLSScanner(BaseScanner):
                         title=f"Insecure cipher: {cipher_name}",
                         description=f"Cipher {cipher_name} is known to be broken.",
                         evidence=f"Cipher: {cipher_name}",
+                        url=target_url,
                         remediation=f"Disable {cipher_name}. Use modern AEAD ciphers.",
                         metadata={
                             "exploit": f"{cipher_name} has known cryptographic weaknesses. Attacker can decrypt traffic using known attacks specific to this cipher.",
@@ -213,6 +338,7 @@ class TLSScanner(BaseScanner):
                                 title="Certificate EXPIRED",
                                 description=f"Certificate expired {abs(days_left)} days ago on {not_after}.",
                                 evidence=f"Expired: {not_after}",
+                                url=target_url,
                                 remediation="Renew the certificate immediately. Use Let's Encrypt with auto-renewal.",
                                 metadata={
                                     "exploit": "Expired certificates cause browser warnings. Users who proceed are vulnerable to MITM. Automated systems may fail or skip verification.",
@@ -228,6 +354,7 @@ class TLSScanner(BaseScanner):
                                 title=f"Certificate expires in {days_left} days",
                                 description=f"Certificate expires on {not_after}. Renew soon to avoid outages.",
                                 evidence=f"Expires: {not_after} ({days_left} days)",
+                                url=target_url,
                                 remediation="Renew the certificate. Set up auto-renewal with certbot or your CA.",
                                 metadata={
                                     "exploit": "No direct exploit, but expiry causes service disruption and may force emergency changes that introduce vulnerabilities.",
@@ -250,6 +377,7 @@ class TLSScanner(BaseScanner):
                         title=f"Certificate CN: {cn}",
                         description=f"Certificate issued to {cn}",
                         evidence=f"CN={cn}, Issuer: {dict(x[0] for x in cert.get('issuer', ()) if x).get('organizationName', 'Unknown')}",
+                        url=target_url,
                         metadata={"cwe": "", "owasp": ""},
                     ))
 
@@ -260,28 +388,48 @@ class TLSScanner(BaseScanner):
 
     def _check_mixed_content(self) -> None:
         """Check for HTTP resources loaded on HTTPS pages."""
-        if not self._settings.url.startswith("https://"):
+        if not (self._settings.url or "").lower().startswith("https://"):
             return
 
-        html_files = self._get_downloaded_files(extensions=(".html", ".htm"))
-        # Focus on active subresources and form actions loaded over HTTP (not benign outbound anchor hrefs)
-        re_http = re.compile(r"""(?:src|action)\s*=\s*['"]http://[^'"]+['"]""", re.IGNORECASE)
+        all_files = self._get_downloaded_files()
+        html_files = []
+        for f in all_files:
+            lower = f.local_path.lower()
+            ct = (getattr(f, "content_type", "") or "").lower()
+            if (
+                lower.endswith((".html", ".htm", ".php", ".asp", ".aspx", ".jsp"))
+                or "text/html" in ct
+            ):
+                html_files.append(f)
+
+        # Focus on active subresources (<script/img/iframe src>, <link href>, <form action>)
+        re_http = re.compile(
+            r"""(?:(?:src|action)\s*=\s*['"]http://[^'"]+['"]|<link\b[^>]*?\bhref\s*=\s*['"]http://[^'"]+['"])""",
+            re.IGNORECASE,
+        )
 
         for f in html_files:
+            if not os.path.isfile(f.local_path):
+                continue
             try:
-                found_in_file = False
+                seen_in_file = set()
                 with open(f.local_path, "r", encoding="utf-8", errors="ignore") as fh:
                     for ln, line in enumerate(fh, 1):
                         for m in re_http.finditer(line):
+                            ev = m.group(0)[:150]
+                            key = (ln, ev)
+                            if key in seen_in_file:
+                                continue
+                            seen_in_file.add(key)
                             self._add_finding(Finding(
                                 severity=Severity.MEDIUM,
                                 category="tls",
                                 title="Mixed content: HTTP resource on HTTPS page",
                                 description="HTTPS page loads an active resource or submits forms over unencrypted HTTP.",
-                                evidence=m.group(0)[:150],
+                                evidence=ev,
                                 file_path=f.local_path,
                                 line_number=ln,
-                                url=f.url,
+                                url=f.url or self._settings.url,
                                 remediation="Change all resource URLs to HTTPS or use protocol-relative URLs (//).",
                                 metadata={
                                     "exploit": "Attacker on the network intercepts the HTTP resource and replaces it with malicious content (JS injection, image replacement, CSS keylogger). The HTTPS page becomes compromised through the insecure resource.",
@@ -290,9 +438,5 @@ class TLSScanner(BaseScanner):
                                     "time_to_exploit": "~5 minutes with MITM proxy",
                                 },
                             ))
-                            found_in_file = True
-                            break
-                        if found_in_file:
-                            break
             except (OSError, IOError):
                 pass

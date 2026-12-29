@@ -67,13 +67,18 @@ _TECH_PATTERNS = {
 }
 
 _VULN_TO_CWE = {
-    "sql injection": "CWE-89",
     "cross-site scripting (xss)": "CWE-79",
+    "cross-site scripting": "CWE-79",
     "xss": "CWE-79",
+    "sql injection": "CWE-89",
     "cross-site request forgery (csrf)": "CWE-352",
+    "cross-site request forgery": "CWE-352",
     "csrf": "CWE-352",
     "server-side request forgery (ssrf)": "CWE-918",
+    "server-side request forgery": "CWE-918",
     "ssrf": "CWE-918",
+    "cross-origin resource sharing": "CWE-942",
+    "cors": "CWE-942",
     "remote code execution": "CWE-94",
     "rce": "CWE-94",
     "command injection": "CWE-78",
@@ -81,17 +86,24 @@ _VULN_TO_CWE = {
     "directory traversal": "CWE-22",
     "subdomain takeover": "CWE-284",
     "improper access control": "CWE-284",
-    "idor": "CWE-639",
     "insecure direct object reference (idor)": "CWE-639",
+    "insecure direct object reference": "CWE-639",
+    "idor": "CWE-639",
     "information disclosure": "CWE-200",
     "privilege escalation": "CWE-269",
     "authentication bypass": "CWE-287",
     "broken authentication": "CWE-287",
     "open redirect": "CWE-601",
     "xml external entity (xxe)": "CWE-611",
+    "xxe": "CWE-611",
     "prototype pollution": "CWE-1321",
     "request smuggling": "CWE-444",
 }
+
+_VULN_CWE_PATTERNS = [
+    (re.compile(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])"), cwe)
+    for k, cwe in _VULN_TO_CWE.items()
+]
 
 
 def _classify_tech(text: str) -> List[str]:
@@ -107,12 +119,15 @@ def _classify_tech(text: str) -> List[str]:
 
 
 def _classify_cwe(vuln_type: str, title: str) -> str:
-    """Heuristic CWE classification from vulnerability name or title."""
+    """Heuristic CWE classification from vulnerability name or title using word boundaries."""
     vt_lower = (vuln_type or "").lower().strip()
     title_lower = (title or "").lower().strip()
 
-    for k, cwe in _VULN_TO_CWE.items():
-        if k in vt_lower or k in title_lower:
+    for pat, cwe in _VULN_CWE_PATTERNS:
+        if pat.search(vt_lower):
+            return cwe
+    for pat, cwe in _VULN_CWE_PATTERNS:
+        if pat.search(title_lower):
             return cwe
     return "CWE-200"
 
@@ -237,7 +252,20 @@ def init_database(db_path: Path = _DB_PATH) -> sqlite3.Connection:
             )
         """)
 
-        # 7. Unified FTS5 Virtual Table for full-text search across all intelligence
+        # 7. Scenarios FTS5 Virtual Table
+        conn.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS scenarios_fts USING fts5(
+                id UNINDEXED,
+                title,
+                tech_stack,
+                bounty_reference,
+                author_insight,
+                remediation,
+                cwe
+            )
+        """)
+
+        # 8. Unified FTS5 Virtual Table for full-text search across all intelligence
         conn.execute("""
             CREATE VIRTUAL TABLE IF NOT EXISTS intel_fts USING fts5(
                 source UNINDEXED,
@@ -247,6 +275,25 @@ def init_database(db_path: Path = _DB_PATH) -> sqlite3.Connection:
                 tech_stack,
                 vuln_type,
                 cwe
+            )
+        """)
+
+        # 9. Database Version & Metadata Tables
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS intel_version (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                version TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                table_counts TEXT NOT NULL,
+                source_status TEXT NOT NULL,
+                details TEXT
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS intel_metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             )
         """)
 
@@ -281,6 +328,20 @@ def ingest_scenarios(conn: sqlite3.Connection, scenarios: List[ScenarioRecipe]) 
             s.bounty_reference,
             s.author_insight,
             s.remediation,
+        ))
+
+        cur.execute("DELETE FROM scenarios_fts WHERE id = ?", (s.id,))
+        cur.execute("""
+            INSERT INTO scenarios_fts (id, title, tech_stack, bounty_reference, author_insight, remediation, cwe)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            s.id,
+            s.title,
+            " ".join(s.tech_stack),
+            s.bounty_reference,
+            s.author_insight,
+            s.remediation,
+            s.cwe,
         ))
 
         content = f"{s.author_insight} {s.remediation} {s.bounty_reference}"
@@ -329,7 +390,10 @@ def ingest_nuclei(conn: sqlite3.Connection, json_path: Path) -> tuple[int, int]:
         method = t.get("method", "GET").strip().upper()
         path = t.get("path", "/").strip()
         matcher = t.get("matcher", "").strip()
-        status_code = int(t.get("status", 200))
+        try:
+            status_code = int(t.get("status", 200))
+        except (ValueError, TypeError):
+            status_code = 200
         file_path = t.get("file_path", "").strip()
 
         if not tid or not tname:
@@ -372,6 +436,9 @@ def ingest_nuclei(conn: sqlite3.Connection, json_path: Path) -> tuple[int, int]:
                 canary_id = f"NUC-{tid}"
                 cat = "cves" if "cve" in tid.lower() else "paths"
                 cvss_vec = f"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+                bounty_ref = f"Nuclei Template ({tid}) - Severity: {sev.upper()}"
+                insight_text = desc or f"Automated verification probe from Nuclei template {tid}"
+                remed_text = "Restrict unauthorized public access and apply vendor patches."
                 cur.execute("""
                     INSERT OR REPLACE INTO scenarios
                     (id, title, tech_stack, category, cwe, cvss_vector, probe_method,
@@ -392,9 +459,22 @@ def ingest_nuclei(conn: sqlite3.Connection, json_path: Path) -> tuple[int, int]:
                     json.dumps([status_code]),
                     re.escape(matcher),
                     "",
-                    f"Nuclei Template ({tid}) - Severity: {sev.upper()}",
-                    desc or f"Automated verification probe from Nuclei template {tid}",
-                    "Restrict unauthorized public access and apply vendor patches.",
+                    bounty_ref,
+                    insight_text,
+                    remed_text,
+                ))
+                cur.execute("DELETE FROM scenarios_fts WHERE id = ?", (canary_id,))
+                cur.execute("""
+                    INSERT INTO scenarios_fts (id, title, tech_stack, bounty_reference, author_insight, remediation, cwe)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    canary_id,
+                    tname[:120],
+                    " ".join(techs),
+                    bounty_ref,
+                    insight_text,
+                    remed_text,
+                    cwe or "CWE-200",
                 ))
                 canary_count += 1
 
@@ -647,33 +727,37 @@ def build_full_intelligence_database(db_path: Path = _DB_PATH) -> Dict[str, int]
     conn = init_database(db_path)
 
     stats = {}
-    with conn:
-        print("[*] Ingesting Curated Scenario Canary Recipes...")
-        core_sc = ingest_scenarios(conn, CORE_SCENARIOS)
+    try:
+        with conn:
+            print("[*] Ingesting Curated Scenario Canary Recipes...")
+            core_sc = ingest_scenarios(conn, CORE_SCENARIOS)
 
-        print("[*] Ingesting Nuclei Community Templates Catalog & Canaries...")
-        nuc_json = _DATA_DIR / "nuclei_templates.json"
-        nuc_count, canary_count = ingest_nuclei(conn, nuc_json)
-        stats["scenarios"] = core_sc + canary_count
-        stats["nuclei_templates"] = nuc_count
+            print("[*] Ingesting Nuclei Community Templates Catalog & Canaries...")
+            nuc_json = _DATA_DIR / "nuclei_templates.json"
+            nuc_count, canary_count = ingest_nuclei(conn, nuc_json)
+            stats["scenarios"] = core_sc + canary_count
+            stats["nuclei_templates"] = nuc_count
 
-        print("[*] Ingesting PortSwigger Web Security Research & Methodologies...")
-        ps_json = _DATA_DIR / "portswigger_research.json"
-        stats["portswigger_research"] = ingest_portswigger(conn, ps_json)
+            print("[*] Ingesting PortSwigger Web Security Research & Methodologies...")
+            ps_json = _DATA_DIR / "portswigger_research.json"
+            stats["portswigger_research"] = ingest_portswigger(conn, ps_json)
 
-        print("[*] Ingesting HackerOne Disclosed Reports Dataset...")
-        h1_csv = _DATA_DIR / "hackerone_reports.csv"
-        stats["hackerone"] = ingest_hackerone(conn, h1_csv)
+            print("[*] Ingesting HackerOne Disclosed Reports Dataset...")
+            h1_csv = _DATA_DIR / "hackerone_reports.csv"
+            stats["hackerone"] = ingest_hackerone(conn, h1_csv)
 
-        print("[*] Ingesting CISA Known Exploited Vulnerabilities...")
-        cisa_json = _DATA_DIR / "cisa_kev.json"
-        stats["cisa_kev"] = ingest_cisa_kev(conn, cisa_json)
+            print("[*] Ingesting CISA Known Exploited Vulnerabilities...")
+            cisa_json = _DATA_DIR / "cisa_kev.json"
+            stats["cisa_kev"] = ingest_cisa_kev(conn, cisa_json)
 
-        print("[*] Ingesting Subdomain Takeover Fingerprints...")
-        to_json = _DATA_DIR / "takeover_fingerprints.json"
-        stats["takeovers"] = ingest_takeovers(conn, to_json)
+            print("[*] Ingesting Subdomain Takeover Fingerprints...")
+            to_json = _DATA_DIR / "takeover_fingerprints.json"
+            stats["takeovers"] = ingest_takeovers(conn, to_json)
 
-    conn.close()
+        from .updater import stamp_intel_version
+        stamp_intel_version(conn, version="5.0.0", source_status="built")
+    finally:
+        conn.close()
     return stats
 
 

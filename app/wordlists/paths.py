@@ -9,11 +9,14 @@ Provides:
 
 from __future__ import annotations
 
+import logging
 import os
-import zipfile
+import sys
 from pathlib import Path
 from typing import Callable, List, Optional
-from urllib.request import urlretrieve
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+_logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Curated built-in wordlist (~150 most impactful paths)
@@ -231,21 +234,32 @@ SECLISTS_RAFT_URL = (
 
 
 def get_seclists_dir() -> Path:
-    """Return the SecLists storage directory under %APPDATA%."""
-    appdata = os.environ.get("APPDATA", os.path.expanduser("~"))
-    return Path(appdata) / "WebRipper" / SECLISTS_DIR_NAME
+    """Return the OS-appropriate SecLists storage directory."""
+    if sys.platform == "win32":
+        base = Path(
+            os.environ.get("APPDATA")
+            or os.environ.get("LOCALAPPDATA")
+            or (Path.home() / "AppData" / "Roaming")
+        )
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return base / "WebRipper" / SECLISTS_DIR_NAME
 
 
 def is_seclists_installed() -> bool:
     """Check if SecLists common wordlists are downloaded."""
-    d = get_seclists_dir()
-    return (d / "common.txt").exists()
+    common = get_seclists_dir() / "common.txt"
+    return common.is_file() and common.stat().st_size > 0
 
 
 def download_seclists(
     progress_callback: Optional[Callable[[str], None]] = None,
+    timeout: int = 30,
+    proxy: str = "",
 ) -> bool:
-    """Download SecLists common + raft-medium wordlists.
+    """Download SecLists common + raft-medium wordlists atomically.
 
     Returns True on success, False on failure.
     """
@@ -258,16 +272,34 @@ def download_seclists(
         ("raft-medium-files.txt", SECLISTS_RAFT_URL),
     ]
 
+    opener = build_opener(ProxyHandler({"http": proxy, "https": proxy})) if proxy else None
+
     for name, url in files:
         target = dest / name
-        if target.exists():
+        if target.is_file() and target.stat().st_size > 0:
             cb(f"Already downloaded: {name}")
             continue
+        tmp_path = dest / f"{name}.tmp"
         try:
             cb(f"Downloading {name}...")
-            urlretrieve(url, str(target))
+            req = Request(url, headers={"User-Agent": "WebRipper-Recon/5.0"})
+            if opener is not None:
+                resp_ctx = opener.open(req, timeout=timeout)
+            else:
+                resp_ctx = urlopen(req, timeout=timeout)
+            with resp_ctx as resp:
+                data = resp.read()
+            if not data:
+                raise ValueError(f"Empty response downloading {name}")
+            tmp_path.write_bytes(data)
+            os.replace(tmp_path, target)
             cb(f"Saved: {target}")
         except Exception as exc:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
             cb(f"Failed to download {name}: {exc}")
             return False
 
@@ -279,12 +311,25 @@ def get_seclists_size_estimate() -> str:
     return "~2 MB"
 
 
-def load_wordlist(custom_path: str = "") -> List[str]:
+def _read_wordlist_file(filepath: Path) -> List[str]:
+    """Read normalized non-comment paths from a wordlist file."""
+    entries: List[str] = []
+    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                if not line.startswith("/"):
+                    line = "/" + line
+                entries.append(line)
+    return entries
+
+
+def load_wordlist(custom_path: str = "", profile: str = "standard") -> List[str]:
     """Load paths for probing.
 
     Priority:
-        1. Custom wordlist file (if provided)
-        2. SecLists common.txt (if downloaded)
+        1. Custom wordlist file (if provided and exists)
+        2. SecLists common.txt (plus raft-medium-files.txt when profile == 'aggressive')
         3. Built-in curated list (always available)
 
     Returns deduplicated list of paths.
@@ -292,30 +337,26 @@ def load_wordlist(custom_path: str = "") -> List[str]:
     paths: List[str] = []
 
     # 1. Custom wordlist
-    if custom_path and os.path.isfile(custom_path):
-        with open(custom_path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    if not line.startswith("/"):
-                        line = "/" + line
-                    paths.append(line)
-        return list(dict.fromkeys(paths))  # dedupe preserving order
+    if custom_path:
+        if os.path.isfile(custom_path):
+            paths = _read_wordlist_file(Path(custom_path))
+            return list(dict.fromkeys(paths))
+        _logger.warning(
+            "Custom wordlist not found: %s — falling back to default wordlist",
+            custom_path,
+        )
 
     # 2. SecLists
-    seclists_common = get_seclists_dir() / "common.txt"
-    if seclists_common.exists():
-        with open(seclists_common, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    if not line.startswith("/"):
-                        line = "/" + line
-                    paths.append(line)
+    seclists_dir = get_seclists_dir()
+    seclists_common = seclists_dir / "common.txt"
+    if seclists_common.is_file():
+        paths.extend(_read_wordlist_file(seclists_common))
+        if (profile or "").lower() == "aggressive":
+            raft_file = seclists_dir / "raft-medium-files.txt"
+            if raft_file.is_file():
+                paths.extend(_read_wordlist_file(raft_file))
         # Also add our curated paths that SecLists might miss
-        for p in BUILTIN_PATHS:
-            if p not in paths:
-                paths.append(p)
+        paths.extend(BUILTIN_PATHS)
         return list(dict.fromkeys(paths))
 
     # 3. Builtin fallback

@@ -177,7 +177,8 @@ class FeedbackDB:
         norm_target = normalize_target(target)
         p_type = (pattern_type or "*").strip()
         r_id = (rule_id or "*").strip()
-        act = action.strip().lower() if action in ("suppress", "downrank") else "suppress"
+        act_clean = (action or "suppress").strip().lower()
+        act = act_clean if act_clean in ("suppress", "downrank") else "suppress"
         now = datetime.now(timezone.utc).isoformat()
 
         conn = self._get_connection()
@@ -214,12 +215,12 @@ class FeedbackDB:
             with conn:
                 if pattern_type:
                     cur = conn.execute(
-                        "DELETE FROM dismissals WHERE rule_id = ? AND target = ? AND pattern_type = ?",
+                        "DELETE FROM dismissals WHERE LOWER(rule_id) = LOWER(?) AND target = ? AND LOWER(pattern_type) = LOWER(?)",
                         (rule_id.strip(), norm_target, pattern_type.strip()),
                     )
                 else:
                     cur = conn.execute(
-                        "DELETE FROM dismissals WHERE rule_id = ? AND target = ?",
+                        "DELETE FROM dismissals WHERE LOWER(rule_id) = LOWER(?) AND target = ?",
                         (rule_id.strip(), norm_target),
                     )
                 return cur.rowcount > 0
@@ -249,10 +250,10 @@ class FeedbackDB:
                 p_type_lower = p_type.strip().lower()
                 rule_id_lower = r_id.strip().lower()
 
-                # 1. Pattern type check: wildcard or matches finding category / candidate
+                # 1. Pattern type check: wildcard, rule-ID mode, or matches finding category / candidate
                 pattern_match = (
                     (category in ("*", "all", ""))
-                    or (p_type_lower in ("*", "all", ""))
+                    or (p_type_lower in ("*", "all", "", "rule_id", "rule", "title", "id"))
                     or (p_type_lower == category)
                     or (p_type_lower in candidate_ids)
                 )
@@ -265,12 +266,13 @@ class FeedbackDB:
 
                 # 3. Rule ID check: wildcard or matches candidate IDs
                 if rule_id_lower not in ("*", "all") and rule_id_lower not in candidate_ids:
-                    # Also check for substring matching (e.g. title prefix or cwe)
+                    # Substring match only from rule_id -> candidate (never inverse cid in rule_id)
                     substr_match = False
-                    for cid in candidate_ids:
-                        if rule_id_lower in cid or cid in rule_id_lower:
-                            substr_match = True
-                            break
+                    if len(rule_id_lower) >= 3:
+                        for cid in candidate_ids:
+                            if rule_id_lower in cid:
+                                substr_match = True
+                                break
                     if not substr_match:
                         continue
 
@@ -296,7 +298,7 @@ class FeedbackDB:
             query = "SELECT id, pattern_type, target, rule_id, rationale, action, created_at, updated_at FROM dismissals WHERE 1=1"
             params: List[Any] = []
             if pattern_type and pattern_type != "*":
-                query += " AND pattern_type = ?"
+                query += " AND LOWER(pattern_type) = LOWER(?)"
                 params.append(pattern_type.strip())
             if target and target != "*":
                 query += " AND target = ?"
@@ -381,13 +383,22 @@ class FeedbackDB:
                         pass
                 if hasattr(f, "confidence"):
                     f.confidence = "POSSIBLE"
-                if hasattr(f, "metadata") and isinstance(f.metadata, dict):
-                    f.metadata["downranked"] = True
-                    f.metadata["downrank_rationale"] = match.get("rationale", "")
-                    f.metadata["feedback_rule_id"] = match.get("rule_id", "")
+                if hasattr(f, "metadata"):
+                    if getattr(f, "metadata", None) is None:
+                        try:
+                            f.metadata = {}
+                        except Exception:
+                            pass
+                    if isinstance(f.metadata, dict):
+                        f.metadata["downranked"] = True
+                        f.metadata["downrank_rationale"] = match.get("rationale", "")
+                        f.metadata["feedback_rule_id"] = match.get("rule_id", "")
                 elif isinstance(f, dict):
                     f["severity"] = "INFO"
-                    f.setdefault("metadata", {})["downranked"] = True
+                    f["confidence"] = "POSSIBLE"
+                    if not isinstance(f.get("metadata"), dict):
+                        f["metadata"] = {}
+                    f["metadata"]["downranked"] = True
                     f["metadata"]["downrank_rationale"] = match.get("rationale", "")
                     f["metadata"]["feedback_rule_id"] = match.get("rule_id", "")
                 kept.append(f)

@@ -6,7 +6,7 @@ Recommends high-performance 4B–8B parameter uncensored & coding models.
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from .client import OllamaClient
 
 
@@ -112,7 +112,7 @@ class AISetupManager:
     def __init__(self, base_url: str = "http://127.0.0.1:11434"):
         self.client = OllamaClient(base_url=base_url)
 
-    def get_status(self) -> Dict[str, any]:
+    def get_status(self) -> Dict[str, Any]:
         """Check AI status and return installed vs recommended models."""
         running = self.client.is_server_running()
         installed_models = self.client.list_models() if running else []

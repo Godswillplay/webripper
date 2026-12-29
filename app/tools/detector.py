@@ -26,6 +26,16 @@ from .base import get_tools_dir, _download_file, _extract_zip
 # Tool definitions: name, detection command, installable, size, download logic
 # ---------------------------------------------------------------------------
 
+def _platform_asset_hint(tool: str) -> str:
+    """Return platform hint token for a tool ('windows', 'darwin', or 'linux')."""
+    sys_plat = platform.system().lower()
+    if sys_plat == "windows":
+        return "win" if tool == "sslscan" else "windows"
+    if sys_plat == "darwin":
+        return "darwin"
+    return "linux"
+
+
 _TOOL_DEFS = {
     "nmap": {
         "display": "nmap", "check_args": ["--version"],
@@ -45,40 +55,46 @@ _TOOL_DEFS = {
         "url": "https://github.com/sqlmapproject/sqlmap/archive/refs/heads/master.zip",
         "install_type": "zip_python",
     },
+    "hashid": {
+        "display": "hashid", "check_args": ["--version"],
+        "installable": True, "size": "~1MB",
+        "url": "https://pypi.org/project/hashid/",
+        "install_type": "pip",
+    },
     "gobuster": {
         "display": "gobuster", "check_args": ["version"],
         "installable": True, "size": "~8MB",
         "url": "https://github.com/OJ/gobuster/releases/latest",
         "install_type": "github_release",
-        "asset_pattern": "windows" if platform.system() == "Windows" else "linux",
+        "asset_pattern": _platform_asset_hint("gobuster"),
     },
     "nuclei": {
         "display": "nuclei", "check_args": ["-version"],
         "installable": True, "size": "~30MB",
         "url": "https://github.com/projectdiscovery/nuclei/releases/latest",
         "install_type": "github_release",
-        "asset_pattern": "windows" if platform.system() == "Windows" else "linux",
+        "asset_pattern": _platform_asset_hint("nuclei"),
     },
     "sslscan": {
         "display": "sslscan", "check_args": ["--version"],
-        "installable": True, "size": "~2MB",
+        "installable": platform.system().lower() == "windows", "size": "~2MB",
         "url": "https://github.com/rbsec/sslscan/releases/latest",
         "install_type": "github_release",
-        "asset_pattern": "win" if platform.system() == "Windows" else "linux",
+        "asset_pattern": _platform_asset_hint("sslscan"),
     },
     "httpx": {
         "display": "httpx", "check_args": ["-version"],
         "installable": True, "size": "~15MB",
         "url": "https://github.com/projectdiscovery/httpx/releases/latest",
         "install_type": "github_release",
-        "asset_pattern": "windows" if platform.system() == "Windows" else "linux",
+        "asset_pattern": _platform_asset_hint("httpx"),
     },
     "subfinder": {
         "display": "subfinder", "check_args": ["-version"],
         "installable": True, "size": "~15MB",
         "url": "https://github.com/projectdiscovery/subfinder/releases/latest",
         "install_type": "github_release",
-        "asset_pattern": "windows" if platform.system() == "Windows" else "linux",
+        "asset_pattern": _platform_asset_hint("subfinder"),
     },
     "burpsuite": {
         "display": "Burp Suite", "check_args": [],
@@ -160,7 +176,28 @@ def _find_tool(name: str) -> Optional[str]:
         if cand_root.is_file():
             return str(cand_root)
 
-    # 2. Walk one level of subdirs in tools_dir
+    # 2. Walk subdirs in tools_dir (handles nested pip --target <name>/bin/ and <name>/<name>/<name>.py layouts)
+    target_names = {f"{name}{ext}".lower() for ext in exts}
+    target_names.update(f"{name}{s}".lower() for s in (".bat", ".cmd"))
+    for sc in script_candidates:
+        target_names.add(Path(sc).name.lower())
+
+    tool_subdir = tools_dir / name
+    if tool_subdir.is_dir():
+        for bin_sub in ("bin", "Scripts"):
+            bin_dir = tool_subdir / bin_sub
+            if bin_dir.is_dir():
+                for entry in sorted(bin_dir.iterdir()):
+                    if entry.is_file() and entry.stem.lower() == name.lower():
+                        return str(entry)
+        nested_py = tool_subdir / name / f"{name}.py"
+        if nested_py.is_file():
+            return str(nested_py)
+        for root, _, files in os.walk(tool_subdir):
+            for fname in files:
+                if fname.lower() in target_names:
+                    return str(Path(root) / fname)
+
     if tools_dir.is_dir():
         for sub in tools_dir.iterdir():
             if sub.is_dir():
@@ -213,7 +250,13 @@ def _get_version(tool_path: str, check_args: List[str]) -> str:
         flags = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
         cmd = [tool_path] + check_args
         if tool_path.endswith(".py"):
-            cmd = [sys.executable, tool_path] + check_args
+            if getattr(sys, "frozen", False):
+                py_bin = shutil.which("python") or shutil.which("python3")
+                if not py_bin:
+                    return "installed (python required)"
+                cmd = [py_bin, tool_path] + check_args
+            else:
+                cmd = [sys.executable, tool_path] + check_args
         elif tool_path.endswith(".pl"):
             perl = shutil.which("perl")
             if perl:

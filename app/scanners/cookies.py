@@ -12,7 +12,7 @@ import json
 import math
 import re
 import time
-from typing import Dict, List
+from typing import Dict, List, Optional
 from urllib.parse import urlparse
 
 from .base import BaseScanner
@@ -35,7 +35,8 @@ def _decode_jwt_part(part: str) -> dict:
     try:
         padded = part + "=" * ((4 - len(part) % 4) % 4)
         decoded = base64.urlsafe_b64decode(padded)
-        return json.loads(decoded)
+        parsed = json.loads(decoded)
+        return parsed if isinstance(parsed, dict) else {}
     except Exception:
         return {}
 
@@ -55,34 +56,57 @@ class CookieScanner(BaseScanner):
         start = time.time()
         cookies = self._collect_cookies()
         self._log(f"Analyzing {len(cookies)} cookies...")
+        seen_titles: set = set()
 
         for cookie_str, source_url in cookies:
-            self._analyze_cookie(cookie_str, source_url)
+            self._analyze_cookie(cookie_str, source_url, seen_titles=seen_titles)
 
         self._log(f"Cookie scan complete: {len(self._findings)} findings")
         return self._build_result(start, cookies_analyzed=len(cookies))
 
+    def _emit_unique(self, finding: Finding, seen_titles: Optional[set]) -> None:
+        if seen_titles is not None:
+            if finding.title in seen_titles:
+                return
+            seen_titles.add(finding.title)
+        self._add_finding(finding)
+
     def _collect_cookies(self) -> List[tuple]:
-        """Collect Set-Cookie headers from all responses."""
-        cookies = []
-        for f in self._report.files:
-            if not f.response_headers:
-                continue
-            for key, value in f.response_headers.items():
-                if key.lower() == "set-cookie":
+        """Collect Set-Cookie headers from downloaded responses and captured requests."""
+        cookies: List[tuple] = []
+        if not self._report:
+            return cookies
+
+        def _extract_from_headers(hdrs: object, src_url: str) -> None:
+            if not hdrs or not isinstance(hdrs, dict):
+                return
+            for key, value in hdrs.items():
+                if str(key).lower() == "set-cookie" and value:
                     if isinstance(value, list):
                         for v in value:
-                            cookies.append((v, f.url))
-                    elif "\n" in value:
+                            if isinstance(v, str) and v.strip():
+                                cookies.append((v.strip(), src_url))
+                    elif isinstance(value, str):
                         for v in value.split("\n"):
                             if v.strip():
-                                cookies.append((v.strip(), f.url))
-                    else:
-                        cookies.append((value, f.url))
+                                cookies.append((v.strip(), src_url))
+
+        files = getattr(self._report, "files", None) or getattr(self._report, "downloaded_files", None) or []
+        for f in files:
+            _extract_from_headers(getattr(f, "response_headers", None), getattr(f, "url", "") or "")
+
+        captured = getattr(self._report, "captured_requests", None) or []
+        for req in captured:
+            if not isinstance(req, dict):
+                continue
+            req_url = req.get("url", "") if isinstance(req.get("url"), str) else ""
+            _extract_from_headers(req.get("response_headers") or req.get("headers"), req_url)
+
         return cookies
 
-    def _analyze_cookie(self, cookie_str: str, url: str) -> None:
-        lower = cookie_str.lower()
+    def _analyze_cookie(
+        self, cookie_str: str, url: str, seen_titles: Optional[set] = None,
+    ) -> None:
         parts = cookie_str.split(";")
         name_value = parts[0].strip()
         eq_idx = name_value.find("=")
@@ -91,15 +115,20 @@ class CookieScanner(BaseScanner):
         name = name_value[:eq_idx].strip()
         value = name_value[eq_idx + 1:].strip()
 
-        target_host = urlparse(self._settings.url).hostname or ""
+        target_host = (urlparse(self._settings.url).hostname or "").lower()
         attributes = [p.strip().lower() for p in parts[1:]]
         has_secure = any(a == "secure" for a in attributes)
         has_httponly = any(a == "httponly" for a in attributes)
-        has_samesite = any(a.startswith("samesite") for a in attributes)
+
+        samesite_val: object = None
+        for a in attributes:
+            if a == "samesite" or a.startswith("samesite="):
+                samesite_val = a.split("=", 1)[1].strip() if "=" in a else ""
+                break
 
         # Security flags
         if not has_secure:
-            self._add_finding(Finding(
+            self._emit_unique(Finding(
                 severity=Severity.HIGH, category="cookies",
                 title=f"Cookie '{name}' missing Secure flag",
                 description="Cookie can be sent over unencrypted HTTP connections.",
@@ -112,10 +141,10 @@ class CookieScanner(BaseScanner):
                     "cwe": "CWE-614", "owasp": "A02:2021 Cryptographic Failures",
                     "time_to_exploit": "~3 minutes on shared network",
                 },
-            ))
+            ), seen_titles)
 
         if not has_httponly:
-            self._add_finding(Finding(
+            self._emit_unique(Finding(
                 severity=Severity.HIGH, category="cookies",
                 title=f"Cookie '{name}' missing HttpOnly flag",
                 description="Cookie accessible to JavaScript via document.cookie.",
@@ -128,10 +157,10 @@ class CookieScanner(BaseScanner):
                     "cwe": "CWE-1004", "owasp": "A05:2021 Security Misconfiguration",
                     "time_to_exploit": "~1 minute if XSS exists",
                 },
-            ))
+            ), seen_titles)
 
-        if not has_samesite:
-            self._add_finding(Finding(
+        if samesite_val is None or samesite_val not in ("lax", "strict", "none"):
+            self._emit_unique(Finding(
                 severity=Severity.MEDIUM, category="cookies",
                 title=f"Cookie '{name}' missing SameSite flag",
                 description="Cookie may be sent with cross-site requests (CSRF risk).",
@@ -144,36 +173,70 @@ class CookieScanner(BaseScanner):
                     "cwe": "CWE-1275", "owasp": "A01:2021 Broken Access Control",
                     "time_to_exploit": "~5 minutes",
                 },
-            ))
+            ), seen_titles)
+        elif samesite_val == "none":
+            if not has_secure:
+                self._emit_unique(Finding(
+                    severity=Severity.HIGH, category="cookies",
+                    title=f"Cookie '{name}' uses SameSite=None without Secure flag",
+                    description="Cookie sets SameSite=None without Secure, which modern browsers reject and older clients send over plaintext cross-site HTTP requests.",
+                    evidence=cookie_str[:200],
+                    url=url,
+                    remediation="Add the Secure flag or change to SameSite=Lax/Strict if cross-site transmission is not required.",
+                    metadata={
+                        "exploit": "Cookie allows cross-site requests without transport encryption protection.",
+                        "impact": "Cross-site request forgery and plaintext cookie exposure",
+                        "cwe": "CWE-1275", "owasp": "A01:2021 Broken Access Control",
+                        "time_to_exploit": "~5 minutes",
+                    },
+                ), seen_titles)
+            else:
+                self._emit_unique(Finding(
+                    severity=Severity.LOW, category="cookies",
+                    title=f"Cookie '{name}' uses SameSite=None (cross-site enabled)",
+                    description="Cookie explicitly sets SameSite=None, allowing cross-site transmission (CSRF risk if used for authentication).",
+                    evidence=cookie_str[:200],
+                    url=url,
+                    remediation="Use SameSite=Lax or SameSite=Strict unless third-party cross-site embedding is explicitly required.",
+                    metadata={
+                        "exploit": "With SameSite=None, the browser attaches this cookie to cross-origin requests from third-party sites (CSRF).",
+                        "impact": "Cross-site request forgery exposure if not mitigated by CSRF tokens",
+                        "cwe": "CWE-1275", "owasp": "A01:2021 Broken Access Control",
+                        "time_to_exploit": "~5 minutes",
+                    },
+                ), seen_titles)
 
-        # Cookie scope
-        domain_match = re.search(r"domain=([^;]+)", lower)
-        if domain_match:
-            domain = domain_match.group(1).strip()
-            clean_dom = domain.lstrip(".")
+        # Cookie scope (parse Domain ONLY from cookie attributes, never from cookie name/value)
+        domain = ""
+        for a in attributes:
+            if a.startswith("domain="):
+                domain = a.split("=", 1)[1].strip()
+                break
+        if domain:
+            clean_dom = domain.lstrip(".").rstrip(".")
             if clean_dom.count(".") >= 1 and target_host:
-                # Flag broad domain scoping when scoped to root domain while running on a subdomain or explicitly prefixed with dot
-                if (domain.startswith(".") or target_host != clean_dom) and target_host.endswith(clean_dom):
-                    self._add_finding(Finding(
+                host_matches = (target_host == clean_dom) or target_host.endswith("." + clean_dom)
+                if host_matches:
+                    self._emit_unique(Finding(
                         severity=Severity.MEDIUM, category="cookies",
                         title=f"Cookie '{name}' has broad domain scope: {domain}",
-                        description="Cookie is scoped across subdomains, increasing attack surface.",
+                        description="Cookie specifies a Domain attribute, scoping it across subdomains and increasing attack surface.",
                         evidence=f"domain={domain}",
                         url=url,
-                        remediation=f"Scope cookie to specific subdomain: domain={target_host}",
+                        remediation="Omit the Domain attribute so the cookie is host-only (scoped strictly to the origin host per RFC 6265).",
                         metadata={
                             "exploit": f"Cookie is shared across ALL {clean_dom} subdomains. If ANY subdomain is compromised (e.g., legacy or dev subdomain), the attacker reads this cookie. Every subdomain becomes an entry point.",
                             "impact": "Session hijacking via subdomain compromise",
                             "cwe": "CWE-1004", "owasp": "A05:2021 Security Misconfiguration",
                             "time_to_exploit": "~15 minutes (requires subdomain compromise)",
                         },
-                    ))
+                    ), seen_titles)
 
         # Session entropy
         if len(value) >= 8 and any(s in name.lower() for s in ("session", "sid", "sess", "phpsessid", "jsessionid", "asp.net_sessionid")):
             ent = _entropy(value)
             if ent < 3.0:
-                self._add_finding(Finding(
+                self._emit_unique(Finding(
                     severity=Severity.HIGH, category="cookies",
                     title=f"Low-entropy session cookie: {name}",
                     description=f"Session ID has low entropy ({ent:.1f} bits/char) — may be predictable.",
@@ -186,7 +249,7 @@ class CookieScanner(BaseScanner):
                         "cwe": "CWE-330", "owasp": "A02:2021 Cryptographic Failures",
                         "time_to_exploit": "~30 minutes to script brute-forcer",
                     },
-                ))
+                ), seen_titles)
 
         # JWT detection
         if value.count(".") == 2 and value.startswith("eyJ"):
@@ -195,8 +258,8 @@ class CookieScanner(BaseScanner):
             payload = _decode_jwt_part(parts_jwt[1])
 
             if header or payload:
-                # Report JWT details
-                alg = header.get("alg", "unknown")
+                raw_alg = header.get("alg")
+                alg = str(raw_alg) if raw_alg is not None else "unknown"
                 claims_str = json.dumps(payload, indent=2)[:500]
 
                 sev = Severity.INFO
@@ -209,7 +272,7 @@ class CookieScanner(BaseScanner):
                     sev = Severity.HIGH
                     exploit = f"JWT contains role='{payload.get('role')}' with HMAC signing. If the secret is weak, attacker brute-forces it with jwt-cracker, then forges tokens with any role."
 
-                self._add_finding(Finding(
+                self._emit_unique(Finding(
                     severity=sev, category="cookies",
                     title=f"JWT cookie: {name} (alg: {alg})",
                     description=f"JWT token found in cookie with algorithm '{alg}'.",
@@ -223,4 +286,4 @@ class CookieScanner(BaseScanner):
                         "owasp": "A02:2021 Cryptographic Failures",
                         "time_to_exploit": "~5 minutes for alg:none, ~1 hour for weak HMAC secret",
                     },
-                ))
+                ), seen_titles)

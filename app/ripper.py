@@ -26,6 +26,7 @@ import os
 import posixpath
 import re
 import ssl
+import threading
 import time
 import urllib.robotparser
 from datetime import datetime, timezone
@@ -149,6 +150,19 @@ def _normalize_url(url: str, base: str) -> Optional[str]:
     if url_lower.startswith(("data:", "blob:", "javascript:", "mailto:", "tel:", "callto:", "sms:", "geo:", "viber:", "whatsapp:")):
         return None
 
+    # Handle mistyped leading double-slash paths like "//api/v1/users" vs real protocol-relative URLs ("//cdn.example.com/a.js")
+    if url.startswith("//"):
+        after_slashes = url.lstrip("/")
+        first_seg = after_slashes.split("/", 1)[0]
+        is_host_like = (
+            "." in first_seg
+            or ":" in first_seg
+            or first_seg.lower() == "localhost"
+            or first_seg.startswith("[")
+        )
+        if not is_host_like:
+            url = "/" + after_slashes
+
     resolved = urljoin(base, url)
     parsed = urlparse(resolved)
     if parsed.scheme not in ("http", "https"):
@@ -161,11 +175,13 @@ def _normalize_url(url: str, base: str) -> Optional[str]:
     elif netloc.endswith(":443") and parsed.scheme == "https":
         netloc = netloc[:-4]
 
-    # Normalize dot segments in path
+    # Normalize dot segments and collapse duplicate slashes (including leading "//" preserved by posixpath.normpath)
     path = parsed.path or "/"
     if "//" in path or "/." in path:
         ends_slash = path.endswith("/")
         path = posixpath.normpath(path)
+        while path.startswith("//"):
+            path = path[1:]
         if ends_slash and not path.endswith("/"):
             path += "/"
 
@@ -231,6 +247,32 @@ def _parse_srcset(srcset_value: str) -> List[str]:
     return urls
 
 
+def _headers_to_dict(headers: Any) -> Dict[str, str]:
+    """Convert HTTP response headers (including CIMultiDictProxy) to dict, preserving multi-value Set-Cookie."""
+    if not headers:
+        return {}
+    result: Dict[str, str] = {}
+    if hasattr(headers, "getall"):
+        seen_lower: Set[str] = set()
+        for k in headers.keys():
+            kl = str(k).lower()
+            if kl in seen_lower:
+                continue
+            seen_lower.add(kl)
+            vals = [str(v) for v in headers.getall(k, []) if v is not None]
+            if kl == "set-cookie":
+                result[k] = "\n".join(vals)
+            else:
+                result[k] = vals[-1] if vals else ""
+    else:
+        for k, v in headers.items():
+            if isinstance(v, list):
+                result[k] = "\n".join(str(x) for x in v) if str(k).lower() == "set-cookie" else (str(v[-1]) if v else "")
+            else:
+                result[k] = str(v) if v is not None else ""
+    return result
+
+
 # ---------------------------------------------------------------------------
 # WebRipper
 # ---------------------------------------------------------------------------
@@ -268,7 +310,10 @@ class WebRipper:
 
         # Recursive crawling state
         self._visited_pages: Set[str] = set()
+        self._downloaded_urls: Set[str] = set()
+        self._recorded_redirect_urls: Set[str] = set()
         self._pages_crawled = 0
+        self._pages: List[str] = []
         self._robot_disallowed: Set[str] = set()
         self._robot_parser: Optional[urllib.robotparser.RobotFileParser] = None
 
@@ -276,12 +321,17 @@ class WebRipper:
         self._domain_locks: Dict[str, asyncio.Lock] = collections.defaultdict(asyncio.Lock)
         self._domain_last_request: Dict[str, float] = {}
         self._background_tasks: Set[asyncio.Task] = set()
+        self._crawl_lock: Optional[asyncio.Lock] = None
+        self._fs_lock = threading.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop_thread_id: Optional[int] = None
 
         # Modern scraper state (inspired by Scrapling)
         self._captured_requests: List[Dict[str, Any]] = []
         self._network_recorder = NetworkRecorder()
         self._errors: List[str] = []
         self._unreachable = False
+        self._blocked_status: Optional[int] = None
         self._throttle = AutoThrottle(
             start_delay=settings.delay,
             max_delay=30.0,
@@ -296,6 +346,9 @@ class WebRipper:
         """Execute the full extraction pipeline and return a ``RipReport``."""
         start = datetime.now(timezone.utc)
         cancelled = False
+        self._loop = asyncio.get_running_loop()
+        self._loop_thread_id = threading.get_ident()
+        self._crawl_lock = asyncio.Lock()
 
         parsed_origin = urlparse(self._base_url)
         self._origin = f"{parsed_origin.scheme.lower()}://{parsed_origin.netloc.lower()}"
@@ -309,16 +362,7 @@ class WebRipper:
                 user_agent=self._settings.user_agent,
                 custom_headers=self._settings.custom_headers,
             )
-            # Inject authentication — combine custom_cookies + auth_cookie
-            cookie_parts = []
-            if self._settings.custom_cookies:
-                cookie_parts.append(self._settings.custom_cookies)
-            if self._settings.auth_cookie:
-                cookie_parts.append(self._settings.auth_cookie)
-            if cookie_parts:
-                headers["Cookie"] = "; ".join(cookie_parts)
-            if self._settings.auth_token:
-                headers["Authorization"] = f"Bearer {self._settings.auth_token}"
+            self._merge_auth_headers(headers)
 
             async with aiohttp.ClientSession(
                 timeout=timeout,
@@ -327,17 +371,21 @@ class WebRipper:
                 max_line_size=131072,
                 max_field_size=131072,
             ) as session:
-                # Phase 0: Robots.txt
-                if self._settings.respect_robots:
-                    await self._fetch_robots(session)
-
-                # Phase 1: Fetch root HTML
+                # Phase 1: Fetch root HTML (resolve redirects & reachability first)
                 self._emit_phase("Fetching root page")
                 root_ok = await self._fetch_root(session)
                 if not root_ok:
+                    if self._blocked_status in (403, 429):
+                        self._emit_log(f"Target returned HTTP {self._blocked_status} — aborting crawl")
+                        self._unreachable = False
+                        return self._build_report(start, unreachable=False)
                     self._emit_log("Failed to fetch root page — aborting")
                     self._unreachable = True
                     return self._build_report(start, unreachable=True)
+
+                # Phase 0 (post-reachability/redirect): Robots.txt
+                if self._settings.respect_robots:
+                    await self._fetch_robots(session)
 
                 if self._is_cancelled():
                     cancelled = True
@@ -440,11 +488,26 @@ class WebRipper:
         return report
 
     def cancel(self) -> None:
-        """Signal cancellation."""
-        self._cancel_event.set()
-        for t in list(self._background_tasks):
-            if not t.done():
-                t.cancel()
+        """Signal cancellation (thread-safe across event loop threads)."""
+        def _do_cancel() -> None:
+            self._cancel_event.set()
+            for t in list(self._background_tasks):
+                if not t.done():
+                    t.cancel()
+
+        loop = self._loop
+        if (
+            loop is not None
+            and not loop.is_closed()
+            and loop.is_running()
+            and self._loop_thread_id != threading.get_ident()
+        ):
+            try:
+                loop.call_soon_threadsafe(_do_cancel)
+                return
+            except RuntimeError:
+                pass
+        _do_cancel()
 
     # ------------------------------------------------------------------
     # Phase 0: Robots.txt
@@ -459,6 +522,7 @@ class WebRipper:
                 if resp.status == 200:
                     text = await resp.text(errors="replace")
                     rp = urllib.robotparser.RobotFileParser()
+                    rp.set_url(robots_url)
                     rp.parse(text.splitlines())
                     self._robot_parser = rp
                     for line in text.splitlines():
@@ -499,7 +563,9 @@ class WebRipper:
         """Fetch the root page HTML. Returns True on success, with fallback for oversized headers & WAFs."""
         proxy = self._settings.proxy or None
         try:
+            orig_base_url = self._base_url
             async with session.get(self._base_url, proxy=proxy) as resp:
+                self._record_redirect_hops(resp, orig_base_url)
                 if resp.status != 200:
                     self._emit_log(f"Root page returned HTTP {resp.status} — attempting fallback")
                     return await self._fetch_root_fallback(status_code=resp.status)
@@ -509,13 +575,11 @@ class WebRipper:
                     parsed_fin = urlparse(final_url)
                     self._origin = f"{parsed_fin.scheme.lower()}://{parsed_fin.netloc.lower()}"
                 self._root_html = await resp.text(errors="replace")
-                root_headers = {k: v for k, v in resp.headers.items()}
+                root_headers = _headers_to_dict(resp.headers)
 
                 # Save root HTML to disk
                 root_path = _sanitize_path(self._base_url, self._settings.output_dir)
-                os.makedirs(os.path.dirname(root_path), exist_ok=True)
-                with open(root_path, "w", encoding="utf-8", errors="replace") as f:
-                    f.write(self._root_html)
+                root_path = self._safe_write_text(root_path, self._root_html)
                 root_size = len(self._root_html.encode("utf-8", errors="replace"))
 
                 self._results.append(FileResult(
@@ -529,7 +593,10 @@ class WebRipper:
                 self._downloaded_count += 1
                 self._total_bytes += root_size
                 self._pages_crawled += 1
+                self._pages.append(self._base_url)
                 self._visited_pages.add(self._base_url)
+                self._downloaded_urls.add(self._base_url)
+                self._downloaded_urls.add(orig_base_url)
                 self._emit_log(f"Fetched root page ({_format_size(root_size)})")
                 return True
         except Exception as exc:
@@ -564,6 +631,8 @@ class WebRipper:
     ) -> bool:
         """Resilient fallback mechanism when root page fails due to oversized headers, LineTooLong, or WAF blocks."""
         proxy = self._settings.proxy or None
+        observed_status: Optional[int] = status_code
+        observed_headers: Dict[str, str] = {}
 
         # Fallback 1: Ultra-large HTTP header buffer (512 KB) with safe standard compression
         self._emit_log("Retrying root page fetch with expanded 512KB HTTP header buffer...")
@@ -574,10 +643,7 @@ class WebRipper:
             )
             # Force standard gzip/deflate on retry to bypass any Brotli decoding errors
             headers["Accept-Encoding"] = "gzip, deflate"
-            if self._settings.auth_cookie:
-                headers["Cookie"] = self._settings.auth_cookie
-            if self._settings.auth_token:
-                headers["Authorization"] = f"Bearer {self._settings.auth_token}"
+            self._merge_auth_headers(headers)
 
             timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
             connector = aiohttp.TCPConnector(ssl=False)
@@ -588,14 +654,20 @@ class WebRipper:
                 max_line_size=524288,
                 max_field_size=524288,
             ) as fb_session:
+                orig_base_url = self._base_url
                 async with fb_session.get(self._base_url, proxy=proxy) as resp:
+                    self._record_redirect_hops(resp, orig_base_url)
+                    observed_status = resp.status
+                    observed_headers = _headers_to_dict(resp.headers)
                     if resp.status == 200:
+                        final_url = str(resp.url)
+                        if final_url != self._base_url:
+                            self._base_url = final_url
+                            parsed_fin = urlparse(final_url)
+                            self._origin = f"{parsed_fin.scheme.lower()}://{parsed_fin.netloc.lower()}"
                         self._root_html = await resp.text(errors="replace")
-                        root_headers = {k: v for k, v in resp.headers.items()}
                         root_path = _sanitize_path(self._base_url, self._settings.output_dir)
-                        os.makedirs(os.path.dirname(root_path), exist_ok=True)
-                        with open(root_path, "w", encoding="utf-8", errors="replace") as f:
-                            f.write(self._root_html)
+                        root_path = self._safe_write_text(root_path, self._root_html)
                         root_size = len(self._root_html.encode("utf-8", errors="replace"))
 
                         self._results.append(FileResult(
@@ -604,85 +676,131 @@ class WebRipper:
                             size=root_size,
                             content_type=resp.headers.get("Content-Type", ""),
                             local_path=root_path,
-                            response_headers=root_headers,
+                            response_headers=observed_headers,
                         ))
                         self._downloaded_count += 1
                         self._total_bytes += root_size
                         self._pages_crawled += 1
+                        self._pages.append(self._base_url)
                         self._visited_pages.add(self._base_url)
+                        self._downloaded_urls.add(self._base_url)
+                        self._downloaded_urls.add(orig_base_url)
                         self._emit_log(f"Fetched root page via extended 512KB buffer ({_format_size(root_size)})")
                         return True
         except Exception as buffer_err:
             self._emit_log(f"Extended buffer retry encountered: {buffer_err}")
 
-        # Fallback 2: Dynamic Chromium Browser Render via Playwright
-        self._emit_log("Attempting Playwright stealth browser fallback for root page...")
-        try:
-            from playwright.async_api import async_playwright
-            from .dependencies import _get_default_browser_dir
-            browser_path = str(_get_default_browser_dir())
-            if os.path.isdir(browser_path):
-                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = browser_path
+        # Fallback 2: Dynamic Chromium Browser Render via Playwright (only when dynamic_capture is enabled)
+        if not self._settings.dynamic_capture:
+            self._emit_log("Dynamic capture disabled (--no-dynamic) — skipping Playwright browser fallback")
+        else:
+            self._emit_log("Attempting Playwright stealth browser fallback for root page...")
+            try:
+                from playwright.async_api import async_playwright
+                self._ensure_playwright_browsers_path()
 
-            async with async_playwright() as pw:
-                launch_options: Dict[str, Any] = {
-                    "headless": True,
-                    "args": STEALTH_CHROMIUM_ARGS,
-                }
-                if proxy:
-                    launch_options["proxy"] = {"server": proxy}
+                async with async_playwright() as pw:
+                    launch_options: Dict[str, Any] = {
+                        "headless": True,
+                        "args": STEALTH_CHROMIUM_ARGS,
+                    }
+                    if proxy:
+                        launch_options["proxy"] = {"server": proxy}
 
-                browser = await self._launch_browser(pw, launch_options)
-                try:
-                    profile = get_stealth_profile(0)
-                    effective_ua = profile["user_agent"] if (not self._settings.user_agent or self._settings.user_agent.lower().startswith("webripper")) else self._settings.user_agent
-                    context = await browser.new_context(
-                        viewport=profile["viewport"],
-                        user_agent=effective_ua,
-                        ignore_https_errors=True,
-                    )
-                    await context.add_init_script(script=STEALTH_INIT_SCRIPT)
-                    page = await context.new_page()
-                    resp = await page.goto(
-                        self._base_url,
-                        timeout=self._settings.timeout * 1000,
-                        wait_until="domcontentloaded",
-                    )
-                    self._root_html = await page.content()
-                    root_path = _sanitize_path(self._base_url, self._settings.output_dir)
-                    os.makedirs(os.path.dirname(root_path), exist_ok=True)
-                    with open(root_path, "w", encoding="utf-8", errors="replace") as f:
-                        f.write(self._root_html)
-                    root_size = len(self._root_html.encode("utf-8", errors="replace"))
+                    browser = await self._launch_browser(pw, launch_options)
+                    try:
+                        profile = get_stealth_profile(0)
+                        ua_clean = (self._settings.user_agent or "").strip()
+                        effective_ua = (
+                            profile["user_agent"]
+                            if (not ua_clean or ua_clean.lower() == "webripper-recon/5.0")
+                            else ua_clean
+                        )
+                        pw_extra_headers = self._playwright_extra_headers()
+                        context_kwargs: Dict[str, Any] = {
+                            "viewport": profile["viewport"],
+                            "user_agent": effective_ua,
+                            "ignore_https_errors": True,
+                        }
+                        if pw_extra_headers:
+                            context_kwargs["extra_http_headers"] = pw_extra_headers
+                        context = await browser.new_context(**context_kwargs)
+                        await context.add_init_script(script=STEALTH_INIT_SCRIPT)
+                        await self._inject_playwright_cookies(context)
+                        page = await context.new_page()
+                        resp = await page.goto(
+                            self._base_url,
+                            timeout=max(self._settings.timeout, 1) * 1000,
+                            wait_until="domcontentloaded",
+                        )
+                        pw_status = resp.status if resp else 0
+                        pw_headers: Dict[str, str] = {}
+                        if resp:
+                            try:
+                                pw_headers = await resp.all_headers()
+                            except Exception:
+                                pass
 
-                    pw_headers: Dict[str, str] = {}
-                    if resp:
-                        try:
-                            pw_headers = await resp.all_headers()
-                        except Exception:
-                            pass
+                        if pw_status:
+                            observed_status = pw_status
+                            observed_headers = pw_headers
 
-                    self._results.append(FileResult(
-                        url=self._base_url,
-                        status=200,
-                        size=root_size,
-                        content_type="text/html",
-                        local_path=root_path,
-                        response_headers=pw_headers,
-                    ))
-                    self._downloaded_count += 1
-                    self._total_bytes += root_size
-                    self._pages_crawled += 1
-                    self._visited_pages.add(self._base_url)
-                    self._emit_log(f"Successfully retrieved root page via Playwright browser ({_format_size(root_size)})")
-                    return True
-                finally:
-                    await browser.close()
-        except Exception as pw_err:
-            self._emit_log(f"Playwright browser fallback error: {pw_err}")
+                        if pw_status in (403, 429):
+                            self._emit_log(f"Playwright fallback received HTTP {pw_status} on {self._base_url}")
+                        elif pw_status == 200 or (pw_status == 0 and await page.content()):
+                            orig_base_url = self._base_url
+                            final_url = page.url or self._base_url
+                            if final_url != self._base_url and final_url.startswith(("http://", "https://")):
+                                self._base_url = final_url
+                                parsed_fin = urlparse(final_url)
+                                self._origin = f"{parsed_fin.scheme.lower()}://{parsed_fin.netloc.lower()}"
+                            self._root_html = await page.content()
+                            root_path = _sanitize_path(self._base_url, self._settings.output_dir)
+                            root_path = self._safe_write_text(root_path, self._root_html)
+                            root_size = len(self._root_html.encode("utf-8", errors="replace"))
+
+                            self._results.append(FileResult(
+                                url=self._base_url,
+                                status=pw_status or 200,
+                                size=root_size,
+                                content_type=pw_headers.get("content-type", "text/html"),
+                                local_path=root_path,
+                                response_headers=pw_headers,
+                            ))
+                            self._downloaded_count += 1
+                            self._total_bytes += root_size
+                            self._pages_crawled += 1
+                            self._pages.append(self._base_url)
+                            self._visited_pages.add(self._base_url)
+                            self._downloaded_urls.add(self._base_url)
+                            self._downloaded_urls.add(orig_base_url)
+                            self._emit_log(f"Successfully retrieved root page via Playwright browser ({_format_size(root_size)})")
+                            return True
+                    finally:
+                        await browser.close()
+            except Exception as pw_err:
+                self._emit_log(f"Playwright browser fallback error: {pw_err}")
+
+        if observed_status in (403, 429):
+            self._blocked_status = observed_status
+            self._unreachable = False
+            err_msg = (
+                "HTTP 429 Rate Limited (Too Many Requests)"
+                if observed_status == 429
+                else "HTTP 403 WAF Blocked / Access Denied"
+            )
+            self._results.append(FileResult(
+                url=self._base_url,
+                status=observed_status,
+                error=err_msg,
+                response_headers=observed_headers,
+            ))
+            self._errors.append(err_msg)
+            self._failed_count += 1
+            return False
 
         self._unreachable = True
-        self._errors.append(f"Root fetch fallback failed: {original_error or 'Unknown error'}")
+        self._errors.append(f"Root fetch fallback failed: {original_error or (f'HTTP {observed_status}' if observed_status else 'Unknown error')}")
         self._failed_count += 1
         return False
 
@@ -861,8 +979,10 @@ class WebRipper:
         """Follow <a href> links up to settings.depth levels with concurrency and AutoThrottle."""
         proxy = self._settings.proxy or None
         current_urls = self._extract_page_links(self._root_html, self._base_url)
-        origin_parsed = urlparse(self._origin)
         sem = asyncio.Semaphore(max(1, self._settings.workers))
+        if self._crawl_lock is None:
+            self._crawl_lock = asyncio.Lock()
+        active_reserved = 0
 
         for depth in range(2, self._settings.depth + 1):
             if self._is_cancelled():
@@ -872,37 +992,36 @@ class WebRipper:
             next_urls: Set[str] = set()
 
             async def crawl_page(page_url: str):
-                if self._is_cancelled() or page_url in self._visited_pages:
-                    return
-                if self._pages_crawled >= self._settings.max_files:
+                nonlocal active_reserved
+                if self._is_cancelled():
                     return
                 if not self._is_robot_allowed(page_url):
                     return
-                page_parsed = urlparse(page_url)
-                if self._settings.same_origin_only:
-                    if page_parsed.netloc.lower() != origin_parsed.netloc.lower():
-                        return
-                else:
-                    # Guard against uncontrolled internet escape
-                    origin_host = origin_parsed.netloc.lower().split(":")[0]
-                    page_host = page_parsed.netloc.lower().split(":")[0]
-                    if not (page_host == origin_host or page_host.endswith("." + origin_host)):
-                        return
+                if not self._is_page_in_scope(page_url):
+                    return
 
-                self._visited_pages.add(page_url)
-                page_domain = page_parsed.netloc.lower()
-
-                async with sem:
-                    if self._is_cancelled():
+                async with self._crawl_lock:
+                    if page_url in self._visited_pages:
                         return
-                    # Per-domain pacing lock
-                    async with self._domain_locks[page_domain]:
-                        last_time = self._domain_last_request.get(page_domain, 0.0)
-                        d = self._throttle.delay_for(page_domain, floor=self._settings.delay)
-                        elapsed = time.time() - last_time
-                        if elapsed < d:
-                            await asyncio.sleep(d - elapsed)
-                        self._domain_last_request[page_domain] = time.time()
+                    if self._pages_crawled + active_reserved >= self._settings.max_files:
+                        return
+                    self._visited_pages.add(page_url)
+                    active_reserved += 1
+
+                page_domain = urlparse(page_url).netloc.lower()
+                slot_counted = False
+                try:
+                    async with sem:
+                        if self._is_cancelled():
+                            return
+                        # Per-domain pacing lock — release BEFORE HTTP network I/O
+                        async with self._domain_locks[page_domain]:
+                            last_time = self._domain_last_request.get(page_domain, 0.0)
+                            d = self._throttle.delay_for(page_domain, floor=self._settings.delay)
+                            elapsed = time.time() - last_time
+                            if elapsed < d:
+                                await asyncio.sleep(d - elapsed)
+                            self._domain_last_request[page_domain] = time.time()
 
                         t0 = time.time()
                         try:
@@ -910,59 +1029,69 @@ class WebRipper:
                                 latency = time.time() - t0
                                 await self._throttle.record(
                                     page_domain, latency, resp.status,
-                                    dict(resp.headers), floor=self._settings.delay
+                                    _headers_to_dict(resp.headers), floor=self._settings.delay
                                 )
+                                self._record_redirect_hops(resp, page_url)
                                 if resp.status != 200:
+                                    return
+                                final_url = str(resp.url)
+                                if not self._is_page_in_scope(final_url):
+                                    self._emit_log(f"Skipping cross-origin redirect from {page_url} to {final_url}")
                                     return
                                 ct = resp.headers.get("Content-Type", "")
                                 if "text/html" not in ct.lower():
-                                    self._add(page_url, self._base_url)
+                                    self._add(final_url, self._base_url)
                                     return
                                 page_html = await resp.text(errors="replace")
-                                page_headers = {k: v for k, v in resp.headers.items()}
+                                page_headers = _headers_to_dict(resp.headers)
                         except Exception as exc:
                             self._emit_log(f"Crawl error {page_url}: {exc}")
                             return
 
-                self._pages_crawled += 1
+                    async with self._crawl_lock:
+                        self._visited_pages.add(final_url)
+                        if self._pages_crawled >= self._settings.max_files:
+                            return
+                        self._pages_crawled += 1
+                        self._pages.append(final_url)
+                        slot_counted = True
+                finally:
+                    async with self._crawl_lock:
+                        active_reserved = max(0, active_reserved - 1)
+
+                if not slot_counted:
+                    return
 
                 # Save the page
-                page_path = _sanitize_path(page_url, self._settings.output_dir)
+                page_path = _sanitize_path(final_url, self._settings.output_dir)
                 try:
-                    parent_dir = os.path.dirname(page_path)
-                    if os.path.exists(parent_dir) and not os.path.isdir(parent_dir):
-                        try:
-                            os.rename(parent_dir, parent_dir + "_content.html")
-                        except OSError:
-                            pass
-                    os.makedirs(parent_dir, exist_ok=True)
-                    with open(page_path, "w", encoding="utf-8", errors="replace") as f:
-                        f.write(page_html)
+                    page_path = self._safe_write_text(page_path, page_html)
                 except OSError as exc:
                     self._emit_log(f"Failed to write {page_path}: {exc}")
                     return
 
                 page_size = len(page_html.encode("utf-8", errors="replace"))
                 self._results.append(FileResult(
-                    url=page_url, status=200, size=page_size,
+                    url=final_url, status=200, size=page_size,
                     content_type=ct, local_path=page_path,
                     response_headers=page_headers,
                 ))
+                self._downloaded_urls.add(final_url)
                 self._downloaded_count += 1
                 self._total_bytes += page_size
 
                 # Parse for assets and deeper links
-                self._parse_html_content(page_html, page_url)
-                extracted = self._extract_page_links(page_html, page_url)
+                self._parse_html_content(page_html, final_url)
+                extracted = self._extract_page_links(page_html, final_url)
                 next_urls.update(extracted)
-                self._emit_log(f"Crawled: {page_url}")
+                self._emit_log(f"Crawled: {final_url}")
 
             tasks = [crawl_page(u) for u in current_urls if u not in self._visited_pages]
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
             current_urls = next_urls - self._visited_pages
-            if not current_urls:
+            if not current_urls or self._pages_crawled >= self._settings.max_files:
                 break
 
         self._emit_log(f"Recursive crawl complete: {self._pages_crawled} pages")
@@ -1066,7 +1195,7 @@ class WebRipper:
     # ------------------------------------------------------------------
 
     async def _probe_well_known(self, session: aiohttp.ClientSession) -> None:
-        """HEAD-probe well-known paths, add those returning 200."""
+        """Probe well-known paths via HEAD (falling back to GET on 405), filtering soft-404s."""
         proxy = self._settings.proxy or None
         for path in WELL_KNOWN_PATHS:
             if self._is_cancelled():
@@ -1074,7 +1203,19 @@ class WebRipper:
             probe_url = urljoin(self._origin + "/", path.lstrip("/"))
             try:
                 async with session.head(probe_url, allow_redirects=True, proxy=proxy) as resp:
-                    if resp.status == 200:
+                    status = resp.status
+                    final_path = urlparse(str(resp.url)).path
+                    ct = (resp.headers.get("Content-Type") or "").lower()
+                    if status == 405:
+                        async with session.get(probe_url, allow_redirects=True, proxy=proxy) as g_resp:
+                            status = g_resp.status
+                            final_path = urlparse(str(g_resp.url)).path
+                            ct = (g_resp.headers.get("Content-Type") or "").lower()
+                    if status == 200:
+                        if final_path.rstrip("/") != path.rstrip("/"):
+                            continue
+                        if not path.endswith((".html", ".htm")) and "text/html" in ct:
+                            continue
                         self._discovered.add(probe_url)
                         self._emit_log(f"Found well-known: {path}")
             except Exception:
@@ -1085,8 +1226,11 @@ class WebRipper:
     # ------------------------------------------------------------------
 
     async def _deep_scan(self, session: aiohttp.ClientSession) -> None:
-        """Fetch discovered JS/CSS files and scan them for more URLs."""
-        to_scan = [u for u in list(self._discovered) if self._is_scannable(u)]
+        """Fetch discovered JS/CSS files (within configured scope) and scan them for more URLs."""
+        to_scan = [
+            u for u in list(self._discovered)
+            if self._is_scannable(u) and self._is_asset_in_scope(u) and self._is_robot_allowed(u)
+        ]
         scanned: Set[str] = set()
         for _pass in range(2):
             batch = [u for u in to_scan if u not in scanned]
@@ -1112,7 +1256,7 @@ class WebRipper:
 
             to_scan = [
                 u for u in list(self._discovered)
-                if self._is_scannable(u) and u not in scanned
+                if self._is_scannable(u) and self._is_asset_in_scope(u) and self._is_robot_allowed(u) and u not in scanned
             ]
 
         if self._background_tasks:
@@ -1133,8 +1277,12 @@ class WebRipper:
                 if resp.status != 200:
                     return None
                 cl = resp.headers.get("Content-Length")
-                if cl and int(cl) > max_scan_size:
-                    return None
+                if cl:
+                    try:
+                        if int(cl) > max_scan_size:
+                            return None
+                    except (TypeError, ValueError):
+                        pass
                 sm_hdr = resp.headers.get("SourceMap") or resp.headers.get("X-SourceMap")
                 if sm_hdr:
                     self._add(sm_hdr.strip(), url)
@@ -1184,9 +1332,7 @@ class WebRipper:
                 local = str(target_path)
 
             try:
-                os.makedirs(os.path.dirname(local), exist_ok=True)
-                with open(local, "w", encoding="utf-8", errors="replace") as f:
-                    f.write(src_text)
+                local = self._safe_write_text(local, src_text)
                 size = len(src_text.encode("utf-8", errors="replace"))
                 self._results.append(
                     FileResult(
@@ -1217,10 +1363,7 @@ class WebRipper:
             )
             return
 
-        from .dependencies import _get_default_browser_dir
-        browser_path = str(_get_default_browser_dir())
-        if os.path.isdir(browser_path):
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = browser_path
+        self._ensure_playwright_browsers_path()
 
         captured: Set[str] = set()
 
@@ -1239,48 +1382,29 @@ class WebRipper:
                 try:
                     browser = await self._launch_browser(pw, launch_options)
 
-                    headers = generate_browser_headers(
-                        user_agent=self._settings.user_agent,
-                        custom_headers=self._settings.custom_headers,
+                    profile = get_stealth_profile(0)
+                    ua_clean = (self._settings.user_agent or "").strip()
+                    effective_ua = (
+                        profile["user_agent"]
+                        if (not ua_clean or ua_clean.lower() == "webripper-recon/5.0")
+                        else ua_clean
                     )
-                    if self._settings.auth_token:
-                        headers["Authorization"] = f"Bearer {self._settings.auth_token}"
+                    pw_extra_headers = self._playwright_extra_headers()
+                    context_kwargs: Dict[str, Any] = {
+                        "viewport": {"width": 1920, "height": 1080},
+                        "user_agent": effective_ua,
+                        "ignore_https_errors": True,
+                    }
+                    if pw_extra_headers:
+                        context_kwargs["extra_http_headers"] = pw_extra_headers
 
-                    context = await browser.new_context(
-                        viewport={"width": 1920, "height": 1080},
-                        user_agent=headers.get("User-Agent"),
-                        extra_http_headers=headers,
-                        ignore_https_errors=True,
-                    )
+                    context = await browser.new_context(**context_kwargs)
 
                     # Inject stealth anti-fingerprinting and shadow DOM crawler
                     await context.add_init_script(script=STEALTH_INIT_SCRIPT)
 
-                    # Inject custom & auth cookies
-                    cookies_to_add = []
-                    domain = urlparse(self._base_url).hostname or ""
-                    all_cookie_str = "; ".join(filter(None, [self._settings.custom_cookies, self._settings.auth_cookie]))
-                    if all_cookie_str and domain:
-                        from http.cookies import SimpleCookie
-                        sc = SimpleCookie()
-                        try:
-                            sc.load(all_cookie_str)
-                            is_ip_or_local = domain in ("localhost", "127.0.0.1", "::1") or bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", domain))
-                            for k, morsel in sc.items():
-                                cookie_obj = {
-                                    "name": k,
-                                    "value": morsel.value,
-                                    "path": morsel.get("path") or "/",
-                                }
-                                if is_ip_or_local:
-                                    cookie_obj["url"] = self._base_url
-                                else:
-                                    cookie_obj["domain"] = domain
-                                cookies_to_add.append(cookie_obj)
-                            if cookies_to_add:
-                                await context.add_cookies(cookies_to_add)
-                        except Exception as e:
-                            self._emit_log(f"Cookie note: {e}")
+                    # Inject custom & auth cookies safely (including localhost/IP and JSON cookie values)
+                    await self._inject_playwright_cookies(context)
 
                     page = await context.new_page()
 
@@ -1300,8 +1424,16 @@ class WebRipper:
                             method = req.method
                             res_type = req.resource_type
 
+                            is_binary_ct = any(
+                                b in ct
+                                for b in ("image/", "audio/", "video/", "font/", "application/pdf", "application/octet-stream", "application/zip")
+                            )
+                            is_text_api = any(
+                                t in ct
+                                for t in ("application/json", "text/", "javascript", "xml", "graphql", "x-www-form-urlencoded")
+                            )
                             body_preview = ""
-                            if "application/json" in ct or "/api/" in u or "/graphql" in u:
+                            if not is_binary_ct and (is_text_api or "/api/" in u or "/graphql" in u):
                                 try:
                                     body_bytes = await response.body()
                                     body_preview = body_bytes[:4000].decode("utf-8", errors="replace")
@@ -1317,7 +1449,9 @@ class WebRipper:
                             )
                             rec = self._network_recorder._records.get(rec_id)
                             if rec:
-                                self._captured_requests.append(rec)
+                                rec_copy = dict(rec)
+                                rec_copy["response_body"] = rec_copy.get("response_preview", "")
+                                self._captured_requests.append(rec_copy)
                             if len(self._captured_requests) > self._network_recorder.max_records:
                                 self._captured_requests = self._captured_requests[-self._network_recorder.max_records:]
                         except Exception:
@@ -1328,12 +1462,12 @@ class WebRipper:
                     if self._is_cancelled():
                         return
 
-                    # Navigate to root page
+                    # Navigate to root page (respect configured timeout)
                     try:
                         await page.goto(
                             self._base_url,
                             wait_until="domcontentloaded",
-                            timeout=min(self._settings.timeout * 1000, 30000),
+                            timeout=max(self._settings.timeout, 1) * 1000,
                         )
                     except Exception as e:
                         self._emit_log(f"Navigation note: {e}")
@@ -1436,8 +1570,13 @@ class WebRipper:
         """Apply same-origin, external filters, tracker filters, and max_files cap."""
         origin_parsed = urlparse(self._origin)
         origin_netloc = origin_parsed.netloc.lower()
+        already_downloaded = self._downloaded_urls | {
+            r.url for r in self._results if r.url and r.status == 200 and r.local_path
+        }
         filtered: list[str] = []
         for url in sorted(self._discovered):
+            if url in already_downloaded:
+                continue
             parsed = urlparse(url)
             if self._settings.same_origin_only:
                 if parsed.netloc.lower() != origin_netloc:
@@ -1451,12 +1590,13 @@ class WebRipper:
                 continue
             filtered.append(url)
 
-        if len(filtered) > self._settings.max_files:
+        remaining_cap = max(0, self._settings.max_files - self._downloaded_count)
+        if len(filtered) > remaining_cap:
             self._emit_log(
                 f"Capping downloads from {len(filtered)} to "
-                f"{self._settings.max_files}"
+                f"{remaining_cap} (max_files={self._settings.max_files}, already_downloaded={self._downloaded_count})"
             )
-            filtered = filtered[: self._settings.max_files]
+            filtered = filtered[:remaining_cap]
 
         return filtered
 
@@ -1551,11 +1691,12 @@ class WebRipper:
                 async with session.get(url, proxy=proxy) as resp:
                     latency = time.time() - t0
                     await self._throttle.record(
-                        domain, latency, resp.status, dict(resp.headers), floor=self._settings.delay
+                        domain, latency, resp.status, _headers_to_dict(resp.headers), floor=self._settings.delay
                     )
+                    self._record_redirect_hops(resp, url)
 
                     if resp.status in (429, 503) and attempt < max_attempts - 1:
-                        retry_after = parse_retry_after(dict(resp.headers))
+                        retry_after = parse_retry_after(_headers_to_dict(resp.headers))
                         if retry_after is not None and retry_after > 0:
                             wait_sec = min(retry_after, 15.0)
                         else:
@@ -1573,44 +1714,33 @@ class WebRipper:
                         )
 
                     content_type = resp.headers.get("Content-Type", "")
-                    resp_headers = {k: v for k, v in resp.headers.items()}
+                    resp_headers = _headers_to_dict(resp.headers)
                     max_file_size = 100 * 1024 * 1024  # 100MB safety cap
 
                     content_length = resp.headers.get("Content-Length")
-                    if content_length and int(content_length) > max_file_size:
-                        return FileResult(
-                            url=url,
-                            status=resp.status,
-                            error=f"File exceeds max size limit ({content_length} bytes)",
-                        )
-
-                    parent_dir = os.path.dirname(local_path)
-                    if os.path.exists(parent_dir) and not os.path.isdir(parent_dir):
+                    if content_length:
                         try:
-                            os.rename(parent_dir, parent_dir + "_content.html")
-                        except OSError:
-                            pass
-                    os.makedirs(parent_dir, exist_ok=True)
-                    if os.path.isdir(local_path):
-                        local_path = os.path.join(local_path, "index.html")
-
-                    size = 0
-                    with open(local_path, "wb") as f:
-                        async for chunk in resp.content.iter_chunked(65536):
-                            size += len(chunk)
-                            if size > max_file_size:
-                                try:
-                                    f.close()
-                                    if os.path.exists(local_path):
-                                        os.remove(local_path)
-                                except OSError:
-                                    pass
+                            if int(content_length) > max_file_size:
                                 return FileResult(
                                     url=url,
                                     status=resp.status,
-                                    error="File exceeded max size limit",
+                                    error=f"File exceeds max size limit ({content_length} bytes)",
                                 )
-                            f.write(chunk)
+                        except (TypeError, ValueError):
+                            pass
+
+                    chunks: List[bytes] = []
+                    size = 0
+                    async for chunk in resp.content.iter_chunked(65536):
+                        size += len(chunk)
+                        if size > max_file_size:
+                            return FileResult(
+                                url=url,
+                                status=resp.status,
+                                error="File exceeded max size limit",
+                            )
+                        chunks.append(chunk)
+                    local_path = self._safe_write_bytes(local_path, b"".join(chunks))
 
                     return FileResult(
                         url=url,
@@ -1654,6 +1784,219 @@ class WebRipper:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _ensure_playwright_browsers_path() -> None:
+        """Only point PLAYWRIGHT_BROWSERS_PATH to managed dir when a binary actually exists there."""
+        if "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
+            return
+        try:
+            from .dependencies import BrowserManager
+            mgr = BrowserManager()
+            if mgr._find_managed_browser_path() is not None:
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(mgr.BROWSER_DIR)
+        except Exception:
+            pass
+
+    def _merge_auth_headers(self, headers: Dict[str, str]) -> Dict[str, str]:
+        """Merge custom/auth cookies and bearer token into headers case-insensitively."""
+        cookie_parts: List[str] = []
+        existing_cookie_key = next((k for k in headers if k.lower() == "cookie"), None)
+        if existing_cookie_key and headers[existing_cookie_key]:
+            cookie_parts.append(headers[existing_cookie_key].strip().rstrip(";"))
+        for raw_c in (self._settings.custom_cookies, self._settings.auth_cookie):
+            if raw_c:
+                cleaned = raw_c.strip()
+                if cleaned.lower().startswith("cookie:"):
+                    cleaned = cleaned.split(":", 1)[1].strip()
+                cleaned = cleaned.rstrip(";")
+                if cleaned:
+                    cookie_parts.append(cleaned)
+        if cookie_parts:
+            if existing_cookie_key and existing_cookie_key != "Cookie":
+                del headers[existing_cookie_key]
+            headers["Cookie"] = "; ".join(cookie_parts)
+
+        if self._settings.auth_token and not any(k.lower() == "authorization" for k in headers):
+            tok = self._settings.auth_token.strip()
+            headers["Authorization"] = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
+        return headers
+
+    def _playwright_extra_headers(self) -> Dict[str, str]:
+        """Build Playwright extra_http_headers without document-only Sec-Fetch-* or Cookie/UA overrides."""
+        skip_lower = {
+            "user-agent",
+            "cookie",
+            "accept-encoding",
+            "sec-fetch-dest",
+            "sec-fetch-mode",
+            "sec-fetch-site",
+            "sec-fetch-user",
+            "upgrade-insecure-requests",
+        }
+        merged: Dict[str, str] = {}
+        for k, v in (self._settings.custom_headers or {}).items():
+            if k.lower() not in skip_lower:
+                merged[k] = v
+        if self._settings.auth_token and not any(k.lower() == "authorization" for k in merged):
+            tok = self._settings.auth_token.strip()
+            merged["Authorization"] = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
+        return merged
+
+    @staticmethod
+    def _parse_cookie_header(raw_cookie_str: str) -> List[Tuple[str, str, str]]:
+        """Parse Cookie header string into (name, value, path) tuples, handling JSON values."""
+        cleaned = (raw_cookie_str or "").strip()
+        if cleaned.lower().startswith("cookie:"):
+            cleaned = cleaned.split(":", 1)[1].strip()
+        if not cleaned:
+            return []
+
+        from http.cookies import SimpleCookie
+        sc = SimpleCookie()
+        parsed_pairs: List[Tuple[str, str, str]] = []
+        try:
+            sc.load(cleaned)
+            for k, morsel in sc.items():
+                parsed_pairs.append((k, morsel.value, morsel.get("path") or "/"))
+        except Exception:
+            parsed_pairs = []
+
+        if parsed_pairs:
+            return parsed_pairs
+
+        # Fallback manual split when SimpleCookie rejects unquoted JSON/special chars
+        for segment in cleaned.split(";"):
+            part = segment.strip()
+            if not part or "=" not in part:
+                continue
+            name, val = part.split("=", 1)
+            name = name.strip()
+            if name and name.lower() not in ("path", "domain", "expires", "max-age", "samesite", "secure", "httponly"):
+                parsed_pairs.append((name, val.strip(), "/"))
+        return parsed_pairs
+
+    async def _inject_playwright_cookies(self, context) -> None:
+        """Inject custom & auth cookies into Playwright context safely across domains and IP/localhost."""
+        domain = urlparse(self._base_url).hostname or ""
+        all_cookie_str = "; ".join(
+            p.strip().rstrip(";")
+            for p in (self._settings.custom_cookies, self._settings.auth_cookie)
+            if p and p.strip()
+        )
+        if not all_cookie_str or not domain:
+            return
+        pairs = self._parse_cookie_header(all_cookie_str)
+        if not pairs:
+            return
+        is_ip_or_local = (
+            domain in ("localhost", "127.0.0.1", "::1")
+            or ":" in domain
+            or bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", domain))
+        )
+        cookies_to_add = []
+        for k, v, cpath in pairs:
+            if is_ip_or_local:
+                # Playwright forbids passing both 'url' and 'path'
+                cookies_to_add.append({"name": k, "value": v, "url": self._base_url})
+            else:
+                cookies_to_add.append({"name": k, "value": v, "domain": domain, "path": cpath or "/"})
+        if cookies_to_add:
+            try:
+                await context.add_cookies(cookies_to_add)
+            except Exception as exc:
+                self._emit_log(f"Cookie note: {exc}")
+
+    def _is_page_in_scope(self, url: str) -> bool:
+        """Check whether a crawled page URL matches same_origin_only or subdomain scope."""
+        origin_parsed = urlparse(self._origin)
+        page_parsed = urlparse(url)
+        if page_parsed.scheme not in ("http", "https"):
+            return False
+        if self._settings.same_origin_only:
+            return page_parsed.netloc.lower() == origin_parsed.netloc.lower()
+        origin_host = (origin_parsed.hostname or "").lower()
+        page_host = (page_parsed.hostname or "").lower()
+        return page_host == origin_host or page_host.endswith("." + origin_host)
+
+    def _is_asset_in_scope(self, url: str) -> bool:
+        """Check whether a scannable asset URL is permitted under same_origin_only / include_external."""
+        if self._settings.include_external or not self._settings.same_origin_only:
+            return True
+        return urlparse(url).netloc.lower() == urlparse(self._origin).netloc.lower()
+
+    def _safe_write_text(self, local_path: str, text: str) -> str:
+        return self._safe_write_bytes(local_path, text.encode("utf-8", errors="replace"))
+
+    def _safe_write_bytes(self, local_path: str, data: bytes) -> str:
+        """Write file safely under lock, resolving file/directory path collisions without losing FileResult paths."""
+        with self._fs_lock:
+            out_abs = os.path.abspath(self._settings.output_dir or ".")
+            parent_dir = os.path.dirname(os.path.abspath(local_path))
+
+            # Walk ancestors between out_abs and parent_dir; if any ancestor is an existing file,
+            # convert it into <ancestor>/index.html and update matching FileResult.local_path.
+            ancestors: List[str] = []
+            cur = parent_dir
+            while cur and cur != out_abs and len(cur) > len(out_abs):
+                ancestors.append(cur)
+                nxt = os.path.dirname(cur)
+                if nxt == cur:
+                    break
+                cur = nxt
+            for anc in reversed(ancestors):
+                if os.path.isfile(anc):
+                    tmp_path = anc + ".__wr_tmp__"
+                    os.replace(anc, tmp_path)
+                    os.makedirs(anc, exist_ok=True)
+                    moved_path = os.path.join(anc, "index.html")
+                    os.replace(tmp_path, moved_path)
+                    for r in self._results:
+                        if r.local_path and os.path.abspath(r.local_path) == anc:
+                            r.local_path = moved_path
+
+            os.makedirs(parent_dir, exist_ok=True)
+            if os.path.isdir(local_path):
+                local_path = os.path.join(local_path, "index.html")
+
+            with open(local_path, "wb") as f:
+                f.write(data)
+            return local_path
+
+    def _record_redirect_hops(self, resp: Any, original_url: str) -> None:
+        """Preserve pre-redirect parameterized URLs in captured_requests when HTTP redirects occur."""
+        final_url = str(getattr(resp, "url", "") or "")
+        history = getattr(resp, "history", None) or ()
+        hops: List[Tuple[str, int, Dict[str, str]]] = []
+        for h in history:
+            h_url = str(getattr(h, "url", "") or "")
+            if h_url:
+                hops.append((h_url, int(getattr(h, "status", 302) or 302), _headers_to_dict(getattr(h, "headers", None))))
+        if original_url and final_url and original_url != final_url:
+            if not any(hu == original_url for hu, _, _ in hops):
+                hops.append((original_url, 302, {}))
+
+        for hop_url, hop_status, hop_headers in hops:
+            if not urlparse(hop_url).query:
+                continue
+            if hop_url in self._recorded_redirect_urls:
+                continue
+            self._recorded_redirect_urls.add(hop_url)
+            rec_id = self._network_recorder.record_response(
+                url=hop_url,
+                method="GET",
+                status=hop_status,
+                resource_type="document",
+                content_type=hop_headers.get("Content-Type", ""),
+                headers=hop_headers,
+            )
+            rec = self._network_recorder._records.get(rec_id)
+            if rec:
+                rec_copy = dict(rec)
+                rec_copy["response_body"] = rec_copy.get("response_preview", "")
+                self._captured_requests.append(rec_copy)
+                if len(self._captured_requests) > self._network_recorder.max_records:
+                    self._captured_requests = self._captured_requests[-self._network_recorder.max_records:]
 
     def _add(self, raw_url: str, base: str) -> None:
         normalized = _normalize_url(raw_url, base)
@@ -1702,6 +2045,7 @@ class WebRipper:
             total_failed=self._failed_count,
             total_size=self._total_bytes,
             pages_crawled=self._pages_crawled,
+            pages=list(self._pages),
             captured_requests=list(self._captured_requests),
             errors=list(self._errors),
             unreachable=unreachable or getattr(self, "_unreachable", False),

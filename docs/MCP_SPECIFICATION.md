@@ -21,10 +21,12 @@ WebRipper Recon 5.0 implements a production-grade, zero-dependency **Model Conte
 │            WEBRIPPER RECON MCP SERVER                  │
 │               (app/mcp/server.py)                      │
 ├──────────────────────────┬─────────────────────────────┤
-│ • webripper_scan         │ • get_attack_chains         │
-│ • lookup_vulnerability_  │ • list_scans                │
-│   intelligence           │ • Resources & Prompts       │
-│ • run_canary_probe       │                             │
+│ • webripper_scan         │ • webripper_watch_poll      │
+│ • lookup_vulnerability_  │ • webripper_diff_scans      │
+│   intelligence           │ • dismiss_finding           │
+│ • run_canary_probe       │ • get_feedback_stats        │
+│ • get_attack_chains      │ • Resources: stats & recent │
+│ • list_scans             │   history                   │
 └──────────────────────────┴─────────────────────────────┘
 ```
 
@@ -37,7 +39,7 @@ WebRipper Recon 5.0 implements a production-grade, zero-dependency **Model Conte
 {
   "mcpServers": {
     "webripper": {
-      "command": "python",
+      "command": ".venv/Scripts/python.exe",
       "args": ["-m", "app.mcp"]
     }
   }
@@ -49,7 +51,7 @@ WebRipper Recon 5.0 implements a production-grade, zero-dependency **Model Conte
 {
   "mcpServers": {
     "webripper": {
-      "command": "python",
+      "command": ".venv/Scripts/python.exe",
       "args": ["-m", "app.mcp"]
     }
   }
@@ -61,7 +63,7 @@ WebRipper Recon 5.0 implements a production-grade, zero-dependency **Model Conte
 {
   "mcpServers": {
     "webripper": {
-      "command": "python",
+      "command": "C:\\Users\\JAI\\Desktop\\webripper2.0\\.venv\\Scripts\\python.exe",
       "args": ["-m", "app.mcp"],
       "cwd": "C:\\Users\\JAI\\Desktop\\webripper2.0"
     }
@@ -73,43 +75,75 @@ WebRipper Recon 5.0 implements a production-grade, zero-dependency **Model Conte
 
 ## 3. Tool Specifications & Schemas
 
+WebRipper Recon 5.0 exposes **9 MCP tools** in `app/mcp/server.py`.
+
 ### 3.1 `webripper_scan`
-Initiates an asynchronous reconnaissance and vulnerability scan against an authorized target.
+Executes a reconnaissance and vulnerability audit against an authorized target URL. Active modules (`vulns`, `bola`, `mcptarget`, `graphql`, `llmapp`) and `standard`/`aggressive` profiles require `"authorized": true`.
 
 * **Schema**:
   ```json
   {
     "name": "webripper_scan",
-    "description": "Execute an authorized security reconnaissance and vulnerability scan against a target domain or base URL.",
+    "description": "Execute an automated security reconnaissance audit against an authorized target URL. Discovers endpoints, secrets, CORS issues, missing headers, and fingerprint-targeted scenario vulnerabilities.",
     "inputSchema": {
       "type": "object",
       "properties": {
+        "url": {
+          "type": "string",
+          "description": "Target base URL (e.g., https://example.com)"
+        },
         "target": {
           "type": "string",
-          "description": "Base URL or target domain (e.g. 'https://staging.example.com')"
+          "description": "Alias for target base URL (e.g., https://example.com)"
         },
         "profile": {
           "type": "string",
           "enum": ["quick", "standard", "aggressive"],
-          "default": "standard",
-          "description": "Scan depth profile"
+          "default": "quick",
+          "description": "Scan depth profile: 'quick' (passive/fast ~10s), 'standard' (balanced depth 2), 'aggressive' (deep active audit)"
         },
         "depth": {
           "type": "integer",
-          "default": 2,
-          "description": "Crawler link traversal depth"
+          "description": "Explicit crawl depth override (1-5)"
+        },
+        "authorized": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicit authorization confirmation for standard/aggressive or active modules"
         },
         "scanners": {
           "type": "string",
-          "description": "Comma-separated list of scanners to execute (e.g. 'secrets,headers,scenarios')"
+          "description": "Optional comma-separated list of scanners to run (e.g. 'secrets,headers,scenarios,cors,endpoints')"
         },
         "delay": {
           "type": "number",
           "default": 0.0,
-          "description": "Delay between requests in seconds"
+          "description": "Inter-request delay in seconds for respectful gateway pacing"
+        },
+        "cookie": {
+          "type": "string",
+          "description": "Optional Cookie header value for authenticated reconnaissance"
+        },
+        "token": {
+          "type": "string",
+          "description": "Optional Bearer token for authenticated reconnaissance"
+        },
+        "scan_graphql": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable GraphQL schema & authorization auditor"
+        },
+        "scan_llmapp": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable AI/LLM prompt injection canary scanner"
+        },
+        "scan_mcptarget": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable Model Context Protocol target auditor"
         }
-      },
-      "required": ["target"]
+      }
     }
   }
   ```
@@ -123,8 +157,9 @@ Initiates an asynchronous reconnaissance and vulnerability scan against an autho
     "params": {
       "name": "webripper_scan",
       "arguments": {
-        "target": "https://staging.example.com",
+        "url": "https://staging.example.com",
         "profile": "standard",
+        "authorized": true,
         "scanners": "secrets,headers,scenarios"
       }
     }
@@ -134,28 +169,28 @@ Initiates an asynchronous reconnaissance and vulnerability scan against an autho
 ---
 
 ### 3.2 `lookup_vulnerability_intelligence`
-Queries the 30,297-record SQLite FTS5 database for matching bug bounty scenario recipes, Nuclei signatures, CISA KEV entries, and HackerOne disclosures.
+Queries the 30,296-record SQLite FTS5 database for matching bug bounty scenario recipes, Nuclei signatures, CISA KEV entries, PortSwigger research, and HackerOne disclosures.
 
 * **Schema**:
   ```json
   {
     "name": "lookup_vulnerability_intelligence",
-    "description": "Search 30,000+ bug bounty writeups, Nuclei signatures, PortSwigger patterns, and CISA KEV entries.",
+    "description": "Search the local 30,000+ security intelligence database across HackerOne writeups, Nuclei signatures, PortSwigger research, and CISA KEV active exploits.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "query": {
           "type": "string",
-          "description": "Search keywords or CVE identifier (e.g. 'Next.js', 'Spring Boot', 'CVE-2023-50164')"
+          "description": "Search keyword, technology, or vulnerability name (e.g. 'Next.js', 'Spring Boot', 'Request Smuggling', 'Shopify')"
         },
         "tech_stack": {
           "type": "string",
-          "description": "Optional framework filter (e.g. 'nextjs', 'spring', 'wordpress')"
+          "description": "Optional technology filter (e.g. 'rails', 'nextjs', 'spring')"
         },
         "limit": {
           "type": "integer",
-          "default": 10,
-          "description": "Maximum number of results to return"
+          "default": 5,
+          "description": "Maximum number of records to return per dataset"
         }
       },
       "required": ["query"]
@@ -166,43 +201,26 @@ Queries the 30,297-record SQLite FTS5 database for matching bug bounty scenario 
 ---
 
 ### 3.3 `run_canary_probe`
-Executes a single non-destructive HTTP verification request against an authorized endpoint to confirm whether a vulnerability exists.
+Executes a focused, non-destructive HTTP verification request for a specific scenario recipe ID from `intel.db` against an authorized target URL without running a full crawl.
 
 * **Schema**:
   ```json
   {
     "name": "run_canary_probe",
-    "description": "Send a targeted, non-destructive canary verification probe to confirm a vulnerability.",
+    "description": "Execute a focused, non-destructive canary verification check for a specific scenario ID on a target URL without running a full crawl.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "target_url": {
           "type": "string",
-          "description": "Target endpoint URL"
+          "description": "Target website base URL"
         },
-        "method": {
+        "scenario_id": {
           "type": "string",
-          "enum": ["GET", "POST", "PUT", "OPTIONS", "HEAD"],
-          "default": "GET"
-        },
-        "headers": {
-          "type": "object",
-          "description": "Custom HTTP request headers"
-        },
-        "body": {
-          "type": "string",
-          "description": "Optional request payload"
-        },
-        "match_regex": {
-          "type": "string",
-          "description": "Regex pattern confirming vulnerability presence"
-        },
-        "expected_status": {
-          "type": "integer",
-          "description": "Expected HTTP response status code"
+          "description": "Identifier of the scenario canary recipe (e.g. 'H1-NEXTJS-001', 'H1-SPRING-001', 'H1-LARAVEL-001')"
         }
       },
-      "required": ["target_url"]
+      "required": ["target_url", "scenario_id"]
     }
   }
   ```
@@ -210,19 +228,19 @@ Executes a single non-destructive HTTP verification request against an authorize
 ---
 
 ### 3.4 `get_attack_chains`
-Retrieves correlated multi-step attack paths synthesized from findings for a target domain.
+Retrieves correlated multi-step attack paths synthesized from findings for a previously audited domain in local history.
 
 * **Schema**:
   ```json
   {
     "name": "get_attack_chains",
-    "description": "Retrieve correlated multi-step attack paths synthesized from recent scan findings.",
+    "description": "Retrieve correlated multi-step attack chains for a previously audited domain or target from the local history database.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "domain": {
           "type": "string",
-          "description": "Target domain"
+          "description": "Target domain or hostname"
         }
       },
       "required": ["domain"]
@@ -233,20 +251,20 @@ Retrieves correlated multi-step attack paths synthesized from findings for a tar
 ---
 
 ### 3.5 `list_scans`
-Lists historical scans, finding severities, and overall risk grades.
+Lists historical reconnaissance audit sessions and high-level finding statistics from local SQLite history.
 
 * **Schema**:
   ```json
   {
     "name": "list_scans",
-    "description": "List historical reconnaissance sessions and security grades.",
+    "description": "List previous reconnaissance audit sessions and high-level vulnerability statistics from the local SQLite history.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "limit": {
           "type": "integer",
-          "default": 20,
-          "description": "Maximum scans to return"
+          "default": 10,
+          "description": "Maximum number of scans to retrieve"
         }
       }
     }
@@ -255,12 +273,114 @@ Lists historical scans, finding severities, and overall risk grades.
 
 ---
 
+### 3.6 `webripper_watch_poll`
+Executes an on-demand watch cycle for an authorized target and returns a change-only delta summary (new, resolved, and changed findings).
+
+* **Schema**:
+  ```json
+  {
+    "name": "webripper_watch_poll",
+    "description": "Poll continuous monitoring watch mode targets and return change-only delta briefings.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "Authorized target URL to monitor"
+        },
+        "authorized": {
+          "type": "boolean",
+          "description": "Explicit statement that target is authorized for monitoring"
+        }
+      },
+      "required": ["target"]
+    }
+  }
+  ```
+
+---
+
+### 3.7 `webripper_diff_scans`
+Computes a change-only Markdown differential briefing between two saved JSON scan reports.
+
+* **Schema**:
+  ```json
+  {
+    "name": "webripper_diff_scans",
+    "description": "Compute a change-only differential briefing between two scans.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "baseline_path": {
+          "type": "string",
+          "description": "Path to baseline scan JSON report"
+        },
+        "current_path": {
+          "type": "string",
+          "description": "Path to current scan JSON report"
+        }
+      },
+      "required": ["baseline_path", "current_path"]
+    }
+  }
+  ```
+
+---
+
+### 3.8 `dismiss_finding`
+Dismisses a false-positive finding or rule pattern in local feedback storage for profile tuning.
+
+* **Schema**:
+  ```json
+  {
+    "name": "dismiss_finding",
+    "description": "Dismiss a false-positive finding or rule pattern for local profile tuning.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "rule_id": {
+          "type": "string",
+          "description": "Rule identifier or title pattern to dismiss"
+        },
+        "target": {
+          "type": "string",
+          "description": "Optional target URL scope (empty for global)"
+        },
+        "rationale": {
+          "type": "string",
+          "description": "Reason for false-positive dismissal"
+        }
+      },
+      "required": ["rule_id"]
+    }
+  }
+  ```
+
+---
+
+### 3.9 `get_feedback_stats`
+Retrieves statistics on local false-positive dismissals and profile tuning.
+
+* **Schema**:
+  ```json
+  {
+    "name": "get_feedback_stats",
+    "description": "Retrieve statistics on local false-positive dismissals and profile tuning.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+  ```
+
+---
+
 ## 4. MCP Resources
 
-The server exposes read-only MCP resources:
+The server exposes read-only MCP resources (`resources/list` & `resources/read`):
 
 * `recon://intelligence/stats`: Returns real-time counts of indexed intelligence records across all tables.
-* `recon://scans/latest`: Returns the structured findings and CVSS grade of the most recent reconnaissance scan.
+* `recon://history/recent`: Returns a JSON summary of the 10 most recent reconnaissance scans from local SQLite history.
 
 ---
 
@@ -270,6 +390,8 @@ The server exposes read-only MCP resources:
 | :---: | :--- | :--- |
 | `-32700` | Parse Error | Invalid JSON received by the server. |
 | `-32600` | Invalid Request | JSON payload did not match JSON-RPC 2.0 structure. |
-| `-32601` | Method Not Found | Requested tool or resource does not exist. |
-| `-32602` | Invalid Params | Missing required arguments (e.g., missing `target`). |
-| `-32000` | Execution Error | Unhandled runtime exception during scan execution. |
+| `-32601` | Method Not Found | Requested JSON-RPC method does not exist. |
+| `-32602` | Invalid Params | Invalid method/tool arguments or unknown resource URI. |
+| `-32603` | Internal Error | Unexpected server error while reading or dispatching stdio frames. |
+
+> **Note**: Tool-level failures (e.g. unrecognized tool name or runtime exception inside a tool handler) return a standard JSON-RPC result with `"isError": true` and a descriptive text payload.

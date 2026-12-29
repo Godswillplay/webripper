@@ -7,13 +7,14 @@ Communicates with Ollama (native API) or any OpenAI-compatible local endpoint
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, Generator, List, Optional
-from urllib.error import URLError
+from typing import Any, Callable, Dict, List, Optional
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
 class OllamaClient:
-    """High-speed synchronous and streaming client for Ollama and OpenAI-compatible local APIs."""
+    """Synchronous client for Ollama and OpenAI-compatible local inference APIs."""
 
     def __init__(
         self,
@@ -30,14 +31,45 @@ class OllamaClient:
     @property
     def is_ollama(self) -> bool:
         """Check if base_url is an Ollama endpoint or OpenAI-compatible endpoint."""
-        if "/v1" in self.base_url:
+        parsed = urlparse(self.base_url)
+        path_lower = (parsed.path or "").lower()
+        host_lower = (parsed.hostname or "").lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+
+        if path_lower.endswith("/v1") or "/v1/" in path_lower:
             return False
-        if ":11434" in self.base_url or "ollama" in self.base_url.lower():
+        if port == 11434 or "ollama" in host_lower or "ollama" in path_lower:
             return True
-        # Common local OpenAI-compatible inference ports (LM Studio, vLLM, text-generation-webui)
-        if any(port in self.base_url for port in (":1234", ":8000", ":5000", ":8081")):
+        # Common local OpenAI-compatible inference ports (LM Studio, vLLM, text-generation-webui, llama.cpp)
+        if port in (1234, 8000, 5000, 8080, 8081):
             return False
         return True
+
+    @staticmethod
+    def _resolve_model_name(model_name: str) -> str:
+        """Map friendly model aliases to canonical runtime model identifiers."""
+        if (model_name or "").strip().lower() in ("dolphin3-cyber:8b", "dolphin3-cyber"):
+            return "hf.co/bartowski/Dolphin3-Cyber-8B-GGUF:Q4_K_M"
+        return model_name
+
+    def _openai_url(self, endpoint_suffix: str) -> str:
+        """Build OpenAI-compatible endpoint URL respecting whether base_url ends with /v1."""
+        suffix = endpoint_suffix.lstrip("/")
+        if self.base_url.endswith("/v1"):
+            return f"{self.base_url}/{suffix}"
+        return f"{self.base_url}/v1/{suffix}"
+
+    def _build_headers(self, include_json: bool = False) -> Dict[str, str]:
+        """Construct HTTP headers including Bearer auth if api_key is configured."""
+        headers = {"User-Agent": "WebRipper-AI"}
+        if include_json:
+            headers["Content-Type"] = "application/json"
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
 
     def set_base_url(self, base_url: str) -> None:
         """Update base URL for Ollama / OpenAI-compatible endpoint."""
@@ -51,9 +83,10 @@ class OllamaClient:
         start = time.perf_counter()
         try:
             if self.is_ollama:
-                req = Request(f"{self.base_url}/api/tags", headers={"User-Agent": "WebRipper-AI"})
+                url = f"{self.base_url}/api/tags"
             else:
-                req = Request(f"{self.base_url}/models", headers={"User-Agent": "WebRipper-AI"})
+                url = self._openai_url("models")
+            req = Request(url, headers=self._build_headers())
 
             with urlopen(req, timeout=timeout) as resp:
                 latency = (time.perf_counter() - start) * 1000.0
@@ -74,9 +107,10 @@ class OllamaClient:
         """Check if the local LLM server is up and responding."""
         try:
             if self.is_ollama:
-                req = Request(f"{self.base_url}/api/tags", headers={"User-Agent": "WebRipper-AI"})
+                url = f"{self.base_url}/api/tags"
             else:
-                req = Request(f"{self.base_url}/models", headers={"User-Agent": "WebRipper-AI"})
+                url = self._openai_url("models")
+            req = Request(url, headers=self._build_headers())
 
             with urlopen(req, timeout=timeout) as resp:
                 return resp.status == 200
@@ -88,7 +122,7 @@ class OllamaClient:
         models: List[str] = []
         try:
             if self.is_ollama:
-                req = Request(f"{self.base_url}/api/tags", headers={"User-Agent": "WebRipper-AI"})
+                req = Request(f"{self.base_url}/api/tags", headers=self._build_headers())
                 with urlopen(req, timeout=timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     for m in data.get("models", []):
@@ -96,7 +130,7 @@ class OllamaClient:
                         if name:
                             models.append(name)
             else:
-                req = Request(f"{self.base_url}/models", headers={"User-Agent": "WebRipper-AI"})
+                req = Request(self._openai_url("models"), headers=self._build_headers())
                 with urlopen(req, timeout=timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     for m in data.get("data", []):
@@ -117,9 +151,7 @@ class OllamaClient:
             return False
 
         # Map friendly name to HF repository alias if needed
-        actual_model = model_name
-        if model_name.lower() in ("dolphin3-cyber:8b", "dolphin3-cyber"):
-            actual_model = "hf.co/bartowski/Dolphin3-Cyber-8B-GGUF:Q4_K_M"
+        actual_model = self._resolve_model_name(model_name)
 
         cb = progress_cb or (lambda msg, pct: None)
         cb(f"Starting download of {model_name}...", 0)
@@ -129,7 +161,7 @@ class OllamaClient:
         req = Request(
             url,
             data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "WebRipper-AI"},
+            headers=self._build_headers(include_json=True),
             method="POST",
         )
 
@@ -166,6 +198,19 @@ class OllamaClient:
             cb(f"Failed to pull model: {exc}", 0)
             return False
 
+    @staticmethod
+    def _extract_error_detail(exc: HTTPError) -> str:
+        """Extract clean error message from an HTTP error response."""
+        try:
+            body = exc.read().decode("utf-8", errors="ignore")
+            parsed = json.loads(body)
+            if isinstance(parsed, dict) and "error" in parsed:
+                err = parsed["error"]
+                return str(err.get("message", err)) if isinstance(err, dict) else str(err)
+            return body[:300] or f"HTTP {exc.code}"
+        except Exception:
+            return f"HTTP {exc.code}: {exc.reason}"
+
     def chat(
         self,
         messages: List[Dict[str, str]],
@@ -178,14 +223,13 @@ class OllamaClient:
             formatted_messages.append({"role": "system", "content": system_prompt})
         formatted_messages.extend(messages)
 
-        req_headers = {"Content-Type": "application/json", "User-Agent": "WebRipper-AI"}
-        if self.api_key:
-            req_headers["Authorization"] = f"Bearer {self.api_key}"
+        req_headers = self._build_headers(include_json=True)
+        resolved_model = self._resolve_model_name(self.model) if self.is_ollama else self.model
 
         if self.is_ollama:
             url = f"{self.base_url}/api/chat"
             payload = json.dumps({
-                "model": self.model,
+                "model": resolved_model,
                 "messages": formatted_messages,
                 "stream": False,
                 "options": {
@@ -194,10 +238,9 @@ class OllamaClient:
                 },
             }).encode("utf-8")
         else:
-            endpoint = "/chat/completions" if self.base_url.endswith("/v1") else "/v1/chat/completions"
-            url = f"{self.base_url}{endpoint}"
+            url = self._openai_url("chat/completions")
             payload = json.dumps({
-                "model": self.model,
+                "model": resolved_model,
                 "messages": formatted_messages,
                 "temperature": temperature,
                 "max_tokens": 4096,
@@ -211,15 +254,23 @@ class OllamaClient:
             method="POST",
         )
 
-        with urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            if self.is_ollama:
-                return (data.get("message") or {}).get("content", "")
-            else:
-                choices = data.get("choices", [])
-                if choices:
-                    return (choices[0].get("message") or {}).get("content", "")
-                return ""
+        try:
+            with urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except HTTPError as exc:
+            raise RuntimeError(f"LLM API error ({exc.code}): {self._extract_error_detail(exc)}") from exc
+
+        if isinstance(data, dict) and "error" in data:
+            err = data["error"]
+            detail = str(err.get("message", err)) if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"LLM API error: {detail}")
+
+        if self.is_ollama:
+            return (data.get("message") or {}).get("content", "")
+        choices = data.get("choices", [])
+        if choices:
+            return (choices[0].get("message") or {}).get("content", "")
+        return ""
 
     def generate(
         self,
@@ -228,24 +279,28 @@ class OllamaClient:
         temperature: float = 0.2,
     ) -> str:
         """Single prompt completion method for Ollama and OpenAI-compatible endpoints."""
-        if self.is_ollama:
-            url = f"{self.base_url}/api/generate"
-            payload = json.dumps({
-                "model": self.model,
-                "prompt": prompt,
-                "system": system_prompt or "",
-                "stream": False,
-                "options": {"temperature": temperature},
-            }).encode("utf-8")
-        else:
+        if not self.is_ollama:
             return self.chat([{"role": "user", "content": prompt}], system_prompt=system_prompt, temperature=temperature)
 
-        req_headers = {"Content-Type": "application/json", "User-Agent": "WebRipper-AI"}
-        if self.api_key:
-            req_headers["Authorization"] = f"Bearer {self.api_key}"
+        url = f"{self.base_url}/api/generate"
+        payload = json.dumps({
+            "model": self._resolve_model_name(self.model),
+            "prompt": prompt,
+            "system": system_prompt or "",
+            "stream": False,
+            "options": {"temperature": temperature},
+        }).encode("utf-8")
 
-        req = Request(url, data=payload, headers=req_headers, method="POST")
-        with urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            return data.get("response", "")
+        req = Request(url, data=payload, headers=self._build_headers(include_json=True), method="POST")
+        try:
+            with urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except HTTPError as exc:
+            raise RuntimeError(f"LLM API error ({exc.code}): {self._extract_error_detail(exc)}") from exc
+
+        if isinstance(data, dict) and "error" in data:
+            err = data["error"]
+            detail = str(err.get("message", err)) if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"LLM API error: {detail}")
+        return data.get("response", "")
 

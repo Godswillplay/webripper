@@ -4,6 +4,9 @@ Bridges async ripper with pure-Python callback signals.
 """
 
 import asyncio
+import inspect
+import ipaddress
+import os
 import threading
 import traceback
 from datetime import datetime
@@ -15,6 +18,25 @@ from .models import (
     RipReport, ReconReport, Severity,
 )
 from .ripper import WebRipper
+
+
+def _resolve_feedback_db_path(feedback_profile: str = "") -> Optional[str]:
+    """Resolve local feedback SQLite DB path for a profile name (None = default DB)."""
+    prof = (feedback_profile or "").strip()
+    if not prof or prof.lower() == "default":
+        return None
+    try:
+        from .intelligence import feedback as _fb
+        resolver = getattr(_fb, "resolve_feedback_db_path", None)
+        if callable(resolver):
+            resolved = resolver(prof)
+            return str(resolved) if resolved is not None else None
+    except Exception:
+        pass
+    if os.path.isfile(prof) or os.sep in prof or "/" in prof:
+        return prof
+    safe_prof = "".join(c if c.isalnum() or c in "._-" else "_" for c in prof)
+    return os.path.join(os.path.expanduser("~"), ".webripper", f"feedback_{safe_prof}.db")
 
 
 class CallbackSignal:
@@ -66,6 +88,8 @@ class RipperWorker(threading.Thread):
         self.error = CallbackSignal()
         self.settings = settings
         self._ripper: WebRipper | None = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._zap_ran_in_session: bool = False
         self.report: ReconReport | None = None  # stored for CLI access
         self._is_cancelled = False
         self._pause_event = threading.Event()
@@ -85,12 +109,20 @@ class RipperWorker(threading.Thread):
         return not self._pause_event.is_set()
 
     def cancel(self):
-        """Signal the ripper and scanners to stop immediately."""
+        """Signal the ripper and scanners to stop immediately (thread-safe)."""
         with self._lock:
             self._is_cancelled = True
             self._pause_event.set()  # Unblock if paused
-            if self._ripper is not None:
-                self._ripper.cancel()
+            ripper = self._ripper
+            loop = self._loop
+        if ripper is not None:
+            if loop is not None and not loop.is_closed() and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(ripper.cancel)
+                    return
+                except RuntimeError:
+                    pass
+            ripper.cancel()
 
     def _emit_cancelled(self) -> None:
         """Emit cancellation progress event."""
@@ -103,9 +135,16 @@ class RipperWorker(threading.Thread):
     def run(self):
         """Thread entry point. Runs crawl then scanners then tools then correlator."""
         try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+            prev_loop = asyncio.get_event_loop()
+        except RuntimeError:
+            prev_loop = None
 
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        self._zap_ran_in_session = False
+
+        try:
             start_time = datetime.now().isoformat()
 
             targets = [t.strip() for t in self.settings.multi_targets if t.strip()]
@@ -124,6 +163,8 @@ class RipperWorker(threading.Thread):
                 start_time=start_time,
                 settings=self.settings.to_dict(),
             )
+            reachable_count = 0
+            any_http_block = False
 
             for i, target_url in enumerate(targets):
                 if self._is_cancelled:
@@ -149,6 +190,7 @@ class RipperWorker(threading.Thread):
                 use_zap = (
                     getattr(self.settings, "use_external_tools", True)
                     and getattr(self.settings, "enable_zap", True)
+                    and getattr(self.settings, "profile", "standard") != "quick"
                 )
 
                 if use_zap:
@@ -167,11 +209,18 @@ class RipperWorker(threading.Thread):
                             )
                             zap_session = zap_ctx.__enter__()
                             if zap_session and zap_session.is_proxy_running():
-                                target_settings.proxy = zap_session.proxy_url
-                                self._on_progress(ProgressEvent(
-                                    event_type=EventType.LOG,
-                                    message=f"Routing crawl and scanner traffic through OWASP ZAP ({zap_session.proxy_url})",
-                                ))
+                                self._zap_ran_in_session = True
+                                if not target_settings.proxy:
+                                    target_settings.proxy = zap_session.proxy_url
+                                    self._on_progress(ProgressEvent(
+                                        event_type=EventType.LOG,
+                                        message=f"Routing crawl and scanner traffic through OWASP ZAP ({zap_session.proxy_url})",
+                                    ))
+                                else:
+                                    self._on_progress(ProgressEvent(
+                                        event_type=EventType.LOG,
+                                        message=f"Preserving explicit user proxy ({target_settings.proxy}); ZAP passive harvesting enabled.",
+                                    ))
                         else:
                             self._on_progress(ProgressEvent(
                                 event_type=EventType.LOG,
@@ -213,35 +262,58 @@ class RipperWorker(threading.Thread):
 
                     self._pause_event.wait()
 
-                    if i == 0:
-                        recon.rip_report = rip_report
-                    elif rip_report:
-                        if recon.rip_report is None:
-                            recon.rip_report = rip_report
-                        else:
-                            recon.rip_report.files.extend(rip_report.files)
-                            recon.rip_report.captured_requests.extend(rip_report.captured_requests)
-                            recon.rip_report.pages_crawled += rip_report.pages_crawled
-                            recon.rip_report.total_downloaded += rip_report.total_downloaded
-                            recon.rip_report.total_failed += rip_report.total_failed
-                            recon.rip_report.total_size += rip_report.total_size
-
-                    # Check if root fetch succeeded or target is unreachable
+                    # Check if root fetch succeeded, received an HTTP 403/429 block, or target is unreachable
+                    has_http_block = bool(
+                        rip_report
+                        and any(getattr(fr, "status", 0) in (403, 429) for fr in rip_report.files)
+                    )
                     target_unreachable = False
                     if not rip_report or getattr(rip_report, "unreachable", False) is True:
                         target_unreachable = True
-                    elif rip_report.pages_crawled == 0 and rip_report.total_downloaded == 0 and (rip_report.errors or rip_report.total_failed > 0):
+                    elif (
+                        not has_http_block
+                        and rip_report.pages_crawled == 0
+                        and rip_report.total_downloaded == 0
+                        and (rip_report.errors or rip_report.total_failed > 0)
+                    ):
                         target_unreachable = True
 
+                    if recon.rip_report is None:
+                        recon.rip_report = rip_report
+                    elif rip_report:
+                        recon.rip_report.files.extend(rip_report.files)
+                        recon.rip_report.captured_requests.extend(rip_report.captured_requests)
+                        recon.rip_report.pages.extend(rip_report.pages)
+                        recon.rip_report.errors.extend(rip_report.errors)
+                        recon.rip_report.pages_crawled += rip_report.pages_crawled
+                        recon.rip_report.total_downloaded += rip_report.total_downloaded
+                        recon.rip_report.total_failed += rip_report.total_failed
+                        recon.rip_report.total_size += rip_report.total_size
+
                     if target_unreachable:
-                        recon.unreachable = True
                         if rip_report:
                             rip_report.unreachable = True
                         self._on_progress(ProgressEvent(
                             event_type=EventType.LOG,
-                            message=f"Target {target_url} was unreachable — aborting scanner pipeline.",
+                            message=f"Target {target_url} was unreachable — skipping scanners for this target.",
                         ))
                         continue
+
+                    if has_http_block and rip_report.pages_crawled == 0:
+                        any_http_block = True
+                        if recon.rip_report:
+                            recon.rip_report.unreachable = False
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message=f"Target {target_url} responded with HTTP 403/429 block — skipping active scanners.",
+                        ))
+                        continue
+
+                    reachable_count += 1
+                    if recon.rip_report:
+                        recon.rip_report.unreachable = False
+                    if not recon.url:
+                        recon.url = target_url
 
                     # Phase 2: Run scanners for this target with target_settings
                     self._run_scanners(recon, rip_report, target_settings)
@@ -249,6 +321,7 @@ class RipperWorker(threading.Thread):
                     try:
                         if loop.is_closed():
                             loop = asyncio.new_event_loop()
+                            self._loop = loop
                         asyncio.set_event_loop(loop)
                     except Exception:
                         pass
@@ -294,21 +367,38 @@ class RipperWorker(threading.Thread):
                         zap_ctx = None
                         zap_session = None
 
-            # If target was unreachable, abort external tools, correlator, and report saving
-            if getattr(recon, "unreachable", False) is True or (getattr(recon, "rip_report", None) and getattr(recon.rip_report, "unreachable", False) is True):
-                recon.unreachable = True
+            # Abort post-processing ONLY if zero targets were reachable
+            if reachable_count == 0:
+                recon.unreachable = not any_http_block
+                if recon.rip_report:
+                    recon.rip_report.unreachable = not any_http_block
                 self.report = recon
                 self.finished.emit(recon)
                 return
 
+            effective_url = recon.url or self.settings.url or targets[0]
+
             # Phase 2.3: Local User Feedback Profile Filtering
             try:
                 from .intelligence.feedback import suppress_or_downrank_findings
+                fb_profile = (getattr(self.settings, "feedback_profile", "") or "").strip()
+                fb_kwargs: dict[str, Any] = {"target": effective_url}
+                if fb_profile and fb_profile.lower() != "default":
+                    fb_sig = inspect.signature(suppress_or_downrank_findings)
+                    if "feedback_profile" in fb_sig.parameters:
+                        fb_kwargs["feedback_profile"] = fb_profile
+                    elif "db_path" in fb_sig.parameters:
+                        resolved_fb = _resolve_feedback_db_path(fb_profile)
+                        if resolved_fb:
+                            fb_kwargs["db_path"] = resolved_fb
                 for sr in recon.scan_results:
                     if sr.findings:
-                        sr.findings = suppress_or_downrank_findings(sr.findings, target=self.settings.url)
+                        sr.findings = suppress_or_downrank_findings(sr.findings, **fb_kwargs)
             except Exception as exc:
-                pass
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Feedback filtering notice: {exc}",
+                ))
 
             # Phase 2.5: Proof-Based Validation Engine
             self._pause_event.wait()
@@ -380,9 +470,50 @@ class RipperWorker(threading.Thread):
                 if chains and not getattr(recon, "unreachable", False):
                     try:
                         from .chains import verify_attack_chains
-                        chains = verify_attack_chains(chains, base_url=self.settings.url, timeout=1.5)
-                    except Exception:
-                        pass
+                        chain_headers = dict(self.settings.custom_headers or {})
+                        cookie_parts = []
+                        existing_cookie_key = next((k for k in chain_headers if k.lower() == "cookie"), None)
+                        if existing_cookie_key and chain_headers[existing_cookie_key]:
+                            cookie_parts.append(chain_headers[existing_cookie_key])
+                        if getattr(self.settings, "auth_cookie", ""):
+                            cookie_parts.append(self.settings.auth_cookie)
+                        if getattr(self.settings, "custom_cookies", ""):
+                            cookie_parts.append(self.settings.custom_cookies)
+                        if cookie_parts:
+                            if existing_cookie_key and existing_cookie_key != "Cookie":
+                                del chain_headers[existing_cookie_key]
+                            chain_headers["Cookie"] = "; ".join(p.strip().rstrip(";") for p in cookie_parts if p and p.strip())
+                        if getattr(self.settings, "auth_token", "") and not any(k.lower() == "authorization" for k in chain_headers):
+                            tok = self.settings.auth_token.strip()
+                            chain_headers["Authorization"] = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
+                        ua_val = (getattr(self.settings, "user_agent", "") or "").strip()
+                        if ua_val and ua_val.lower() != "webripper-recon/5.0" and not any(k.lower() == "user-agent" for k in chain_headers):
+                            chain_headers["User-Agent"] = ua_val
+
+                        vc_sig = inspect.signature(verify_attack_chains)
+                        vc_timeout = max(float(getattr(self.settings, "timeout", 5) or 5), 5.0)
+                        vc_kwargs: dict[str, Any] = {
+                            "base_url": effective_url,
+                            "timeout": vc_timeout,
+                        }
+                        if "proxy" in vc_sig.parameters:
+                            vc_kwargs["proxy"] = self.settings.proxy
+                        if "user_agent" in vc_sig.parameters:
+                            vc_kwargs["user_agent"] = self.settings.user_agent
+                        if "custom_headers" in vc_sig.parameters:
+                            vc_kwargs["custom_headers"] = chain_headers
+                        if "auth_cookie" in vc_sig.parameters:
+                            vc_kwargs["auth_cookie"] = self.settings.auth_cookie
+                        if "auth_token" in vc_sig.parameters:
+                            vc_kwargs["auth_token"] = self.settings.auth_token
+                        if "custom_cookies" in vc_sig.parameters:
+                            vc_kwargs["custom_cookies"] = self.settings.custom_cookies
+                        chains = verify_attack_chains(chains, **vc_kwargs)
+                    except Exception as vc_err:
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message=f"Chain verification notice: {vc_err}",
+                        ))
                 recon.attack_chains = chains
                 self._on_progress(ProgressEvent(
                     event_type=EventType.CORRELATION_COMPLETE,
@@ -490,6 +621,11 @@ class RipperWorker(threading.Thread):
                     loop.close()
                 except Exception:
                     pass
+                try:
+                    asyncio.set_event_loop(prev_loop if prev_loop is not None and not prev_loop.is_closed() else None)
+                except Exception:
+                    pass
+                self._loop = None
 
     def _on_progress(self, event: ProgressEvent):
         """Forward progress events from the ripper to callback signals."""
@@ -508,12 +644,19 @@ class RipperWorker(threading.Thread):
         active_set = {s.strip().lower() for s in getattr(cfg, "active_scanners", []) if s.strip()}
 
         parsed_target = urlparse(cfg.url)
-        target_host = (parsed_target.hostname or "").lower()
+        target_host = (parsed_target.hostname or "").lower().strip("[]")
+        is_ip_addr = False
+        if target_host:
+            try:
+                ipaddress.ip_address(target_host.split("%", 1)[0])
+                is_ip_addr = True
+            except ValueError:
+                is_ip_addr = False
         is_ip_or_local = (
-            target_host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+            is_ip_addr
+            or target_host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
             or target_host.endswith(".local")
             or target_host.endswith(".internal")
-            or (target_host.replace(".", "").isdigit() and len(target_host.split(".")) == 4)
         )
 
         # Original scanners (always run)
@@ -671,6 +814,11 @@ class RipperWorker(threading.Thread):
             or getattr(cfg, "auth_cookie", "")
             or getattr(cfg, "auth_token", "")
         )
+        if (getattr(cfg, "scan_bola", False) or "bola" in active_set) and not has_identities:
+            self._on_progress(ProgressEvent(
+                event_type=EventType.LOG,
+                message="BOLA scanner enabled/requested without authentication credentials or identities; skipping BOLA.",
+            ))
         if (getattr(cfg, "scan_bola", False) or "bola" in active_set) and has_identities:
             try:
                 from .scanners.bola import BOLAScanner
@@ -695,7 +843,7 @@ class RipperWorker(threading.Thread):
                 pass
 
         # MCP Target Auditor (active module requires explicit toggle or opt-in)
-        if getattr(cfg, "scan_mcptarget", False) or "mcptarget" in active_set or "mcp" in active_set:
+        if getattr(cfg, "scan_mcptarget", False) or "mcptarget" in active_set or "mcp" in active_set or "mcp-target" in active_set:
             try:
                 from .scanners.mcptarget import MCPTargetScanner
                 scanners.append(MCPTargetScanner(rip_report, cfg, self._on_progress))
@@ -704,9 +852,16 @@ class RipperWorker(threading.Thread):
 
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
+            _scanner_aliases = {
+                "llm": "llmapp",
+                "mcp": "mcptarget",
+                "mcp-target": "mcptarget",
+                "ports": "portscan",
+            }
+            normalized_active = {_scanner_aliases.get(a, a) for a in active_set}
             scanners = [
                 s for s in scanners
-                if s.name.lower() in active_set or (s.name.lower() == "portscan" and "ports" in active_set)
+                if s.name.lower() in normalized_active
             ]
 
         for scanner in scanners:
@@ -796,19 +951,35 @@ class RipperWorker(threading.Thread):
                     if f.url and "?" in f.url and "=" in f.url:
                         endpoints.append(f.url)
 
-            parsed = urlparse(recon.url or self.settings.url)
-            target = parsed.netloc or recon.url or self.settings.url
-
-            findings, manual_cmds = run_all_tools(
-                target=target,
-                output_dir=self.settings.output_dir,
-                endpoints=endpoints,
-                timeout=self.settings.tool_timeout,
-                progress_cb=lambda msg: self._on_progress(ProgressEvent(
+            target = recon.url or self.settings.url
+            tool_sig = inspect.signature(run_all_tools)
+            tool_kwargs: dict[str, Any] = {
+                "target": target,
+                "output_dir": self.settings.output_dir,
+                "endpoints": endpoints,
+                "timeout": self.settings.tool_timeout,
+                "progress_cb": lambda msg: self._on_progress(ProgressEvent(
                     event_type=EventType.TOOL_PROGRESS,
                     message=msg,
                 )),
-            )
+            }
+            if "wordlist_path" in tool_sig.parameters and getattr(self.settings, "wordlist_path", ""):
+                tool_kwargs["wordlist_path"] = self.settings.wordlist_path
+            if "skip_zap" in tool_sig.parameters:
+                tool_kwargs["skip_zap"] = (not getattr(self.settings, "enable_zap", True)) or self._zap_ran_in_session
+            for opt_key, opt_val in (
+                ("proxy", getattr(self.settings, "proxy", "") or ""),
+                ("user_agent", getattr(self.settings, "user_agent", "") or ""),
+                ("auth_cookie", getattr(self.settings, "auth_cookie", "") or ""),
+                ("auth_token", getattr(self.settings, "auth_token", "") or ""),
+                ("custom_headers", dict(getattr(self.settings, "custom_headers", {}) or {})),
+            ):
+                if opt_key in tool_sig.parameters:
+                    tool_kwargs[opt_key] = opt_val
+
+            findings, manual_cmds = run_all_tools(**tool_kwargs)
+            if self._zap_ran_in_session and findings:
+                findings = [f for f in findings if str(getattr(f, "category", "") or "").lower() != "zap"]
 
             # Add tool findings as a scan result
             if findings:

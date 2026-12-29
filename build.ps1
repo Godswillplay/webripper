@@ -18,10 +18,27 @@ if (Test-Path ".\.venv\Scripts\python.exe") {
 
 # Check PyInstaller
 Write-Host "[1/4] Verifying PyInstaller environment ($($pythonCmd -join ' '))..." -ForegroundColor Gray
+$prevEAPCheck = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 & $pythonCmd -m PyInstaller --version 2>$null
-if ($LASTEXITCODE -ne 0) {
+$pyiExit = $LASTEXITCODE
+$ErrorActionPreference = $prevEAPCheck
+if ($pyiExit -ne 0) {
     Write-Host "  PyInstaller not found. Installing..." -ForegroundColor Yellow
-    & $pythonCmd -m pip install pyinstaller
+    $ErrorActionPreference = "Continue"
+    & $pythonCmd -m pip install pyinstaller 2>$null
+    $pipExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEAPCheck
+    if ($pipExit -ne 0) {
+        $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+        if ($uvCmd) {
+            Write-Host "  pip unavailable; falling back to uv pip install..." -ForegroundColor Yellow
+            & uv pip install --python ($pythonCmd -join ' ') pyinstaller
+        } else {
+            Write-Host "  ERROR: Neither pip nor uv is available to install PyInstaller." -ForegroundColor Red
+            exit 1
+        }
+    }
 }
 
 # Clean previous build

@@ -4,7 +4,7 @@
 
 Real-world security breaches rarely result from a single isolated vulnerability. Instead, attackers chain multiple lower-severity weaknesses together to achieve high-impact outcomes (e.g. data breaches, administrative takeovers, or remote code execution).
 
-WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](file:///c:/Users/JAI/Desktop/webripper2.0/app/correlator.py)) analyzes findings across all 21 scanners and synthesizes them into **15 composite attack chains**.
+WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](file:///c:/Users/JAI/Desktop/webripper2.0/app/correlator.py)) analyzes findings across all 24 Python scanners plus external tools and synthesizes them into **17 composite attack chains**.
 
 ---
 
@@ -12,27 +12,29 @@ WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](file:///c:/Users
 
 | Chain ID | Name | Severity | Contributing Scanners | Impact |
 | :---: | :--- | :---: | :--- | :--- |
-| **01** | Source Code Leak → Credential Extraction → Database Access | **CRITICAL** | `paths`, `secrets`, `portscan` | Complete database compromise. |
+| **01** | Source Code Leak → Credential Theft → Database Access | **CRITICAL** | `paths`, `secrets`, `portscan`/`nmap` | Complete database compromise. |
 | **02** | XSS → Session Hijack → Account Takeover | **CRITICAL** | `javascript`, `headers`, `cookies` | Full user account takeover. |
 | **03** | CSRF → Unauthorized Actions | **HIGH** | `forms` | State-changing action manipulation. |
 | **04** | Subdomain Takeover → Cookie Theft | **HIGH** | `subdomains`, `cookies` | Domain-wide session theft. |
 | **05** | CORS Bypass → Authenticated Data Theft | **CRITICAL** | `cors`, `endpoints` | Unauthorized API data extraction. |
-| **06** | Exposed Admin → Credential Exploitation → Takeover | **HIGH** | `paths`, `secrets`, `headers` | Administrative control. |
+| **06** | Exposed Admin Interface → Credential Exploitation → Takeover | **HIGH** | `paths`/`endpoints`, `secrets`, `headers` | Administrative control. |
 | **07** | Multiple Dangerous Services Exposed | **CRITICAL** | `portscan`, `nmap` | Perimeter compromise. |
 | **08** | Weak TLS + Login Form → Credential Interception | **HIGH** | `tls`, `forms` | Network MITM credential theft. |
-| **09** | Known CVE → Public Exploit Available | **CRITICAL** | `cves` | Direct exploit execution. |
-| **10** | Next.js Source Maps & Server Actions → API Exploitation | **HIGH** | `scenarios`, `paths`, `endpoints` | Internal backend route bypass. |
-| **11** | Spring Boot Actuator → Cloud Infrastructure Takeover | **CRITICAL** | `scenarios`, `paths`, `vulns` | Cloud IAM credential theft. |
-| **12** | Subdomain Takeover + OAuth Callback Whitelist → Hijacking | **CRITICAL** | `subdomains`, `scenarios` | Global account hijacking without credentials. |
-| **13** | CORS Origin Reflection + Sensitive API → Data Exfiltration | **HIGH** | `cors`, `paths`, `endpoints` | Client-side private PII exfiltration. |
-| **14** | GraphQL Introspection → Batched Mutation Rate-Limit Bypass | **HIGH** | `scenarios`, `endpoints` | Schema leak & brute-force bypass. |
-| **15** | HTTP Request Smuggling → Persistent Web Cache Poisoning | **CRITICAL** | `scenarios`, `vulns` | Mass client-side code execution. |
+| **09** | XSS → Session Hijacking | **CRITICAL** | `vulns`, `cookies` | Active XSS session token theft. |
+| **10** | SQL Injection → Database Extraction (& Direct Access) | **CRITICAL** | `vulns`, `portscan`/`nmap` | Full database extraction & auth bypass. |
+| **11** | Known CVE → Public Exploit Available | **CRITICAL** | `cves` | Direct exploit execution. |
+| **12** | Next.js Source Maps & Server Actions → Internal API Exploitation | **HIGH** | `scenarios`/`paths`, `endpoints` | Internal backend route bypass. |
+| **13** | Spring Boot Actuator Exposure → Cloud Infrastructure Takeover | **CRITICAL** | `scenarios`/`paths`, `vulns` | Cloud IAM credential theft. |
+| **14** | Subdomain Takeover + OAuth Redirect Whitelist → Account Hijacking | **CRITICAL** | `subdomains`, `scenarios`/`paths`/`endpoints` | Global account hijacking without credentials. |
+| **15** | CORS Origin Reflection + Sensitive API → Client-Side Data Exfiltration | **HIGH** | `cors`, `paths`/`endpoints` | Client-side private PII exfiltration. |
+| **16** | GraphQL Introspection → Batched Mutation Rate-Limit Bypass | **HIGH** | `graphql`/`scenarios`/`endpoints`/`paths`, `bola`/`vulns` | Schema leak & brute-force bypass. |
+| **17** | HTTP Request Smuggling → Persistent Web Cache Poisoning | **CRITICAL** | `scenarios`/`vulns`, `headers` | Mass client-side code execution. |
 
 ---
 
 ## 3. Deep-Dive Specification for Major Chains
 
-### Chain 10: Next.js Source Maps & Server Actions → Internal API Exploitation
+### Chain 12: Next.js Source Maps & Server Actions → Internal API Exploitation
 * **Trigger Conditions**:
   1. Frontend source maps (`.js.map`) exposed under `/_next/static/chunks/`.
   2. Discovered sensitive API endpoint (`/api/...`).
@@ -46,7 +48,7 @@ WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](file:///c:/Users
   };
   ```
 
-### Chain 11: Spring Boot Actuator Exposure → Cloud Infrastructure Takeover
+### Chain 13: Spring Boot Actuator Exposure → Cloud Infrastructure Takeover
 * **Trigger Conditions**:
   1. Exposed Spring Boot Actuator endpoints (`/actuator/env`, `/actuator/heapdump`).
   2. SSRF vulnerability or cloud environment deployment (AWS/GCP).
@@ -58,7 +60,7 @@ WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](file:///c:/Users
   management.endpoints.web.exposure.exclude=env,heapdump,threaddump
   ```
 
-### Chain 12: Subdomain Takeover + OAuth Redirect Whitelist → Account Hijacking
+### Chain 14: Subdomain Takeover + OAuth Redirect Whitelist → Account Hijacking
 * **Trigger Conditions**:
   1. Dangling DNS CNAME record pointing to an unclaimed cloud service (e.g. AWS S3, GitHub Pages).
   2. OAuth authorization endpoint with broad redirect whitelist (e.g. `*.example.com`).
@@ -67,7 +69,7 @@ WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](file:///c:/Users
 * **Remediation**:
   Remove stale DNS records and strictly whitelist explicit, exact callback URLs in OAuth provider configurations.
 
-### Chain 15: HTTP Request Smuggling → Persistent Web Cache Poisoning
+### Chain 17: HTTP Request Smuggling → Persistent Web Cache Poisoning
 * **Trigger Conditions**:
   1. Front-end reverse proxy and backend server disagree on request message boundaries (CL.TE or TE.CL desync).
   2. Shared web cache (CDN or reverse proxy cache) caching response objects.

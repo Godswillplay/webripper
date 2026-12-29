@@ -37,7 +37,7 @@ c:\Users\JAI\Desktop\webripper2.0\
 │   ├── worker.py                    # Multi-stage asynchronous worker pipeline
 │   ├── ripper.py                    # Stealth Playwright crawler & asset mirror
 │   ├── stealth.py                   # Anti-fingerprint Playwright flags & AutoThrottle
-│   ├── correlator.py                # 15 Correlated Attack Chains Engine
+│   ├── correlator.py                # 17 Correlated Attack Chains Engine
 │   ├── cvss.py                      # CVSS v3.1 calculation & risk grading
 │   ├── models.py                    # Dataclasses, Enums, and finding schemas
 │   ├── report.py                    # D3.js interactive HTML & JSON reporter
@@ -48,12 +48,12 @@ c:\Users\JAI\Desktop\webripper2.0\
 │   │   ├── engine.py                # SQLite FTS5 hybrid search engine
 │   │   ├── catalog.py               # Core scenario seed definitions
 │   │   ├── models.py                # ScenarioRecipe schema
-│   │   └── intel.db                 # SQLite FTS5 database (30,297 records)
+│   │   └── intel.db                 # SQLite FTS5 database (30,296 records)
 │   ├── mcp/
 │   │   ├── __init__.py              # Package init
 │   │   ├── __main__.py              # python -m app.mcp entrypoint
 │   │   └── server.py                # Stdio JSON-RPC 2.0 MCP Server
-│   ├── scanners/                    # 21 specialized security audit scanners
+│   ├── scanners/                    # 24 specialized security audit scanners
 │   │   ├── base.py                  # BaseScanner parent class
 │   │   ├── scenarios.py             # Scanner #21: Targeted bug bounty canary probes
 │   │   ├── tech.py                  # Framework & Favicon hash fingerprinting
@@ -74,18 +74,24 @@ c:\Users\JAI\Desktop\webripper2.0\
 │   │   ├── vulns.py                 # Active benign injection probing
 │   │   ├── github_dork.py           # GitHub leak reconnaissance
 │   │   ├── emails.py                # Email & OSINT extraction
-│   │   └── screenshots.py           # Playwright full-page screenshot renderer
+│   │   ├── screenshots.py           # Playwright full-page screenshot renderer
+│   │   ├── bola.py                  # Dual-identity BOLA/IDOR & BFLA auditor
+│   │   ├── graphql.py               # GraphQL introspection & abuse auditor
+│   │   ├── llmapp.py                # AI/LLM prompt injection canary scanner
+│   │   └── mcptarget.py             # MCP target tool & prompt auditor
 │   └── tools/                       # External CLI tool orchestration
 │       ├── base.py                  # Tool data structures
 │       ├── detector.py              # Tool detection across PATH
 │       ├── installer.py             # Asynchronous GitHub release installer
-│       └── runner.py                # Tool execution with timeout control
+│       ├── runner.py                # Tool execution with timeout control
+│       ├── burp.py                  # Burp Suite integration & CA cert manager
+│       └── zap.py                   # OWASP ZAP daemon & passive scan manager
 ├── docs/                            # Deep-dive documentation
 │   ├── ARCHITECTURE.md              # Pipeline & concurrency architecture
 │   ├── SCENARIO_INTELLIGENCE.md     # SQLite FTS5 database & canary probes
-│   ├── ATTACK_CHAINS.md             # 15 attack chain catalog & PoCs
+│   ├── ATTACK_CHAINS.md             # 17 attack chain catalog & PoCs
 │   └── MCP_SPECIFICATION.md         # MCP tool schemas & wire protocol
-└── tests/                           # Pytest test suite (185 tests passing)
+└── tests/                           # Pytest test suite (445+ tests)
 ```
 
 ---
@@ -118,17 +124,18 @@ class Finding:
     cvss: float = 0.0                # Calculated CVSS v3.1 score (0.0 - 10.0)
     cwe: str = ""                    # CWE taxonomy identifier (e.g. 'CWE-798')
     remediation: str = ""            # Step-by-step remediation advice
-    confidence: Confidence = LIKELY  # VERIFIED, LIKELY, or POSSIBLE
-    metadata: Dict[str, Any] = None  # Arbitrary auxiliary telemetry
+    confidence: str = "POSSIBLE"     # VERIFIED, LIKELY, POSSIBLE, or INFO
+    metadata: Dict[str, Any] = field(default_factory=dict)  # Arbitrary auxiliary telemetry
 ```
 
 ### 3.3 Semantic Exit Codes
 The CLI engine evaluates scan outcomes and returns standard semantic exit codes:
 - **`0` (`EXIT_CLEAN`)**: All scanners finished without discovering CRITICAL or HIGH findings.
-- **`1` (`EXIT_ERROR`)**: Unhandled exception, invalid CLI options, or network unreachability.
+- **`1` (`EXIT_ERROR`)**: Unhandled exception or invalid CLI options.
 - **`2` (`EXIT_RISK_DETECTED`)**: One or more **CRITICAL** or **HIGH** severity findings detected.
-- **`3` (`EXIT_WAF_BLOCKED`)**: Traffic restricted by a Web Application Firewall (HTTP 403 / Cloudflare).
+- **`3` (`EXIT_TARGET_UNREACHABLE`)**: Target host could not be reached (connection refused, host down, DNS error).
 - **`4` (`EXIT_RATE_LIMITED`)**: Target enforced HTTP 429 Too Many Requests.
+- **`5` (`EXIT_WAF_BLOCKED`)**: Traffic restricted by a Web Application Firewall or security gateway (HTTP 403).
 
 ---
 
@@ -176,10 +183,10 @@ class AutoThrottle:
 - **Python Interpreter**: Python 3.11+
 - **Test Suite**: Pytest suite in `tests/` covering:
   - CLI argument parsing, interactive wizard, and semantic exit codes.
-  - Scanner logic across all 21 scanners.
-  - Correlation engine and 15 attack chain synthesis.
+  - Scanner logic across all 24 Python scanner modules + external tools.
+  - Correlation engine and 17 attack chain synthesis.
   - SQLite FTS5 intelligence engine search and canary probe validation.
   - Model Context Protocol (MCP) server tools, resources, and error handling.
   - AutoThrottle latency adaptation and deterministic delay calculation.
   - Baseline diffing regression calculations.
-- **All 185 tests must pass with zero errors and zero regressions**.
+- **All 445+ tests must pass with zero errors and zero regressions**.

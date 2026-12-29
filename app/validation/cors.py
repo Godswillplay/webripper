@@ -14,7 +14,8 @@ Methodology:
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from ..models import Finding
 from .base import BaseValidator, HTTPResponse
@@ -30,16 +31,32 @@ class CORSValidator(BaseValidator):
     name = "cors"
 
     def can_validate(self, finding: Finding) -> bool:
-        """Match CORS candidates."""
-        title = finding.title.lower()
-        desc = finding.description.lower()
-        cat = finding.category.lower()
+        """Match CORS candidates without hijacking unrelated vulnerability or non-CORS header findings."""
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        title = (finding.title or "").lower()
+        desc = (finding.description or "").lower()
+        cat = (finding.category or "").lower()
+        vuln_type = str(meta.get("vuln_type", "") or "").lower()
+
+        if cat == "vulns":
+            if vuln_type:
+                return "cors" in vuln_type or "cross-origin" in vuln_type
+            return "cors" in title
+
+        if cat == "headers":
+            return "cors" in title
+
+        if cat in (
+            "secrets", "paths", "exposed_files", "cookies", "forms",
+            "endpoints", "javascript", "tech", "emails", "waf",
+        ):
+            return False
 
         return (
-            "cors" in title
-            or "cross-origin" in desc
-            or cat == "cors"
-            or ("vulns" in cat and "cors" in title)
+            cat == "cors"
+            or "cors" in title
+            or "cors" in vuln_type
+            or "cross-origin resource sharing" in desc
         )
 
     def validate(self, finding: Finding) -> Finding:
@@ -50,52 +67,60 @@ class CORSValidator(BaseValidator):
             finding.metadata["validation_note"] = "No target URL provided for CORS verification."
             return finding
 
+        parsed = urlparse(target_url)
+        if not parsed.scheme or not parsed.netloc:
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = "Invalid or schemeless target URL for CORS verification."
+            return finding
+
         # 1. Baseline Request (no Origin header)
         baseline = self.send_request(target_url, method="GET")
+        base_acao = baseline.header("access-control-allow-origin").strip()
+        base_acao_lower = base_acao.lower()
 
-        # 2. Probe Request with untrusted Origin
-        probe_origin = self.send_request(
-            target_url,
-            method="GET",
-            headers={
-                "Origin": _TEST_ORIGIN,
-                "Access-Control-Request-Method": "GET",
-            },
-        )
+        # Build candidate untrusted origins: arbitrary, null, subdomain bypass, prefix bypass
+        origins_to_test: List[str] = [_TEST_ORIGIN, _NULL_ORIGIN]
+        target_host = (parsed.hostname or "").strip().lower()
+        scheme = parsed.scheme or "https"
+        if target_host:
+            origins_to_test.append(f"{scheme}://evil.{target_host}")
+            origins_to_test.append(f"{scheme}://{target_host}.evil.com")
 
-        acao_probe = probe_origin.header("access-control-allow-origin").strip()
-        acac_probe = probe_origin.header("access-control-allow-credentials").strip().lower()
-
-        # Check for dynamic arbitrary origin reflection + credentials: true
         confirmed = False
         verified_origin = ""
+        verified_resp: Optional[HTTPResponse] = None
 
-        if acao_probe.lower() == _TEST_ORIGIN.lower() and acac_probe == "true":
-            confirmed = True
-            verified_origin = _TEST_ORIGIN
-        elif acao_probe == "*":
-            # Wildcard * does NOT verify per security mandate
-            confirmed = False
-        else:
-            # 3. Probe Request with Origin: null
-            probe_null = self.send_request(
+        for candidate_origin in origins_to_test:
+            probe_resp = self.send_request(
                 target_url,
                 method="GET",
                 headers={
-                    "Origin": _NULL_ORIGIN,
+                    "Origin": candidate_origin,
                     "Access-Control-Request-Method": "GET",
                 },
             )
-            acao_null = probe_null.header("access-control-allow-origin").strip().lower()
-            acac_null = probe_null.header("access-control-allow-credentials").strip().lower()
+            if probe_resp.status == 0 or probe_resp.error:
+                continue
 
-            if acao_null == "null" and acac_null == "true":
+            acao_probe = probe_resp.header("access-control-allow-origin").strip()
+            acao_probe_lower = acao_probe.lower()
+            acac_probe = probe_resp.header("access-control-allow-credentials").strip().lower()
+
+            # Wildcard * never verifies; dynamic reflection must differ from baseline and include credentials=true
+            if acao_probe == "*":
+                continue
+            if (
+                acao_probe_lower == candidate_origin.lower()
+                and acao_probe_lower != base_acao_lower
+                and acac_probe == "true"
+            ):
                 confirmed = True
-                verified_origin = "null"
-                probe_origin = probe_null
+                verified_origin = candidate_origin
+                verified_resp = probe_resp
+                break
 
-        if confirmed:
-            base_acao = baseline.header("access-control-allow-origin") or "<none>"
+        if confirmed and verified_resp is not None:
+            base_acao_display = base_acao or "<none>"
             self.package_proof(
                 finding=finding,
                 request_info={
@@ -108,15 +133,15 @@ class CORSValidator(BaseValidator):
                     "verification_type": "differential_cors_origin_reflection",
                 },
                 response_info={
-                    "status": probe_origin.status,
-                    "access_control_allow_origin": probe_origin.header("access-control-allow-origin"),
-                    "access_control_allow_credentials": probe_origin.header("access-control-allow-credentials"),
-                    "baseline_acao": base_acao,
+                    "status": verified_resp.status,
+                    "access_control_allow_origin": verified_resp.header("access-control-allow-origin"),
+                    "access_control_allow_credentials": verified_resp.header("access-control-allow-credentials"),
+                    "baseline_acao": base_acao_display,
                 },
                 observed_delta=(
                     f"Differential CORS verification confirmed: Origin '{verified_origin}' "
-                    f"was reflected in Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true. "
-                    f"Baseline request without Origin header returned: '{base_acao}'."
+                    f"was dynamically reflected in Access-Control-Allow-Origin with Access-Control-Allow-Credentials: true. "
+                    f"Baseline request without Origin header returned: '{base_acao_display}'."
                 ),
                 extra={
                     "origin_tested": verified_origin,

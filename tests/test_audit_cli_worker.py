@@ -40,9 +40,9 @@ def test_callback_signal_thread_safety_and_emit():
     assert received == ["event1"]
 
 
-def test_ripper_worker_immediate_cancel():
+def test_ripper_worker_immediate_cancel(tmp_path):
     """Verify worker halts cleanly when cancelled before execution starts."""
-    settings = RipperSettings(url="https://example.com")
+    settings = RipperSettings(url="https://example.com", output_dir=str(tmp_path))
     worker = RipperWorker(settings)
     worker.cancel()
 
@@ -54,10 +54,11 @@ def test_ripper_worker_immediate_cancel():
     assert worker.report is None
 
 
-def test_ripper_worker_multi_target_merging_no_attribute_error():
+def test_ripper_worker_multi_target_merging_no_attribute_error(tmp_path):
     """Verify multi-target crawl merging does not fail with AttributeError."""
     settings = RipperSettings(
         url="https://target1.com",
+        output_dir=str(tmp_path),
         multi_targets=["https://target2.com"],
         scan_secrets=False,
         scan_headers=False,
@@ -163,7 +164,7 @@ def test_multi_target_exit_code_priority(tmp_path):
     with patch("app.worker.RipperWorker.run", mock_run):
         url_file = tmp_path / "urls.txt"
         url_file.write_text("https://target1.com\nhttps://target2.com\n", encoding="utf-8")
-        exit_code = run_cli(["--urls", str(url_file), "-q"])
+        exit_code = run_cli(["--urls", str(url_file), "--out-dir", str(tmp_path / "out"), "-q"])
         assert exit_code == 2, f"Expected code 2 (Critical priority) but got {exit_code}"
 
 

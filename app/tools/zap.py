@@ -22,8 +22,10 @@ import os
 import platform
 import re
 import shutil
+import signal
 import ssl
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -38,6 +40,8 @@ logger = logging.getLogger("webripper.zap")
 # Standard OWASP ZAP installation paths across Windows and Linux
 COMMON_ZAP_PATHS = [
     # Windows
+    r"C:\Program Files\ZAP\Zed Attack Proxy\zap.bat",
+    r"C:\Program Files (x86)\ZAP\Zed Attack Proxy\zap.bat",
     r"C:\Program Files\OWASP\Zed Attack Proxy\zap.bat",
     r"C:\Program Files (x86)\OWASP\Zed Attack Proxy\zap.bat",
     os.path.expandvars(r"%LOCALAPPDATA%\Programs\ZAP\zap.bat"),
@@ -145,6 +149,21 @@ class ZAPManager:
 
         return None
 
+    def _infer_installed_version(self, binary_path: str) -> str:
+        """Infer ZAP version from binary filename or sibling zap-*.jar without spawning JVM."""
+        m = re.search(r"zap[-_]?(\d+\.\d+(?:\.\d+)?)", os.path.basename(binary_path), re.IGNORECASE)
+        if m:
+            return m.group(1)
+        try:
+            parent = Path(binary_path).resolve().parent
+            for jar in parent.glob("zap-*.jar"):
+                jm = re.search(r"zap[-_]?(\d+\.\d+(?:\.\d+)?)", jar.name, re.IGNORECASE)
+                if jm:
+                    return jm.group(1)
+        except Exception:
+            pass
+        return ""
+
     def detect_zap(self) -> Dict[str, Any]:
         """Detect if OWASP ZAP is installed on the machine."""
         binary = self.find_zap_binary()
@@ -152,26 +171,28 @@ class ZAPManager:
             return {
                 "installed": True,
                 "path": binary,
-                "type": "binary",
+                "type": "jar" if binary.lower().endswith(".jar") else "binary",
+                "version": self._infer_installed_version(binary),
             }
         return {
             "installed": False,
             "path": None,
             "type": None,
+            "version": None,
         }
 
     def probe_zap(self, port: int) -> Tuple[bool, bool]:
         """
         Probe given port to determine if it is open and running an unlocked ZAP instance.
 
-        Calls http://127.0.0.1:<port>/JSON/core/view/version/ using a clean urllib opener.
+        Calls http://<self.host>:<port>/JSON/core/view/version/ using a clean urllib opener.
         Returns:
             (is_open, is_unlocked_zap):
             - (True, True): 200 OK and response contains "version" -> accessible ZAP daemon.
             - (True, False): 401/403 (locked by API key) or other response -> port open, but not unlocked ZAP.
             - (False, False): connection refused or unreachable -> port closed.
         """
-        url = f"http://127.0.0.1:{port}/JSON/core/view/version/"
+        url = f"http://{self.host}:{port}/JSON/core/view/version/"
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(
             url,
@@ -229,7 +250,7 @@ class ZAPManager:
         query = ""
         if params:
             query = "?" + urllib.parse.urlencode(params)
-        url = f"http://127.0.0.1:{self.port}{endpoint}{query}"
+        url = f"http://{self.host}:{self.port}{endpoint}{query}"
 
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         req = urllib.request.Request(
@@ -249,10 +270,10 @@ class ZAPManager:
             logger.debug("ZAP API call error on %s: %s", endpoint, exc)
             return {}
 
-    def _check_and_setup_burp_chaining(self) -> bool:
+    def _check_and_setup_burp_chaining(self, apply_live: bool = True) -> bool:
         """
         Check if Burp Suite proxy is actively running on 127.0.0.1:8080.
-        If active, sets burp_chaining flag, logs notification, and configures upstream proxy.
+        If active, sets burp_chaining flag, logs notification, and optionally configures upstream proxy via API.
         """
         burp_active = False
         try:
@@ -265,27 +286,28 @@ class ZAPManager:
         if burp_active:
             msg1 = "[ZAP] Active Burp Suite proxy detected on 127.0.0.1:8080 — chaining ZAP upstream -> Burp."
             msg2 = "[ZAP] Note: WebRipper crawl traffic will appear in your Burp HTTP history."
-            print(msg1)
-            print(msg2)
+            print(msg1, file=sys.stderr)
+            print(msg2, file=sys.stderr)
             logger.info(msg1)
             logger.info(msg2)
 
-            # If ZAP is already responsive, dynamically configure upstream proxy via API
-            try:
-                # Network add-on endpoint (ZAP 2.12+)
-                self._call_api("/JSON/network/action/setHttpProxy/", {
-                    "host": "127.0.0.1",
-                    "port": "8080",
-                    "realm": "",
-                    "username": "",
-                    "password": "",
-                })
-                # Legacy core options endpoints
-                self._call_api("/JSON/core/action/setOptionProxyChainName/", {"String": "127.0.0.1"})
-                self._call_api("/JSON/core/action/setOptionProxyChainPort/", {"Integer": "8080"})
-                self._call_api("/JSON/core/action/setOptionUseProxyChain/", {"Boolean": "true"})
-            except Exception as e:
-                logger.debug("Failed setting live upstream proxy on ZAP: %s", e)
+            if apply_live:
+                # If ZAP is already responsive, dynamically configure upstream proxy via API
+                try:
+                    # Network add-on endpoint (ZAP 2.12+)
+                    self._call_api("/JSON/network/action/setHttpProxy/", {
+                        "host": "127.0.0.1",
+                        "port": "8080",
+                        "realm": "",
+                        "username": "",
+                        "password": "",
+                    })
+                    # Legacy core options endpoints
+                    self._call_api("/JSON/core/action/setOptionProxyChainName/", {"String": "127.0.0.1"})
+                    self._call_api("/JSON/core/action/setOptionProxyChainPort/", {"Integer": "8080"})
+                    self._call_api("/JSON/core/action/setOptionUseProxyChain/", {"Boolean": "true"})
+                except Exception as e:
+                    logger.debug("Failed setting live upstream proxy on ZAP: %s", e)
 
         return burp_active
 
@@ -304,7 +326,7 @@ class ZAPManager:
 
         if is_open and is_unlocked:
             self.port = target_port
-            self.proxy_url = f"http://127.0.0.1:{target_port}"
+            self.proxy_url = f"http://{self.host}:{target_port}"
             self._owns_daemon = False
             self._check_and_setup_burp_chaining()
             logger.info("Reusing existing unlocked OWASP ZAP daemon on port %d", self.port)
@@ -321,7 +343,7 @@ class ZAPManager:
             is_open_fb, is_unlocked_fb = self.probe_zap(fallback_port)
             if is_open_fb and is_unlocked_fb:
                 self.port = fallback_port
-                self.proxy_url = f"http://127.0.0.1:{fallback_port}"
+                self.proxy_url = f"http://{self.host}:{fallback_port}"
                 self._owns_daemon = False
                 self._check_and_setup_burp_chaining()
                 logger.info("Reusing existing unlocked OWASP ZAP daemon on fallback port %d", self.port)
@@ -335,7 +357,7 @@ class ZAPManager:
 
         # target_port is free -> spawn daemon
         self.port = target_port
-        self.proxy_url = f"http://127.0.0.1:{target_port}"
+        self.proxy_url = f"http://{self.host}:{target_port}"
         self._owns_daemon = True
 
         zap_binary = self.find_zap_binary()
@@ -344,15 +366,21 @@ class ZAPManager:
                 "OWASP ZAP binary not found. Please install ZAP or place zap.bat/zap.sh in PATH or tools directory."
             )
 
-        # Check upstream Burp chaining before assembling CLI command
-        self._check_and_setup_burp_chaining()
+        # Check upstream Burp chaining before assembling CLI command (skip live API calls before daemon starts)
+        try:
+            self._check_and_setup_burp_chaining(apply_live=False)
+        except TypeError:
+            # Support monkeypatched mocks with zero arguments
+            self._check_and_setup_burp_chaining()
 
-        # Assemble command: pass -Xmx512m explicitly on the command line.
-        # On Linux/macOS, zap.sh explicitly parses $@ for -Xmx*, overrides its internal
-        # 1/4 host RAM calculation (QMEM, which allocates ~2GB on an 8GB system), and strips
-        # the flag before launching the underlying Java process.
-        # Passing -Xmx512m as a CLI argument ensures the memory cap sticks.
-        if zap_binary.lower().endswith(".jar"):
+        # Assemble command:
+        # - For .jar: pass -Xmx512m to java directly.
+        # - For .bat/.cmd on Windows: zap.bat forwards %* straight to zap.jar, so -Xmx512m must NOT be passed
+        #   as a ZAP CLI flag; it is supplied via env["jvmopts"] / JAVA_OPTS / _JAVA_OPTIONS, and invoked via cmd.exe /c.
+        # - For zap.sh / native binaries: zap.sh strips -Xmx* into JVM flags.
+        lower_bin = zap_binary.lower()
+        is_win = platform.system() == "Windows"
+        if lower_bin.endswith(".jar"):
             java_bin = shutil.which("java") or "java"
             cmd = [
                 java_bin,
@@ -360,16 +388,28 @@ class ZAPManager:
                 "-jar",
                 zap_binary,
                 "-daemon",
-                "-host", "127.0.0.1",
+                "-host", self.host,
                 "-port", str(self.port),
                 "-config", "api.disablekey=true",
             ]
+        elif lower_bin.endswith((".bat", ".cmd")):
+            base_args = [
+                zap_binary,
+                "-daemon",
+                "-host", self.host,
+                "-port", str(self.port),
+                "-config", "api.disablekey=true",
+            ]
+            if is_win:
+                cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/c"] + base_args
+            else:
+                cmd = base_args
         else:
             cmd = [
                 zap_binary,
                 "-Xmx512m",
                 "-daemon",
-                "-host", "127.0.0.1",
+                "-host", self.host,
                 "-port", str(self.port),
                 "-config", "api.disablekey=true",
             ]
@@ -389,18 +429,18 @@ class ZAPManager:
         env["_JAVA_OPTIONS"] = "-Xmx512m"
         env["jvmopts"] = "-Xmx512m"
 
-        creationflags = 0
-        if platform.system() == "Windows":
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        popen_kwargs: Dict[str, Any] = {
+            "env": env,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if is_win:
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        else:
+            popen_kwargs["start_new_session"] = True
 
-        logger.info("Spawning OWASP ZAP daemon on 127.0.0.1:%d...", self.port)
-        self._process = subprocess.Popen(
-            cmd,
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-        )
+        logger.info("Spawning OWASP ZAP daemon on %s:%d...", self.host, self.port)
+        self._process = subprocess.Popen(cmd, **popen_kwargs)
 
         # Poll version endpoint until responsive
         start_time = time.time()
@@ -421,11 +461,11 @@ class ZAPManager:
 
     def fetch_ca_certificate(self, timeout: float = 5.0) -> Tuple[bool, str]:
         """
-        Fetch the OWASP ZAP root CA certificate from http://127.0.0.1:<port>/OTHER/core/other/rootcert/
+        Fetch the OWASP ZAP root CA certificate from http://<self.host>:<port>/OTHER/core/other/rootcert/
         and convert it to PEM format so Python/Playwright can trust it.
         Saves to self.ca_cert_path and sets up environment proxies.
         """
-        cert_url = f"http://127.0.0.1:{self.port}/OTHER/core/other/rootcert/"
+        cert_url = f"http://{self.host}:{self.port}/OTHER/core/other/rootcert/"
         try:
             req = urllib.request.Request(
                 cert_url,
@@ -744,15 +784,8 @@ class ZAPManager:
                     try:
                         self._process.wait(timeout=timeout)
                     except subprocess.TimeoutExpired:
-                        logger.warning("ZAP daemon did not terminate within %0.1fs, killing process...", timeout)
-                        try:
-                            self._process.terminate()
-                            self._process.wait(timeout=2.0)
-                        except Exception:
-                            try:
-                                self._process.kill()
-                            except Exception:
-                                pass
+                        logger.warning("ZAP daemon did not terminate within %0.1fs, killing process tree...", timeout)
+                        self._kill_process_tree(self._process)
                     finally:
                         self._process = None
                 else:
@@ -766,6 +799,37 @@ class ZAPManager:
                 self._owns_daemon = False
         finally:
             self.unset_environment_proxies()
+
+    @staticmethod
+    def _kill_process_tree(proc: subprocess.Popen) -> None:
+        """Force-terminate a ZAP daemon process and all child processes (e.g. cmd.exe -> java.exe)."""
+        pid = getattr(proc, "pid", None)
+        if platform.system() == "Windows":
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        capture_output=True,
+                        timeout=5,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    )
+                except Exception:
+                    pass
+        else:
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except Exception:
+                    pass
+
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 class ZAPSessionContext:

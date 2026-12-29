@@ -16,18 +16,31 @@ from urllib.parse import urljoin, urlparse
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
 
-_RE_FORM = re.compile(r"<form\b[^>]*>(.*?)</form>", re.IGNORECASE | re.DOTALL)
-_RE_ACTION = re.compile(r"""action\s*=\s*(?:['"]([^'"]+)['"]|([^\s>]+))""", re.IGNORECASE)
-_RE_METHOD = re.compile(r"""method\s*=\s*(?:['"]([^'"]+)['"]|([^\s>]+))""", re.IGNORECASE)
+_RE_FORM = re.compile(r"<form\b([^>]*)>(.*?)</form>", re.IGNORECASE | re.DOTALL)
+_RE_ACTION = re.compile(r"""(?<![\w-])action\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+_RE_METHOD = re.compile(r"""(?<![\w-])method\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 _RE_INPUT = re.compile(r"<input\b([^>]*)>", re.IGNORECASE)
-_RE_TYPE = re.compile(r"""type\s*=\s*(?:['"]([^'"]+)['"]|([^\s>]+))""", re.IGNORECASE)
-_RE_NAME = re.compile(r"""name\s*=\s*(?:['"]([^'"]+)['"]|([^\s>]+))""", re.IGNORECASE)
-_RE_VALUE = re.compile(r"""value\s*=\s*(?:['"]([^'"]+)['"]|([^\s>]+))""", re.IGNORECASE)
-_RE_AUTOCOMPLETE = re.compile(r"""autocomplete\s*=\s*(?:['"]([^'"]+)['"]|([^\s>]+))""", re.IGNORECASE)
+_RE_TYPE = re.compile(r"""(?<![\w-])type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+_RE_NAME = re.compile(r"""(?<![\w-])name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+_RE_VALUE = re.compile(r"""(?<![\w-])value\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+_RE_AUTOCOMPLETE = re.compile(r"""(?<![\w-])autocomplete\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 
-_CSRF_NAMES = {"csrf", "csrftoken", "csrf_token", "_csrf", "xsrf", "xsrf_token",
-               "_token", "authenticity_token", "nonce", "__requestverificationtoken",
-               "anti-forgery", "antiforgery"}
+_CSRF_NAMES = {
+    "csrf", "csrftoken", "csrf_token", "_csrf", "_csrf_token", "csrf-token",
+    "csrfmiddlewaretoken", "xsrf", "xsrf_token", "_token",
+    "authenticity_token", "nonce", "__requestverificationtoken",
+    "anti-forgery", "antiforgery",
+}
+
+
+def _extract_attr(pattern: re.Pattern, text: str, default: str = "") -> str:
+    m = pattern.search(text)
+    if not m:
+        return default
+    for g in m.groups():
+        if g is not None:
+            return g
+    return default
 
 
 class FormScanner(BaseScanner):
@@ -43,7 +56,15 @@ class FormScanner(BaseScanner):
 
     def scan(self) -> ScanResult:
         start = time.time()
-        html_files = self._get_downloaded_files(extensions=(".html", ".htm", ".php", ".asp", ".aspx", ".jsp"))
+        html_exts = (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")
+        html_files = []
+        for f in self._get_downloaded_files():
+            lower_lp = f.local_path.lower()
+            ct = (getattr(f, "content_type", "") or "").lower()
+            url_path = urlparse(getattr(f, "url", "") or "").path.lower()
+            if lower_lp.endswith(html_exts) or "text/html" in ct or url_path.endswith(html_exts):
+                html_files.append(f)
+
         self._log(f"Scanning {len(html_files)} HTML files for form vulnerabilities...")
 
         for f in html_files:
@@ -63,12 +84,11 @@ class FormScanner(BaseScanner):
 
         for form_match in _RE_FORM.finditer(html):
             form_html = form_match.group(0)
-            form_body = form_match.group(1)
+            form_attrs = form_match.group(1)
+            form_body = form_match.group(2)
 
-            action_m = _RE_ACTION.search(form_html)
-            method_m = _RE_METHOD.search(form_html)
-            action = ((action_m.group(1) or action_m.group(2)) if action_m else "") or ""
-            method = ((method_m.group(1) or method_m.group(2)) if method_m else "GET").upper()
+            action = _extract_attr(_RE_ACTION, form_attrs, "")
+            method = (_extract_attr(_RE_METHOD, form_attrs, "GET") or "GET").upper()
 
             inputs = _RE_INPUT.findall(form_body)
             has_password = False
@@ -77,18 +97,15 @@ class FormScanner(BaseScanner):
             hidden_fields = []
 
             for inp_attrs in inputs:
-                type_m = _RE_TYPE.search(inp_attrs)
-                name_m = _RE_NAME.search(inp_attrs)
-                value_m = _RE_VALUE.search(inp_attrs)
-                inp_type = ((type_m.group(1) or type_m.group(2)) if type_m else "text").lower()
-                inp_name = ((name_m.group(1) or name_m.group(2)) if name_m else "").lower()
-                inp_value = (value_m.group(1) or value_m.group(2)) if value_m else ""
+                inp_type = (_extract_attr(_RE_TYPE, inp_attrs, "text") or "text").lower()
+                inp_name = _extract_attr(_RE_NAME, inp_attrs, "").lower()
+                inp_value = _extract_attr(_RE_VALUE, inp_attrs, "")
 
                 if inp_type == "password":
                     has_password = True
-                    ac = _RE_AUTOCOMPLETE.search(inp_attrs)
-                    ac_val = (ac.group(1) or ac.group(2)).lower() if ac else ""
-                    if not ac or ac_val not in ("off", "new-password", "current-password"):
+                    ac_present = _RE_AUTOCOMPLETE.search(inp_attrs) is not None
+                    ac_val = _extract_attr(_RE_AUTOCOMPLETE, inp_attrs, "").lower()
+                    if not ac_present or ac_val not in ("off", "new-password", "current-password"):
                         self._add_finding(Finding(
                             severity=Severity.LOW,
                             category="forms",
@@ -111,7 +128,7 @@ class FormScanner(BaseScanner):
                 if inp_type == "hidden":
                     if inp_name in _CSRF_NAMES:
                         has_csrf = True
-                    elif inp_value and len(inp_value) > 3:
+                    elif len(inp_value) >= 1:
                         hidden_fields.append((inp_name, inp_value))
 
             # CSRF check (POST forms without CSRF token)
@@ -137,7 +154,7 @@ class FormScanner(BaseScanner):
             full_action = urljoin(url, action) if action else url
 
             # Login over HTTP
-            if has_password and urlparse(full_action).scheme == "http":
+            if has_password and urlparse(full_action).scheme.lower() == "http":
                 self._add_finding(Finding(
                     severity=Severity.CRITICAL,
                     category="forms",
@@ -154,8 +171,8 @@ class FormScanner(BaseScanner):
                     },
                 ))
 
-            # External form action
-            if action and "://" in action:
+            # External form action (including protocol-relative //evil.org)
+            if action and ("://" in action or action.startswith("//")):
                 action_host = urlparse(action).hostname or ""
                 if action_host and target_host and action_host.lower() != target_host.lower():
                     self._add_finding(Finding(

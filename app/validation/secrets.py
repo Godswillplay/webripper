@@ -85,22 +85,40 @@ class SecretsValidator(BaseValidator):
     name = "secrets"
 
     def can_validate(self, finding: Finding) -> bool:
-        """Match secret and credential candidate findings."""
-        title = finding.title.lower()
-        desc = finding.description.lower()
-        cat = finding.category.lower()
+        """Match secret and credential candidate findings, excluding non-secret categories and INFO example credentials."""
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        cat = (finding.category or "").lower()
+        if cat in (
+            "cookies", "vulns", "forms", "endpoints", "javascript",
+            "headers", "paths", "exposed_files", "cors", "graphql",
+            "llmapp", "mcptarget", "emails", "tech", "scenarios", "waf",
+        ):
+            return False
 
-        return (
-            cat == "secrets"
-            or "secret" in title
-            or "api key" in title
-            or "credential" in title
-            or "token" in title
-            or "private key" in title
+        conf = str(getattr(finding, "confidence", "") or "").upper()
+        pattern_name = str(meta.get("pattern_name", "") or "").lower()
+        if conf == "INFO" or "example" in pattern_name or "documentation" in pattern_name:
+            return False
+
+        title = (finding.title or "").lower()
+        if "cookie" in title:
+            return False
+
+        if cat == "secrets":
+            return True
+
+        return any(
+            isinstance(meta.get(k), str) and bool(meta.get(k).strip())
+            for k in ("secret", "token", "api_key", "credential", "password")
         )
 
     def validate(self, finding: Finding) -> Finding:
         """Validate candidate secret token against documentation bait and entropy thresholds."""
+        pattern_name = str(finding.metadata.get("pattern_name", "") or "").lower()
+        if str(getattr(finding, "confidence", "") or "").upper() == "INFO" or "example" in pattern_name:
+            finding.metadata["validation_note"] = "Skipped: informational / documentation example credential."
+            return finding
+
         token = self._extract_token(finding)
 
         if not token:
@@ -193,20 +211,36 @@ class SecretsValidator(BaseValidator):
     def _extract_token(self, finding: Finding) -> str:
         """Extract candidate secret string from finding metadata or evidence."""
         # 1. From metadata
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
         for key in ("secret", "token", "match", "api_key", "password"):
-            val = finding.metadata.get(key)
+            val = meta.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
 
         # 2. From evidence regex matches
         evidence = finding.evidence or ""
         patterns = [
+            r'-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----',  # Private Key Header
+            r'(?:https?://)?hooks\.slack\.com/services/T[0-9A-Z]{8,}/B[0-9A-Z]{8,}/[0-9a-zA-Z]{24}',  # Slack Webhook
             r'AKIA[0-9A-Z]{16}',                           # AWS Access Key ID
-            r'AIzaSy[A-Za-z0-9_-]{33}',                     # Google API Key
-            r'ghp_[A-Za-z0-9]{36}',                        # GitHub Personal Access Token
+            r'AIza[0-9A-Za-z_-]{35}',                       # Google API Key
+            r'[0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com',  # Google OAuth Client
+            r'sk_live_[0-9A-Za-z]{24,}',                    # Stripe Live Secret Key
+            r'rk_live_[0-9A-Za-z]{24,}',                    # Stripe Restricted Key
+            r'SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}',  # SendGrid API Key
+            r'gh[pousr]_[A-Za-z0-9_]{36,}',                 # GitHub Tokens (ghp_, ghs_, gho_, ghu_, ghr_)
+            r'github_pat_[A-Za-z0-9_]{22,}',                # GitHub Fine-Grained PAT
+            r'glpat-[A-Za-z0-9_-]{20,}',                    # GitLab Personal Access Token
+            r'npm_[A-Za-z0-9]{36,}',                        # NPM Token
+            r'pypi-[A-Za-z0-9_-]{32,}',                     # PyPI Token
+            r'\bkey-[0-9A-Za-z]{32}\b',                     # Mailgun API Key
+            r'\bSK[0-9a-fA-F]{32}\b',                       # Twilio API Key
+            r'\bAC[0-9a-fA-F]{32}\b',                       # Twilio Account SID
+            r'eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}',  # JWT
             r'sq0csp-[0-9A-Za-z_-]{43}',                   # Square OAuth secret
             r'xox[baprs]-[0-9A-Za-z_-]{10,48}',            # Slack Token
-            r'(?:bearer|token|key|secret)\s*[:=]\s*["\']?([A-Za-z0-9_\-\.\/+=]{16,})["\']?',  # Generic key/token
+            r'Bearer\s+([A-Za-z0-9_\-\.~\/+=]{16,})',      # Space-separated Bearer token
+            r'(?:bearer|token|api_?key|key|secret|password|passwd|auth)\s*[:=]\s*["\']?([A-Za-z0-9_\-\.~\/+=]{12,})["\']?',
         ]
         for pat in patterns:
             m = re.search(pat, evidence, re.IGNORECASE)
@@ -214,12 +248,13 @@ class SecretsValidator(BaseValidator):
                 # Return capture group if exists, else full match
                 return m.group(1) if m.groups() else m.group(0)
 
-        # 3. Fallback: line-based extraction
+        # 3. Fallback: line-based extraction for ':' and '=' assignments
         for line in evidence.splitlines():
-            if ":" in line:
-                parts = line.split(":", 1)
-                candidate = parts[1].strip().strip('"\'')
-                if len(candidate) >= 16 and " " not in candidate:
+            sep = ":" if ":" in line else ("=" if "=" in line else "")
+            if sep:
+                parts = line.split(sep, 1)
+                candidate = parts[1].strip().strip('"\';,')
+                if len(candidate) >= 12 and " " not in candidate:
                     return candidate
 
         return ""

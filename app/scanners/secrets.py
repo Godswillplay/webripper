@@ -7,10 +7,12 @@ internal IPs, and other sensitive data exposure.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import re
 import time
-from typing import List, Tuple
+from typing import List, Optional, Set, Tuple
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -25,6 +27,7 @@ _TEXT_EXTENSIONS = (
     ".env", ".config", ".cfg", ".ini", ".properties", ".map", ".md",
     ".php", ".py", ".rb", ".java", ".go", ".rs", ".sh", ".bat", ".ps1",
     ".sql", ".graphql", ".gql", ".toml",
+    ".bak", ".conf", ".log", ".pem", ".key", ".crt",
 )
 
 # Max file size to scan (500 KB for minified, 2 MB for others)
@@ -57,7 +60,7 @@ _PASSWORD_FP_CONTEXT = re.compile(
     r"""(?:validate|rules|validator|required|minlength|maxlength|"""
     r"""pattern|schema|propTypes|yup\.|zod\.|\.validate|"""
     r"""\.required|form\.|\$\(|jQuery|angular|v-model|ng-model|"""
-    r"""placeholder|label|aria-|type=|htmlFor)""",
+    r"""placeholder|label|aria-|type\s*:|htmlFor)""",
     re.IGNORECASE,
 )
 
@@ -86,22 +89,22 @@ def _build_patterns() -> List[Tuple[str, re.Pattern, Severity, str]]:
         ("GitLab Token", re.compile(r"glpat-[0-9a-zA-Z\-]{20,}"), Severity.CRITICAL, _rotate),
         ("Slack Token", re.compile(r"xox[bprs]-[0-9a-zA-Z\-]{10,}"), Severity.CRITICAL, _rotate),
         ("Slack Webhook", re.compile(r"hooks\.slack\.com/services/T[0-9A-Z]{8,}/B[0-9A-Z]{8,}/[0-9a-zA-Z]{24}"), Severity.HIGH, _rotate),
-        ("Twilio Account SID", re.compile(r"AC[0-9a-f]{32}"), Severity.HIGH, _rotate),
-        ("Twilio API Key", re.compile(r"SK[0-9a-f]{32}"), Severity.CRITICAL, _rotate),
+        ("Twilio Account SID", re.compile(r"\bAC[0-9a-f]{32}\b"), Severity.HIGH, _rotate),
+        ("Twilio API Key", re.compile(r"\bSK[0-9a-f]{32}\b"), Severity.CRITICAL, _rotate),
         ("SendGrid API Key", re.compile(r"SG\.[0-9A-Za-z\-_]{22}\.[0-9A-Za-z\-_]{43}"), Severity.CRITICAL, _rotate),
-        ("Mailgun API Key", re.compile(r"key-[0-9a-zA-Z]{32}"), Severity.CRITICAL, _rotate),
+        ("Mailgun API Key", re.compile(r"\bkey-[0-9a-zA-Z]{32}\b"), Severity.CRITICAL, _rotate),
         ("NPM Token", re.compile(r"npm_[0-9a-zA-Z]{36}"), Severity.CRITICAL, _rotate),
         ("PyPI Token", re.compile(r"pypi-[0-9a-zA-Z\-_]{50,}"), Severity.CRITICAL, _rotate),
 
         # --- Tokens & Auth (HIGH) ---
         ("JSON Web Token", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+"), Severity.HIGH, "JWTs in source code may contain sensitive claims. Verify token handling."),
         ("Bearer Token", re.compile(r"[Bb]earer\s+[A-Za-z0-9\-._~+/]{20,}=*"), Severity.HIGH, _remove),
-        ("Basic Auth", re.compile(r"[Bb]asic\s+[A-Za-z0-9+/]{20,}={0,2}"), Severity.HIGH, "Basic auth credentials are base64-encoded and easily decoded."),
+        ("Basic Auth", re.compile(r"(?:[Aa]uthorization\s*[:=]\s*['\"]?)?[Bb]asic\s+([A-Za-z0-9+/]{8,}={0,2})(?!\w)"), Severity.HIGH, "Basic auth credentials are base64-encoded and easily decoded."),
         ("Authorization Header", re.compile(r"""['"]?[Aa]uthorization['"]?\s*[:=]\s*['"](?:Bearer|Basic|Token)\s"""), Severity.HIGH, _remove),
         ("Private Key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"), Severity.CRITICAL, "Private keys must never be in client-side code. Revoke and regenerate immediately."),
 
         # --- Passwords & Secrets (HIGH) — filtered for false positives ---
-        ("Hardcoded Password", re.compile(r"""(?:password|passwd|pwd|pass|secret|api_key|apikey|api-key|access_key|auth_token)\s*[:=]\s*['"]([^'"]{4,})['"]""", re.IGNORECASE), Severity.HIGH, _remove),
+        ("Hardcoded Password", re.compile(r"""(?:password|passwd|pwd|pass|secret|api_key|apikey|api-key|access_key|auth_token)\s*[:=]\s*(?P<q>['"])(?P<val>(?:(?!(?P=q)).){4,})(?P=q)""", re.IGNORECASE), Severity.HIGH, _remove),
         ("Database Connection String", re.compile(r"(?:mysql|postgres|postgresql|mongodb|mongodb\+srv|redis|amqp|mssql)://[^\s'\"]+", re.IGNORECASE), Severity.CRITICAL, _remove),
         ("Database URL Variable", re.compile(r"""(?:DATABASE_URL|DB_URL|REDIS_URL|MONGO_URI|MONGODB_URI)\s*[:=]\s*['"][^'"]+""", re.IGNORECASE), Severity.HIGH, _remove),
 
@@ -113,9 +116,9 @@ def _build_patterns() -> List[Tuple[str, re.Pattern, Severity, str]]:
 
         # --- Information Leakage (MEDIUM/LOW) ---
         ("Internal IP Address", re.compile(r"(?<![0-9])(?:10\.[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}(?![0-9])"), Severity.LOW, _internal),
-        ("Internal/Staging URL", re.compile(r"(?:staging|internal|dev|test|local|debug|preprod)\.[a-z0-9.-]+\.[a-z]{2,}", re.IGNORECASE), Severity.MEDIUM, "Internal URLs should not be exposed in production code."),
+        ("Internal/Staging URL", re.compile(r"(?<![a-z0-9.\-])(?:staging|internal|dev|test|local|debug|preprod)\.[a-z0-9.-]+\.[a-z]{2,}", re.IGNORECASE), Severity.MEDIUM, "Internal URLs should not be exposed in production code."),
         ("Debug Mode Enabled", re.compile(r"""(?:DEBUG|DEVELOPMENT|DEV_MODE)\s*[:=]\s*(?:true|True|1|['"]true['"])"""), Severity.MEDIUM, "Ensure debug mode is disabled in production."),
-        ("TODO with Secret Reference", re.compile(r"(?:TODO|FIXME|HACK|XXX).*(?:password|secret|key|token|credential)", re.IGNORECASE), Severity.LOW, "Review and address this TODO. Remove any sensitive references."),
+        ("TODO with Secret Reference", re.compile(r"\b(?:TODO|FIXME|HACK|XXX)\b.*\b(?:password|passwd|secret|key|apikey|api_key|token|credential|credentials)\b", re.IGNORECASE), Severity.LOW, "Review and address this TODO. Remove any sensitive references."),
     ]
 
 
@@ -163,7 +166,18 @@ PATTERNS = _build_patterns()
 
 # Email pattern (handled separately due to false-positive filtering)
 _RE_EMAIL = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-_EMAIL_FP_DOMAINS = {"example.com", "example.org", "test.com", "localhost", "placeholder.com", "email.com", "domain.com", "yoursite.com", "sentry.io", "w3.org"}
+_EMAIL_FP_DOMAINS = {
+    "example.com", "example.org", "example.net", "test.com", "localhost",
+    "placeholder.com", "email.com", "domain.com", "yoursite.com",
+    "yourdomain.com", "sentry.io", "w3.org", "schema.org",
+    "jquery.com", "google.com", "github.com", "wordpress.org",
+    "wix.com", "squarespace.com", "mozilla.org",
+}
+_EMAIL_FP_PATTERNS = re.compile(
+    r"^(?:noreply|no-reply|mailer-daemon|postmaster|webmaster|user|test|foo|bar)@"
+    r"|^root@localhost$|^admin@example|^name@domain",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -171,8 +185,12 @@ _EMAIL_FP_DOMAINS = {"example.com", "example.org", "test.com", "localhost", "pla
 # ---------------------------------------------------------------------------
 
 _EXAMPLE_CREDENTIAL_PATTERNS = [
-    re.compile(r"^AKIAIOSFODNN7EXAMPLE$", re.IGNORECASE),
-    re.compile(r"^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkw"),
+    re.compile(r"AKIAIOSFODNN7EXAMPLE", re.IGNORECASE),
+    re.compile(r"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+    re.compile(r"AIzaSyDummyKeyForTesting"),
+    re.compile(r"\bgh[ps]_x{20,}\b", re.IGNORECASE),
+    re.compile(r"sk_test_" "4eC39HqLyjWDarjtT1zdp7dc"),
+    re.compile(r"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkw"),
 ]
 
 
@@ -182,6 +200,24 @@ def _is_example_credential(evidence: str) -> bool:
         if pat.search(evidence):
             return True
     return False
+
+
+def _is_valid_basic_auth(b64_token: str) -> bool:
+    """Validate that a Basic Auth token decodes to printable user:password."""
+    if not b64_token:
+        return False
+    padded = b64_token + ("=" * ((4 - len(b64_token) % 4) % 4))
+    try:
+        raw = base64.b64decode(padded, validate=True)
+        decoded = raw.decode("utf-8")
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return False
+    if ":" not in decoded:
+        return False
+    user, _pwd = decoded.split(":", 1)
+    if not user:
+        return False
+    return all(32 <= ord(ch) <= 126 for ch in decoded)
 
 
 def _is_binary(filepath: str) -> bool:
@@ -195,41 +231,63 @@ def _is_binary(filepath: str) -> bool:
 
 
 def _is_minified(filepath: str) -> bool:
-    """Check if a JS file appears to be minified (very long lines)."""
+    """Check if a JS/CSS asset appears to be minified (long lines)."""
+    clean_name = re.sub(r"__[0-9a-f]+$", "", os.path.basename(filepath).lower())
+    if not clean_name.endswith((".js", ".mjs", ".cjs", ".css")):
+        return False
     try:
+        lines: List[str] = []
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-            first_line = f.readline()
-            return len(first_line) > 5000
+            for _ in range(10):
+                line = f.readline()
+                if not line:
+                    break
+                lines.append(line)
+        if not lines:
+            return False
+        max_len = max(len(l) for l in lines)
+        avg_len = sum(len(l) for l in lines) / len(lines)
+        return max_len > 5000 or avg_len > 1000
     except (OSError, IOError):
         return False
 
 
-def _is_password_false_positive(match_text: str, full_line: str) -> bool:
+def _is_password_false_positive(
+    match_text: str,
+    full_line: str,
+    captured_value: Optional[str] = None,
+    match_span: Optional[Tuple[int, int]] = None,
+) -> bool:
     """Check if a password/secret match is a false positive."""
-    # Extract the captured value (group 1 if available)
-    # The password pattern captures the value in group 1
-    # but we receive the full match text, so parse it
-    # Find the value between quotes
-    for quote in ("'", '"'):
-        idx = match_text.rfind(quote)
-        if idx > 0:
-            start = match_text.rfind(quote, 0, idx)
-            if start >= 0:
-                value = match_text[start + 1:idx]
-                break
+    if captured_value is not None:
+        value = captured_value
     else:
-        value = match_text
+        m = re.search(r"""(['"])((?:(?!\1).)+)\1""", match_text)
+        value = m.group(2) if m else match_text
 
     # Check against known false positive values
     if value.lower().strip() in _PASSWORD_FP_VALUES:
         return True
 
-    # Check if line contains form validation context
-    if _PASSWORD_FP_CONTEXT.search(full_line):
-        return True
-
     # Variable reference, not a literal
     if value.startswith(("process.env", "os.environ", "config.", "env.", "${", "{{", "<%")):
+        return True
+
+    # Check narrow ±120 char window around the match for form validation context
+    if match_span is not None:
+        win_start = max(0, match_span[0] - 120)
+        win_end = min(len(full_line), match_span[1] + 120)
+        context_window = full_line[win_start:win_end]
+    else:
+        idx = full_line.find(match_text) if match_text else -1
+        if idx >= 0:
+            win_start = max(0, idx - 120)
+            win_end = min(len(full_line), idx + len(match_text) + 120)
+            context_window = full_line[win_start:win_end]
+        else:
+            context_window = full_line[:240]
+
+    if _PASSWORD_FP_CONTEXT.search(context_window):
         return True
 
     return False
@@ -253,6 +311,7 @@ class SecretScanner(BaseScanner):
     def scan(self) -> ScanResult:
         """Scan all downloaded text files for secret patterns."""
         start = time.time()
+        self._seen_emails: Set[str] = set()
         files = self._get_scannable_files()
         self._log(f"Scanning {len(files)} files for secrets...")
 
@@ -274,11 +333,12 @@ class SecretScanner(BaseScanner):
                 continue
             if not os.path.isfile(f.local_path):
                 continue
-            lower = f.local_path.lower()
+            base_name = os.path.basename(f.local_path).lower()
+            clean_name = re.sub(r"__[0-9a-f]+$", "", base_name)
             ct = getattr(f, "content_type", "").lower()
-            is_text_ext = any(lower.endswith(ext) for ext in _TEXT_EXTENSIONS)
+            is_text_ext = any(clean_name.endswith(ext) for ext in _TEXT_EXTENSIONS)
             is_text_ct = any(t in ct for t in ("text/", "html", "javascript", "json", "xml"))
-            has_no_ext = "." not in os.path.basename(f.local_path)
+            has_no_ext = "." not in base_name
             if not (is_text_ext or is_text_ct or has_no_ext):
                 continue
             try:
@@ -305,12 +365,29 @@ class SecretScanner(BaseScanner):
 
     def _check_line(self, line: str, filepath: str, url: str, line_num: int) -> None:
         """Check a single line against all patterns."""
+        claimed_spans: List[Tuple[int, int]] = []
+        seen_emails = getattr(self, "_seen_emails", None)
+        if seen_emails is None:
+            seen_emails = set()
+            self._seen_emails = seen_emails
+
         for pattern_name, regex, severity, remediation in PATTERNS:
             for match in regex.finditer(line):
                 evidence = match.group(0).strip()
+                m_start, m_end = match.span()
+
+                if pattern_name == "Basic Auth":
+                    if not _is_valid_basic_auth(match.group(1)):
+                        continue
+
+                # Avoid emitting generic Hardcoded Password on top of specific credentials (e.g. AWS Secret Key)
+                if pattern_name == "Hardcoded Password":
+                    if any(not (m_end <= cs or m_start >= ce) for cs, ce in claimed_spans):
+                        continue
 
                 # Check if this is a known documentation / example key
                 if _is_example_credential(evidence):
+                    claimed_spans.append((m_start, m_end))
                     self._add_finding(Finding(
                         severity=Severity.INFO,
                         category="secrets",
@@ -328,18 +405,68 @@ class SecretScanner(BaseScanner):
 
                 # Apply false-positive filtering for password patterns
                 if pattern_name == "Hardcoded Password":
-                    if _is_password_false_positive(evidence, line):
+                    captured_val = match.group("val")
+                    if _is_password_false_positive(
+                        evidence,
+                        line,
+                        captured_value=captured_val,
+                        match_span=(m_start, m_end),
+                    ):
                         continue
+
+                claimed_spans.append((m_start, m_end))
 
                 # Show the full surrounding line as context (trimmed)
                 context_line = line.strip()
                 if len(context_line) > 300:
                     # Show around the match
-                    start = max(0, match.start() - 50)
-                    end = min(len(line), match.end() + 50)
+                    start = max(0, m_start - 50)
+                    end = min(len(line), m_end + 50)
                     context_line = "..." + line[start:end].strip() + "..."
 
                 ei = _EXPLOIT_INFO.get(pattern_name, {})
+                _non_secret_patterns = frozenset({
+                    "Internal IP Address",
+                    "Internal/Staging URL",
+                    "Debug Mode Enabled",
+                    "TODO with Secret Reference",
+                    "AWS S3 Bucket",
+                    "S3 Protocol URL",
+                    "Firebase URL",
+                    "GCP Service Account",
+                    "Authorization Header",
+                    "Stripe Live Publishable Key",
+                })
+                finding_meta = {
+                    "pattern_name": pattern_name,
+                    "context": context_line,
+                    "exploit": ei.get("exploit", ""),
+                    "impact": ei.get("impact", ""),
+                    "cwe": ei.get("cwe", ""),
+                    "owasp": ei.get("owasp", ""),
+                    "time_to_exploit": ei.get("time_to_exploit", ""),
+                }
+                if pattern_name not in _non_secret_patterns:
+                    secret_val = ""
+                    if pattern_name in ("AWS Secret Key", "Basic Auth"):
+                        secret_val = (match.group(1) or "").strip()
+                    elif pattern_name == "Hardcoded Password":
+                        secret_val = (match.group("val") or "").strip()
+                    elif pattern_name == "Bearer Token":
+                        parts = evidence.split(None, 1)
+                        secret_val = parts[1].strip() if len(parts) > 1 else evidence
+                    elif pattern_name == "Database URL Variable":
+                        if "=" in evidence:
+                            secret_val = evidence.split("=", 1)[1].strip().strip("\"'")
+                        elif ":" in evidence:
+                            secret_val = evidence.split(":", 1)[1].strip().strip("\"'")
+                        else:
+                            secret_val = evidence
+                    else:
+                        secret_val = evidence
+                    if secret_val:
+                        finding_meta["secret"] = secret_val
+
                 self._add_finding(Finding(
                     severity=severity,
                     category="secrets",
@@ -350,35 +477,39 @@ class SecretScanner(BaseScanner):
                     line_number=line_num,
                     url=url,
                     remediation=remediation,
-                    metadata={
-                        "context": context_line,
-                        "exploit": ei.get("exploit", ""),
-                        "impact": ei.get("impact", ""),
-                        "cwe": ei.get("cwe", ""),
-                        "owasp": ei.get("owasp", ""),
-                        "time_to_exploit": ei.get("time_to_exploit", ""),
-                    },
+                    metadata=finding_meta,
                 ))
 
         # Email addresses (separate handling for false-positive filtering)
-        _IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".ico", ".woff", ".woff2", ".ttf", ".eot")
+        _NON_EMAIL_EXTS = (
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".ico",
+            ".woff", ".woff2", ".ttf", ".eot", ".otf", ".js", ".mjs", ".css", ".map",
+        )
         for match in _RE_EMAIL.finditer(line):
-            email = match.group(0)
-            if any(email.lower().endswith(ext) for ext in _IMG_EXTS):
+            email = match.group(0).strip(".")
+            email_lower = email.lower()
+            if any(email_lower.endswith(ext) for ext in _NON_EMAIL_EXTS):
                 continue
-            domain = email.split("@")[1].lower()
+            domain = email_lower.split("@")[1]
             if domain in _EMAIL_FP_DOMAINS:
                 continue
+            if _EMAIL_FP_PATTERNS.search(email_lower):
+                continue
+            if email_lower in seen_emails:
+                continue
+            seen_emails.add(email_lower)
+
             ei = _EXPLOIT_INFO.get("Email Address Exposed", {})
             self._add_finding(Finding(
-                severity=Severity.LOW,
-                category="secrets",
+                severity=Severity.INFO,
+                category="emails",
                 title="Email Address Exposed",
                 description=f"Email address found in {os.path.basename(filepath)}",
                 evidence=email,
                 file_path=filepath,
                 line_number=line_num,
                 url=url,
+                confidence="INFO",
                 remediation="Review whether this email should be exposed in client-side code.",
                 metadata={
                     "exploit": ei.get("exploit", ""),

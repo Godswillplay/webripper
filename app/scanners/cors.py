@@ -32,36 +32,110 @@ class CORSScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
         parsed = urlparse(self._settings.url)
-        base = f"{parsed.scheme}://{parsed.netloc}"
+        scheme = (parsed.scheme or "https").lower()
+        base = f"{scheme}://{parsed.netloc}" if parsed.netloc else ""
         host = parsed.hostname or parsed.netloc
+
+        if not base or not host:
+            self._log("No target URL/host to test for CORS")
+            return self._build_result(start, target=self._settings.url)
 
         self._log(f"Testing CORS configuration on {base}")
 
         try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(self._test_cors(base, host))
-            loop.close()
+            self._run_coro_sync(self._test_cors(base, host, scheme=scheme))
         except Exception as exc:
             self._log(f"CORS test error: {exc}")
 
         self._log(f"CORS scan complete: {len(self._findings)} findings")
         return self._build_result(start, target=base)
 
-    async def _test_cors(self, base_url: str, host: str) -> None:
-        timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
+    async def _test_cors(self, base_url: str, host: str, scheme: Optional[str] = None) -> None:
+        timeout_val = float(getattr(self._settings, "timeout", 30) or 30)
+        timeout = aiohttp.ClientTimeout(total=timeout_val)
+        delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
         connector = aiohttp.TCPConnector(ssl=False)
         headers = self._build_headers()
         proxy = self._get_proxy()
 
-        urls_to_test = [base_url]
-        captured = getattr(self._report, "captured_requests", [])
+        parsed_base = urlparse(base_url)
+        effective_scheme = (scheme or parsed_base.scheme or "https").lower()
+        target_url = (self._settings.url or "").split("#")[0]
+
+        urls_to_test: List[str] = []
+        seen_norm: set = set()
+
+        def _norm_key(u: str) -> str:
+            return u.rstrip("/")
+
+        if target_url:
+            tp = urlparse(target_url)
+            if tp.scheme.lower() in ("http", "https") and tp.netloc == parsed_base.netloc:
+                urls_to_test.append(target_url)
+                seen_norm.add(_norm_key(target_url))
+        if _norm_key(base_url) not in seen_norm:
+            urls_to_test.append(base_url)
+            seen_norm.add(_norm_key(base_url))
+
+        _static_exts = (
+            ".js", ".mjs", ".cjs", ".css", ".map",
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif",
+            ".woff", ".woff2", ".ttf", ".eot", ".otf",
+            ".pdf", ".zip", ".tar", ".gz", ".mp4", ".mp3", ".webm",
+        )
+        _api_hints = ("/api", "/v1", "/v2", "/v3", "/graphql", "/rest", "/oauth", "/auth", "/user", "/data", ".json")
+        max_cors_urls = 10
+
+        priority_candidates: List[str] = []
+        general_candidates: List[str] = []
+
+        def _consider_candidate(raw_u: object, content_type: str = "", force_priority: bool = False) -> None:
+            if not isinstance(raw_u, str) or not raw_u:
+                return
+            u = raw_u.split("?")[0].split("#")[0]
+            up = urlparse(u)
+            if up.scheme.lower() not in ("http", "https") or up.netloc != parsed_base.netloc:
+                return
+            nk = _norm_key(u)
+            if nk in seen_norm:
+                return
+            path_l = (up.path or "").lower()
+            ct_l = (content_type or "").lower()
+            if any(path_l.endswith(ext) for ext in _static_exts):
+                return
+            is_api = force_priority or ("json" in ct_l) or any(h in path_l for h in _api_hints)
+            if is_api:
+                if u not in priority_candidates:
+                    priority_candidates.append(u)
+            else:
+                if u not in general_candidates:
+                    general_candidates.append(u)
+
+        captured = getattr(self._report, "captured_requests", None) or []
         for req in captured:
-            u = req.get("url", "").split("?")[0]
-            if u and u.startswith(base_url) and u not in urls_to_test:
-                urls_to_test.append(u)
-                if len(urls_to_test) >= 4:
-                    break
+            if isinstance(req, dict):
+                _consider_candidate(req.get("url"), force_priority=True)
+
+        files = getattr(self._report, "files", None) or getattr(self._report, "downloaded_files", None) or []
+        for f in files:
+            if getattr(f, "error", ""):
+                continue
+            _consider_candidate(
+                getattr(f, "url", ""),
+                content_type=getattr(f, "content_type", "") or "",
+            )
+
+        pages = getattr(self._report, "pages", None) or []
+        for p in pages:
+            _consider_candidate(p)
+
+        for cand in priority_candidates + general_candidates:
+            if len(urls_to_test) >= max_cors_urls:
+                break
+            nk = _norm_key(cand)
+            if nk not in seen_norm:
+                seen_norm.add(nk)
+                urls_to_test.append(cand)
 
         async with aiohttp.ClientSession(
             timeout=timeout,
@@ -70,26 +144,45 @@ class CORSScanner(BaseScanner):
             max_line_size=131072,
             max_field_size=131072,
         ) as session:
-            for test_url in urls_to_test:
-                # Test 1: Arbitrary origin reflection
-                await self._test_origin(session, test_url, "https://evil-attacker.com", proxy, host)
+            for idx, test_url in enumerate(urls_to_test):
+                if idx > 0 and delay > 0:
+                    await asyncio.sleep(delay)
+
+                # Test 1: Arbitrary origin reflection (also checks wildcard + credentials)
+                arbitrary_matched = await self._test_origin(
+                    session, test_url, "https://evil-attacker.com", proxy, host, probe_type="arbitrary"
+                )
 
                 # Test 2: Null origin
-                await self._test_origin(session, test_url, "null", proxy, host)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                await self._test_origin(
+                    session, test_url, "null", proxy, host, probe_type="null"
+                )
+
+                # Short-circuit subdomain/prefix tests if arbitrary Origin is already reflected
+                if arbitrary_matched:
+                    continue
 
                 # Test 3: Subdomain of target
-                await self._test_origin(session, test_url, f"https://evil.{host}", proxy, host)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                await self._test_origin(
+                    session, test_url, f"{effective_scheme}://evil.{host}", proxy, host, probe_type="subdomain"
+                )
 
                 # Test 4: Prefix match bypass
-                await self._test_origin(session, test_url, f"https://{host}.evil.com", proxy, host)
-
-                # Test 5: Check if credentials are allowed with wildcard
-                await self._test_credentials(session, test_url, proxy)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                await self._test_origin(
+                    session, test_url, f"{effective_scheme}://{host}.evil.com", proxy, host, probe_type="prefix"
+                )
 
     async def _test_origin(
         self, session: aiohttp.ClientSession,
         url: str, origin: str, proxy: Optional[str], host: str,
-    ) -> None:
+        probe_type: str = "",
+    ) -> bool:
         try:
             test_headers = {"Origin": origin}
             async with session.get(url, headers=test_headers, proxy=proxy) as resp:
@@ -97,9 +190,19 @@ class CORSScanner(BaseScanner):
                 acac = resp.headers.get("Access-Control-Allow-Credentials", "")
 
                 if not acao:
-                    return
+                    return False
 
-                if origin == "null" and acao == "null":
+                if not probe_type:
+                    if origin == "null":
+                        probe_type = "null"
+                    elif origin == "https://evil-attacker.com":
+                        probe_type = "arbitrary"
+                    elif origin.endswith(".evil.com"):
+                        probe_type = "prefix"
+                    elif "://evil." in origin:
+                        probe_type = "subdomain"
+
+                if probe_type == "null" and acao == "null":
                     self._add_finding(Finding(
                         severity=Severity.HIGH,
                         category="cors",
@@ -122,8 +225,9 @@ class CORSScanner(BaseScanner):
                             "time_to_exploit": "~5 minutes",
                         },
                     ))
+                    return True
 
-                elif origin == "https://evil-attacker.com" and acao == origin:
+                elif probe_type == "arbitrary" and acao == origin:
                     sev = Severity.CRITICAL if acac.lower() == "true" else Severity.HIGH
                     self._add_finding(Finding(
                         severity=sev,
@@ -148,8 +252,9 @@ class CORSScanner(BaseScanner):
                             "time_to_exploit": "~5 minutes",
                         },
                     ))
+                    return True
 
-                elif origin.startswith("https://evil.") and acao == origin:
+                elif probe_type == "subdomain" and acao == origin:
                     self._add_finding(Finding(
                         severity=Severity.HIGH,
                         category="cors",
@@ -170,8 +275,9 @@ class CORSScanner(BaseScanner):
                             "time_to_exploit": "~15 minutes (requires subdomain XSS)",
                         },
                     ))
+                    return True
 
-                elif origin.endswith(".evil.com") and acao == origin:
+                elif probe_type == "prefix" and acao == origin:
                     self._add_finding(Finding(
                         severity=Severity.HIGH,
                         category="cors",
@@ -192,18 +298,20 @@ class CORSScanner(BaseScanner):
                             "time_to_exploit": "~10 minutes",
                         },
                     ))
+                    return True
 
-                # Check wildcard once per URL
-                if acao == "*" and origin == "https://evil-attacker.com":
-                    sev = Severity.HIGH if acac.lower() == "true" else Severity.MEDIUM
-                    title_suffix = " with credentials enabled" if acac.lower() == "true" else ""
+                # Check wildcard once per URL (consolidated with credentials check)
+                if acao == "*" and probe_type == "arbitrary":
+                    has_creds = acac.lower() == "true"
+                    sev = Severity.HIGH if has_creds else Severity.MEDIUM
+                    title_suffix = " with credentials enabled" if has_creds else ""
                     self._add_finding(Finding(
                         severity=sev,
                         category="cors",
                         title=f"CORS wildcard (*){title_suffix} allows any origin: {urlparse(url).path or '/'}",
                         description=(
                             "Access-Control-Allow-Origin is set to *, allowing any website to read responses."
-                            + (" Also enables Access-Control-Allow-Credentials, which is an invalid spec combination indicating severe CORS misconfiguration." if acac.lower() == "true" else "")
+                            + (" Also enables Access-Control-Allow-Credentials, which is an invalid spec combination indicating broken CORS logic." if has_creds else "")
                         ),
                         evidence=f"ACAO: * (credentials: {acac})",
                         url=url,
@@ -223,31 +331,4 @@ class CORSScanner(BaseScanner):
 
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             pass
-
-    async def _test_credentials(
-        self, session: aiohttp.ClientSession, url: str, proxy: Optional[str],
-    ) -> None:
-        """Check if wildcard ACAO is combined with Allow-Credentials."""
-        try:
-            async with session.get(url, headers={"Origin": "https://attacker.com"}, proxy=proxy) as resp:
-                acao = resp.headers.get("Access-Control-Allow-Origin", "")
-                acac = resp.headers.get("Access-Control-Allow-Credentials", "")
-                if acao == "*" and acac.lower() == "true":
-                    self._add_finding(Finding(
-                        severity=Severity.CRITICAL,
-                        category="cors",
-                        title="CORS wildcard with credentials — browser will reject but misconfigured",
-                        description="ACAO:* with ACAC:true is invalid per spec but indicates broken CORS logic.",
-                        evidence=f"ACAO: *, ACAC: true",
-                        url=url,
-                        remediation="Fix CORS implementation. Wildcard cannot be used with credentials.",
-                        metadata={
-                            "exploit": "Browsers reject this combo, but it indicates the server has broken CORS logic that likely reflects origins in other contexts.",
-                            "impact": "Indicates vulnerable CORS implementation that may be exploitable with specific Origin values",
-                            "cwe": "CWE-942",
-                            "owasp": "A05:2021 Security Misconfiguration",
-                            "time_to_exploit": "~5 minutes to test other bypasses",
-                        },
-                    ))
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-            pass
+        return False

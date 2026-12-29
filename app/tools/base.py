@@ -11,7 +11,9 @@ import io
 import os
 import platform
 import shutil
+import stat
 import subprocess
+import sys
 import zipfile
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -22,9 +24,23 @@ from ..models import Finding, Severity
 
 
 def get_tools_dir() -> Path:
-    """Return %APPDATA%/WebRipper/tools/ directory."""
-    appdata = os.environ.get("APPDATA", os.path.expanduser("~"))
-    d = Path(appdata) / "WebRipper" / "tools"
+    """Return the platform-appropriate WebRipper/tools directory."""
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            legacy = Path(appdata) / "WebRipper" / "tools"
+            if legacy.is_dir():
+                return legacy
+        base = Path(
+            os.environ.get("LOCALAPPDATA")
+            or appdata
+            or (Path.home() / "AppData" / "Local")
+        )
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    d = base / "WebRipper" / "tools"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -61,6 +77,8 @@ def _extract_zip(zip_path: Path, dest_dir: Path) -> bool:
         dest_path.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(str(zip_path), "r") as zf:
             for member in zf.infolist():
+                if stat.S_ISLNK(member.external_attr >> 16):
+                    raise RuntimeError(f"Zip Slip symlink attempt detected: {member.filename}")
                 member_dest = (dest_path / member.filename).resolve()
                 if not member_dest.is_relative_to(dest_path):
                     raise RuntimeError(f"Zip Slip attempt detected: {member.filename}")

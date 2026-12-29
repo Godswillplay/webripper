@@ -4,11 +4,11 @@
 
 WebRipper Recon 5.0 includes an offline vulnerability intelligence engine powered by an embedded SQLite database ([`app/intelligence/intel.db`](file:///c:/Users/JAI/Desktop/webripper2.0/app/intelligence/intel.db)) utilizing **Full-Text Search (FTS5)**. 
 
-The catalog contains **30,297 indexed intelligence records** curated from primary cybersecurity sources:
+The catalog contains **30,296 indexed intelligence records** curated from primary cybersecurity sources:
 - **11,835 Nuclei Community Templates**: Signatures, matchers, CVEs, and CVSS vectors.
 - **15,219 HackerOne Disclosed Reports**: Disclosed bug bounty reports with bounty amounts, programs, and writeup links.
 - **1,790 CISA Known Exploited Vulnerabilities (KEV)**: Catalog of vulnerabilities actively exploited in the wild with required remediation deadlines.
-- **1,363 Curated Scenario Canary Recipes**: Verified recipes with precise HTTP methods, paths, match regexes, and negative regexes.
+- **1,362 Curated Scenario Canary Recipes**: Verified recipes with precise HTTP methods, paths, match regexes, and negative regexes.
 - **76 Subdomain Takeover Fingerprints**: Cloud service CNAME patterns and response body fingerprints from `can-i-take-over-xyz`.
 - **14 PortSwigger Advanced Research Methodologies**: Exploitation patterns for HTTP Request Smuggling, Web Cache Poisoning, and OAuth vulnerabilities.
 
@@ -16,7 +16,7 @@ The catalog contains **30,297 indexed intelligence records** curated from primar
 
 ## 2. Database Schema Specification
 
-The intelligence database is structured into specialized relational tables and a unified FTS5 virtual table for fast full-text searching:
+The intelligence database is structured into specialized relational tables and FTS5 virtual tables for fast full-text searching:
 
 ### Table: `scenarios`
 Stores structured canary verification recipes:
@@ -40,7 +40,6 @@ CREATE TABLE scenarios (
     remediation TEXT NOT NULL
 );
 CREATE INDEX idx_scenarios_cat ON scenarios(category);
-CREATE INDEX idx_scenarios_tech ON scenarios(tech_stack);
 ```
 
 ### Table: `h1_disclosures`
@@ -78,16 +77,17 @@ CREATE TABLE cisa_kev (
 CREATE INDEX idx_cisa_vendor ON cisa_kev(vendor);
 ```
 
-### Virtual Table: `fts_intel`
-Provides SQLite FTS5 full-text indexing across all records with BM25 ranking:
+### Virtual Table: `intel_fts`
+Provides SQLite FTS5 full-text indexing across all intelligence sources with BM25 ranking (alongside `scenarios_fts` for scenario-specific FTS5 queries):
 ```sql
-CREATE VIRTUAL TABLE fts_intel USING fts5(
-    source_table UNINDEXED,
-    record_id UNINDEXED,
+CREATE VIRTUAL TABLE intel_fts USING fts5(
+    source UNINDEXED,
+    ref_id UNINDEXED,
     title,
-    tech_stack,
     content,
-    tokenize = 'porter unicode61'
+    tech_stack,
+    vuln_type,
+    cwe
 );
 ```
 
@@ -118,18 +118,18 @@ from app.intelligence.engine import ScenarioEngine
 
 engine = ScenarioEngine()
 
-# 1. Search full-text catalog
-results = engine.search("Spring Boot Actuator", limit=5)
+# 1. Unified full-text search across all intelligence datasets
+results = engine.search_unified("Spring Boot Actuator", limit=5)
 for item in results:
     print(f"[{item['source']}] {item['title']} (CWE: {item.get('cwe', 'N/A')})")
 
 # 2. Retrieve tech-targeted canary recipes
-recipes = engine.find_applicable_scenarios(["nextjs", "react"])
+recipes = engine.find_scenarios_for_tech(["nextjs", "react"])
 for r in recipes:
     print(f"Canary probe: {r.probe_method} {r.probe_path} -> checks {r.match_regex}")
 
 # 3. Check CISA KEV
-kev_matches = engine.query_cisa_kev("Apache Struts")
+kev_matches = engine.search_cisa_kev("Apache Struts")
 for cve in kev_matches:
     print(f"ACTIVE EXPLOIT: {cve['cve_id']} - {cve['vuln_name']}")
 ```

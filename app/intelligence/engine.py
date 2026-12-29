@@ -22,6 +22,7 @@ class ScenarioEngine:
     """Manages local vulnerability intelligence database."""
 
     def __init__(self, db_path: Optional[str] = None):
+        self._mem_conn: Optional[sqlite3.Connection] = None
         if db_path is None:
             # 1. Prefer bundled database shipped directly in app/intelligence/intel.db
             bundled_db = Path(__file__).resolve().parent / "intel.db"
@@ -41,6 +42,10 @@ class ScenarioEngine:
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
+        if self.db_path == ":memory:":
+            if self._mem_conn is None:
+                self._mem_conn = sqlite3.connect(":memory:", timeout=10)
+            return self._mem_conn
         conn = sqlite3.connect(self.db_path, timeout=10)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -48,18 +53,53 @@ class ScenarioEngine:
             pass  # Fallback for read-only database mounts or filesystems
         return conn
 
-    def _init_db(self) -> None:
-        """Create tables and FTS5 search index, seed with core scenarios."""
-        try:
-            conn = self._get_connection()
+    def _close_conn(self, conn: Optional[sqlite3.Connection]) -> None:
+        if conn is not None and self.db_path != ":memory:":
             try:
-                cur = conn.cursor()
-                cur.execute("SELECT 1 FROM scenarios LIMIT 1")
-                if cur.fetchone():
-                    conn.close()
-                    return
+                conn.close()
             except Exception:
                 pass
+
+    @staticmethod
+    def _build_fts_query(query: str) -> str:
+        """Tokenize and quote terms safely for SQLite FTS5 MATCH."""
+        tokens = re.findall(r"[A-Za-z0-9_]+", query or "")
+        if not tokens:
+            return ""
+        quoted = [f'"{t}"' for t in tokens]
+        stripped = (query or "").rstrip()
+        if stripped and (stripped[-1].isalnum() or stripped[-1] == "_"):
+            quoted[-1] = f"{quoted[-1]}*"
+        return " ".join(quoted)
+
+    def _init_db(self) -> None:
+        """Create tables and FTS5 search index, seed with core scenarios."""
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._get_connection()
+            cur = conn.cursor()
+
+            has_scenarios = False
+            has_scenarios_fts = False
+            has_intel_fts = False
+            try:
+                cur.execute("SELECT 1 FROM scenarios LIMIT 1")
+                has_scenarios = cur.fetchone() is not None
+            except Exception:
+                pass
+            try:
+                cur.execute("SELECT 1 FROM scenarios_fts LIMIT 1")
+                has_scenarios_fts = cur.fetchone() is not None
+            except Exception:
+                pass
+            try:
+                cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intel_fts'")
+                has_intel_fts = cur.fetchone() is not None
+            except Exception:
+                pass
+
+            if has_scenarios and has_scenarios_fts and has_intel_fts:
+                return
 
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS scenarios (
@@ -183,14 +223,31 @@ class ScenarioEngine:
                 )
             """)
 
-            # Ensure all current core scenarios are seeded/updated
-            self._seed_scenarios(conn, CORE_SCENARIOS)
+            if not has_scenarios:
+                self._seed_scenarios(conn, CORE_SCENARIOS)
+            elif not has_scenarios_fts:
+                # Legacy database migration: populate scenarios_fts from existing scenarios
+                cur.execute(
+                    "SELECT id, title, tech_stack, bounty_reference, author_insight, remediation, cwe FROM scenarios"
+                )
+                for row in cur.fetchall():
+                    try:
+                        tech_list = json.loads(row[2]) if row[2] else []
+                        tech_str = " ".join(tech_list) if isinstance(tech_list, list) else str(row[2])
+                    except Exception:
+                        tech_str = str(row[2] or "")
+                    cur.execute(
+                        "INSERT INTO scenarios_fts (id, title, tech_stack, bounty_reference, author_insight, remediation, cwe) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (row[0], row[1], tech_str, row[3], row[4], row[5], row[6]),
+                    )
             conn.commit()
-            conn.close()
         except sqlite3.OperationalError:
             pass
         except Exception:
             pass
+        finally:
+            self._close_conn(conn)
 
     def _seed_scenarios(self, conn: sqlite3.Connection, scenarios: List[ScenarioRecipe]) -> None:
         """Batch insert scenario recipes and update FTS index."""
@@ -264,10 +321,12 @@ class ScenarioEngine:
             return []
 
         conn = self._get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM scenarios")
-        rows = cur.fetchall()
-        conn.close()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM scenarios")
+            rows = cur.fetchall()
+        finally:
+            self._close_conn(conn)
 
         matched = []
         for r in rows:
@@ -288,36 +347,42 @@ class ScenarioEngine:
         limit: int = 20,
     ) -> List[ScenarioRecipe]:
         """Full-text search across bug bounty scenarios with optional tech filter."""
-        clean_query = query.strip()
+        clean_query = (query or "").strip()
         if not clean_query:
             return self.all_scenarios()[:limit]
 
+        if not any(c.isalnum() for c in clean_query):
+            return []
+
+        fts_query = self._build_fts_query(clean_query)
         conn = self._get_connection()
-        cur = conn.cursor()
-
-        sanitized = "".join(c for c in clean_query if c.isalnum() or c in (" ", "_", "-")).strip()
-        if not sanitized:
-            return self.all_scenarios()[:limit]
-        fts_query = f"{sanitized}*"
-
+        rows = []
         try:
-            cur.execute("""
-                SELECT s.* FROM scenarios s
-                JOIN scenarios_fts f ON s.id = f.id
-                WHERE scenarios_fts MATCH ?
-                ORDER BY rank
-                LIMIT ?
-            """, (fts_query, limit * 2))
-            rows = cur.fetchall()
-        except sqlite3.OperationalError:
-            cur.execute("""
-                SELECT * FROM scenarios
-                WHERE title LIKE ? OR author_insight LIKE ? OR tech_stack LIKE ?
-                LIMIT ?
-            """, (f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", limit * 2))
-            rows = cur.fetchall()
+            cur = conn.cursor()
+            if fts_query:
+                try:
+                    cur.execute("""
+                        SELECT s.* FROM scenarios s
+                        JOIN scenarios_fts f ON s.id = f.id
+                        WHERE scenarios_fts MATCH ?
+                        ORDER BY rank
+                        LIMIT ?
+                    """, (fts_query, limit * 2))
+                    rows = cur.fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
 
-        conn.close()
+            if not rows:
+                like_pat = f"%{clean_query}%"
+                cur.execute("""
+                    SELECT * FROM scenarios
+                    WHERE title LIKE ? OR author_insight LIKE ? OR tech_stack LIKE ?
+                       OR cwe LIKE ? OR bounty_reference LIKE ? OR remediation LIKE ?
+                    LIMIT ?
+                """, (like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, limit * 2))
+                rows = cur.fetchall()
+        finally:
+            self._close_conn(conn)
 
         deduped = []
         seen = set()
@@ -333,7 +398,7 @@ class ScenarioEngine:
             clean_tf = [t.lower() for t in tech_filter]
             results = [
                 r for r in results
-                if any(tf in rt or rt in tf for tf in clean_tf for rt in r.tech_stack)
+                if any(tf in rt.lower() or rt.lower() in tf for tf in clean_tf for rt in r.tech_stack)
             ]
 
         return results[:limit]
@@ -341,20 +406,24 @@ class ScenarioEngine:
     def get_by_id(self, scenario_id: str) -> Optional[ScenarioRecipe]:
         """Retrieve a single scenario by its ID."""
         conn = self._get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM scenarios WHERE id = ?", (scenario_id,))
-        row = cur.fetchone()
-        conn.close()
-        return self._row_to_recipe(row) if row else None
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM scenarios WHERE id = ?", (scenario_id,))
+            row = cur.fetchone()
+            return self._row_to_recipe(row) if row else None
+        finally:
+            self._close_conn(conn)
 
     def all_scenarios(self) -> List[ScenarioRecipe]:
         """Retrieve all registered scenarios."""
         conn = self._get_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM scenarios ORDER BY id")
-        rows = cur.fetchall()
-        conn.close()
-        return [self._row_to_recipe(r) for r in rows]
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM scenarios ORDER BY id")
+            rows = cur.fetchall()
+            return [self._row_to_recipe(r) for r in rows]
+        finally:
+            self._close_conn(conn)
 
     def search_unified(self, query: str, limit: int = 15) -> List[Dict[str, Any]]:
         """
@@ -362,69 +431,91 @@ class ScenarioEngine:
         Scenarios, Nuclei Templates, PortSwigger Research, HackerOne Disclosures,
         CISA KEV, and Subdomain Takeovers.
         """
-        clean_query = query.strip()
-        if not clean_query:
+        clean_query = (query or "").strip()
+        if not clean_query or not any(c.isalnum() for c in clean_query):
             return []
 
+        fts_query = self._build_fts_query(clean_query)
         conn = self._get_connection()
-        cur = conn.cursor()
-        sanitized = "".join(c for c in clean_query if c.isalnum() or c in (" ", "_", "-")).strip()
-        if not sanitized:
-            return self.all_scenarios()[:limit]
-        fts_query = f"{sanitized}*"
-
-        results = []
+        results: List[Dict[str, Any]] = []
         try:
-            cur.execute("""
-                SELECT source, ref_id, title, content, tech_stack, vuln_type, cwe, rank
-                FROM intel_fts
-                WHERE intel_fts MATCH ?
-                ORDER BY rank
-                LIMIT ?
-            """, (fts_query, limit))
-            for row in cur.fetchall():
-                results.append({
-                    "source": row[0],
-                    "ref_id": row[1],
-                    "title": row[2],
-                    "content": row[3],
-                    "tech_stack": row[4],
-                    "vuln_type": row[5],
-                    "cwe": row[6],
-                })
-        except Exception:
-            try:
-                cur.execute("""
-                    SELECT 'scenario', id, title, author_insight, tech_stack, category, cwe
-                    FROM scenarios
-                    WHERE title LIKE ? OR author_insight LIKE ?
-                    LIMIT 5
-                """, (f"%{clean_query}%", f"%{clean_query}%"))
-                for row in cur.fetchall():
-                    results.append({
-                        "source": row[0], "ref_id": row[1], "title": row[2],
-                        "content": row[3], "tech_stack": row[4], "vuln_type": row[5], "cwe": row[6]
-                    })
-            except Exception:
-                pass
+            cur = conn.cursor()
+            if fts_query:
+                try:
+                    cur.execute("""
+                        SELECT source, ref_id, title, content, tech_stack, vuln_type, cwe, rank
+                        FROM intel_fts
+                        WHERE intel_fts MATCH ?
+                        ORDER BY rank
+                        LIMIT ?
+                    """, (fts_query, limit))
+                    for row in cur.fetchall():
+                        results.append({
+                            "source": row[0],
+                            "ref_id": row[1],
+                            "title": row[2],
+                            "content": row[3],
+                            "tech_stack": row[4],
+                            "vuln_type": row[5],
+                            "cwe": row[6],
+                        })
+                except Exception:
+                    results = []
 
-            try:
-                cur.execute("""
-                    SELECT 'hackerone', id, title, 'Bounty: $' || bounty || ' | ' || program, tech_stack, vuln_type, cwe
-                    FROM h1_disclosures
-                    WHERE title LIKE ? OR program LIKE ?
-                    LIMIT 5
-                """, (f"%{clean_query}%", f"%{clean_query}%"))
-                for row in cur.fetchall():
-                    results.append({
-                        "source": row[0], "ref_id": row[1], "title": row[2],
-                        "content": row[3], "tech_stack": row[4], "vuln_type": row[5], "cwe": row[6]
-                    })
-            except Exception:
-                pass
+            if not results:
+                like_pat = f"%{clean_query}%"
+                per_table = max(3, limit // 3)
+                fallback_queries = [
+                    (
+                        "SELECT 'scenario', id, title, author_insight, tech_stack, category, cwe "
+                        "FROM scenarios WHERE title LIKE ? OR author_insight LIKE ? OR cwe LIKE ? OR tech_stack LIKE ? LIMIT ?",
+                        (like_pat, like_pat, like_pat, like_pat, per_table),
+                    ),
+                    (
+                        "SELECT 'hackerone', id, title, 'Bounty: $' || bounty || ' | ' || program, tech_stack, vuln_type, cwe "
+                        "FROM h1_disclosures WHERE title LIKE ? OR program LIKE ? OR cwe LIKE ? OR vuln_type LIKE ? LIMIT ?",
+                        (like_pat, like_pat, like_pat, like_pat, per_table),
+                    ),
+                    (
+                        "SELECT 'cisa_kev', cve_id, cve_id || ': ' || vuln_name, vendor || ' ' || product || ' | ' || short_description, tech_stack, 'Known Exploited Vulnerability', cwes "
+                        "FROM cisa_kev WHERE cve_id LIKE ? OR vendor LIKE ? OR product LIKE ? OR cwes LIKE ? LIMIT ?",
+                        (like_pat, like_pat, like_pat, like_pat, per_table),
+                    ),
+                    (
+                        "SELECT 'nuclei', id, 'Nuclei: ' || name, description, tech_stack, severity, cwe "
+                        "FROM nuclei_templates WHERE id LIKE ? OR name LIKE ? OR description LIKE ? OR cwe LIKE ? LIMIT ?",
+                        (like_pat, like_pat, like_pat, like_pat, per_table),
+                    ),
+                    (
+                        "SELECT 'portswigger', id, title, attack_vector, tech_stack, category, cwe "
+                        "FROM portswigger_research WHERE title LIKE ? OR attack_vector LIKE ? OR cwe LIKE ? LIMIT ?",
+                        (like_pat, like_pat, like_pat, per_table),
+                    ),
+                    (
+                        "SELECT 'takeover', service, 'Subdomain Takeover Target: ' || service, fingerprint, cnames, 'Subdomain Takeover', 'CWE-284' "
+                        "FROM takeovers WHERE service LIKE ? OR cnames LIKE ? OR fingerprint LIKE ? LIMIT ?",
+                        (like_pat, like_pat, like_pat, per_table),
+                    ),
+                ]
+                for sql, params in fallback_queries:
+                    try:
+                        cur.execute(sql, params)
+                        for row in cur.fetchall():
+                            results.append({
+                                "source": row[0],
+                                "ref_id": row[1],
+                                "title": row[2],
+                                "content": row[3],
+                                "tech_stack": row[4],
+                                "vuln_type": row[5],
+                                "cwe": row[6],
+                            })
+                    except Exception:
+                        pass
+        finally:
+            self._close_conn(conn)
 
-        conn.close()
-        return results
+        return results[:limit]
 
     def search_nuclei(self, query: str, severity: Optional[str] = None, limit: int = 10) -> List[Dict[str, Any]]:
         """Search Nuclei community templates catalog."""
@@ -459,7 +550,7 @@ class ScenarioEngine:
         except Exception:
             return []
         finally:
-            conn.close()
+            self._close_conn(conn)
 
     def search_portswigger(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
         """Search PortSwigger Web Security Research & Academy methodologies."""
@@ -484,7 +575,7 @@ class ScenarioEngine:
         except Exception:
             return []
         finally:
-            conn.close()
+            self._close_conn(conn)
 
     def search_hackerone(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
         """Search HackerOne bug bounty reports."""
@@ -510,7 +601,7 @@ class ScenarioEngine:
         except Exception:
             return []
         finally:
-            conn.close()
+            self._close_conn(conn)
 
     def search_cisa_kev(self, query: str, limit: int = 10, include_description: bool = False) -> List[Dict[str, Any]]:
         """Search CISA Known Exploited Vulnerabilities catalog.
@@ -543,7 +634,7 @@ class ScenarioEngine:
                 """, (f"%{clean_query}%", f"%{clean_query}%", f"%{clean_query}%", limit * 4))
 
             rows = cur.fetchall()
-            token_pattern = re.compile(rf"\b{re.escape(clean_query)}\b", re.IGNORECASE)
+            token_pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(clean_query)}(?![A-Za-z0-9_])", re.IGNORECASE)
 
             results = []
             for r in rows:
@@ -577,7 +668,7 @@ class ScenarioEngine:
         except Exception:
             return []
         finally:
-            conn.close()
+            self._close_conn(conn)
 
     def get_takeovers(self) -> List[Dict[str, Any]]:
         """Retrieve all subdomain takeover fingerprints."""
@@ -599,12 +690,11 @@ class ScenarioEngine:
         except Exception:
             return []
         finally:
-            conn.close()
+            self._close_conn(conn)
 
     def stats(self) -> Dict[str, Any]:
         """Return counts of all indexed security intelligence artifacts."""
         conn = self._get_connection()
-        cur = conn.cursor()
         counts: Dict[str, Any] = {
             "version": "5.0",
             "scenarios": 0,
@@ -615,16 +705,19 @@ class ScenarioEngine:
             "takeovers": 0,
             "total_records": 0,
         }
-        for table in ("scenarios", "h1_disclosures", "cisa_kev", "nuclei_templates", "portswigger_research", "takeovers"):
-            try:
-                cur.execute(f"SELECT COUNT(*) FROM {table}")
-                row = cur.fetchone()
-                val = row[0] if row else 0
-                counts[table] = val
-                counts["total_records"] += val
-            except Exception:
-                pass
-        conn.close()
+        try:
+            cur = conn.cursor()
+            for table in ("scenarios", "h1_disclosures", "cisa_kev", "nuclei_templates", "portswigger_research", "takeovers"):
+                try:
+                    cur.execute(f"SELECT COUNT(*) FROM {table}")
+                    row = cur.fetchone()
+                    val = row[0] if row else 0
+                    counts[table] = val
+                    counts["total_records"] += val
+                except Exception:
+                    pass
+        finally:
+            self._close_conn(conn)
         return counts
 
 

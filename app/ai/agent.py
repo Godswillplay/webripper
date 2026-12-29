@@ -31,65 +31,80 @@ Rules:
 """
 
 
-def _extract_action_data(response: str) -> Tuple[Optional[Dict[str, Any]], str]:
-    """Extract action JSON and thought text from LLM response, handling markdown fences and nested structures."""
-    thought = ""
-    if "Action:" in response:
-        thought = response.split("Action:")[0].replace("Thought:", "").strip()
-    elif "Thought:" in response:
-        parts = response.split("Thought:", 1)[1]
-        thought = parts.split("```")[0].strip()
+def _strip_think_blocks(response: str) -> str:
+    """Remove reasoning <think>...</think> blocks emitted by local reasoning models."""
+    if not response:
+        return ""
+    return re.sub(r"<think>[\s\S]*?</think>", "", response, flags=re.IGNORECASE).strip()
 
-    # 1. Search for markdown code blocks first
-    code_match = re.search(r'```(?:json)?\s*(\{[\s\S]*?\})\s*```', response)
-    candidate_text = ""
-    if code_match:
-        candidate_text = code_match.group(1).strip()
-    else:
-        # 2. Search after Action:
-        act_match = re.search(r'Action:\s*(\{[\s\S]*)', response)
-        if act_match:
-            candidate_text = act_match.group(1).strip()
-        else:
-            # 3. Search for any JSON object containing "tool"
-            raw_match = re.search(r'(\{[\s\S]*?"tool"[\s\S]*\})', response)
-            if raw_match:
-                candidate_text = raw_match.group(1).strip()
 
-    if not candidate_text:
-        return None, thought
-
-    # Balanced brace parser to extract complete JSON object respecting strings and escapes
+def _parse_first_tool_json(candidate_text: str) -> Optional[Dict[str, Any]]:
+    """Parse the first balanced JSON object containing a non-empty 'tool' field."""
+    start_idx = candidate_text.find("{")
+    if start_idx == -1:
+        return None
     brace_count = 0
     extracted_json = ""
     in_string = False
     escape = False
-    for char in candidate_text:
+    for char in candidate_text[start_idx:]:
         extracted_json += char
         if escape:
             escape = False
             continue
-        if char == '\\':
+        if char == "\\":
             escape = True
             continue
         if char == '"':
             in_string = not in_string
             continue
         if not in_string:
-            if char == '{':
+            if char == "{":
                 brace_count += 1
-            elif char == '}':
+            elif char == "}":
                 brace_count -= 1
-                if brace_count == 0 and extracted_json.strip().startswith('{'):
+                if brace_count == 0:
                     break
-
-    if extracted_json:
+    if brace_count == 0 and extracted_json:
         try:
             data = json.loads(extracted_json)
-            if isinstance(data, dict) and "tool" in data:
-                return data, thought
+            if isinstance(data, dict) and isinstance(data.get("tool"), str) and data["tool"].strip():
+                return data
         except Exception:
             pass
+    return None
+
+
+def _extract_action_data(response: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Extract action JSON and thought text from LLM response, handling <think> blocks, markdown fences, and nested structures."""
+    cleaned = _strip_think_blocks(response)
+    thought = ""
+    if "Action:" in cleaned:
+        thought = cleaned.split("Action:", 1)[0].replace("Thought:", "").strip()
+    elif "Thought:" in cleaned:
+        parts = cleaned.split("Thought:", 1)[1]
+        thought = parts.split("```")[0].strip()
+
+    # 1. Prioritize Action: clauses (inline JSON or fenced block immediately after Action:)
+    for act_match in re.finditer(r"Action:\s*(?:```(?:json)?\s*)?(\{[\s\S]*)", cleaned):
+        parsed = _parse_first_tool_json(act_match.group(1))
+        if parsed is not None:
+            return parsed, thought
+
+    # 2. Search ALL fenced code blocks for a valid tool call object
+    for code_match in re.finditer(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned):
+        parsed = _parse_first_tool_json(code_match.group(1))
+        if parsed is not None:
+            return parsed, thought
+
+    # 3. Fallback: search any JSON object containing "tool"
+    for raw_match in re.finditer(r"\{", cleaned):
+        slice_text = cleaned[raw_match.start():]
+        if '"tool"' not in slice_text:
+            break
+        parsed = _parse_first_tool_json(slice_text)
+        if parsed is not None:
+            return parsed, thought
 
     return None, thought
 
@@ -152,6 +167,7 @@ class AIAgent:
         working_scratchpad = ""
         last_call_sig = None
         consecutive_repeat = 0
+        call_counts: Dict[Tuple[str, str], int] = {}
 
         while step_count < self.max_steps:
             if self._is_aborted:
@@ -176,12 +192,13 @@ class AIAgent:
                 cb("abort", "Mission halted: Aborted by operator.")
                 return "[MISSION TERMINATED // ABORTED BY OPERATOR]"
 
-            # Extract Action JSON
-            action_data, thought_text = _extract_action_data(response)
+            # Strip <think> blocks and extract Action JSON
+            cleaned_response = _strip_think_blocks(response)
+            action_data, thought_text = _extract_action_data(cleaned_response)
 
             # Check if model gave final answer without an action
-            if "Final Answer:" in response and not action_data:
-                final_answer = response.split("Final Answer:", 1)[1].strip()
+            if "Final Answer:" in cleaned_response and not action_data:
+                final_answer = cleaned_response.split("Final Answer:", 1)[1].strip()
                 cb("finish", "Task completed.")
                 self.chat_history.append({"role": "user", "content": task})
                 self.chat_history.append({"role": "assistant", "content": final_answer})
@@ -189,36 +206,48 @@ class AIAgent:
 
             if not action_data:
                 # If model didn't use Action syntax and gave no Final Answer
-                if "Final Answer:" in response or step_count > 1:
+                if "Final Answer:" in cleaned_response or step_count > 1:
+                    final_text = cleaned_response or response
                     cb("finish", "Completed.")
                     self.chat_history.append({"role": "user", "content": task})
-                    self.chat_history.append({"role": "assistant", "content": response})
-                    return response
+                    self.chat_history.append({"role": "assistant", "content": final_text})
+                    return final_text
                 else:
                     # Nudge model on step 1 if it only output thoughts
-                    working_scratchpad += f"\nThought: {response}\nObservation: Please specify an Action in the format: Action: {{\"tool\": \"<tool_name>\", \"args\": {{...}}}} or provide your Final Answer:"
+                    working_scratchpad += f"\nThought: {cleaned_response}\nObservation: Please specify an Action in the format: Action: {{\"tool\": \"<tool_name>\", \"args\": {{...}}}} or provide your Final Answer:"
                     continue
 
             tool_name = action_data.get("tool") or ""
-            tool_args = action_data.get("args") or {}
-            if not isinstance(tool_args, dict):
+            raw_args = action_data.get("args")
+            if isinstance(raw_args, dict):
+                tool_args = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip().startswith("{"):
+                try:
+                    parsed_args = json.loads(raw_args)
+                    tool_args = parsed_args if isinstance(parsed_args, dict) else {}
+                except Exception:
+                    tool_args = {}
+            else:
                 tool_args = {}
 
             if thought_text:
                 cb("thought", thought_text)
 
-            # Check loop
+            # Check consecutive and alternating loops
             call_sig = (tool_name, json.dumps(tool_args, sort_keys=True))
             if call_sig == last_call_sig:
                 consecutive_repeat += 1
             else:
                 consecutive_repeat = 0
             last_call_sig = call_sig
+            seen_count = call_counts.get(call_sig, 0)
 
-            if consecutive_repeat >= 2:
+            if consecutive_repeat >= 1 or seen_count >= 2:
                 obs_text = "[LOOP DETECTED] You already executed this exact tool call with these arguments. Do not repeat it. Try another tool or output your Final Answer."
                 working_scratchpad += f"\nThought: {thought_text}\nAction: {json.dumps(action_data)}\nObservation: {obs_text}"
                 continue
+
+            call_counts[call_sig] = seen_count + 1
 
             if self._is_aborted:
                 cb("abort", "Mission halted: Aborted by operator.")
@@ -253,10 +282,15 @@ class AIAgent:
             f"User Request: {task}\n{working_scratchpad}\n"
             "Provide your final answer summarizing all findings from the investigation above:"
         )
+        summary_system = (
+            "You are WebRipper AI, a defensive security assessment assistant. "
+            "Synthesize the gathered observations into a clear, concise final answer in plain Markdown. "
+            "Do NOT output Action: JSON or request any additional tool calls."
+        )
         try:
             final_resp = self.client.chat(
                 [{"role": "user", "content": summary_prompt}],
-                system_prompt=system,
+                system_prompt=summary_system,
             )
         except Exception as e:
             final_resp = f"Summary generation notice: {e}\n\nFindings gathered:\n{working_scratchpad[:2000]}"
@@ -268,6 +302,8 @@ class AIAgent:
     def generate_executive_report(self) -> str:
         """Generate a high-level executive security narrative for the Recon Report."""
         findings_summary = self.toolbox._tool_get_scan_findings()
+        if findings_summary.startswith("NO_SCAN_DATA_AVAILABLE"):
+            return "No reconnaissance findings available to summarize."
         prompt = (
             "Based on the following scan findings and attack chains discovered during reconnaissance:\n\n"
             f"{findings_summary}\n\n"

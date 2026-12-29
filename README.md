@@ -11,17 +11,17 @@
  [>] AGENT-NATIVE AUTOMATED RECONNAISSANCE ENGINE // PURE-CLI CYBER DEFENSE PLATFORM // PYTHON 3.11+
 ========================================================================================================
  ┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │  CORE: Pure Python 3.11+       AUDIT: 21 Specialized Scanners     INTELLIGENCE: 30,297 FTS5 Recs   │
- │  RUNTIME: Headless / Zero-GUI  CHAINS: 15 Attack Path Correlators PROTOCOL: MCP JSON-RPC 2.0 Stdio│
+ │  CORE: Pure Python 3.11+       AUDIT: 24 Specialized Scanners     INTELLIGENCE: 30,296 FTS5 Recs   │
+ │  RUNTIME: Headless / Zero-GUI  CHAINS: 17 Attack Path Correlators PROTOCOL: MCP JSON-RPC 2.0 Stdio│
  └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests: 314 Passed](https://img.shields.io/badge/tests-314%20passed-brightgreen.svg)](tests/)
+[![Tests: 445+ Passed](https://img.shields.io/badge/tests-445%2B%20passed-brightgreen.svg)](tests/)
 [![Offline First](https://img.shields.io/badge/Offline--First-100%25-success.svg)](tests/)
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-purple.svg)](app/mcp/)
-[![Intelligence: 30K+ Records](https://img.shields.io/badge/Intel%20DB-30%2C297%20Records-orange.svg)](app/intelligence/)
+[![Intelligence: 30K+ Records](https://img.shields.io/badge/Intel%20DB-30%2C296%20Records-orange.svg)](app/intelligence/)
 
 > **WebRipper Recon 5.0** is an authorized, pure-CLI, offline-first, proof-based briefing engine and web security reconnaissance platform. It combines proof-verified vulnerability validation (zero `VERIFIED` without cryptographic or differential proof), SimHash cluster deduplication, dual-identity differential authorization auditing (BOLA/BFLA), non-destructive attack chain verification, continuous diff briefings ("watch" mode), AI/MCP target auditing, and an embedded JSON-RPC 2.0 Model Context Protocol (MCP) server for autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**) and CI/CD pipelines.
 
@@ -31,15 +31,15 @@
 
 **WebRipper Recon 5.0** is an authorized, non-destructive, agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+. 
 
-Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 21-scanner vulnerability auditing, offline bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
+Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 24-scanner vulnerability auditing, offline bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
 
 ### Key Capabilities
 * **Pure CLI & Agent-Native Architecture**: Completely headless with zero desktop GUI dependencies. Run interactively with the terminal wizard (`--wizard`) or non-interactively in CI/CD pipelines and AI agent tool loops.
 * **Semantic Exit Codes**: Deterministic status codes (`0` Clean, `1` Error, `2` High/Critical Finding, `3` Target Unreachable, `4` Rate Limited, `5` WAF Blocked) for automated build gating.
-* **Offline Scenario Intelligence (Scanner #21)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,297 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
-* **Native Model Context Protocol (MCP) Server**: Embedded stdio JSON-RPC 2.0 server (`python -m app.mcp`) providing first-class agent tools (`webripper_scan`, `lookup_vulnerability_intelligence`, `run_canary_probe`, `get_attack_chains`, `list_scans`).
+* **Offline Scenario Intelligence (Scanner #21)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,296 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
+* **Native Model Context Protocol (MCP) Server**: Embedded stdio JSON-RPC 2.0 server (`python -m app.mcp`) providing 9 agent tools (`webripper_scan`, `lookup_vulnerability_intelligence`, `run_canary_probe`, `get_attack_chains`, `list_scans`, `webripper_watch_poll`, `webripper_diff_scans`, `dismiss_finding`, `get_feedback_stats`).
 * **Real-Time NDJSON Streaming & Diffing**: Stream live structured audit events via `--json-stream` and automatically calculate security regressions against baselines using `--diff`.
-* **15 Correlated Attack Chains**: Correlates isolated findings into composite attack paths (e.g., Next.js Server Actions + Source Maps, Spring Boot Actuators + Cloud IMDS SSRF, Subdomain Takeover + OAuth Callback Whitelist).
+* **17 Correlated Attack Chains**: Correlates isolated findings into composite attack paths (e.g., Next.js Server Actions + Source Maps, Spring Boot Actuators + Cloud IMDS SSRF, Subdomain Takeover + OAuth Callback Whitelist).
 * **Stealth Playwright Crawler**: Anti-fingerprinted browser crawling with Shadow DOM penetration, network traffic recording (Fetch/XHR/WebSocket), and adaptive auto-throttling.
 * **Interactive D3.js Threat Dossier**: Self-contained single-file HTML reports featuring force-directed attack graphs, CVSS 3.1 risk scores, and machine-readable JSON exports.
 
@@ -86,16 +86,16 @@ flowchart TD
         Recorder --> Mirror[Mirrored Asset Filesystem]
     end
 
-    subgraph AUDIT [03. 21-Scanner Audit Matrix]
+    subgraph AUDIT [03. 24-Scanner Audit Matrix]
         Mirror --> StaticAudit[Static: Secrets, Endpoints, DOM XSS, Forms, Cookies, CVEs, Emails]
         Mirror --> InfraAudit[Perimeter: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
-        Mirror --> ActiveAudit[Active: Parameter Injections, GitHub Dorks, Screenshots]
+        Mirror --> ActiveAudit[Active: Injections, BOLA, GraphQL, LLM, MCP Target, GitHub Dorks, Screenshots]
         Mirror --> IntelAudit[Scanner #21: Scenario Intelligence & Canary Probing]
-        IntelAudit <--> IntelDB[(Offline SQLite FTS5: 30,297 Records)]
+        IntelAudit <--> IntelDB[(Offline SQLite FTS5: 30,296 Records)]
     end
 
     subgraph BRAIN [04. Correlation & AI Engine]
-        StaticAudit & InfraAudit & ActiveAudit & IntelAudit --> Correlator[15 Attack Chain Correlator]
+        StaticAudit & InfraAudit & ActiveAudit & IntelAudit --> Correlator[17 Attack Chain Correlator]
         Correlator --> CVSS[CVSS v3.1 Scoring & Risk Grade]
         Correlator --> History[(SQLite Scan History & Diff Engine)]
     end
@@ -110,9 +110,9 @@ flowchart TD
 
 ---
 
-## 3. The 21-Scanner Security Matrix
+## 3. The 24-Scanner Security Matrix
 
-WebRipper Recon 5.0 executes 21 specialized audit scanners against mirrored assets, server headers, and network endpoints:
+WebRipper Recon 5.0 executes 24 specialized Python audit scanners plus external CLI tool orchestration against mirrored assets, server headers, and network endpoints:
 
 | Scanner | ID / Module | Category | Capabilities & Detection Logic |
 | :--- | :--- | :--- | :--- |
@@ -124,7 +124,7 @@ WebRipper Recon 5.0 executes 21 specialized audit scanners against mirrored asse
 | **06** | `forms.py` | Auth / CSRF | Audits HTML `<form>` tags for plaintext transmission, missing CSRF tokens, weak inputs. |
 | **07** | `cookies.py` | Session Sec | Verifies `Set-Cookie` attributes (`HttpOnly`, `Secure`, `SameSite`, prefix rules). |
 | **08** | `cves.py` | Known CVEs | Cross-references identified software versions with public CVE and exploit databases. |
-| **09** | `headers.py` | Perimeter | Evaluates `HSTS`, `CSP`, `X-Frame-Options`, `Permissions-Policy`, and CORS policies. |
+| **09** | `headers.py` | Perimeter | Evaluates `HSTS`, `CSP`, `X-Frame-Options`, `Permissions-Policy`, and security headers. |
 | **10** | `cors.py` | Origin Audit | Probes origin reflection with credentials (`Origin: https://evil.com` and `null`). |
 | **11** | `tls.py` | Cryptography | Checks certificate expiration, self-signed chains, and deprecated TLS 1.0/1.1 protocols. |
 | **12** | `dns.py` | DNS / OSINT | Resolves A, AAAA, MX, TXT, SPF, CNAME records; detects dangling CNAME pointers. |
@@ -136,13 +136,17 @@ WebRipper Recon 5.0 executes 21 specialized audit scanners against mirrored asse
 | **18** | `github_dork.py`| OSINT | Generates targeted GitHub search dork URLs to locate external repository leaks. |
 | **19** | `emails.py` | OSINT | Extracts corporate email addresses, author metadata, and contact directories. |
 | **20** | `screenshots.py`| Visual Recon | Captures high-resolution full-page PNG screenshots via Playwright. |
-| **21** | `External Tools`| CLI Tools | Coordinates external binaries (Nmap, Nuclei, SQLmap, Gobuster, HTTPX, Subfinder). |
+| **21** | `bola.py` | AuthZ / IDOR | Dual-identity differential replay for BOLA/IDOR and BFLA (`--identity-a-*`/`--identity-b-*`). |
+| **22** | `graphql.py` | API Security | GraphQL introspection, field-suggestion schema recovery, depth & batching checks. |
+| **23** | `llmapp.py` | AI Security | Prompt injection canary verification (`WR_CANARY_*`) on LLM/chat endpoints (`--llm`). |
+| **24** | `mcptarget.py` | Agent Sec | Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`). |
+| **Ext** | `app/tools/*` | CLI Tools | Coordinates external binaries (Nmap, Nikto, Nuclei, SQLmap, Gobuster, SSLScan, HTTPX, Subfinder, OWASP ZAP). |
 
 ---
 
 ## 4. Offline Vulnerability Scenario Intelligence Engine
 
-WebRipper Recon 5.0 embeds an offline SQLite FTS5 database ([`app/intelligence/intel.db`](file:///c:/Users/JAI/Desktop/webripper2.0/app/intelligence/intel.db)) containing **30,297 indexed intelligence records**:
+WebRipper Recon 5.0 embeds an offline SQLite FTS5 database ([`app/intelligence/intel.db`](file:///c:/Users/JAI/Desktop/webripper2.0/app/intelligence/intel.db)) containing **30,296 indexed intelligence records**:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -151,7 +155,7 @@ WebRipper Recon 5.0 embeds an offline SQLite FTS5 database ([`app/intelligence/i
 │ • 11,835 Nuclei Community Signatures & Matchers                       │
 │ • 15,219 HackerOne Disclosed Bug Bounty Reports (with Payouts)         │
 │ •  1,790 CISA Known Exploited Vulnerabilities (KEV) Catalog            │
-│ •  1,363 Curated Scenario Canary Recipes                               │
+│ •  1,362 Curated Scenario Canary Recipes                               │
 │ •     76 Subdomain Takeover Cloud Fingerprints                         │
 │ •     14 PortSwigger Advanced Web Research Methodologies               │
 └────────────────────────────────────────────────────────────────────────┘
@@ -229,13 +233,13 @@ python -m venv .venv
 # Linux/macOS:
 source .venv/bin/activate
 
-# 3. Install dependencies
-pip install -r requirements.txt
+# 3. Install runtime & dev/test dependencies
+pip install -r requirements.txt -r dev-requirements.txt
 
 # 4. Install Playwright browser engine
 playwright install chromium
 
-# 5. Verify the installation (all 185 tests passing)
+# 5. Verify the installation (445+ tests)
 pytest tests/ -v
 ```
 
@@ -260,7 +264,7 @@ Run `python -m app.main --wizard` (or `python main.py`) to launch the interactiv
  ║  [?] Dispatched security modules : [X] All 21 Active & Passive Scanners                      ║
  ║                                                                                              ║
  ║  [>] Launching headless stealth Playwright engine...                                         ║
- ║  [>] Running 21 scanners & querying 30,297 offline vulnerability scenario recipes...         ║
+ ║  [>] Running 24 scanners & querying 30,296 offline vulnerability scenario recipes...         ║
  ╚══════════════════════════════════════════════════════════════════════════════════════════════╝
 ```
 
@@ -341,7 +345,7 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 {
   "mcpServers": {
     "webripper": {
-      "command": "python",
+      "command": ".venv/Scripts/python.exe",
       "args": ["-m", "app.mcp"]
     }
   }
@@ -351,7 +355,7 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 ### Available MCP Tools
 
 * **`webripper_scan`**: Runs an authorized background security audit against a target URL with configurable profiles and scanner filters (requires `'authorized': true` for active modules).
-* **`lookup_vulnerability_intelligence`**: Instantly searches 30,297 records across Nuclei, HackerOne, CISA KEV, and PortSwigger recipes using SQLite FTS5.
+* **`lookup_vulnerability_intelligence`**: Instantly searches 30,296 records across Nuclei, HackerOne, CISA KEV, and PortSwigger recipes using SQLite FTS5.
 * **`run_canary_probe`**: Executes a single non-destructive canary verification probe against a specific URL endpoint.
 * **`get_attack_chains`**: Synthesizes correlated multi-stage attack paths from past or active scan findings with weakest-link confidence validation.
 * **`list_scans`**: Queries scan history, finding counts, and risk grades from local SQLite history.
@@ -446,10 +450,10 @@ Enables autonomous continuous monitoring and attack surface regression testing:
 
 ```bash
 # Start watch mode from a configuration file
-webripper watch --config targets.json
+python -m app.main watch --config targets.json
 
 # Or compute a change-only diff between two historical scans
-webripper --diff previous_scan_recon_report.json
+python -m app.main https://target.local --diff previous_scan_recon_report.json
 ```
 
 * **Change-Only Briefings**: Produces clean, actionable diff summaries (`briefing.md`, `briefing.json`) highlighting **new**, **changed**, and **resolved** findings.
@@ -481,33 +485,36 @@ Maintains a personalized false-positive suppression profile stored in local SQLi
 
 ```bash
 # View local suppression telemetry and feedback statistics
-webripper intel feedback-stats
+python -m app.main intel feedback-stats
 
 # Dismiss a known noisy rule or false positive locally
-webripper intel dismiss <rule_id>
+python -m app.main intel dismiss <rule_id>
 
 # Fetch live delta updates for local CVE and threat intelligence database
-webripper intel update
+python -m app.main intel update
 ```
 
 ---
 
 ## 18. Public Benchmark Harness & Ground Truth Scorecard
 
-WebRipper Recon 5.0 includes an automated benchmark harness (`benchmarks/runner.py`) evaluated against local fixture suites modelled on OWASP Juice Shop, WebGoat, and crAPI vulnerability classes:
+WebRipper Recon 5.0 includes an automated benchmark harness (`benchmarks/runner.py`) evaluated against local fixture suites modelled on OWASP Juice Shop, WebGoat, and crAPI vulnerability classes (plus `--live` mode against an ephemeral local HTTP testbed):
 * **OWASP Juice Shop** (15 ground-truth targets in modelled fixtures)
 * **OWASP WebGoat** (12 ground-truth targets in modelled fixtures)
 * **crAPI** (10 ground-truth targets in modelled fixtures)
 
 ```bash
-# Execute offline benchmark evaluation
+# Execute offline deterministic benchmark evaluation
 python -m benchmarks.runner --output BENCHMARK.md --format markdown --min-f1 0.70
+
+# Execute live scanner evaluation against ephemeral local HTTP testbed
+python -m benchmarks.runner --live --output "" --min-f1 0.20
 ```
 
-Current benchmark performance across 37 modelled testbed fixtures:
-* **Precision**: $100\%$ ($0$ False Positives on validated findings)
-* **Recall**: $91.89\%$
-* **Overall $F_1$ Score**: $0.9577$
+Current deterministic fixture benchmark performance across 37 modelled testbed targets (32 TP, 27 Verified, 5 Missed, 2 FP):
+* **Precision**: $94.12\%$
+* **Recall**: $86.49\%$
+* **Overall $F_1$ Score**: $0.9014$ ($90.14\%$)
 * Comprehensive benchmark results are tracked in [BENCHMARK.md](file:///c:/Users/JAI/Desktop/webripper2.0/BENCHMARK.md).
 
 ---

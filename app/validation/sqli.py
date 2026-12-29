@@ -12,6 +12,7 @@ Methodology:
 
 from __future__ import annotations
 
+import json
 import re
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
@@ -50,24 +51,41 @@ class SQLiValidator(BaseValidator):
     name = "sqli"
 
     def can_validate(self, finding: Finding) -> bool:
-        """Match SQLi candidates."""
-        title = finding.title.lower()
-        desc = finding.description.lower()
-        cat = finding.category.lower()
-        vuln_type = str(finding.metadata.get("vuln_type", "")).lower()
+        """Match SQLi candidates without hijacking unrelated vulnerability types."""
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        title = (finding.title or "").lower()
+        desc = (finding.description or "").lower()
+        cat = (finding.category or "").lower()
+        vuln_type = str(meta.get("vuln_type", "") or "").lower()
+
+        if cat == "vulns":
+            if vuln_type:
+                return "sql" in vuln_type
+            if any(other in title for other in ("ssrf", "lfi", "xss", "redirect", "xxe", "ssti", "rce", "command injection")):
+                return False
+            return "sqli" in title or "sql injection" in title or "sql injection" in desc
+
+        if cat in (
+            "headers", "paths", "exposed_files", "secrets", "cookies",
+            "forms", "endpoints", "javascript", "cors", "tech", "emails", "waf",
+        ):
+            return False
 
         return (
-            "sqli" in title
+            cat == "sqli"
+            or "sqli" in title
             or "sql injection" in desc
             or "sql" in vuln_type
-            or cat == "sqli"
-            or ("vulns" in cat and "sqli" in title)
         )
 
     def validate(self, finding: Finding) -> Finding:
-        """Perform differential baseline vs probe verification for SQLi."""
-        target_url = finding.url or finding.metadata.get("url", "")
-        param = finding.metadata.get("parameter", "")
+        """Perform differential baseline vs probe verification for SQLi (GET and POST)."""
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        target_url = finding.url or meta.get("url", "")
+        param = meta.get("parameter") or meta.get("param") or ""
+        method = str(meta.get("method", "GET") or "GET").upper()
+        is_post = (method == "POST")
+        content_type = str(meta.get("content_type", "") or "").lower()
 
         if not target_url:
             finding.confidence = "POSSIBLE"
@@ -84,16 +102,35 @@ class SQLiValidator(BaseValidator):
             finding.metadata["validation_note"] = "No injectable parameter identified for differential analysis."
             return finding
 
-        orig_val = params.get(param, ["1"])[0]
+        raw_val = params.get(param, ["1"])[0]
+        injected_payload = str(meta.get("payload", "") or "")
+        meta_orig = meta.get("original")
 
-        # -------------------------------------------------------------------
-        # 1. Baseline Request
-        # -------------------------------------------------------------------
-        baseline = self.send_request(target_url, method="GET")
-        if baseline.error:
-            finding.confidence = "POSSIBLE"
-            finding.metadata["validation_note"] = f"Baseline request failed: {baseline.error}"
-            return finding
+        def _has_sqli_syntax(val: str) -> bool:
+            if not val:
+                return False
+            if injected_payload and val == injected_payload:
+                return True
+            if any(ch in val for ch in ("'", '"', ";", "--", "/*", "*/")):
+                return True
+            if re.search(r"\b(?:OR|AND|UNION|SELECT|SLEEP|WAITFOR|PG_SLEEP)\b", val, re.IGNORECASE):
+                return True
+            return False
+
+        if meta_orig is not None and str(meta_orig) != "" and not _has_sqli_syntax(str(meta_orig)):
+            orig_val = str(meta_orig)
+        elif not _has_sqli_syntax(raw_val) and raw_val != "":
+            orig_val = raw_val
+        else:
+            orig_val = "1"
+
+        base_post_params: Dict[str, str] = {}
+        if is_post:
+            all_p = meta.get("all_params")
+            if isinstance(all_p, dict):
+                base_post_params = {str(k): str(v) for k, v in all_p.items()}
+            else:
+                base_post_params = {k: (v[0] if v else "") for k, v in params.items()}
 
         def build_probe_url(injected_val: str) -> str:
             probe_params = dict(params)
@@ -101,17 +138,51 @@ class SQLiValidator(BaseValidator):
             new_query = urlencode(probe_params, doseq=True)
             return urllib.parse.urlunparse(parsed._replace(query=new_query))
 
+        def _send_probe(injected_val: str, timeout: Optional[float] = None) -> Tuple[str, HTTPResponse]:
+            if is_post:
+                payload_dict = dict(base_post_params)
+                payload_dict[param] = injected_val
+                if content_type == "json":
+                    resp = self.send_request(
+                        target_url,
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                        data=json.dumps(payload_dict),
+                        timeout=timeout,
+                    )
+                else:
+                    resp = self.send_request(
+                        target_url,
+                        method="POST",
+                        data=payload_dict,
+                        timeout=timeout,
+                    )
+                return target_url, resp
+            probe_url = build_probe_url(injected_val)
+            return probe_url, self.send_request(probe_url, method="GET", timeout=timeout)
+
+        req_method = "POST" if is_post else "GET"
+
+        # -------------------------------------------------------------------
+        # 1. Baseline Request (clean benign parameter value, never payload)
+        # -------------------------------------------------------------------
+        _, baseline = _send_probe(orig_val)
+        if baseline.error:
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = f"Baseline request failed: {baseline.error}"
+            return finding
+
         # -------------------------------------------------------------------
         # 2. Error-Based Differential Probe
         # -------------------------------------------------------------------
         error_probes = [
             f"{orig_val}'",
+            f'{orig_val}"',
             f"{orig_val}'\"",
             f"{orig_val}'))",
         ]
         for ep in error_probes:
-            probe_url = build_probe_url(ep)
-            probe_resp = self.send_request(probe_url, method="GET")
+            probe_url, probe_resp = _send_probe(ep)
 
             delta = self.compare_responses(baseline, probe_resp, signatures=_KNOWN_SQL_ERRORS)
             if delta.signatures_found:
@@ -119,7 +190,7 @@ class SQLiValidator(BaseValidator):
                 self.package_proof(
                     finding=finding,
                     request_info={
-                        "method": "GET",
+                        "method": req_method,
                         "url": probe_url,
                         "parameter": param,
                         "payload": ep,
@@ -145,18 +216,17 @@ class SQLiValidator(BaseValidator):
         true_probes = [
             f"{orig_val} AND 1=1",
             f"{orig_val}' AND '1'='1",
+            f'{orig_val}" AND "1"="1',
         ]
         false_probes = [
             f"{orig_val} AND 1=2",
             f"{orig_val}' AND '1'='2",
+            f'{orig_val}" AND "1"="2',
         ]
 
         for tp, fp in zip(true_probes, false_probes):
-            true_url = build_probe_url(tp)
-            false_url = build_probe_url(fp)
-
-            true_resp = self.send_request(true_url, method="GET")
-            false_resp = self.send_request(false_url, method="GET")
+            true_url, true_resp = _send_probe(tp)
+            false_url, false_resp = _send_probe(fp)
 
             true_delta = self.compare_responses(baseline, true_resp)
             false_delta = self.compare_responses(baseline, false_resp)
@@ -177,7 +247,7 @@ class SQLiValidator(BaseValidator):
                 self.package_proof(
                     finding=finding,
                     request_info={
-                        "method": "GET",
+                        "method": req_method,
                         "url_true": true_url,
                         "url_false": false_url,
                         "parameter": param,
@@ -214,15 +284,14 @@ class SQLiValidator(BaseValidator):
                 f"{orig_val} AND pg_sleep(2)--",
             ]
             for time_payload in time_probes:
-                time_url = build_probe_url(time_payload)
-                time_resp = self.send_request(time_url, method="GET", timeout=8.0)
+                time_url, time_resp = _send_probe(time_payload, timeout=8.0)
 
                 timing_delta = time_resp.elapsed_ms - baseline.elapsed_ms
                 if timing_delta >= 1800.0 and time_resp.elapsed_ms >= 1900.0:
                     self.package_proof(
                         finding=finding,
                         request_info={
-                            "method": "GET",
+                            "method": req_method,
                             "url": time_url,
                             "parameter": param,
                             "payload": time_payload,

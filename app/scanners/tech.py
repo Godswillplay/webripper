@@ -11,6 +11,7 @@ import os
 import re
 import time
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -33,10 +34,10 @@ TECH_DB: List[Dict] = [
     {"name": "Svelte", "category": "Framework", "headers": [], "html": [r"svelte-[a-z0-9]", r"__svelte"], "js_files": [r"svelte[\.-]"], "cookies": []},
     {"name": "Gatsby", "category": "Framework", "headers": [r"x-gatsby"], "html": [r"gatsby-", r"___gatsby"], "js_files": [r"gatsby[\.-]"], "cookies": []},
     {"name": "jQuery", "category": "Library", "headers": [], "html": [r"jquery[\.-].*\.js", r"jQuery\.fn\.jquery"], "js_files": [r"jquery[\.-]"], "cookies": [], "outdated": {"version_below": "3.5.0", "cve": "CVE-2020-11022"}},
-    {"name": "Bootstrap", "category": "Library", "headers": [], "html": [r"bootstrap[\.-].*\.(?:js|css)", r"class=\"(?:container-fluid|navbar-nav|row\b)", r"data-bs-toggle", r"data-toggle="], "js_files": [r"bootstrap[\.-]"], "cookies": [], "outdated": {"version_below": "4.3.1", "cve": "CVE-2019-8331"}},
-    {"name": "Tailwind CSS", "category": "Library", "headers": [], "html": [r"tailwindcss", r"tailwind(?:\.min)?\.css", r"class=\"[^\"]*(?:space-[xy]-|ring-|inset-y-)[^\"]*\""], "js_files": [r"tailwind"], "cookies": []},
+    {"name": "Bootstrap", "category": "Library", "headers": [], "html": [r"bootstrap(?!-icons)[\.-].*\.(?:js|css)", r"class=\"(?:container-fluid|navbar-nav|row\b)", r"data-bs-toggle", r"data-toggle="], "js_files": [r"bootstrap(?!-icons)[\.-]"], "cookies": [], "outdated": {"version_below": "4.3.1", "cve": "CVE-2019-8331"}},
+    {"name": "Tailwind CSS", "category": "Library", "headers": [], "html": [r"tailwindcss", r"tailwind(?:\.min)?\.css", r'class="[^"]*\b(?:space-[xy]-|ring-(?:\d|inset|offset)|inset-y-)[^"]*"'], "js_files": [r"tailwind"], "cookies": []},
     {"name": "Lodash", "category": "Library", "headers": [], "html": [r"lodash[\.-]"], "js_files": [r"lodash[\.-]"], "cookies": [], "outdated": {"version_below": "4.17.21", "cve": "CVE-2021-23337"}},
-    {"name": "Moment.js", "category": "Library", "headers": [], "html": [r"moment[\.-].*\.js"], "js_files": [r"moment[\.-]"], "cookies": [], "outdated": {"version_below": "999.0.0", "cve": "Deprecated — use date-fns or Luxon"}},
+    {"name": "Moment.js", "category": "Library", "headers": [], "html": [r"moment[\.-].*\.js"], "js_files": [r"moment[\.-]"], "cookies": [], "outdated": {"version_below": "999.0.0", "cve": "Deprecated — use date-fns or Luxon", "deprecated": True}},
     {"name": "Axios", "category": "Library", "headers": [], "html": [r"axios[\.-].*\.js"], "js_files": [r"axios[\.-]"], "cookies": []},
     {"name": "D3.js", "category": "Library", "headers": [], "html": [r"d3[\.-].*\.js", r"d3\.select"], "js_files": [r"d3[\.-]"], "cookies": []},
     {"name": "Socket.io", "category": "Library", "headers": [], "html": [r"socket\.io[\.-]"], "js_files": [r"socket\.io"], "cookies": []},
@@ -47,14 +48,14 @@ TECH_DB: List[Dict] = [
     {"name": "WordPress", "category": "CMS", "headers": [], "html": [r"/wp-content/", r"/wp-includes/", r"wp-block", r"wordpress", r"wp-json"], "js_files": [r"wp-"], "cookies": ["wordpress_", "wp-"]},
     {"name": "Drupal", "category": "CMS", "headers": [r"x-drupal", r"x-generator.*drupal"], "html": [r"drupal\.js", r"/sites/default/files/", r"Drupal\.settings"], "js_files": [r"drupal"], "cookies": ["Drupal.visitor"]},
     {"name": "Joomla", "category": "CMS", "headers": [r"x-content-encoded-by.*joomla"], "html": [r"/media/jui/", r"/media/system/js/", r"joomla"], "js_files": [r"joomla"], "cookies": ["joomla_"]},
-    {"name": "Ghost", "category": "CMS", "headers": [r"x-ghost-"], "html": [r"ghost-"], "js_files": [], "cookies": ["ghost-"]},
+    {"name": "Ghost", "category": "CMS", "headers": [r"x-ghost-"], "html": [r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']Ghost', r"\bghost-(?:portal|head|pagination|card|content)\b"], "js_files": [], "cookies": ["ghost-"]},
 
     # --- Server ---
-    {"name": "Nginx", "category": "Server", "headers": [r"^nginx"], "html": [], "js_files": [], "cookies": []},
-    {"name": "Apache", "category": "Server", "headers": [r"^apache"], "html": [], "js_files": [], "cookies": []},
+    {"name": "Nginx", "category": "Server", "headers": [r"\bnginx\b"], "html": [], "js_files": [], "cookies": []},
+    {"name": "Apache", "category": "Server", "headers": [r"\bapache\b"], "html": [], "js_files": [], "cookies": []},
     {"name": "IIS", "category": "Server", "headers": [r"microsoft-iis"], "html": [], "js_files": [], "cookies": ["ASP.NET"]},
     {"name": "LiteSpeed", "category": "Server", "headers": [r"litespeed"], "html": [], "js_files": [], "cookies": []},
-    {"name": "Express", "category": "Server", "headers": [r"express"], "html": [], "js_files": [], "cookies": ["connect.sid"]},
+    {"name": "Express", "category": "Server", "headers": [r"x-powered-by.*\bexpress\b"], "html": [], "js_files": [], "cookies": ["connect.sid"]},
 
     # --- CDN ---
     {"name": "Cloudflare", "category": "CDN", "headers": [r"cloudflare", r"cf-ray", r"cf-cache"], "html": [], "js_files": [], "cookies": ["__cf"]},
@@ -70,13 +71,13 @@ TECH_DB: List[Dict] = [
     {"name": "Java", "category": "Language", "headers": [], "html": [], "js_files": [], "cookies": ["JSESSIONID"]},
     {"name": "Django", "category": "Framework", "headers": [], "html": [], "js_files": [], "cookies": ["csrftoken", "sessionid"]},
     {"name": "Laravel", "category": "Framework", "headers": [], "html": [], "js_files": [], "cookies": ["laravel_session", "XSRF-TOKEN"]},
-    {"name": "Ruby on Rails", "category": "Framework", "headers": [r"x-powered-by.*phusion|x-runtime"], "html": [r"csrf-token", r"authenticity_token"], "js_files": [], "cookies": ["_rails_", "_session_id"]},
+    {"name": "Ruby on Rails", "category": "Framework", "headers": [r"x-powered-by.*phusion|x-runtime"], "html": [r'name=["\']csrf-param["\'][^>]*content=["\']authenticity_token["\']', r'content=["\']authenticity_token["\'][^>]*name=["\']csrf-param["\']', r"authenticity_token"], "js_files": [], "cookies": ["_rails_", "_session_id"]},
 
     # --- Analytics ---
     {"name": "Google Analytics", "category": "Analytics", "headers": [], "html": [r"google-analytics\.com", r"googletagmanager\.com", r"gtag\(", r"\bUA-[0-9]+-[0-9]+\b", r"\bG-[A-Z0-9]{4,}\b"], "js_files": [], "cookies": ["_ga", "_gid"]},
     {"name": "Google Tag Manager", "category": "Analytics", "headers": [], "html": [r"googletagmanager\.com/gtm", r"GTM-[A-Z0-9]+"], "js_files": [], "cookies": []},
     {"name": "Hotjar", "category": "Analytics", "headers": [], "html": [r"hotjar\.com", r"hjid"], "js_files": [r"hotjar"], "cookies": ["_hj"]},
-    {"name": "Segment", "category": "Analytics", "headers": [], "html": [r"segment\.com/analytics", r"analytics\.js"], "js_files": [r"segment"], "cookies": ["ajs_"]},
+    {"name": "Segment", "category": "Analytics", "headers": [], "html": [r"segment\.com/analytics", r"cdn\.segment\.com/analytics\.js", r"analytics\.load\("], "js_files": [r"segment"], "cookies": ["ajs_"]},
 
     # --- Payment ---
     {"name": "Stripe.js", "category": "Payment", "headers": [], "html": [r"js\.stripe\.com", r"Stripe\("], "js_files": [r"stripe"], "cookies": []},
@@ -344,20 +345,28 @@ class TechScanner(BaseScanner):
                 continue
 
             evidence_parts = []
+            category = tech["category"]
 
-            # Check headers (matches key, value, or combined line)
+            # Check headers (target Server/X-Powered-By for Server tech; avoid CSP/Cookie FPs for CDN)
             for header_pattern in tech.get("headers", []):
                 for hdr_key, hdr_val in all_headers.items():
+                    kl = hdr_key.lower()
+                    if category == "Server" and kl not in ("server", "x-powered-by"):
+                        continue
+                    if category == "CDN" and kl in ("content-security-policy", "set-cookie", "referer", "link"):
+                        continue
                     hdr_line = f"{hdr_key}: {hdr_val}"
-                    if (re.search(header_pattern, hdr_key, re.IGNORECASE) or
-                        re.search(header_pattern, hdr_val, re.IGNORECASE) or
-                        re.search(header_pattern, hdr_line, re.IGNORECASE)):
+                    if (
+                        re.search(header_pattern, hdr_key, re.IGNORECASE)
+                        or re.search(header_pattern, hdr_val, re.IGNORECASE)
+                        or re.search(header_pattern, hdr_line, re.IGNORECASE)
+                    ):
                         evidence_parts.append(f"Header: {hdr_key}: {hdr_val}")
 
             # Check HTML content
             for pattern in tech.get("html", []):
-                if re.search(pattern, html_content, re.IGNORECASE):
-                    m = re.search(pattern, html_content, re.IGNORECASE)
+                m = re.search(pattern, html_content, re.IGNORECASE)
+                if m:
                     evidence_parts.append(f"HTML: {m.group(0)[:80]}")
 
             # Check JS filenames
@@ -378,10 +387,12 @@ class TechScanner(BaseScanner):
                 cve_info = ""
                 is_outdated = False
 
-                # Check for outdated versions
+                # Check for outdated / deprecated versions
                 outdated = tech.get("outdated")
-                if outdated and version:
-                    if self._version_below(version, outdated["version_below"]):
+                if outdated:
+                    if outdated.get("deprecated") or (
+                        version and self._version_below(version, outdated["version_below"])
+                    ):
                         severity = Severity.MEDIUM
                         cve_info = outdated["cve"]
                         is_outdated = True
@@ -407,6 +418,7 @@ class TechScanner(BaseScanner):
                     title=f"{tech_name}" + (f" {version}" if version else ""),
                     description=desc,
                     evidence="; ".join(evidence_parts[:3]),
+                    url=self._settings.url,
                     remediation=f"Update {tech_name} to the latest version." if cve_info else "",
                     metadata={
                         "technology": tech_name,
@@ -431,6 +443,16 @@ class TechScanner(BaseScanner):
             tech_stack={k: v["category"] for k, v in detected.items()},
         )
 
+    def _get_report_files(self) -> list:
+        """Safely retrieve FileResult entries from self._report."""
+        if not self._report:
+            return []
+        return (
+            getattr(self._report, "files", None)
+            or getattr(self._report, "downloaded_files", None)
+            or []
+        )
+
     def _check_favicons(self, detected: Dict[str, Dict]) -> None:
         """Inspect downloaded favicon files and match against known MD5 hashes."""
         import hashlib
@@ -445,10 +467,11 @@ class TechScanner(BaseScanner):
             "1a5b8c6ef0c2fb75a1c210dfa7b973ef": ("Apache Tomcat", "Web Server"),
             "4d74c0b396e95c3413daaeebc3358c21": ("phpMyAdmin", "Database Administration"),
         }
-        for fr in getattr(self._report, "files", []):
-            if not fr.local_path or fr.error or not os.path.isfile(fr.local_path):
+        for fr in self._get_report_files():
+            if not getattr(fr, "local_path", "") or getattr(fr, "error", "") or not os.path.isfile(fr.local_path):
                 continue
-            if "favicon" in fr.url.lower() or fr.local_path.lower().endswith(".ico"):
+            fr_url = getattr(fr, "url", "") or ""
+            if "favicon" in fr_url.lower() or fr.local_path.lower().endswith(".ico"):
                 try:
                     with open(fr.local_path, "rb") as fh:
                         data = fh.read(50000)
@@ -457,34 +480,86 @@ class TechScanner(BaseScanner):
                         tname, tcat = fav_hashes[md5_val]
                         if tname not in detected:
                             detected[tname] = {"category": tcat, "version": None, "evidence": [f"Favicon Hash: {md5_val}"]}
+                            intel = _get_tech_exploit_intel(tname, tcat, None, "", False)
                             self._add_finding(Finding(
                                 severity=Severity.INFO,
                                 category="tech",
                                 title=tname,
                                 description=f"Detected via Favicon MD5 hash: {md5_val} ({tcat})",
                                 evidence=f"Favicon MD5: {md5_val}",
-                                metadata={"technology": tname, "category": tcat, "detection_method": "favicon_hash"}
+                                url=fr_url or self._settings.url,
+                                metadata={
+                                    "technology": tname,
+                                    "category": tcat,
+                                    "detection_method": "favicon_hash",
+                                    "exploit": intel["exploit"],
+                                    "impact": intel["impact"],
+                                    "cwe": intel["cwe"],
+                                    "owasp": intel["owasp"],
+                                    "time_to_exploit": intel["time_to_exploit"],
+                                },
                             ))
                 except Exception:
                     pass
 
+    @staticmethod
+    def _normalize_header_vals(val) -> List[str]:
+        if val is None:
+            return []
+        if isinstance(val, list):
+            return [str(x) for x in val if x is not None]
+        return [str(val)]
+
     def _collect_all_headers(self) -> Dict[str, str]:
-        """Merge all response headers."""
-        merged = {}
-        for f in self._report.files:
-            if f.response_headers:
-                for k, v in f.response_headers.items():
-                    merged[k.lower()] = v
+        """Merge response headers prioritizing root/HTML pages over static CDN assets."""
+        files = self._get_report_files()
+        target_url = (getattr(self._settings, "url", "") or "").rstrip("/")
+
+        def _priority(f) -> int:
+            u = (getattr(f, "url", "") or "").rstrip("/")
+            if target_url and u == target_url:
+                return 0
+            ct = (getattr(f, "content_type", "") or "").lower()
+            if "text/html" in ct or (getattr(f, "local_path", "") or "").lower().endswith((".html", ".htm")):
+                return 1
+            return 2
+
+        merged: Dict[str, str] = {}
+        set_cookies: List[str] = []
+
+        for f in sorted(files, key=_priority):
+            rh = getattr(f, "response_headers", None)
+            if not rh or not isinstance(rh, dict):
+                continue
+            for k, v in rh.items():
+                kl = str(k).lower()
+                vals = self._normalize_header_vals(v)
+                if not vals:
+                    continue
+                if kl == "set-cookie":
+                    for item in vals:
+                        for line in item.split("\n"):
+                            if line.strip():
+                                set_cookies.append(line.strip())
+                else:
+                    merged.setdefault(kl, ", ".join(vals))
+
+        if set_cookies:
+            merged["set-cookie"] = "\n".join(set_cookies)
         return merged
 
     def _collect_html_content(self) -> str:
         """Read and concatenate all HTML file content (up to 500KB)."""
         parts = []
         total = 0
-        for f in self._report.files:
-            if not f.local_path or f.error:
+        for f in self._get_report_files():
+            if not getattr(f, "local_path", "") or getattr(f, "error", ""):
                 continue
-            if f.local_path.lower().endswith((".html", ".htm")):
+            lower = f.local_path.lower()
+            ct = (getattr(f, "content_type", "") or "").lower()
+            if lower.endswith((".html", ".htm", ".php", ".asp", ".aspx", ".jsp")) or "text/html" in ct:
+                if not os.path.isfile(f.local_path):
+                    continue
                 try:
                     with open(f.local_path, "r", encoding="utf-8", errors="ignore") as fh:
                         content = fh.read(100_000)
@@ -497,47 +572,90 @@ class TechScanner(BaseScanner):
         return "\n".join(parts)
 
     def _collect_js_filenames(self) -> List[str]:
-        """Get all JS file URLs/paths."""
+        """Get all JS file URLs/paths (preserving query strings for version detection)."""
         names = []
-        for f in self._report.files:
-            if f.url and f.url.lower().endswith((".js", ".mjs", ".cjs")):
-                names.append(f.url)
-            if f.local_path and f.local_path.lower().endswith((".js", ".mjs", ".cjs")):
-                names.append(os.path.basename(f.local_path))
+        for f in self._get_report_files():
+            f_url = getattr(f, "url", "") or ""
+            if f_url:
+                url_path = urlparse(f_url).path.lower()
+                if url_path.endswith((".js", ".mjs", ".cjs")):
+                    names.append(f_url)
+            f_lp = getattr(f, "local_path", "") or ""
+            if f_lp and f_lp.lower().endswith((".js", ".mjs", ".cjs")):
+                names.append(os.path.basename(f_lp))
         return names
 
-    def _collect_cookie_names(self, headers: Dict[str, str]) -> List[str]:
-        """Extract cookie names from Set-Cookie headers."""
-        cookies = []
-        for f in self._report.files:
-            if f.response_headers:
-                sc = f.response_headers.get("Set-Cookie", f.response_headers.get("set-cookie", ""))
-                if sc:
-                    name = sc.split("=")[0].strip()
-                    if name:
-                        cookies.append(name)
-        return cookies
+    def _collect_cookie_names(self, headers: Optional[Dict] = None) -> List[str]:
+        """Extract cookie names from Set-Cookie headers (handles lists & newline-joined strings)."""
+        cookies: List[str] = []
+
+        def _extract_from_val(val) -> None:
+            for item in self._normalize_header_vals(val):
+                for line in item.split("\n"):
+                    line = line.strip()
+                    if "=" in line:
+                        cname = line.split("=", 1)[0].strip()
+                        if cname:
+                            cookies.append(cname)
+
+        if headers and isinstance(headers, dict):
+            for k, v in headers.items():
+                if str(k).lower() == "set-cookie":
+                    _extract_from_val(v)
+
+        if not cookies:
+            for f in self._get_report_files():
+                rh = getattr(f, "response_headers", None)
+                if rh and isinstance(rh, dict):
+                    for k, v in rh.items():
+                        if str(k).lower() == "set-cookie":
+                            _extract_from_val(v)
+
+        return list(dict.fromkeys(cookies))
 
     def _extract_version(self, tech_name: str, evidence: List[str], html: str) -> Optional[str]:
         """Try to extract version number from evidence strings."""
+        base_name = re.sub(r"\.js$", "", tech_name, flags=re.IGNORECASE)
+        name_candidates = [tech_name]
+        if base_name and base_name.lower() != tech_name.lower():
+            name_candidates.append(base_name)
+
         for ev in evidence:
+            ev_lower = ev.lower()
             # Skip build artifact chunk IDs
-            if any(k in ev.lower() for k in ("chunk.js", "bundle.js", "runtime.js")):
+            if any(k in ev_lower for k in ("chunk.js", "bundle.js", "runtime.js")):
                 continue
-            # Look for explicit tech name + version pattern first
-            m = re.search(rf"{re.escape(tech_name)}[.\-_/ ]*v?(\d+\.\d+(?:\.\d+)?)", ev, re.IGNORECASE)
-            if m:
-                return m.group(1)
+            # Prevent bootstrap-icons version from being attributed to Bootstrap
+            if tech_name.lower() == "bootstrap" and "bootstrap-icons" in ev_lower:
+                continue
+
+            # 1. Explicit tech name (or base name without .js) + version pattern
+            for cand in name_candidates:
+                m = re.search(
+                    rf"{re.escape(cand)}[.\-_/@ ]*v?(\d+\.\d+(?:\.\d+)?)",
+                    ev, re.IGNORECASE,
+                )
+                if m:
+                    return m.group(1)
+
+            # 2. Query-string version (?ver=1.2.3 / ?v=1.2.3)
+            qm = re.search(r"[?&](?:ver|v|version)=(\d+\.\d+(?:\.\d+)?)", ev, re.IGNORECASE)
+            if qm:
+                return qm.group(1)
+
+            # 3. Generic path/filename version (allow .min.js; only skip chunk/hash/webpack artifacts)
             m = _VERSION_RE.search(ev)
-            if m and not re.search(r'\b(?:chunk|hash|min|dist)\b', ev, re.IGNORECASE):
+            if m and not re.search(r"\b(?:chunk|hash|webpack)\b", ev, re.IGNORECASE):
                 return m.group(1)
+
         # Try meta generator tag
-        gen_match = re.search(
-            rf'<meta[^>]+content="[^"]*{re.escape(tech_name)}[/ ]*([0-9]+\.[0-9]+(?:\.[0-9]+)?)',
-            html, re.IGNORECASE
-        )
-        if gen_match:
-            return gen_match.group(1)
+        for cand in name_candidates:
+            gen_match = re.search(
+                rf'<meta[^>]+content="[^"]*{re.escape(cand)}[/ ]*([0-9]+\.[0-9]+(?:\.[0-9]+)?)',
+                html, re.IGNORECASE,
+            )
+            if gen_match:
+                return gen_match.group(1)
         return None
 
     @staticmethod

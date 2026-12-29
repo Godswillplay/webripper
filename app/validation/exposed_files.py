@@ -36,45 +36,54 @@ class ExposedFilesValidator(BaseValidator):
     name = "exposed_files"
 
     def can_validate(self, finding: Finding) -> bool:
-        """Match exposed files and sensitive path candidates."""
-        title = finding.title.lower()
-        desc = finding.description.lower()
-        cat = finding.category.lower()
-        url = finding.url.lower()
-
-        path_indicators = (
-            ".git", ".env", ".json", ".sql", ".bak", ".dump", ".yml",
-            ".yaml", ".conf", ".config", "phpinfo", "swagger", "openapi",
-            "heapdump", "actuator", "backup",
-        )
-        return (
-            cat in ("paths", "exposed_files")
-            or "exposed" in title
-            or any(pi in title or pi in url for pi in path_indicators)
-        )
+        """Match exposed files and sensitive path candidates strictly by category."""
+        cat = (finding.category or "").lower()
+        return cat in ("paths", "exposed_files")
 
     def validate(self, finding: Finding) -> Finding:
         """Perform soft-404 detection, distinctness check, and authentic signature verification."""
-        target_url = finding.url or finding.metadata.get("url", "")
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        orig_status = meta.get("status_code", meta.get("status"))
+        try:
+            orig_status_int = int(orig_status) if orig_status is not None else None
+        except (TypeError, ValueError):
+            orig_status_int = None
+
+        if orig_status_int in (301, 302, 303, 307, 308, 403):
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = (
+                f"Skipped verification: path returned HTTP {orig_status_int} (redirect/forbidden does not confirm exposed content)."
+            )
+            return finding
+
+        target_url = finding.url or meta.get("url", "")
         if not target_url:
             finding.confidence = "POSSIBLE"
             finding.metadata["validation_note"] = "No target URL provided for path verification."
             return finding
 
         parsed = urlparse(target_url)
+        if not parsed.scheme or not parsed.netloc:
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = "Invalid or schemeless target URL for path verification."
+            return finding
+
         base_origin = f"{parsed.scheme}://{parsed.netloc}"
-        baseline_url = urljoin(base_origin, _RANDOM_BASELINE_PATH)
+        parent_dir = parsed.path.rsplit("/", 1)[0] + "/" if "/" in parsed.path else "/"
+        if not parent_dir.startswith("/"):
+            parent_dir = "/" + parent_dir
+        baseline_url = f"{base_origin}{parent_dir}{_RANDOM_BASELINE_PATH.lstrip('/')}"
 
         # -------------------------------------------------------------------
         # 1. Baseline Request to Detect Soft-404 / Catch-All
         # -------------------------------------------------------------------
-        baseline = self.send_request(baseline_url, method="GET")
+        baseline = self.send_request(baseline_url, method="GET", allow_redirects=False)
         is_soft_404 = (baseline.status == 200)
 
         # -------------------------------------------------------------------
         # 2. Target Path Request
         # -------------------------------------------------------------------
-        target_resp = self.send_request(target_url, method="GET")
+        target_resp = self.send_request(target_url, method="GET", allow_redirects=False)
 
         if target_resp.status != 200:
             finding.confidence = "POSSIBLE"
@@ -97,7 +106,7 @@ class ExposedFilesValidator(BaseValidator):
 
             # Compute similarity ratio
             matcher = difflib.SequenceMatcher(None, baseline.body[:2000], target_resp.body[:2000])
-            similarity = matcher.quick_ratio()
+            similarity = matcher.ratio()
             if similarity > 0.85:
                 finding.confidence = "POSSIBLE"
                 finding.metadata["validation_note"] = (
@@ -196,12 +205,29 @@ class ExposedFilesValidator(BaseValidator):
             if path_lower.endswith(".json"):
                 return False, "JSON File", "Invalid JSON syntax"
 
-        # 4. SQL Backups
-        if any(path_lower.endswith(ext) for ext in (".sql", ".dump", ".bak")):
+        # 4. SQL Dumps & Backup Files (.sql, .dump, .bak)
+        if any(path_lower.endswith(ext) for ext in (".sql", ".dump")):
             sql_match = re.search(r'\b(CREATE TABLE|INSERT INTO|DROP TABLE|BEGIN TRANSACTION)\b', body, re.IGNORECASE)
             if sql_match:
                 return True, "SQL Dump File", sql_match.group(0)
             return False, "SQL Backup", "Missing SQL DDL/DML statements"
+
+        if any(path_lower.endswith(ext) for ext in (".bak", ".old", ".orig", ".backup", ".swp")):
+            if is_html:
+                return False, "Backup File", "HTML response body received instead of backup file"
+            sql_match = re.search(r'\b(CREATE TABLE|INSERT INTO|DROP TABLE|BEGIN TRANSACTION)\b', body, re.IGNORECASE)
+            if sql_match:
+                return True, "SQL Backup File", sql_match.group(0)
+            cfg_match = re.search(
+                r'(?:<\?php|\bdefine\s*\(|DB_PASS|SECRET_KEY|API_KEY|\[core\]|\[database\]|^[A-Z0-9_]{2,}\s*=\s*.+|(?:password|secret|token)\s*[:=]\s*\S+)',
+                body,
+                re.IGNORECASE | re.MULTILINE,
+            )
+            if cfg_match:
+                return True, "Backup Config/Source File", cfg_match.group(0)[:40]
+            if body.startswith(("PK\x03\x04", "\x1f\x8b")) or (len(body_stripped) > 20 and ("{" in body_stripped or "=" in body_stripped)):
+                return True, "Backup Archive/Data File", f"Size: {len(body_stripped)} bytes"
+            return False, "Backup File", "Missing authentic backup/config/source signatures"
 
         # 5. PHP Info
         if "phpinfo" in path_lower:
@@ -209,7 +235,40 @@ class ExposedFilesValidator(BaseValidator):
                 return True, "phpinfo() Diagnostic", "PHP Version & Configuration tables confirmed"
             return False, "phpinfo()", "Missing PHP diagnostic signatures"
 
-        # 6. Generic Sensitive File
+        # 6. Legitimate HTML Diagnostic / Admin / API UI Endpoints
+        if ("swagger" in path_lower or "openapi" in path_lower) and is_html:
+            if any(k in body_lower for k in ("swagger-ui", "swaggeruibundle", "openapi", "redoc")):
+                return True, "Swagger / OpenAPI UI", "Swagger/OpenAPI UI assets confirmed"
+            return False, "Swagger UI", "Missing Swagger/OpenAPI UI markers"
+
+        if "phpmyadmin" in path_lower:
+            if "phpmyadmin" in body_lower and any(k in body_lower for k in ("pma_", "welcome to phpmyadmin", "<form", "server:")):
+                return True, "phpMyAdmin Interface", "phpMyAdmin interface markers confirmed"
+            return False, "phpMyAdmin", "Missing phpMyAdmin markers"
+
+        if "server-status" in path_lower:
+            if any(k in body_lower for k in ("apache server status", "server uptime", "total accesses", "requests currently being processed")):
+                return True, "Apache Server Status", "Apache server-status telemetry confirmed"
+            return False, "Apache Server Status", "Missing server-status telemetry"
+
+        if "elmah" in path_lower:
+            if "elmah" in body_lower or "error log for" in body_lower:
+                return True, "ELMAH Error Log", "ELMAH diagnostic log confirmed"
+            return False, "ELMAH", "Missing ELMAH signatures"
+
+        if any(k in path_lower for k in ("/console", "/h2-console", "/web-console")):
+            if any(k in body_lower for k in ("werkzeug", "interactive console", "h2 console", "jboss", "management console", "jdbc:h2")):
+                return True, "Exposed Debug/Admin Console", "Console interface signatures confirmed"
+            return False, "Console Endpoint", "Missing console signatures"
+
+        if any(seg in path_lower for seg in ("/admin", "/administrator", "/wp-admin", "/dashboard")):
+            not_found_markers = ("404 not found", "page not found", "cannot get", "not found</title>")
+            admin_markers = ("admin", "dashboard", "administration", "control panel", 'type="password"', "type='password'", "management")
+            if not any(nf in body_lower for nf in not_found_markers) and any(am in body_lower for am in admin_markers):
+                return True, "Admin / Management Endpoint", "Administrative interface signatures confirmed"
+            return False, "Admin Endpoint", "Generic 404 or missing administrative signatures"
+
+        # 7. Generic Sensitive File
         if not is_html and len(body_stripped) > 20:
             return True, "Non-HTML Plain Content", f"Size: {len(body_stripped)} bytes"
 

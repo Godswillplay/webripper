@@ -231,9 +231,9 @@ class TestZAPDaemonLifecycleAndBurpChaining:
         assert mgr.owns_daemon is True
         assert mgr.burp_chaining is True
 
-        # Check command arguments
+        # Check command arguments (.bat uses env["jvmopts"] rather than CLI -Xmx512m)
         assert "mock_zap.bat" in captured_cmd
-        assert "-Xmx512m" in captured_cmd
+        assert "-Xmx512m" not in captured_cmd
         assert "-daemon" in captured_cmd
         assert "-host" in captured_cmd
         assert "127.0.0.1" in captured_cmd
@@ -255,10 +255,11 @@ class TestZAPDaemonLifecycleAndBurpChaining:
         assert captured_env.get("_JAVA_OPTIONS") == "-Xmx512m"
         assert captured_env.get("jvmopts") == "-Xmx512m"
 
-        # Check logged stdout
-        out, _ = capsys.readouterr()
-        assert "[ZAP] Active Burp Suite proxy detected on 127.0.0.1:8080 — chaining ZAP upstream -> Burp." in out
-        assert "[ZAP] Note: WebRipper crawl traffic will appear in your Burp HTTP history." in out
+        # Check logged stderr (never stdout, so --json-stream / -q stay clean)
+        out, err = capsys.readouterr()
+        assert "[ZAP] Active Burp Suite proxy detected on 127.0.0.1:8080 — chaining ZAP upstream -> Burp." in err
+        assert "[ZAP] Note: WebRipper crawl traffic will appear in your Burp HTTP history." in err
+        assert out == ""
 
     def test_spawn_daemon_jar_binary_uses_java_invocation(self, monkeypatch):
         mgr = ZAPManager()

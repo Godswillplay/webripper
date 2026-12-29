@@ -6,9 +6,12 @@ All scanner modules inherit from BaseScanner and implement the scan() method.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import ipaddress
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Coroutine, List, Optional, TypeVar
 
 from ..models import (
     Finding,
@@ -36,10 +39,30 @@ def extract_base_domain(hostname: str) -> str:
     """Robust apex domain extractor aware of multi-part ccTLDs and IP addresses."""
     if not hostname:
         return ""
-    clean_host = hostname.lower().strip(".").split(":")[0]
-    parts = clean_host.split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
+    clean_host = hostname.strip().lower()
+    if clean_host.startswith("[") and "]" in clean_host:
+        clean_host = clean_host[1:clean_host.index("]")]
+    else:
+        # Try IP address directly first (handles IPv6 literals like ::1 and 2001:db8::1)
+        try:
+            ipaddress.ip_address(clean_host)
+            return clean_host
+        except ValueError:
+            pass
+        if clean_host.count(":") == 1:
+            clean_host = clean_host.split(":", 1)[0]
+
+    clean_host = clean_host.strip(".")
+    if not clean_host:
+        return ""
+
+    try:
+        ipaddress.ip_address(clean_host)
         return clean_host
+    except ValueError:
+        pass
+
+    parts = clean_host.split(".")
     if len(parts) <= 2:
         return ".".join(parts)
     two_part = f"{parts[-2]}.{parts[-1]}"
@@ -142,24 +165,54 @@ class BaseScanner(ABC):
         All scanners that make HTTP requests MUST use this method
         to ensure consistent authentication across the scanning pipeline.
         """
-        headers = {"User-Agent": self._settings.user_agent}
+        headers: dict = {}
+        custom_ua: Optional[str] = None
         if self._settings.custom_headers:
-            headers.update(self._settings.custom_headers)
+            for k, v in self._settings.custom_headers.items():
+                kl = k.lower()
+                if kl == "user-agent":
+                    custom_ua = v
+                    continue
+                for existing in [ek for ek in headers if ek.lower() == kl]:
+                    headers.pop(existing, None)
+                headers[k] = v
+
+        headers["User-Agent"] = custom_ua if custom_ua else self._settings.user_agent
+
         # Inject authentication
+        def _clean_cookie_val(raw: str) -> str:
+            cleaned = (raw or "").strip()
+            if cleaned.lower().startswith("cookie:"):
+                cleaned = cleaned.split(":", 1)[1].strip()
+            parts = [p.strip() for p in cleaned.split(";") if p.strip()]
+            return "; ".join(parts)
+
         cookie_parts = []
         for k in list(headers.keys()):
             if k.lower() == "cookie":
                 val = headers.pop(k)
-                if val:
-                    cookie_parts.append(val)
-        if getattr(self._settings, 'custom_cookies', ''):
-            cookie_parts.append(self._settings.custom_cookies)
-        if getattr(self._settings, 'auth_cookie', ''):
-            cookie_parts.append(self._settings.auth_cookie)
+                cleaned = _clean_cookie_val(str(val or ""))
+                if cleaned:
+                    cookie_parts.append(cleaned)
+        if getattr(self._settings, "custom_cookies", ""):
+            cleaned = _clean_cookie_val(self._settings.custom_cookies)
+            if cleaned:
+                cookie_parts.append(cleaned)
+        if getattr(self._settings, "auth_cookie", ""):
+            cleaned = _clean_cookie_val(self._settings.auth_cookie)
+            if cleaned:
+                cookie_parts.append(cleaned)
         if cookie_parts:
             headers["Cookie"] = "; ".join(cookie_parts)
-        if getattr(self._settings, 'auth_token', ''):
-            headers["Authorization"] = f"Bearer {self._settings.auth_token}"
+        raw_tok = (getattr(self._settings, "auth_token", "") or "").strip()
+        if raw_tok:
+            for k in list(headers.keys()):
+                if k.lower() == "authorization":
+                    headers.pop(k)
+            if raw_tok.lower().startswith("bearer "):
+                raw_tok = raw_tok[7:].strip()
+            if raw_tok:
+                headers["Authorization"] = f"Bearer {raw_tok}"
         return headers
 
     def _get_proxy(self) -> str | None:
@@ -169,3 +222,24 @@ class BaseScanner(ABC):
     def _get_target_url(self) -> str:
         """Return the target URL from settings."""
         return self._settings.url
+
+    def _run_coro_sync(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Safely execute an async coroutine from synchronous scanner code.
+
+        Avoids clobbering/closing any existing thread event loop and falls back
+        to a worker thread when invoked inside an active running event loop.
+        """
+        return run_coro_sync(coro)
+
+
+_T = TypeVar("_T")
+
+
+def run_coro_sync(coro: Coroutine[Any, Any, _T]) -> _T:
+    """Run an async coroutine synchronously without leaking or clobbering loops."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()

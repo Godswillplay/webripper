@@ -31,6 +31,13 @@ TOP_PORTS = [
     28017, 50000, 50070, 50075, 61616, 2375, 2376, 4040, 6066, 8472,
 ]
 
+# HTTP probe ports (common web/admin/API ports)
+_HTTP_PROBE_PORTS = frozenset({
+    80, 3000, 5000, 8000, 8008, 8080,
+    8081, 8082, 8083, 8084, 8085, 8086, 8087, 8088, 8089, 8090,
+    8161, 8880, 8888, 9000, 9090, 9200,
+})
+
 # Service identification from banner patterns
 _SERVICE_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
     ("SSH", re.compile(r"SSH-\d", re.IGNORECASE), "SSH remote access"),
@@ -39,12 +46,12 @@ _SERVICE_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
     ("SMTP", re.compile(r"220.*SMTP|220.*mail", re.IGNORECASE), "Mail server"),
     ("MySQL", re.compile(r"mysql|MariaDB", re.IGNORECASE), "MySQL database"),
     ("PostgreSQL", re.compile(r"PostgreSQL", re.IGNORECASE), "PostgreSQL database"),
-    ("Redis", re.compile(r"REDIS|\+OK|\-ERR", re.IGNORECASE), "Redis cache/database"),
+    ("POP3", re.compile(r"\+OK.*POP3", re.IGNORECASE), "POP3 mail"),
+    ("Redis", re.compile(r"REDIS|(?:^|[\r\n])\-ERR\s|\+PONG|\-NOAUTH|\-DENIED", re.IGNORECASE), "Redis cache/database"),
     ("MongoDB", re.compile(r"MongoDB|ismaster", re.IGNORECASE), "MongoDB database"),
     ("Elasticsearch", re.compile(r"elasticsearch|lucene", re.IGNORECASE), "Elasticsearch"),
     ("RDP", re.compile(r"\x03\x00", re.IGNORECASE), "Remote Desktop"),
     ("IMAP", re.compile(r"\* OK.*IMAP", re.IGNORECASE), "IMAP mail"),
-    ("POP3", re.compile(r"\+OK.*POP3|^\+OK", re.IGNORECASE), "POP3 mail"),
 ]
 
 # Known port-to-service mapping for when banner grabbing fails
@@ -65,44 +72,90 @@ _PORT_SERVICES: Dict[int, Tuple[str, str]] = {
     443: ("HTTPS", "Encrypted web server"),
     445: ("SMB", "Windows file sharing"),
     465: ("SMTPS", "Encrypted mail"),
+    514: ("Syslog", "System logging / RSH"),
     587: ("SMTP Submission", "Mail submission"),
     636: ("LDAPS", "Encrypted LDAP"),
     993: ("IMAPS", "Encrypted IMAP"),
     995: ("POP3S", "Encrypted POP3"),
+    1025: ("RPC/NFS", "Microsoft RPC / NFS"),
+    1080: ("SOCKS", "SOCKS proxy"),
     1433: ("MSSQL", "Microsoft SQL Server"),
+    1434: ("MSSQL Monitor", "Microsoft SQL Server Browser"),
     1521: ("Oracle", "Oracle database"),
+    1723: ("PPTP", "Point-to-Point Tunneling Protocol"),
+    2049: ("NFS", "Network File System"),
+    2082: ("cPanel", "cPanel web interface"),
+    2083: ("cPanel SSL", "cPanel HTTPS interface"),
+    2086: ("WHM", "Web Host Manager"),
+    2087: ("WHM SSL", "Web Host Manager HTTPS"),
+    2096: ("Webmail SSL", "cPanel Webmail HTTPS"),
+    2181: ("ZooKeeper", "Apache ZooKeeper"),
     2375: ("Docker", "Docker API (unencrypted)"),
     2376: ("Docker TLS", "Docker API (encrypted)"),
-    2181: ("ZooKeeper", "Apache ZooKeeper"),
     3000: ("Dev Server", "Node.js/Grafana/Gitea"),
+    3128: ("Squid", "Squid HTTP proxy"),
     3306: ("MySQL", "MySQL database"),
     3389: ("RDP", "Remote Desktop Protocol"),
+    4040: ("Spark UI", "Apache Spark web UI"),
     4443: ("HTTPS Alt", "Alternative HTTPS"),
+    4444: ("Metasploit/Selenium", "Default listener / Selenium Grid"),
+    4567: ("HTTP Alt", "Sinatra / HTTP alternative"),
+    4848: ("GlassFish", "GlassFish admin console"),
     5000: ("Dev Server", "Flask/Docker Registry"),
     5432: ("PostgreSQL", "PostgreSQL database"),
+    5555: ("ADB/Freeciv", "Android Debug Bridge / alt service"),
     5601: ("Kibana", "Elasticsearch dashboard"),
     5672: ("AMQP", "RabbitMQ messaging"),
     5900: ("VNC", "Virtual Network Computing"),
     5984: ("CouchDB", "CouchDB database"),
+    6066: ("Spark REST", "Apache Spark REST submission"),
     6379: ("Redis", "Redis cache/database"),
     6443: ("Kubernetes API", "K8s API server"),
     7001: ("WebLogic", "Oracle WebLogic"),
+    7002: ("WebLogic SSL", "Oracle WebLogic HTTPS"),
+    7077: ("Spark Master", "Apache Spark master"),
+    7443: ("HTTPS Alt", "Alternative HTTPS"),
+    8000: ("HTTP Alt", "Alternative HTTP"),
+    8008: ("HTTP Alt", "Alternative HTTP"),
+    8009: ("AJP", "Apache JServ Protocol"),
     8080: ("HTTP Proxy", "HTTP proxy/alt web server"),
+    8081: ("HTTP Alt", "Alternative HTTP"),
+    8082: ("HTTP Alt", "Alternative HTTP"),
+    8083: ("HTTP Alt", "Alternative HTTP"),
+    8088: ("HTTP Alt", "Alternative HTTP / YARN"),
+    8089: ("Splunk", "Splunk management / HTTP Alt"),
+    8090: ("HTTP Alt", "Alternative HTTP / Confluence"),
+    8161: ("ActiveMQ Web", "Apache ActiveMQ web console"),
     8443: ("HTTPS Alt", "Alternative HTTPS"),
+    8444: ("HTTPS Alt", "Alternative HTTPS"),
+    8472: ("Flannel VXLAN", "Kubernetes overlay network"),
     8500: ("Consul", "HashiCorp Consul"),
     8834: ("Nessus", "Nessus vulnerability scanner"),
+    8880: ("HTTP Alt", "Alternative HTTP"),
     8888: ("HTTP Alt", "Alternative HTTP"),
     8983: ("Solr", "Apache Solr"),
     9000: ("SonarQube", "SonarQube/PHP-FPM"),
+    9001: ("Supervisor/Tor", "Supervisor / Tor ORPort"),
+    9042: ("Cassandra", "Apache Cassandra CQL"),
+    9043: ("Cassandra SSL", "Apache Cassandra TLS"),
+    9060: ("WebSphere", "IBM WebSphere admin console"),
     9090: ("Prometheus", "Prometheus monitoring"),
+    9091: ("HTTP Alt", "Alternative HTTP / Pushgateway"),
     9200: ("Elasticsearch", "Elasticsearch HTTP"),
     9300: ("Elasticsearch", "Elasticsearch transport"),
     9443: ("HTTPS Alt", "Alternative HTTPS"),
+    9999: ("HTTP Alt", "Alternative HTTP / Debug port"),
+    10000: ("Webmin", "Webmin admin interface"),
     10250: ("Kubelet", "Kubernetes kubelet"),
     11211: ("Memcached", "Memcached cache"),
     15672: ("RabbitMQ", "RabbitMQ management"),
     27017: ("MongoDB", "MongoDB database"),
+    27018: ("MongoDB Shard", "MongoDB shard server"),
+    28017: ("MongoDB HTTP", "MongoDB web status interface"),
     50000: ("Jenkins", "Jenkins build server"),
+    50070: ("Hadoop NameNode", "Hadoop HDFS web UI"),
+    50075: ("Hadoop DataNode", "Hadoop HDFS DataNode UI"),
+    61616: ("ActiveMQ", "Apache ActiveMQ OpenWire"),
 }
 
 # Dangerous services that should NOT be internet-facing
@@ -145,13 +198,14 @@ class PortScanner(BaseScanner):
             self._log("No hostname to scan")
             return self._build_result(start)
 
-        self._log(f"Scanning {len(TOP_PORTS)} ports on {hostname}...")
+        ports_to_scan = list(TOP_PORTS)
+        if parsed.port and parsed.port not in ports_to_scan:
+            ports_to_scan.append(parsed.port)
+
+        self._log(f"Scanning {len(ports_to_scan)} ports on {hostname}...")
 
         try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            open_ports = loop.run_until_complete(self._scan_ports(hostname))
-            loop.close()
+            open_ports = self._run_coro_sync(self._scan_ports(hostname, ports_to_scan))
         except Exception as exc:
             self._log(f"Port scan error: {exc}")
             open_ports = []
@@ -160,35 +214,39 @@ class PortScanner(BaseScanner):
         return self._build_result(
             start, hostname=hostname,
             open_ports=[p for p, _, _ in open_ports],
-            total_scanned=len(TOP_PORTS),
+            total_scanned=len(ports_to_scan),
         )
 
-    async def _scan_ports(self, hostname: str) -> List[Tuple[int, str, str]]:
+    async def _scan_ports(
+        self, hostname: str, ports: Optional[List[int]] = None,
+    ) -> List[Tuple[int, str, str]]:
         """Scan all ports concurrently and return (port, service, banner) for open ports."""
         sem = asyncio.Semaphore(20)
         open_ports: List[Tuple[int, str, str]] = []
+        raw_timeout = float(getattr(self._settings, "timeout", 2.0) or 2.0)
+        connect_timeout = max(0.1, min(raw_timeout, 5.0))
+        banner_timeout = max(0.1, min(connect_timeout, 1.0))
+        delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
+        target_ports = ports if ports is not None else TOP_PORTS
 
         async def check_port(port: int) -> Optional[Tuple[int, str, str]]:
             async with sem:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                writer = None
                 try:
                     fut = asyncio.open_connection(hostname, port)
-                    reader, writer = await asyncio.wait_for(fut, timeout=2.0)
+                    reader, writer = await asyncio.wait_for(fut, timeout=connect_timeout)
 
                     # Try to grab banner (probe web ports with HTTP request)
                     banner = ""
                     try:
-                        if port in (80, 8080, 8000, 8888):
+                        if port in _HTTP_PROBE_PORTS:
                             writer.write(b"HEAD / HTTP/1.0\r\nHost: " + hostname.encode() + b"\r\n\r\n")
                             await writer.drain()
-                        data = await asyncio.wait_for(reader.read(1024), timeout=0.5)
+                        data = await asyncio.wait_for(reader.read(1024), timeout=banner_timeout)
                         banner = data.decode("utf-8", errors="replace").strip()[:200]
                     except (asyncio.TimeoutError, UnicodeDecodeError, OSError):
-                        pass
-
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
                         pass
 
                     # Identify service
@@ -197,8 +255,15 @@ class PortScanner(BaseScanner):
 
                 except (asyncio.TimeoutError, ConnectionRefusedError, OSError):
                     return None
+                finally:
+                    if writer is not None:
+                        try:
+                            writer.close()
+                            await writer.wait_closed()
+                        except Exception:
+                            pass
 
-        tasks = [check_port(port) for port in TOP_PORTS]
+        tasks = [check_port(port) for port in target_ports]
         results = await asyncio.gather(*tasks)
 
         for result in results:
@@ -212,6 +277,8 @@ class PortScanner(BaseScanner):
     def _identify_service(self, port: int, banner: str) -> str:
         """Identify service from banner or port number."""
         if banner:
+            if port in (110, 995) and banner.lstrip().startswith("+OK"):
+                return "POP3"
             for svc_name, pattern, _ in _SERVICE_PATTERNS:
                 if pattern.search(banner):
                     return svc_name
@@ -247,12 +314,8 @@ class PortScanner(BaseScanner):
                 },
             ))
         else:
-            sev = Severity.INFO
-            if port in (23, 21) and service in ("Telnet", "FTP"):
-                sev = Severity.MEDIUM
-
             self._add_finding(Finding(
-                severity=sev,
+                severity=Severity.INFO,
                 category="portscan",
                 title=f"Open port: {port}/{service}",
                 description=f"{service} ({svc_desc}) is running on port {port}.",

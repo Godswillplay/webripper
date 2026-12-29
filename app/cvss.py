@@ -11,6 +11,7 @@ Provides:
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -120,7 +121,7 @@ class CVSSScore:
         exploit = 0.0
         if vector:
             metrics = parse_vector(vector)
-            if len(metrics) >= 8:
+            if metrics:
                 calc_score, impact, exploit = calculate_cvss31(
                     av=metrics.get("AV", "N"),
                     ac=metrics.get("AC", "L"),
@@ -131,7 +132,8 @@ class CVSSScore:
                     i=metrics.get("I", "N"),
                     a=metrics.get("A", "N"),
                 )
-                score = calc_score
+                if len(metrics) >= 8:
+                    score = calc_score
 
         rounded_score = round(score, 1)
         if rounded_score >= 9.0:
@@ -200,6 +202,11 @@ _CWE_MAP: Dict[str, Tuple[float, str]] = {
     "CWE-615": (3.7, "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N"),
     "CWE-288": (6.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N"),
     "CWE-345": (5.3, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"),
+    "CWE-1395": (7.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"),
+    "CWE-639": (7.1, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:L/A:N"),
+    "CWE-285": (8.1, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"),
+    "CWE-918": (8.6, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:N/A:N"),
+    "CWE-601": (6.1, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N"),
 }
 
 # Severity fallback scores
@@ -214,9 +221,31 @@ _SEVERITY_SCORES = {
 
 def score_finding(finding) -> CVSSScore:
     """Calculate CVSS 3.1 score for a single finding."""
+    meta = getattr(finding, "metadata", None) or {}
     cwe = ""
-    if finding.metadata:
-        cwe = finding.metadata.get("cwe", "")
+    if meta:
+        cvss_vector = meta.get("cvss_vector") or meta.get("vector") or ""
+        raw_cvss = meta.get("cvss")
+        if isinstance(raw_cvss, str) and raw_cvss.strip().upper().startswith("CVSS:") and not cvss_vector:
+            cvss_vector = raw_cvss.strip()
+
+        raw_score = meta.get("cvss_score")
+        if raw_score is None and raw_cvss is not None and not (isinstance(raw_cvss, str) and raw_cvss.strip().upper().startswith("CVSS:")):
+            raw_score = raw_cvss
+
+        if raw_score is not None:
+            try:
+                num_score = float(raw_score)
+                return CVSSScore.from_score(num_score, str(cvss_vector) if cvss_vector else "")
+            except (TypeError, ValueError):
+                pass
+
+        if isinstance(cvss_vector, str) and cvss_vector.strip():
+            return CVSSScore.from_vector(cvss_vector.strip())
+
+        cwe_raw = str(meta.get("cwe", "") or "").strip().upper()
+        m = re.search(r"CWE-\d+", cwe_raw)
+        cwe = m.group(0) if m else cwe_raw
 
     if cwe and cwe in _CWE_MAP:
         score, vector = _CWE_MAP[cwe]
@@ -229,9 +258,16 @@ def score_finding(finding) -> CVSSScore:
 
 
 def score_all(findings: list) -> Dict[str, CVSSScore]:
-    """Score all findings. Returns dict keyed by finding title."""
-    results = {}
-    for f in findings:
-        key = f"{f.category}:{f.title}"
+    """Score all findings. Returns dict keyed by category:title (disambiguated on collision)."""
+    results: Dict[str, CVSSScore] = {}
+    for idx, f in enumerate(findings):
+        base_key = f"{f.category}:{f.title}"
+        key = base_key
+        if key in results:
+            loc = getattr(f, "url", "") or getattr(f, "file_path", "")
+            candidate = f"{base_key} ({loc})" if loc else f"{base_key}#{idx}"
+            if candidate in results:
+                candidate = f"{base_key}#{idx}"
+            key = candidate
         results[key] = score_finding(f)
     return results

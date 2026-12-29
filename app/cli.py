@@ -21,8 +21,13 @@ from .models import RipperSettings, EventType, Finding
 
 
 def _color(text: str, code: str) -> str:
-    """Apply ANSI color code."""
-    return f"\033[{code}m{text}\033[0m"
+    """Apply ANSI color code only when stdout is a TTY."""
+    try:
+        if sys.stdout and sys.stdout.isatty():
+            return f"\033[{code}m{text}\033[0m"
+    except Exception:
+        pass
+    return text
 
 
 def _red(t: str) -> str: return _color(t, "91")
@@ -70,20 +75,37 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--depth", type=int, default=2, help="Crawl depth (default: 2)")
     p.add_argument("--timeout", type=int, default=30, help="Per-request timeout in seconds (default: 30)")
     p.add_argument("--delay", type=float, default=0.0, help="Polite delay between requests in seconds (default: 0.0)")
+    p.add_argument("--workers", type=int, default=3, help="Concurrent crawl workers (default: 3)")
+    p.add_argument("--max-files", dest="max_files", type=int, default=1000, help="Maximum files/pages to crawl (default: 1000)")
+    p.add_argument("--robots", "--respect-robots", dest="respect_robots", action="store_true", help="Respect robots.txt disallow rules")
+    p.add_argument("--no-dynamic", dest="no_dynamic", action="store_true", help="Disable Playwright dynamic browser capture")
+    p.add_argument("--include-external", dest="include_external", action="store_true", help="Include external origin assets in crawl")
+    p.add_argument("--proxy", default="", help="HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080)")
+    p.add_argument("--user-agent", dest="user_agent", default="", help="Custom User-Agent header string")
     p.add_argument("--scanners", help="Comma-separated list of active scanners to run (e.g. secrets,headers,scenarios)")
+    p.add_argument("--wordlist", default="", help="Custom wordlist file path for path/directory discovery")
     p.add_argument("--no-scenarios", action="store_true", help="Disable Scenario Intelligence (#21) canary probes")
     p.add_argument("--no-tools", action="store_true", help="Skip external tool orchestration (nmap, nuclei, etc.)")
+    p.add_argument("--no-zap", dest="no_zap", action="store_true", help="Disable OWASP ZAP passive proxy inspection")
+    p.add_argument("--tool-timeout", dest="tool_timeout", type=int, default=120, help="Timeout for external tools in seconds (default: 120)")
+    p.add_argument("--enable-ai", dest="enable_ai", action="store_true", help="Enable local AI executive summary generation")
+    p.add_argument("--ai-model", dest="ai_model", default="dolphin3-cyber:8b", help="Local AI model name")
+    p.add_argument("--ai-endpoint", dest="ai_endpoint", default="http://127.0.0.1:11434", help="Local AI endpoint URL")
     p.add_argument("--cookie", help="Cookie header value for authenticated scans")
+    p.add_argument("--custom-cookies", dest="custom_cookies", default="", help="Additional custom cookies string")
     p.add_argument("--token", help="Bearer authorization token")
     p.add_argument("--identity-a-cookie", default="", help="Identity A cookie for dual-identity BOLA testing")
     p.add_argument("--identity-a-token", default="", help="Identity A bearer token for dual-identity BOLA testing")
     p.add_argument("--identity-b-cookie", default="", help="Identity B cookie for dual-identity BOLA testing")
     p.add_argument("--identity-b-token", default="", help="Identity B bearer token for dual-identity BOLA testing")
+    p.add_argument("--identity-a-tenant-marker", dest="identity_a_tenant_marker", default="", help="Tenant marker for Identity A in BOLA/BFLA checks")
+    p.add_argument("--identity-b-tenant-marker", dest="identity_b_tenant_marker", default="", help="Tenant marker for Identity B in BOLA/BFLA checks")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
     p.add_argument("--llm", "--llmapp", dest="llmapp", action="store_true", help="Enable AI/LLM prompt injection canary scanner")
     p.add_argument("--mcp-target", dest="mcptarget", action="store_true", help="Enable MCP target auditor")
     p.add_argument("--authorized", action="store_true", help="Explicit target authorization scope for active modules")
     p.add_argument("--no-dedup", action="store_true", help="Disable SimHash clustering deduplication")
+    p.add_argument("--feedback-profile", dest="feedback_profile", default="", help="Local false-positive feedback profile name")
     p.add_argument("--watch", action="store_true", help="Start continuous monitoring watch mode")
     p.add_argument("--watch-config", default="", help="Path to watch mode targets config file")
     p.add_argument("--intel-update", action="store_true", help="Fetch intel updates and update local intel DB")
@@ -274,6 +296,90 @@ def _handle_intel_query(query: str) -> int:
     return 0
 
 
+def _run_intel_update() -> dict:
+    """Invoke intelligence DB updater with graceful fallback across updater signatures."""
+    from .intelligence import updater as _updater
+    fn = getattr(_updater, "run_intel_update", None) or _updater.update_intel
+    return fn()
+
+
+def _resolve_feedback_db_path(feedback_profile: str = "") -> Optional[str]:
+    """Delegate feedback profile DB path resolution to worker helper."""
+    from .worker import _resolve_feedback_db_path as _worker_resolve_fb
+    return _worker_resolve_fb(feedback_profile)
+
+
+def _handle_intel_subcommand(subargs: List[str]) -> int:
+    """Handle `webripper intel <update|feedback-stats|dismiss>` subcommands."""
+    subcmd = subargs[0] if subargs else ""
+    if subcmd == "update":
+        if len(subargs) > 1 and any(a.startswith("-") for a in subargs[1:]):
+            from .intelligence.updater import main_update_cli
+            return main_update_cli(subargs[1:])
+        res = _run_intel_update()
+        print(_green(f"[*] Intel DB updated successfully (Version {res.get('version', '')})."))
+        return 0
+    if subcmd == "feedback-stats":
+        fp = ReconArgumentParser(
+            prog="WebRipperRecon intel feedback-stats",
+            description="Display local false-positive feedback statistics",
+        )
+        fp.add_argument(
+            "--feedback-profile",
+            dest="feedback_profile",
+            default="",
+            help="Local false-positive feedback profile name",
+        )
+        f_opts = fp.parse_args(subargs[1:])
+        fb_db = _resolve_feedback_db_path(getattr(f_opts, "feedback_profile", ""))
+        from .intelligence.feedback import get_feedback_stats
+        stats = get_feedback_stats(db_path=fb_db) if fb_db else get_feedback_stats()
+        print(_cyan("\n[*] Local False-Positive Feedback Statistics:"))
+        print(f"    Total rules dismissed: {stats.get('total_dismissals', 0)}")
+        print(f"    Target scopes: {len(stats.get('by_target', {}))}")
+        return 0
+    if subcmd == "dismiss":
+        dp = ReconArgumentParser(prog="WebRipperRecon intel dismiss", description="Dismiss a finding pattern locally")
+        dp.add_argument("rule_id", nargs="?", default="", help="Rule ID or finding title/pattern to dismiss")
+        dp.add_argument("--target", default="", help="Optional target scope")
+        dp.add_argument(
+            "--action",
+            default="suppress",
+            choices=["suppress", "dismiss", "downrank"],
+            help="Suppression action",
+        )
+        dp.add_argument("--rationale", default="Manual operator dismissal", help="Reason for dismissal")
+        dp.add_argument("--pattern-type", dest="pattern_type", default="*", help="Pattern type (default: *)")
+        dp.add_argument(
+            "--feedback-profile",
+            dest="feedback_profile",
+            default="",
+            help="Local false-positive feedback profile name",
+        )
+        d_opts = dp.parse_args(subargs[1:])
+        if not d_opts.rule_id:
+            print(_red("Error: rule_id required: webripper intel dismiss <rule_id>"), file=sys.stderr)
+            return 1
+        from .intelligence.feedback import dismiss_finding
+        action_val = "suppress" if d_opts.action == "dismiss" else d_opts.action
+        fb_db = _resolve_feedback_db_path(getattr(d_opts, "feedback_profile", ""))
+        dismiss_kwargs = dict(
+            pattern_type=d_opts.pattern_type,
+            target=d_opts.target,
+            rule_id=d_opts.rule_id,
+            action=action_val,
+            rationale=d_opts.rationale,
+        )
+        if fb_db:
+            dismiss_kwargs["db_path"] = fb_db
+        dismiss_finding(**dismiss_kwargs)
+        print(_green(f"[*] Rule '{d_opts.rule_id}' dismissed locally."))
+        return 0
+
+    print(_red("Error: Unknown intel subcommand. Expected one of: update, feedback-stats, dismiss"), file=sys.stderr)
+    return 1
+
+
 def run_cli(args: Optional[List[str]] = None) -> int:
     """
     Run CLI scan. Returns semantic exit code:
@@ -284,66 +390,78 @@ def run_cli(args: Optional[List[str]] = None) -> int:
       4 = Rate-limited by target (429 Too Many Requests)
       5 = Target blocked audit via WAF / Security Gateway (403 Cloudflare/Akamai)
     """
-    parser = build_parser()
-    opts = parser.parse_args(args)
-
-    # 0. MCP server mode requested
-    if getattr(opts, "mcp", False):
-        from .mcp.server import run_mcp_server
-        return run_mcp_server()
-
-    # 0.1 Subcommand dispatch (watch, intel update, intel feedback-stats, intel dismiss)
+    # 0. Subcommand dispatch BEFORE root parser.parse_args()
     raw_args = list(args) if args is not None else list(sys.argv[1:])
     if raw_args and raw_args[0] == "watch":
         from .watch.engine import run_watch_cli
         return run_watch_cli(raw_args[1:])
 
     if raw_args and raw_args[0] == "intel":
-        subcmd = raw_args[1] if len(raw_args) > 1 else ""
-        if subcmd == "update":
-            from .intelligence.updater import run_intel_update
-            res = run_intel_update()
-            print(_green(f"[*] Intel DB updated successfully (Version {res.get('version', '')})."))
-            return 0
-        elif subcmd == "feedback-stats":
-            from .intelligence.feedback import get_feedback_stats
-            stats = get_feedback_stats()
-            print(_cyan(f"\n[*] Local False-Positive Feedback Statistics:"))
-            print(f"    Total rules dismissed: {stats.get('total_dismissals', 0)}")
-            print(f"    Target scopes: {len(stats.get('by_target', {}))}")
-            return 0
-        elif subcmd == "dismiss":
-            rule_id = raw_args[2] if len(raw_args) > 2 else ""
-            if not rule_id:
-                print(_red("Error: rule_id required: webripper intel dismiss <rule_id>"), file=sys.stderr)
-                return 1
-            from .intelligence.feedback import dismiss_finding
-            dismiss_finding(pattern_type="rule_id", target="", rule_id=rule_id, rationale="Manual operator dismissal")
-            print(_green(f"[*] Rule '{rule_id}' dismissed locally."))
-            return 0
+        return _handle_intel_subcommand(raw_args[1:])
+
+    parser = build_parser()
+    opts = parser.parse_args(args)
+
+    # 0.1 MCP server mode requested
+    if getattr(opts, "mcp", False):
+        from .mcp.server import run_mcp_server
+        return run_mcp_server()
 
     if getattr(opts, "watch", False):
-        from .watch.engine import run_watch_cli
-        watch_args = ["--config", opts.watch_config] if getattr(opts, "watch_config", "") else []
+        from .watch.engine import build_watch_parser, run_watch_cli
+        watch_args: List[str] = []
+        watch_target = opts.target or opts.url or opts.target_flag or ""
+        if watch_target:
+            watch_args.append(watch_target)
+        if getattr(opts, "watch_config", ""):
+            watch_args.extend(["--config", opts.watch_config])
+        if getattr(opts, "profile", ""):
+            watch_args.extend(["--profile", opts.profile])
+        if getattr(opts, "out_dir", ""):
+            watch_args.extend(["--output-dir", opts.out_dir])
+        if getattr(opts, "quiet", False):
+            watch_args.append("--quiet")
+        try:
+            watch_opts_supported = set(build_watch_parser()._option_string_actions.keys())
+        except Exception:
+            watch_opts_supported = set()
+        if getattr(opts, "authorized", False):
+            if "--authorized" in watch_opts_supported:
+                watch_args.append("--authorized")
+            elif "--no-auth-check" in watch_opts_supported:
+                watch_args.append("--no-auth-check")
+        if getattr(opts, "depth", None) is not None and "--depth" in watch_opts_supported:
+            watch_args.extend(["--depth", str(opts.depth)])
+        if getattr(opts, "diff", "") and "--baseline" in watch_opts_supported:
+            watch_args.extend(["--baseline", opts.diff])
         return run_watch_cli(watch_args)
 
     if getattr(opts, "intel_update", False):
-        from .intelligence.updater import run_intel_update
-        res = run_intel_update()
+        res = _run_intel_update()
         print(_green(f"[*] Intel DB updated successfully (Version {res.get('version', '')})."))
         return 0
 
     if getattr(opts, "feedback_stats", False):
         from .intelligence.feedback import get_feedback_stats
-        stats = get_feedback_stats()
-        print(_cyan(f"\n[*] Local False-Positive Feedback Statistics:"))
+        fb_db = _resolve_feedback_db_path(getattr(opts, "feedback_profile", ""))
+        stats = get_feedback_stats(db_path=fb_db) if fb_db else get_feedback_stats()
+        print(_cyan("\n[*] Local False-Positive Feedback Statistics:"))
         print(f"    Total rules dismissed: {stats.get('total_dismissals', 0)}")
         print(f"    Target scopes: {len(stats.get('by_target', {}))}")
         return 0
 
     if getattr(opts, "dismiss", ""):
         from .intelligence.feedback import dismiss_finding
-        dismiss_finding(pattern_type="rule_id", target=getattr(opts, "dismiss_target", ""), rule_id=opts.dismiss, rationale="Operator CLI dismissal")
+        fb_db = _resolve_feedback_db_path(getattr(opts, "feedback_profile", ""))
+        dismiss_kwargs = dict(
+            pattern_type="*",
+            target=getattr(opts, "dismiss_target", ""),
+            rule_id=opts.dismiss,
+            rationale="Operator CLI dismissal",
+        )
+        if fb_db:
+            dismiss_kwargs["db_path"] = fb_db
+        dismiss_finding(**dismiss_kwargs)
         print(_green(f"[*] Rule '{opts.dismiss}' dismissed locally."))
         return 0
 
@@ -452,74 +570,117 @@ def _handle_diff(
             print(_yellow(f"\n[!] Diff Warning: Could not parse baseline JSON: {e}"))
         return diff_result
 
-    raw_base_findings = (
-        base_data.get("findings", [])
-        if isinstance(base_data, dict)
-        else (base_data if isinstance(base_data, list) else [])
-    )
+    raw_base_findings: List[Any] = []
+    if isinstance(base_data, dict):
+        top_findings = base_data.get("findings")
+        if isinstance(top_findings, list) and top_findings:
+            raw_base_findings = top_findings
+        elif isinstance(base_data.get("scans"), list):
+            for sr in base_data["scans"]:
+                if isinstance(sr, dict) and isinstance(sr.get("findings"), list):
+                    raw_base_findings.extend(sr["findings"])
+    elif isinstance(base_data, list):
+        raw_base_findings = base_data
 
     def _finding_key(item) -> tuple:
         if isinstance(item, Finding):
-            return (item.category.strip().lower(), item.title.strip().lower())
+            loc = (item.url or item.file_path or "").strip()
+            param = str((item.metadata or {}).get("parameter", "") or "").strip()
+            return (item.category.strip().lower(), item.title.strip().lower(), loc, param)
         elif isinstance(item, dict):
+            loc = str(item.get("url") or item.get("file_path") or "").strip()
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            param = str(item.get("parameter") or meta.get("parameter") or "").strip()
             return (
-                item.get("category", "").strip().lower(),
-                item.get("title", "").strip().lower(),
+                str(item.get("category", "") or "").strip().lower(),
+                str(item.get("title", "") or "").strip().lower(),
+                loc,
+                param,
             )
-        return ("", "")
+        return ("", "", "", "")
 
-    base_map = {}
+    def _secondary_key(item) -> tuple:
+        if isinstance(item, Finding):
+            return (
+                int(getattr(item, "line_number", 0) or 0),
+                str(getattr(item, "evidence", "") or "").strip()[:120],
+                str(getattr(item, "description", "") or "").strip()[:120],
+            )
+        if isinstance(item, dict):
+            return (
+                int(item.get("line_number") or 0),
+                str(item.get("evidence") or "").strip()[:120],
+                str(item.get("description") or "").strip()[:120],
+            )
+        return (0, "", "")
+
+    def _serialize_curr(cf: Finding) -> dict:
+        return {
+            "severity": cf.severity.value if hasattr(cf.severity, "value") else str(cf.severity),
+            "category": cf.category,
+            "title": cf.title,
+            "description": cf.description,
+        }
+
+    def _serialize_base(bf: Any) -> dict:
+        if isinstance(bf, dict):
+            return {
+                "severity": bf.get("severity", "INFO"),
+                "category": bf.get("category", ""),
+                "title": bf.get("title", ""),
+                "description": bf.get("description", ""),
+            }
+        sev = getattr(bf, "severity", "INFO")
+        return {
+            "severity": sev.value if hasattr(sev, "value") else str(sev),
+            "category": getattr(bf, "category", ""),
+            "title": getattr(bf, "title", ""),
+            "description": getattr(bf, "description", ""),
+        }
+
+    base_buckets: dict[tuple, List[Any]] = {}
     for bf in raw_base_findings:
         k = _finding_key(bf)
-        if k != ("", ""):
-            base_map[k] = bf
+        if k[:2] != ("", ""):
+            base_buckets.setdefault(k, []).append(bf)
 
-    curr_map = {}
+    curr_buckets: dict[tuple, List[Finding]] = {}
     for cf in current_findings:
         k = _finding_key(cf)
-        if k != ("", ""):
-            curr_map[k] = cf
+        if k[:2] != ("", ""):
+            curr_buckets.setdefault(k, []).append(cf)
 
-    for k, cf in curr_map.items():
-        if k not in base_map:
-            diff_result["new_findings"].append({
-                "severity": cf.severity.value,
-                "category": cf.category,
-                "title": cf.title,
-                "description": cf.description,
-            })
+    all_keys = list(curr_buckets.keys()) + [k for k in base_buckets.keys() if k not in curr_buckets]
+    for k in all_keys:
+        b_list = base_buckets.get(k, [])
+        c_list = curr_buckets.get(k, [])
+        if not b_list:
+            for cf in c_list:
+                diff_result["new_findings"].append(_serialize_curr(cf))
+        elif not c_list:
+            for bf in b_list:
+                diff_result["resolved_findings"].append(_serialize_base(bf))
+        elif len(b_list) == 1 and len(c_list) == 1:
+            diff_result["persisting_findings"].append(_serialize_curr(c_list[0]))
         else:
-            diff_result["persisting_findings"].append({
-                "severity": cf.severity.value,
-                "category": cf.category,
-                "title": cf.title,
-                "description": cf.description,
-            })
+            b_sub_map: dict[tuple, List[Any]] = {}
+            for bf in b_list:
+                b_sub_map.setdefault(_secondary_key(bf), []).append(bf)
+            c_sub_map: dict[tuple, List[Finding]] = {}
+            for cf in c_list:
+                c_sub_map.setdefault(_secondary_key(cf), []).append(cf)
 
-    for k, bf in base_map.items():
-        if k not in curr_map:
-            diff_result["resolved_findings"].append({
-                "severity": (
-                    bf.get("severity", "INFO")
-                    if isinstance(bf, dict)
-                    else getattr(bf, "severity", "INFO")
-                ),
-                "category": (
-                    bf.get("category", "")
-                    if isinstance(bf, dict)
-                    else getattr(bf, "category", "")
-                ),
-                "title": (
-                    bf.get("title", "")
-                    if isinstance(bf, dict)
-                    else getattr(bf, "title", "")
-                ),
-                "description": (
-                    bf.get("description", "")
-                    if isinstance(bf, dict)
-                    else getattr(bf, "description", "")
-                ),
-            })
+            sec_keys = list(c_sub_map.keys()) + [sk for sk in b_sub_map.keys() if sk not in c_sub_map]
+            for sk in sec_keys:
+                b_sub = b_sub_map.get(sk, [])
+                c_sub = c_sub_map.get(sk, [])
+                paired = min(len(b_sub), len(c_sub))
+                for i in range(paired):
+                    diff_result["persisting_findings"].append(_serialize_curr(c_sub[i]))
+                for cf in c_sub[paired:]:
+                    diff_result["new_findings"].append(_serialize_curr(cf))
+                for bf in b_sub[paired:]:
+                    diff_result["resolved_findings"].append(_serialize_base(bf))
 
     diff_result["summary"] = {
         "new": len(diff_result["new_findings"]),
@@ -597,8 +758,11 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
     dom_slug = f"{target_index}_{host}{port_suffix}".replace(".", "_")
 
     # Resolve output file paths for multi-target execution
-    out_html = opts.output
-    out_json = opts.json_output
+    output_is_json = bool(opts.output and opts.output.lower().endswith(".json"))
+    output_is_html = bool(opts.output and opts.output.lower().endswith((".html", ".htm")))
+    output_is_dir = bool(opts.output and not output_is_json and not output_is_html)
+    out_html = opts.output if output_is_html else None
+    out_json = opts.json_output or (opts.output if output_is_json else None)
     if total_targets > 1:
         if out_html:
             base, ext = os.path.splitext(out_html)
@@ -610,12 +774,12 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
     # Resolve asset output directory with isolation for multi-target execution
     if opts.out_dir:
         base_asset_dir = opts.out_dir
-    elif opts.json_output:
-        base_asset_dir = os.path.dirname(os.path.abspath(opts.json_output))
-    elif opts.output and not opts.output.lower().endswith((".html", ".htm", ".json")):
+    elif output_is_dir and opts.output:
         base_asset_dir = opts.output
-    elif opts.output:
-        base_asset_dir = os.path.dirname(os.path.abspath(opts.output))
+    elif out_json and os.path.dirname(out_json):
+        base_asset_dir = os.path.dirname(os.path.abspath(out_json))
+    elif out_html and os.path.dirname(out_html):
+        base_asset_dir = os.path.dirname(os.path.abspath(out_html))
     else:
         base_asset_dir = os.path.join(os.getcwd(), "webripper_output")
 
@@ -625,39 +789,56 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
         default_html = f"recon_report_{dom_slug}.html" if total_targets > 1 else "recon_report.html"
         out_html = os.path.join(asset_dir, default_html)
 
-    if not out_json:
-        default_json = f"recon_report_{dom_slug}.json" if total_targets > 1 else "recon_report.json"
-        out_json = os.path.join(asset_dir, default_json)
-
     # Parse active scanners if supplied
     active_scanners_list = []
     if opts.scanners:
         active_scanners_list = [s.strip() for s in opts.scanners.split(",") if s.strip()]
 
-    settings = RipperSettings(
+    include_ext = bool(getattr(opts, "include_external", False))
+    settings_kwargs = dict(
         url=url,
         output_dir=asset_dir,
         depth=opts.depth,
         timeout=opts.timeout,
         profile=opts.profile,
         delay=opts.delay,
+        workers=max(1, getattr(opts, "workers", 3)),
+        max_files=max(1, getattr(opts, "max_files", 1000)),
+        respect_robots=bool(getattr(opts, "respect_robots", False)),
+        dynamic_capture=not getattr(opts, "no_dynamic", False),
+        include_external=include_ext,
+        same_origin_only=not include_ext,
+        proxy=getattr(opts, "proxy", "") or "",
         use_external_tools=not opts.no_tools,
+        enable_zap=not getattr(opts, "no_zap", False),
+        tool_timeout=max(1, getattr(opts, "tool_timeout", 120)),
+        wordlist_path=getattr(opts, "wordlist", "") or "",
+        enable_ai=bool(getattr(opts, "enable_ai", False)),
+        ai_model=getattr(opts, "ai_model", "dolphin3-cyber:8b") or "dolphin3-cyber:8b",
+        ai_endpoint=getattr(opts, "ai_endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",
         scan_scenarios=not opts.no_scenarios,
         active_scanners=active_scanners_list,
         auth_cookie=opts.cookie or "",
+        custom_cookies=getattr(opts, "custom_cookies", "") or "",
         auth_token=opts.token or "",
         identity_a_cookie=getattr(opts, "identity_a_cookie", "") or opts.cookie or "",
         identity_a_token=getattr(opts, "identity_a_token", "") or opts.token or "",
         identity_b_cookie=getattr(opts, "identity_b_cookie", "") or "",
         identity_b_token=getattr(opts, "identity_b_token", "") or "",
+        identity_a_tenant_marker=getattr(opts, "identity_a_tenant_marker", "") or "",
+        identity_b_tenant_marker=getattr(opts, "identity_b_tenant_marker", "") or "",
         scan_bola=bool(getattr(opts, "identity_a_cookie", "") or getattr(opts, "identity_a_token", "") or getattr(opts, "identity_b_cookie", "") or getattr(opts, "identity_b_token", "")),
         scan_graphql=bool(getattr(opts, "graphql", False)),
         scan_llmapp=bool(getattr(opts, "llmapp", False)),
         scan_mcptarget=bool(getattr(opts, "mcptarget", False)),
         authorized=bool(getattr(opts, "authorized", False)),
         enable_dedup=not getattr(opts, "no_dedup", False),
+        feedback_profile=getattr(opts, "feedback_profile", "") or "",
         custom_headers=_parse_headers(opts.header),
     )
+    if getattr(opts, "user_agent", ""):
+        settings_kwargs["user_agent"] = opts.user_agent
+    settings = RipperSettings(**settings_kwargs)
 
     if not opts.quiet:
         print(f"\n{_cyan('Target:')} {url}")
@@ -685,6 +866,9 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                 sys.stdout.flush()
             if getattr(opts, "stream_file", None):
                 try:
+                    stream_dir = os.path.dirname(os.path.abspath(opts.stream_file))
+                    if stream_dir:
+                        os.makedirs(stream_dir, exist_ok=True)
                     with open(opts.stream_file, "a", encoding="utf-8") as sf:
                         sf.write(line + "\n")
                 except Exception:
@@ -759,6 +943,8 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                 if opts.verbose:
                     print(f"  {_dim(f'Downloaded: {event.downloaded}/{event.total}')}")
 
+        worker_errors: List[str] = []
+        worker.error.connect(lambda err: worker_errors.append(str(err)))
         worker.progress.connect(on_progress)
 
         # Run the scan
@@ -772,7 +958,11 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
 
         report = worker.report
         if not report:
-            print(_red("Scan produced no report"), file=sys.stderr)
+            if worker_errors:
+                for werr in worker_errors:
+                    print(_red(f"Scan error: {werr}"), file=sys.stderr)
+            else:
+                print(_red("Scan produced no report"), file=sys.stderr)
             return 1
 
         # Check for unreachable target
@@ -914,6 +1104,11 @@ def _scan_target(url: str, opts, target_index: int = 1, total_targets: int = 1) 
                     "title": f.title,
                     "description": f.description,
                     "evidence": f.evidence[:500] if f.evidence else "",
+                    "url": getattr(f, "url", "") or "",
+                    "file_path": getattr(f, "file_path", "") or "",
+                    "line_number": int(getattr(f, "line_number", 0) or 0),
+                    "remediation": getattr(f, "remediation", "") or "",
+                    "poc_curl": getattr(f, "poc_curl", "") or "",
                     "confidence": f.confidence.value if hasattr(f.confidence, "value") else str(getattr(f, "confidence", "POSSIBLE")),
                     "metadata": meta_clean,
                 }

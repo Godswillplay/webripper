@@ -7,16 +7,20 @@ interface that returns Finding objects.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from ..models import Finding, ScanResult, Severity
 from .base import get_tools_dir
@@ -32,6 +36,108 @@ def _find(name: str) -> Optional[str]:
     return _find_tool(name)
 
 
+def _ensure_output_dir(output_dir: str) -> None:
+    """Create output_dir if non-empty."""
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+
+
+def _ensure_scheme(target: str, default_scheme: str = "https") -> str:
+    """Preserve existing http(s):// scheme or prepend default_scheme if missing."""
+    t = (target or "").strip()
+    if "://" in t:
+        return t
+    return f"{default_scheme}://{t}"
+
+
+def _sanitize_header_part(val: str) -> str:
+    return re.sub(r"[\r\n\x00]+", "", str(val or "")).strip()
+
+
+def _build_tool_headers(
+    user_agent: str = "",
+    auth_cookie: str = "",
+    auth_token: str = "",
+    custom_headers: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Merge User-Agent, auth cookie, auth token, and custom headers for CLI tool wrappers."""
+    headers: Dict[str, str] = {}
+
+    def _set_ci(k: str, v: str) -> None:
+        kl = k.lower()
+        for existing in [ek for ek in headers if ek.lower() == kl]:
+            headers.pop(existing, None)
+        headers[k] = v
+
+    def _get_ci(k: str) -> Optional[str]:
+        kl = k.lower()
+        for ek, ev in headers.items():
+            if ek.lower() == kl:
+                return ev
+        return None
+
+    if custom_headers:
+        for k, v in custom_headers.items():
+            ck = _sanitize_header_part(k)
+            cv = _sanitize_header_part(v)
+            if ck and cv:
+                _set_ci(ck, cv)
+
+    ua = _sanitize_header_part(user_agent)
+    if ua and _get_ci("user-agent") is None:
+        _set_ci("User-Agent", ua)
+
+    cookie_parts: List[str] = []
+    existing_cookie = _get_ci("cookie")
+    if existing_cookie:
+        cookie_parts.append(existing_cookie)
+    ac = _sanitize_header_part(auth_cookie)
+    if ac:
+        cookie_parts.append(ac)
+    if cookie_parts:
+        _set_ci("Cookie", "; ".join(p.rstrip(";") for p in cookie_parts if p))
+
+    tok = _sanitize_header_part(auth_token)
+    if tok and _get_ci("authorization") is None:
+        if tok.lower().startswith(("bearer ", "basic ", "token ")):
+            _set_ci("Authorization", tok)
+        else:
+            _set_ci("Authorization", f"Bearer {tok}")
+
+    return headers
+
+
+def _extract_host_port_and_ipv6(target: str) -> Tuple[str, Optional[int], bool]:
+    """Extract (hostname, port, is_ipv6) from a URL, host:port, or bare host/IP."""
+    t = (target or "").strip()
+    host = t
+    port: Optional[int] = None
+
+    if "://" in t:
+        parsed = urlparse(t)
+        host = parsed.hostname or t
+        port = parsed.port
+    elif t.startswith("["):
+        # Bracketed IPv6 like [::1] or [::1]:8443
+        parsed = urlparse(f"http://{t}")
+        host = parsed.hostname or t.strip("[]")
+        port = parsed.port
+    elif t.count(":") == 1:
+        h_part, _, p_part = t.partition(":")
+        if p_part.isdigit():
+            host = h_part
+            port = int(p_part)
+
+    is_ipv6 = False
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+        is_ipv6 = ip_obj.version == 6
+    except ValueError:
+        is_ipv6 = ":" in host
+
+    return host, port, is_ipv6
+
+
 # =====================================================================
 # NMAP
 # =====================================================================
@@ -44,27 +150,16 @@ def run_nmap(target: str, output_dir: str, timeout: int = 180,
     if not path:
         return []
 
+    _ensure_output_dir(output_dir)
     xml_file = os.path.join(output_dir, "nmap_output.xml")
-    
-    # Handle URL and host:port targets correctly
-    from urllib.parse import urlparse
-    port_args = []
-    clean_target = target
-    if "://" in target:
-        parsed = urlparse(target)
-        clean_target = parsed.hostname or target
-        if parsed.port:
-            port_args = ["-p", str(parsed.port)]
-    elif ":" in target and not target.startswith("["):
-        host_part, _, port_part = target.partition(":")
-        if port_part.isdigit():
-            clean_target = host_part
-            port_args = ["-p", port_part]
 
-    ports = port_args if port_args else ["--top-ports", "1000"]
-    cmd = [path, "-sV", "-sC", "-T4"] + ports + ["-oX", xml_file, clean_target]
+    clean_target, target_port, is_ipv6 = _extract_host_port_and_ipv6(target)
+    port_args = ["-p", str(target_port)] if target_port else ["--top-ports", "1000"]
+    ipv6_args = ["-6"] if is_ipv6 else []
+    cmd = [path] + ipv6_args + ["-sV", "-sC", "-T4"] + port_args + ["-oX", xml_file, clean_target]
 
     cb(f"Running: {' '.join(cmd)}")
+    start_ts = time.monotonic()
     proc = None
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
@@ -92,10 +187,11 @@ def run_nmap(target: str, output_dir: str, timeout: int = 180,
 
     if raw_socket_error or (not os.path.exists(xml_file) and proc is not None and proc.returncode != 0):
         if not os.path.exists(xml_file) or raw_socket_error:
+            remaining = max(10, int(timeout - (time.monotonic() - start_ts)))
             cb("nmap raw socket denied (container/CAP_NET_RAW); retrying with unprivileged TCP connect scan (-sT --unprivileged)...")
-            fallback_cmd = [path, "-sT", "--unprivileged", "-sV", "-sC", "-T4"] + ports + ["-oX", xml_file, clean_target]
+            fallback_cmd = [path] + ipv6_args + ["-sT", "--unprivileged", "-sV", "-sC", "-T4"] + port_args + ["-oX", xml_file, clean_target]
             try:
-                subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=timeout,
+                subprocess.run(fallback_cmd, capture_output=True, text=True, timeout=remaining,
                                stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
                                creationflags=_flags(), shell=False)
             except subprocess.TimeoutExpired:
@@ -122,6 +218,10 @@ def _parse_nmap_xml(xml_file: str, cb: Callable) -> List[Finding]:
 
             for port_el in host.findall(".//port"):
                 portid = port_el.get("portid", "")
+                try:
+                    port_num = int(portid)
+                except (TypeError, ValueError):
+                    continue
                 protocol = port_el.get("protocol", "tcp")
                 state_el = port_el.find("state")
                 state = state_el.get("state", "") if state_el is not None else ""
@@ -164,7 +264,7 @@ def _parse_nmap_xml(xml_file: str, cb: Callable) -> List[Finding]:
                     evidence=evidence,
                     url=f"{addr}:{portid}",
                     metadata={
-                        "port": int(portid), "protocol": protocol,
+                        "port": port_num, "protocol": protocol,
                         "service": svc_name, "product": svc_product,
                         "version": svc_version, "scripts": scripts,
                         "cwe": "", "owasp": "",
@@ -181,7 +281,10 @@ def _parse_nmap_xml(xml_file: str, cb: Callable) -> List[Finding]:
 
 
 def nmap_command(target: str) -> str:
-    return f"nmap -sV -sC -T4 --top-ports 1000 {target}"
+    host, port_num, is_ipv6 = _extract_host_port_and_ipv6(target)
+    v6_flag = "-6 " if is_ipv6 else ""
+    port_flag = f"-p {port_num}" if port_num else "--top-ports 1000"
+    return f"nmap {v6_flag}-sV -sC -T4 {port_flag} {host}"
 
 
 # =====================================================================
@@ -189,22 +292,38 @@ def nmap_command(target: str) -> str:
 # =====================================================================
 
 def run_nikto(target: str, output_dir: str, timeout: int = 120,
-              progress_cb: Optional[Callable[[str], None]] = None) -> List[Finding]:
+              progress_cb: Optional[Callable[[str], None]] = None,
+              proxy: str = "",
+              user_agent: str = "",
+              auth_cookie: str = "",
+              auth_token: str = "",
+              custom_headers: Optional[Dict[str, str]] = None) -> List[Finding]:
     cb = progress_cb or (lambda s: None)
     path = _find("nikto") or _find("nikto.pl")
     if not path:
         return []
 
+    _ensure_output_dir(output_dir)
+    nikto_target = _ensure_scheme(target)
     json_file = os.path.join(output_dir, "nikto_output.json")
-    cmd = [path, "-h", target, "-Format", "json", "-output", json_file]
+    cmd = [path, "-h", nikto_target, "-Format", "json", "-output", json_file]
 
-    # nikto might need perl
-    if path.endswith(".pl"):
+    # nikto.pl requires Perl runtime
+    if path.lower().endswith(".pl"):
         perl = shutil.which("perl")
-        if perl:
-            cmd = [perl, path, "-h", target, "-Format", "json", "-output", json_file]
+        if not perl:
+            cb("nikto: Perl runtime not found in PATH; skipping nikto.pl")
+            return []
+        cmd = [perl, path, "-h", nikto_target, "-Format", "json", "-output", json_file]
 
-    cb(f"Running nikto...")
+    if proxy:
+        cmd.extend(["-useproxy", _sanitize_header_part(proxy)])
+    merged_hdrs = _build_tool_headers(user_agent=user_agent, custom_headers=custom_headers)
+    ua_hdr = next((v for k, v in merged_hdrs.items() if k.lower() == "user-agent"), "")
+    if ua_hdr:
+        cmd.extend(["-useragent", ua_hdr])
+
+    cb("Running nikto...")
     try:
         subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                        stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
@@ -223,8 +342,19 @@ def run_nikto(target: str, output_dir: str, timeout: int = 120,
         with open(json_file, "r", encoding="utf-8", errors="ignore") as f:
             data = json.load(f)
 
-        vulns = data if isinstance(data, list) else data.get("vulnerabilities", [])
+        vulns: List[Dict] = []
+        if isinstance(data, dict):
+            vulns = data.get("vulnerabilities", []) or []
+        elif isinstance(data, list):
+            for entry in data:
+                if isinstance(entry, dict) and "vulnerabilities" in entry:
+                    vulns.extend(entry.get("vulnerabilities", []) or [])
+                elif isinstance(entry, dict):
+                    vulns.append(entry)
+
         for vuln in vulns:
+            if not isinstance(vuln, dict):
+                continue
             msg = vuln.get("msg", vuln.get("message", ""))
             osvdb = vuln.get("OSVDB", vuln.get("id", ""))
             method = vuln.get("method", "GET")
@@ -253,7 +383,7 @@ def run_nikto(target: str, output_dir: str, timeout: int = 120,
 
 
 def nikto_command(target: str) -> str:
-    return f"nikto -h {target}"
+    return f"nikto -h {_ensure_scheme(target)}"
 
 
 # =====================================================================
@@ -315,20 +445,41 @@ def ensure_nuclei_templates(nuclei_path: str, progress_cb: Optional[Callable[[st
 
 
 def run_nuclei(target: str, output_dir: str, timeout: int = 180,
-               progress_cb: Optional[Callable[[str], None]] = None) -> List[Finding]:
+               progress_cb: Optional[Callable[[str], None]] = None,
+               proxy: str = "",
+               user_agent: str = "",
+               auth_cookie: str = "",
+               auth_token: str = "",
+               custom_headers: Optional[Dict[str, str]] = None) -> List[Finding]:
     cb = progress_cb or (lambda s: None)
     path = _find("nuclei")
     if not path:
         return []
 
-    ensure_nuclei_templates(path, cb)
+    _ensure_output_dir(output_dir)
+    tpl_start = time.monotonic()
+    tpl_ok = ensure_nuclei_templates(path, cb)
+    if not tpl_ok and not _has_nuclei_templates():
+        cb("nuclei: templates unavailable after update check; skipping nuclei scan")
+        return []
+    scan_timeout = max(10, int(timeout - (time.monotonic() - tpl_start)))
 
+    nuclei_target = _ensure_scheme(target)
     json_file = os.path.join(output_dir, "nuclei_output.jsonl")
-    cmd = [path, "-u", target, "-jsonl", "-o", json_file, "-silent", "-severity", "critical,high,medium", "-no-interactsh", "-timeout", "5"]
+    cmd = [path, "-u", nuclei_target, "-jsonl", "-o", json_file, "-silent", "-severity", "critical,high,medium", "-no-interactsh", "-timeout", "5"]
+    if proxy:
+        cmd.extend(["-proxy", _sanitize_header_part(proxy)])
+    for hk, hv in _build_tool_headers(
+        user_agent=user_agent,
+        auth_cookie=auth_cookie,
+        auth_token=auth_token,
+        custom_headers=custom_headers,
+    ).items():
+        cmd.extend(["-H", f"{hk}: {hv}"])
 
     cb("Running nuclei...")
     try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+        subprocess.run(cmd, capture_output=True, text=True, timeout=scan_timeout,
                        stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
                        creationflags=_flags(), shell=False)
     except subprocess.TimeoutExpired:
@@ -362,9 +513,13 @@ def run_nuclei(target: str, output_dir: str, timeout: int = 180,
                 matched = entry.get("matched-at", entry.get("matched", ""))
                 extracted = entry.get("extracted-results", [])
                 classification = info_dict.get("classification") or {}
-                cve_refs = classification.get("cve-id", [])
+                cve_refs = classification.get("cve-id", []) or []
                 if isinstance(cve_refs, str):
                     cve_refs = [cve_refs]
+                cwe_refs = classification.get("cwe-id", []) or []
+                if isinstance(cwe_refs, str):
+                    cwe_refs = [cwe_refs]
+                cwe_str = ", ".join(str(c) for c in cwe_refs if c)
 
                 findings.append(Finding(
                     severity=_sev_map.get(severity_str, Severity.INFO),
@@ -379,7 +534,7 @@ def run_nuclei(target: str, output_dir: str, timeout: int = 180,
                     metadata={
                         "template_id": template_id,
                         "cve": ", ".join(cve_refs) if cve_refs else "",
-                        "cwe": "", "owasp": "",
+                        "cwe": cwe_str, "owasp": "",
                         "source": "nuclei",
                     },
                 ))
@@ -392,7 +547,7 @@ def run_nuclei(target: str, output_dir: str, timeout: int = 180,
 
 
 def nuclei_command(target: str) -> str:
-    return f"nuclei -u {target} -severity critical,high,medium"
+    return f"nuclei -u {_ensure_scheme(target)} -severity critical,high,medium"
 
 
 # =====================================================================
@@ -401,20 +556,28 @@ def nuclei_command(target: str) -> str:
 
 def run_gobuster(target: str, output_dir: str, wordlist: str = "",
                  timeout: int = 120,
-                 progress_cb: Optional[Callable[[str], None]] = None) -> List[Finding]:
+                 progress_cb: Optional[Callable[[str], None]] = None,
+                 proxy: str = "",
+                 user_agent: str = "",
+                 auth_cookie: str = "",
+                 auth_token: str = "",
+                 custom_headers: Optional[Dict[str, str]] = None) -> List[Finding]:
     cb = progress_cb or (lambda s: None)
     path = _find("gobuster")
     if not path:
         return []
 
-    if "://" not in target:
-        target = f"https://{target}"
+    _ensure_output_dir(output_dir)
+    target = _ensure_scheme(target)
 
     if not wordlist:
         # Try SecLists
-        appdata = os.environ.get("APPDATA", os.path.expanduser("~"))
-        sl = Path(appdata) / "WebRipper" / "SecLists" / "common.txt"
-        if sl.is_file():
+        seclist_candidates = [
+            get_tools_dir().parent / "SecLists" / "common.txt",
+            Path(os.environ.get("APPDATA", os.path.expanduser("~"))) / "WebRipper" / "SecLists" / "common.txt",
+        ]
+        sl = next((p for p in seclist_candidates if p.is_file()), None)
+        if sl is not None:
             wordlist = str(sl)
         else:
             try:
@@ -429,6 +592,19 @@ def run_gobuster(target: str, output_dir: str, wordlist: str = "",
     out_file = os.path.join(output_dir, "gobuster_output.txt")
     cmd = [path, "dir", "-u", target, "-w", wordlist, "-o", out_file,
            "-q", "--no-color", "-t", "20"]
+    if proxy:
+        cmd.extend(["-p", _sanitize_header_part(proxy)])
+    merged_hdrs = _build_tool_headers(
+        user_agent=user_agent,
+        auth_cookie=auth_cookie,
+        auth_token=auth_token,
+        custom_headers=custom_headers,
+    )
+    ua_key = next((k for k in merged_hdrs if k.lower() == "user-agent"), None)
+    if ua_key:
+        cmd.extend(["-a", merged_hdrs.pop(ua_key)])
+    for hk, hv in merged_hdrs.items():
+        cmd.extend(["-H", f"{hk}: {hv}"])
 
     cb("Running gobuster...")
     try:
@@ -475,7 +651,7 @@ def run_gobuster(target: str, output_dir: str, wordlist: str = "",
 
 
 def gobuster_command(target: str) -> str:
-    return f"gobuster dir -u {target} -w /usr/share/seclists/Discovery/Web-Content/common.txt -t 30"
+    return f"gobuster dir -u {_ensure_scheme(target)} -w /usr/share/seclists/Discovery/Web-Content/common.txt -t 30"
 
 
 # =====================================================================
@@ -489,8 +665,15 @@ def run_sslscan(target: str, output_dir: str, timeout: int = 60,
     if not path:
         return []
 
+    _ensure_output_dir(output_dir)
+    host, port_num, is_ipv6 = _extract_host_port_and_ipv6(target)
+    if is_ipv6:
+        ssl_target = f"[{host}]:{port_num}" if port_num else host
+    else:
+        ssl_target = f"{host}:{port_num}" if port_num else host
+
     xml_file = os.path.join(output_dir, "sslscan_output.xml")
-    cmd = [path, f"--xml={xml_file}", target]
+    cmd = [path] + (["-6"] if is_ipv6 else []) + [f"--xml={xml_file}", ssl_target]
 
     cb("Running sslscan...")
     try:
@@ -537,24 +720,212 @@ def run_sslscan(target: str, output_dir: str, timeout: int = 60,
 
 
 def sslscan_command(target: str) -> str:
-    return f"sslscan {target}"
+    host, port_num, is_ipv6 = _extract_host_port_and_ipv6(target)
+    if is_ipv6:
+        ssl_target = f"[{host}]:{port_num}" if port_num else host
+        return f"sslscan -6 {ssl_target}"
+    ssl_target = f"{host}:{port_num}" if port_num else host
+    return f"sslscan {ssl_target}"
+
+
+# =====================================================================
+# SUBFINDER
+# =====================================================================
+
+def run_subfinder(target: str, output_dir: str, timeout: int = 120,
+                  progress_cb: Optional[Callable[[str], None]] = None) -> List[Finding]:
+    """Run subfinder to enumerate passive subdomains for the target host."""
+    cb = progress_cb or (lambda s: None)
+    path = _find("subfinder")
+    if not path:
+        return []
+
+    host, _, _ = _extract_host_port_and_ipv6(target)
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        cb("subfinder: target is an IP address; skipping subdomain enumeration")
+        return []
+    except ValueError:
+        pass
+
+    _ensure_output_dir(output_dir)
+    json_file = os.path.join(output_dir, "subfinder_output.jsonl")
+    cmd = [path, "-d", host, "-json", "-o", json_file, "-silent"]
+
+    cb("Running subfinder...")
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                       stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                       creationflags=_flags(), shell=False)
+    except subprocess.TimeoutExpired:
+        cb("subfinder timed out")
+    except Exception as exc:
+        cb(f"subfinder error: {exc}")
+        return []
+
+    if not os.path.exists(json_file):
+        return []
+
+    findings: List[Finding] = []
+    seen: set[str] = set()
+    try:
+        with open(json_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                sub = ""
+                source_name = ""
+                try:
+                    entry = json.loads(line)
+                    if isinstance(entry, dict):
+                        sub = str(entry.get("host", "") or "").strip()
+                        source_name = str(entry.get("source", "") or "").strip()
+                except json.JSONDecodeError:
+                    sub = line
+                if not sub or sub in seen:
+                    continue
+                seen.add(sub)
+                findings.append(Finding(
+                    severity=Severity.INFO,
+                    category="subfinder",
+                    title=f"[subfinder] Subdomain discovered: {sub}",
+                    description=f"Passive subdomain enumeration discovered {sub} for {host}.",
+                    evidence=f"Subdomain: {sub}" + (f" (source: {source_name})" if source_name else ""),
+                    url=f"https://{sub}",
+                    metadata={"subdomain": sub, "root_domain": host, "source": "subfinder"},
+                ))
+        cb(f"subfinder: {len(findings)} subdomains discovered")
+    except Exception as exc:
+        cb(f"subfinder parse error: {exc}")
+
+    return findings
+
+
+def subfinder_command(target: str) -> str:
+    host, _, _ = _extract_host_port_and_ipv6(target)
+    return f"subfinder -d {host} -silent"
+
+
+# =====================================================================
+# HTTPX
+# =====================================================================
+
+def run_httpx(target: str, output_dir: str, timeout: int = 120,
+              progress_cb: Optional[Callable[[str], None]] = None,
+              proxy: str = "",
+              user_agent: str = "",
+              auth_cookie: str = "",
+              auth_token: str = "",
+              custom_headers: Optional[Dict[str, str]] = None) -> List[Finding]:
+    """Run ProjectDiscovery httpx for HTTP probing, title extraction, and tech fingerprinting."""
+    cb = progress_cb or (lambda s: None)
+    path = _find("httpx")
+    if not path:
+        return []
+
+    _ensure_output_dir(output_dir)
+    httpx_target = _ensure_scheme(target)
+    json_file = os.path.join(output_dir, "httpx_output.jsonl")
+    cmd = [path, "-u", httpx_target, "-json", "-o", json_file, "-silent", "-title", "-tech-detect", "-status-code"]
+    if proxy:
+        cmd.extend(["-http-proxy", _sanitize_header_part(proxy)])
+    for hk, hv in _build_tool_headers(
+        user_agent=user_agent,
+        auth_cookie=auth_cookie,
+        auth_token=auth_token,
+        custom_headers=custom_headers,
+    ).items():
+        cmd.extend(["-H", f"{hk}: {hv}"])
+
+    cb("Running httpx...")
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                       stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                       creationflags=_flags(), shell=False)
+    except subprocess.TimeoutExpired:
+        cb("httpx timed out")
+    except Exception as exc:
+        cb(f"httpx error: {exc}")
+        return []
+
+    if not os.path.exists(json_file):
+        return []
+
+    findings: List[Finding] = []
+    try:
+        with open(json_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                probe_url = str(entry.get("url", httpx_target) or httpx_target)
+                status_code = entry.get("status_code", entry.get("status-code", 0))
+                title = str(entry.get("title", "") or "")
+                techs = entry.get("tech", entry.get("technologies", [])) or []
+                webserver = str(entry.get("webserver", "") or "")
+
+                ev_parts = [f"URL: {probe_url}", f"Status: {status_code}"]
+                if title:
+                    ev_parts.append(f"Title: {title}")
+                if webserver:
+                    ev_parts.append(f"Server: {webserver}")
+                if techs:
+                    ev_parts.append(f"Tech: {', '.join(str(t) for t in techs)}")
+
+                findings.append(Finding(
+                    severity=Severity.INFO,
+                    category="httpx",
+                    title=f"[httpx] {probe_url} ({status_code})" + (f" — {title[:60]}" if title else ""),
+                    description="HTTP probing and technology detection via httpx.",
+                    evidence="\n".join(ev_parts),
+                    url=probe_url,
+                    metadata={
+                        "status_code": status_code,
+                        "title": title,
+                        "webserver": webserver,
+                        "tech": techs,
+                        "source": "httpx",
+                    },
+                ))
+        cb(f"httpx: {len(findings)} live endpoints probed")
+    except Exception as exc:
+        cb(f"httpx parse error: {exc}")
+
+    return findings
+
+
+def httpx_command(target: str) -> str:
+    return f"httpx -u {_ensure_scheme(target)} -title -tech-detect -status-code -silent"
 
 
 # =====================================================================
 # SQLMAP — Command generation only (does NOT auto-run)
 # =====================================================================
 
+def _sanitize_sqlmap_arg(val: str) -> str:
+    cleaned = re.sub(r"[\r\n\x00]+", "", str(val or ""))
+    return shlex.quote(cleaned)
+
+
 def generate_sqlmap_commands(
     endpoints: List[str],
     forms: Optional[List[Dict]] = None,
 ) -> List[str]:
-    """Generate sqlmap commands for discovered endpoints with parameters."""
+    """Generate safely quoted sqlmap commands for discovered endpoints with parameters."""
     commands = []
 
     for endpoint in endpoints:
         if "?" in endpoint and "=" in endpoint:
+            quoted_ep = _sanitize_sqlmap_arg(endpoint)
             commands.append(
-                f'sqlmap -u "{endpoint}" --batch --level=3 --risk=2 --threads=5'
+                f"sqlmap -u {quoted_ep} --batch --level=3 --risk=2 --threads=5"
             )
 
     if forms:
@@ -563,8 +934,10 @@ def generate_sqlmap_commands(
             method = form.get("method", "POST")
             params = form.get("params", "")
             if action and method.upper() == "POST" and params:
+                quoted_action = _sanitize_sqlmap_arg(action)
+                quoted_params = _sanitize_sqlmap_arg(params)
                 commands.append(
-                    f'sqlmap -u "{action}" --data="{params}" --batch --level=3 --risk=2'
+                    f"sqlmap -u {quoted_action} --data={quoted_params} --batch --level=3 --risk=2"
                 )
 
     return commands
@@ -581,7 +954,7 @@ def run_zap(
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> List[Finding]:
     """
-    Run ZAP passive/active harvesting step if ZAP is running or available,
+    Run ZAP passive/active harvesting step if ZAP is running on port 8090 or 8091,
     delegating to ZAPManager to harvest findings.
     Ensures all findings strictly adhere to WebRipper's finding contract
     (confidence='POSSIBLE' or 'INFO', never 'VERIFIED').
@@ -597,18 +970,32 @@ def run_zap(
         mgr = ZAPManager()
         zap_info = mgr.detect_zap()
         is_running = mgr.is_proxy_running()
-        if not zap_info.get("installed") and not is_running:
-            cb("zap: OWASP ZAP is not installed or running")
+        if not is_running:
+            try:
+                mgr_fb = ZAPManager(port=8091)
+                if mgr_fb.is_proxy_running():
+                    mgr = mgr_fb
+                    is_running = True
+            except TypeError:
+                # Support zero-arg mock ZAPManager classes in tests
+                pass
+
+        if not is_running:
+            if not zap_info.get("installed"):
+                cb("zap: OWASP ZAP is not installed or running")
+            else:
+                cb("zap: OWASP ZAP is installed but no active daemon is running on ports 8090/8091; skipping alert harvest")
             return []
 
         cb("Harvesting findings from OWASP ZAP...")
-        if is_running and hasattr(mgr, "drain_passive_scan"):
+        if hasattr(mgr, "drain_passive_scan"):
             try:
                 mgr.drain_passive_scan(timeout=min(20.0, float(timeout)), settle_delay=1.0)
             except Exception as drain_exc:
                 cb(f"zap: passive scan drain notice: {drain_exc}")
 
-        raw_findings = mgr.get_alerts(base_url=target) if hasattr(mgr, "get_alerts") else []
+        clean_target = _ensure_scheme(target)
+        raw_findings = mgr.get_alerts(base_url=clean_target) if hasattr(mgr, "get_alerts") else []
         enforced_findings: List[Finding] = []
 
         for f in raw_findings:
@@ -640,11 +1027,32 @@ def run_all_tools(
     endpoints: Optional[List[str]] = None,
     timeout: int = 120,
     progress_cb: Optional[Callable[[str], None]] = None,
+    wordlist_path: str = "",
+    forms: Optional[List[Dict]] = None,
+    skip_zap: bool = False,
+    proxy: str = "",
+    user_agent: str = "",
+    auth_cookie: str = "",
+    auth_token: str = "",
+    custom_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Finding], Dict[str, str]]:
     """Run all detected tools. Returns (findings, manual_commands)."""
     cb = progress_cb or (lambda s: None)
+    _ensure_output_dir(output_dir)
     all_findings: List[Finding] = []
     manual_commands: Dict[str, str] = {}
+
+    http_opts: Dict[str, Any] = {}
+    if proxy:
+        http_opts["proxy"] = proxy
+    if user_agent:
+        http_opts["user_agent"] = user_agent
+    if auth_cookie:
+        http_opts["auth_cookie"] = auth_cookie
+    if auth_token:
+        http_opts["auth_token"] = auth_token
+    if custom_headers:
+        http_opts["custom_headers"] = dict(custom_headers)
 
     # Always generate manual commands
     manual_commands["nmap"] = nmap_command(target)
@@ -652,19 +1060,23 @@ def run_all_tools(
     manual_commands["nuclei"] = nuclei_command(target)
     manual_commands["gobuster"] = gobuster_command(target)
     manual_commands["sslscan"] = sslscan_command(target)
+    manual_commands["httpx"] = httpx_command(target)
+    manual_commands["subfinder"] = subfinder_command(target)
     manual_commands["zaproxy"] = zap_command(target)
 
-    if endpoints:
-        sqli_cmds = generate_sqlmap_commands(endpoints)
+    if endpoints or forms:
+        sqli_cmds = generate_sqlmap_commands(endpoints or [], forms=forms)
         if sqli_cmds:
             manual_commands["sqlmap"] = "\n".join(sqli_cmds)
 
-    # Run installed tools
+    # Run installed tools (respecting user-configured timeout without artificial caps)
     tool_runners = [
-        ("nmap", run_nmap, {"target": target, "output_dir": output_dir, "timeout": min(timeout, 180)}),
-        ("nikto", run_nikto, {"target": target, "output_dir": output_dir, "timeout": min(timeout, 120)}),
-        ("nuclei", run_nuclei, {"target": target, "output_dir": output_dir, "timeout": min(timeout, 180)}),
-        ("sslscan", run_sslscan, {"target": target, "output_dir": output_dir, "timeout": min(timeout, 60)}),
+        ("nmap", run_nmap, {"target": target, "output_dir": output_dir, "timeout": timeout}),
+        ("nikto", run_nikto, {"target": target, "output_dir": output_dir, "timeout": timeout, **http_opts}),
+        ("nuclei", run_nuclei, {"target": target, "output_dir": output_dir, "timeout": timeout, **http_opts}),
+        ("sslscan", run_sslscan, {"target": target, "output_dir": output_dir, "timeout": timeout}),
+        ("httpx", run_httpx, {"target": target, "output_dir": output_dir, "timeout": timeout, **http_opts}),
+        ("subfinder", run_subfinder, {"target": target, "output_dir": output_dir, "timeout": timeout}),
     ]
 
     for name, runner, kwargs in tool_runners:
@@ -683,16 +1095,23 @@ def run_all_tools(
     if _find("gobuster"):
         cb("\n=== Running gobuster ===")
         try:
-            findings = run_gobuster(target, output_dir, timeout=min(timeout, 120), progress_cb=cb)
+            findings = run_gobuster(
+                target,
+                output_dir,
+                wordlist=wordlist_path,
+                timeout=timeout,
+                progress_cb=cb,
+                **http_opts,
+            )
             all_findings.extend(findings)
         except Exception as exc:
             cb(f"gobuster failed: {exc}")
 
     # OWASP ZAP
-    if _find("zaproxy") or _find("zap"):
+    if not skip_zap and (_find("zaproxy") or _find("zap")):
         cb("\n=== Running OWASP ZAP ===")
         try:
-            findings = run_zap(target, output_dir, timeout=min(timeout, 120), progress_cb=cb)
+            findings = run_zap(target, output_dir, timeout=timeout, progress_cb=cb)
             all_findings.extend(findings)
         except Exception as exc:
             cb(f"zaproxy failed: {exc}")

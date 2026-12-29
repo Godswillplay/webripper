@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -170,7 +171,13 @@ class WatchConfig:
         targets: List[TargetConfig] = []
         for t in raw_targets:
             if isinstance(t, str):
-                targets.append(TargetConfig(url=t, interval_seconds=default_interval, authorised=True))
+                targets.append(
+                    TargetConfig(
+                        url=t,
+                        interval_seconds=default_interval,
+                        authorised=bool(data.get("default_authorised", False)),
+                    )
+                )
             elif isinstance(t, dict):
                 targets.append(TargetConfig.from_dict(t, default_interval=default_interval))
 
@@ -211,6 +218,13 @@ def parse_watch_config(config_source: Union[str, Path, Dict[str, Any]]) -> Watch
 # Continuous Monitoring Watch Engine
 # ---------------------------------------------------------------------------
 
+def _safe_domain(target_url: str) -> str:
+    """Return a filesystem-safe directory name for a target URL."""
+    domain = urlparse(target_url).hostname or "target"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", domain).strip("._")
+    return cleaned or "target"
+
+
 class WatchEngine:
     """
     Continuous Monitoring & Watch Engine for WebRipper Recon 5.0.
@@ -232,17 +246,69 @@ class WatchEngine:
         self.baselines: Dict[str, Any] = {}
         self._lock = threading.Lock()
 
-    def set_baseline(self, target: str, scan_data: Any) -> None:
-        """Register or update the baseline scan for a given target."""
+    def _baseline_path(self, target: str, output_dir: Optional[str] = None) -> Optional[Path]:
+        base = output_dir or self.output_dir
+        if not base:
+            return None
+        return Path(base) / _safe_domain(target) / "baseline.json"
+
+    def set_baseline(self, target: str, scan_data: Any, output_dir: Optional[str] = None) -> None:
+        """Register or update the baseline scan for a given target (in-memory and on disk)."""
         clean_target = target.strip().rstrip("/")
         with self._lock:
             self.baselines[clean_target] = scan_data
+            b_path = self._baseline_path(clean_target, output_dir=output_dir)
+            if b_path is not None:
+                try:
+                    b_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(b_path, "w", encoding="utf-8") as f:
+                        json.dump(scan_data, f, indent=2, default=str)
+                except OSError:
+                    pass
 
-    def get_baseline(self, target: str) -> Optional[Any]:
-        """Retrieve the recorded baseline scan for a given target."""
+    def get_baseline(self, target: str, output_dir: Optional[str] = None) -> Optional[Any]:
+        """Retrieve the recorded baseline scan for a given target (from memory or disk)."""
         clean_target = target.strip().rstrip("/")
         with self._lock:
-            return self.baselines.get(clean_target)
+            if clean_target in self.baselines:
+                return self.baselines[clean_target]
+            b_path = self._baseline_path(clean_target, output_dir=output_dir)
+            if b_path is not None and b_path.is_file():
+                try:
+                    with open(b_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    self.baselines[clean_target] = data
+                    return data
+                except Exception:
+                    return None
+            return None
+
+    def _default_scan_fn(self, target_cfg: TargetConfig) -> Dict[str, Any]:
+        """Execute a reconnaissance scan for target_cfg using RipperWorker."""
+        from ..worker import RipperWorker
+
+        profile = (target_cfg.profile or "standard").strip().lower()
+        depth = 1 if profile == "quick" else (3 if profile == "aggressive" else 2)
+
+        with tempfile.TemporaryDirectory(prefix="webripper_watch_") as tmp_dir:
+            settings = RipperSettings(
+                url=target_cfg.url,
+                output_dir=tmp_dir,
+                profile=profile,
+                depth=depth,
+                authorized=bool(target_cfg.authorised),
+                custom_headers=dict(target_cfg.headers or {}),
+                auth_cookie=target_cfg.cookie or "",
+                auth_token=target_cfg.token or "",
+                active_scanners=list(target_cfg.active_scanners or []),
+                scan_scenarios=True,
+                use_external_tools=False,
+            )
+            worker = RipperWorker(settings)
+            worker.run()
+            if worker.report is not None:
+                return worker.report.to_dict()
+        return {"url": target_cfg.url, "findings": []}
 
     def load_baseline_from_file(self, target: str, file_path: str) -> None:
         """Load a previous scan from a JSON file as the target baseline."""
@@ -313,22 +379,17 @@ class WatchEngine:
             )
 
         target_url = target_cfg.url
-        baseline = self.get_baseline(target_url)
+        base_out = output_dir or target_cfg.output_dir or self.output_dir
+        baseline = self.get_baseline(target_url, output_dir=base_out)
 
         # Execute scan
         if scan_fn is not None:
             current_scan = scan_fn(target_cfg)
         else:
-            raise ValueError(
-                f"No scan function provided to execute cycle for target '{target_url}'. "
-                "Provide a scan_fn callable or use run_diff directly."
-            )
+            current_scan = self._default_scan_fn(target_cfg)
 
         # Determine output directory
-        target_out = output_dir or target_cfg.output_dir or self.output_dir
-        if target_out:
-            domain = urlparse(target_url).hostname or "target"
-            target_out = os.path.join(target_out, domain)
+        target_out = os.path.join(base_out, _safe_domain(target_url)) if base_out else ""
 
         briefing = self.run_diff(
             previous_scan=baseline,
@@ -338,7 +399,7 @@ class WatchEngine:
         )
 
         # Advance baseline to current scan
-        self.set_baseline(target_url, current_scan)
+        self.set_baseline(target_url, current_scan, output_dir=base_out)
 
         return briefing
 
@@ -370,44 +431,71 @@ class WatchEngine:
     ) -> List[WatchDiffBriefing]:
         """
         Continuous monitoring execution loop.
-        Iterates over scheduled targets, runs cycles, and invokes callback.
-        Terminates cleanly if max_cycles is reached or stop_event is set.
+        Respects per-target interval_seconds, max_runs, and authorization checks.
+        Terminates cleanly if max_cycles is reached, all targets finish/disabled, or stop_event is set.
         """
-        active_targets = targets or self.config.targets
+        active_targets = list(targets or self.config.targets)
         if not active_targets:
             raise ValueError("No targets configured for watch loop.")
 
         briefings_collected: List[WatchDiffBriefing] = []
+        run_counts: Dict[int, int] = {i: 0 for i in range(len(active_targets))}
+        next_run_at: Dict[int, float] = {i: 0.0 for i in range(len(active_targets))}
+        disabled: set[int] = set()
         cycle_count = 0
 
         while True:
             if stop_event and stop_event.is_set():
                 break
 
-            for t in active_targets:
+            now = time.monotonic()
+            eligible_indices = [
+                i for i, t in enumerate(active_targets)
+                if i not in disabled and (t.max_runs is None or run_counts[i] < t.max_runs)
+            ]
+            if not eligible_indices:
+                break
+
+            for i in eligible_indices:
                 if stop_event and stop_event.is_set():
                     break
+                t = active_targets[i]
+                if now < next_run_at[i]:
+                    continue
 
                 try:
                     briefing = self.execute_cycle(t, scan_fn=scan_fn)
+                    run_counts[i] += 1
+                    next_run_at[i] = time.monotonic() + max(0.01, float(t.interval_seconds))
                     briefings_collected.append(briefing)
                     if on_briefing:
                         on_briefing(briefing)
+                except UnauthorizedTargetError as ute:
+                    sys.stderr.write(f"[!] Authorization refused for {t.url}: {ute}\n")
+                    disabled.add(i)
                 except Exception as e:
-                    # Log error and continue loop for other targets
+                    # Log error and reschedule for next interval
+                    next_run_at[i] = time.monotonic() + max(0.01, float(t.interval_seconds))
                     sys.stderr.write(f"[!] Error monitoring {t.url}: {e}\n")
 
             cycle_count += 1
             if max_cycles is not None and cycle_count >= max_cycles:
                 break
 
-            # Sleep interval
-            if active_targets:
-                min_interval = min(t.interval_seconds for t in active_targets)
+            remaining = [
+                i for i, t in enumerate(active_targets)
+                if i not in disabled and (t.max_runs is None or run_counts[i] < t.max_runs)
+            ]
+            if not remaining:
+                break
+
+            now = time.monotonic()
+            wait_secs = max(0.0, min(next_run_at[i] - now for i in remaining))
+            if wait_secs > 0:
                 if stop_event:
-                    stop_event.wait(timeout=min_interval)
+                    stop_event.wait(timeout=wait_secs)
                 else:
-                    time.sleep(min_interval)
+                    time.sleep(wait_secs)
 
         return briefings_collected
 
@@ -519,20 +607,28 @@ def run_watch_cli(argv: Optional[List[str]] = None) -> int:
         # Exit codes: 2 if new CRITICAL or HIGH findings, else 0
         return 2 if briefing.has_critical_or_high_regressions else 0
 
-    # Mode 2: One-shot watch with baseline
+    # Mode 2: One-shot watch with baseline file against live target scan
     if args.once and args.baseline and target_url:
         if not os.path.isfile(args.baseline):
             sys.stderr.write(f"[!] Baseline file not found: {args.baseline}\n")
             return 1
-        with open(args.baseline, "r", encoding="utf-8") as f:
-            base_data = json.load(f)
+        try:
+            with open(args.baseline, "r", encoding="utf-8") as f:
+                base_data = json.load(f)
+        except Exception as e:
+            sys.stderr.write(f"[!] Failed to parse baseline JSON: {e}\n")
+            return 1
 
-        briefing = engine.run_diff(
-            previous_scan=base_data,
-            current_scan={"findings": [], "url": target_url},
-            target=target_url,
-            output_dir=args.output_dir,
-        )
+        target_cfg = config.targets[0]
+        engine.set_baseline(target_cfg.url, base_data)
+        try:
+            briefing = engine.execute_cycle(target_cfg, output_dir=args.output_dir)
+        except UnauthorizedTargetError as ute:
+            sys.stderr.write(f"[!] Authorization error: {ute}\n")
+            return 1
+        except Exception as e:
+            sys.stderr.write(f"[!] Watch scan error: {e}\n")
+            return 1
 
         if args.json_stdout:
             print(briefing.to_json())
@@ -541,18 +637,20 @@ def run_watch_cli(argv: Optional[List[str]] = None) -> int:
 
         return 2 if briefing.has_critical_or_high_regressions else 0
 
-    # If --once was passed with config
+    # Mode 3: One-shot watch with config or target
     if args.once:
         briefings: List[WatchDiffBriefing] = []
         for t in config.targets:
             try:
-                base = engine.get_baseline(t.url) or []
-                b = engine.run_diff(base, [], target=t.url, output_dir=args.output_dir)
+                b = engine.execute_cycle(t, output_dir=args.output_dir)
                 briefings.append(b)
                 if not args.quiet and not args.json_stdout:
                     print(b.to_markdown())
             except UnauthorizedTargetError as ute:
                 sys.stderr.write(f"[!] Authorization error: {ute}\n")
+                return 1
+            except Exception as e:
+                sys.stderr.write(f"[!] Watch scan error for {t.url}: {e}\n")
                 return 1
 
         if args.json_stdout:
@@ -561,5 +659,32 @@ def run_watch_cli(argv: Optional[List[str]] = None) -> int:
         has_critical = any(b.has_critical_or_high_regressions for b in briefings)
         return 2 if has_critical else 0
 
-    print(f"[*] Starting WebRipper Watch Mode for {len(config.targets)} target(s)...")
-    return 0
+    # Mode 4: Continuous monitoring loop
+    if engine.config.enforce_authorisation and all(not t.authorised for t in config.targets):
+        sys.stderr.write("[!] Error: No authorised targets configured for continuous monitoring.\n")
+        return 1
+
+    if not args.quiet:
+        print(f"[*] Starting WebRipper Watch Mode for {len(config.targets)} target(s)...")
+
+    collected: List[WatchDiffBriefing] = []
+
+    def _on_briefing(b: WatchDiffBriefing) -> None:
+        collected.append(b)
+        if args.json_stdout:
+            print(b.to_json())
+        elif not args.quiet:
+            print(b.to_markdown())
+
+    try:
+        engine.watch_loop(on_briefing=_on_briefing)
+    except KeyboardInterrupt:
+        if not args.quiet:
+            print("\n[*] Watch mode stopped by operator.")
+    except Exception as e:
+        sys.stderr.write(f"[!] Watch mode error: {e}\n")
+        return 1
+
+    if not collected and engine.config.enforce_authorisation:
+        return 1
+    return 2 if any(b.has_critical_or_high_regressions for b in collected) else 0

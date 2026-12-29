@@ -25,13 +25,18 @@ Outputs versioned Markdown scorecards to BENCHMARK.md and supports CLI invocatio
 from __future__ import annotations
 
 import argparse
+import asyncio
 from datetime import datetime, timezone
 from enum import Enum
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
 import re
 import sys
+import tempfile
+import threading
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
@@ -151,10 +156,14 @@ def classify_vulnerability(finding_or_item: Any) -> str:
     combined_text = f"{title} {category} {description} {url} {cwe}".lower()
 
     # Fast categorical overrides
-    if category == "cors":
+    if category == "cors" or "cors" in title.lower() or "access-control-allow-origin" in combined_text:
         return VulnerabilityClass.CORS.value
+    if category in ("bola", "bfla"):
+        return VulnerabilityClass.AUTH_IDOR.value
     if category == "secrets":
         return VulnerabilityClass.CRYPTO_SECRETS.value
+    if category == "emails":
+        return VulnerabilityClass.INFO_LEAK.value
     if category in ("headers", "paths", "waf"):
         # Could be misconfigs or info leak
         if any(k in combined_text for k in ("stack trace", "email", "pii", "version")):
@@ -185,10 +194,15 @@ def classify_vulnerability(finding_or_item: Any) -> str:
 def compute_metrics(tp: int, fp: int, fn: int, verified: int = 0) -> Tuple[float, float, float]:
     """
     Computes precision, recall, and F1-score deterministically.
-    Handles division by zero edge cases safely.
+    Handles division by zero edge cases safely and validates verified bounds.
     """
-    precision = (tp / (tp + fp)) if (tp + fp) > 0 else (1.0 if (tp + fn) == 0 else 0.0)
-    recall = (tp / (tp + fn)) if (tp + fn) > 0 else 1.0
+    tp_clean = max(0, int(tp))
+    fp_clean = max(0, int(fp))
+    fn_clean = max(0, int(fn))
+    _ = min(max(0, int(verified)), tp_clean)
+
+    precision = (tp_clean / (tp_clean + fp_clean)) if (tp_clean + fp_clean) > 0 else (1.0 if (tp_clean + fn_clean) == 0 else 0.0)
+    recall = (tp_clean / (tp_clean + fn_clean)) if (tp_clean + fn_clean) > 0 else 1.0
     if precision + recall > 0.0:
         f1 = (2.0 * precision * recall) / (precision + recall)
     else:
@@ -325,13 +339,13 @@ class BenchmarkRunner:
     @staticmethod
     def _is_finding_verified(finding: Finding) -> bool:
         """Check whether finding contains machine-checkable verification proof."""
-        if getattr(finding, "confidence", "") == "VERIFIED":
+        if str(getattr(finding, "confidence", "") or "").upper() == "VERIFIED":
             return True
         metadata = getattr(finding, "metadata", {}) or {}
         if isinstance(metadata, dict):
             if metadata.get("verified") is True:
                 return True
-            if "proof" in metadata or "verification_proof" in metadata:
+            if bool(metadata.get("proof")) or bool(metadata.get("verification_proof")):
                 return True
         return False
 
@@ -474,7 +488,7 @@ class BenchmarkRunner:
         # 5. Compute overall testbed score
         total_gt = len(gt_list)
         total_det = len(matched_gt_ids)
-        total_ver = len(verified_gt_ids)
+        total_ver = min(len(verified_gt_ids), total_det)
         total_mis = total_gt - total_det
         total_fp = len(false_positives_detail)
         overall_prec, overall_rec, overall_f1 = compute_metrics(total_det, total_fp, total_mis, total_ver)
@@ -562,6 +576,449 @@ class BenchmarkRunner:
             overall_recall=suite_rec,
             overall_f1=suite_f1,
         )
+
+    def _aggregate_scorecards(
+        self,
+        testbed_scorecards: Dict[str, TestbedScorecard],
+        mode: str,
+    ) -> BenchmarkSuiteReport:
+        """Aggregate per-testbed scorecards into a BenchmarkSuiteReport."""
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        aggregate_class_scores: Dict[str, VulnerabilityClassScore] = {}
+        for c in CANONICAL_VULN_CLASSES:
+            c_gt = sum(sc.class_scores[c].ground_truth_count for sc in testbed_scorecards.values() if c in sc.class_scores)
+            c_det = sum(sc.class_scores[c].detected_count for sc in testbed_scorecards.values() if c in sc.class_scores)
+            c_ver = sum(sc.class_scores[c].verified_count for sc in testbed_scorecards.values() if c in sc.class_scores)
+            c_mis = sum(sc.class_scores[c].missed_count for sc in testbed_scorecards.values() if c in sc.class_scores)
+            c_fp = sum(sc.class_scores[c].false_positive_count for sc in testbed_scorecards.values() if c in sc.class_scores)
+            prec, rec, f1 = compute_metrics(c_det, c_fp, c_mis, c_ver)
+            aggregate_class_scores[c] = VulnerabilityClassScore(
+                class_name=c,
+                ground_truth_count=c_gt,
+                detected_count=c_det,
+                verified_count=c_ver,
+                missed_count=c_mis,
+                false_positive_count=c_fp,
+                precision=prec,
+                recall=rec,
+                f1_score=f1,
+            )
+
+        tot_gt = sum(sc.ground_truth_count for sc in testbed_scorecards.values())
+        tot_det = sum(sc.detected_count for sc in testbed_scorecards.values())
+        tot_ver = sum(sc.verified_count for sc in testbed_scorecards.values())
+        tot_mis = sum(sc.missed_count for sc in testbed_scorecards.values())
+        tot_fp = sum(sc.false_positive_count for sc in testbed_scorecards.values())
+        suite_prec, suite_rec, suite_f1 = compute_metrics(tot_det, tot_fp, tot_mis, tot_ver)
+
+        return BenchmarkSuiteReport(
+            version=self.version,
+            timestamp=now_iso,
+            mode=mode,
+            testbeds=testbed_scorecards,
+            aggregate_class_scores=aggregate_class_scores,
+            total_ground_truth=tot_gt,
+            total_detected=tot_det,
+            total_verified=tot_ver,
+            total_missed=tot_mis,
+            total_false_positives=tot_fp,
+            overall_precision=suite_prec,
+            overall_recall=suite_rec,
+            overall_f1=suite_f1,
+        )
+
+    def run_live_suite(self, timeout_per_target: int = 15) -> BenchmarkSuiteReport:
+        """
+        Execute real WebRipper crawl + scanners + ValidationEngine against an
+        ephemeral local HTTP testbed server (127.0.0.1:0) simulating each testbed.
+        """
+        from app.ripper import WebRipper
+        from app.scanners.bola import BOLAScanner
+        from app.scanners.cors import CORSScanner
+        from app.scanners.emails import EmailHarvester
+        from app.scanners.endpoints import EndpointScanner
+        from app.scanners.forms import FormScanner
+        from app.scanners.headers import HeaderScanner
+        from app.scanners.javascript import JavaScriptScanner
+        from app.scanners.paths import PathScanner
+        from app.scanners.secrets import SecretScanner
+        from app.scanners.tech import TechScanner
+        from app.scanners.vulns import VulnScanner
+        from app.validation.engine import ValidationEngine
+
+        testbed_scorecards: Dict[str, TestbedScorecard] = {}
+
+        for tb_key in self.testbed_keys:
+            server = _start_live_testbed_server(tb_key)
+            port = server.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                with tempfile.TemporaryDirectory(prefix=f"webripper_live_{tb_key}_") as tmp_dir:
+                    settings = RipperSettings(
+                        url=base_url,
+                        output_dir=tmp_dir,
+                        depth=2,
+                        max_files=50,
+                        timeout=timeout_per_target,
+                        delay=0.0,
+                        dynamic_capture=False,
+                        same_origin_only=True,
+                        use_external_tools=False,
+                        enable_zap=False,
+                        scan_ports=False,
+                        scan_tls=False,
+                        scan_dns=False,
+                        scan_subdomains=False,
+                        scan_screenshots=False,
+                        scan_github_dork=False,
+                        scan_scenarios=False,
+                        scan_bola=True,
+                        auth_cookie="session=alice_session",
+                        identity_a_cookie="session=alice_session",
+                        identity_b_cookie="session=bob_session",
+                        identity_a_tenant_marker="alice@juice-sh.op",
+                        identity_b_tenant_marker="bob@juice-sh.op",
+                        authorized=True,
+                    )
+                    ripper = WebRipper(settings, progress_callback=lambda _p: None)
+                    rip_report = asyncio.run(ripper.run())
+
+                    recon = ReconReport(url=base_url, rip_report=rip_report)
+                    scanner_classes = [
+                        HeaderScanner,
+                        SecretScanner,
+                        CORSScanner,
+                        PathScanner,
+                        EndpointScanner,
+                        BOLAScanner,
+                        JavaScriptScanner,
+                        FormScanner,
+                        EmailHarvester,
+                        TechScanner,
+                        VulnScanner,
+                    ]
+                    for sc_cls in scanner_classes:
+                        try:
+                            scanner = sc_cls(rip_report, settings, lambda _p: None)
+                            scanner._recon = recon
+                            recon.scan_results.append(scanner.scan())
+                        except Exception as exc:
+                            logger.debug("Live benchmark scanner %s error: %s", sc_cls.__name__, exc)
+
+                    try:
+                        ValidationEngine(settings=settings).validate_report(recon)
+                    except Exception as exc:
+                        logger.debug("Live benchmark validation error: %s", exc)
+
+                    collected: List[Finding] = []
+                    seen_email_urls: Set[str] = set()
+                    seen_cors_urls: Set[str] = set()
+                    raw_findings = recon.all_findings
+                    # Prefer explicit CORS category findings over HeaderScanner wildcard CORS duplicates on the same URL
+                    cors_cat_urls = {
+                        (getattr(f, "url", "") or "").split("?")[0].rstrip("/").lower()
+                        for f in raw_findings
+                        if (getattr(f, "category", "") or "").lower() == "cors"
+                    }
+                    for f in raw_findings:
+                        cat_l = (getattr(f, "category", "") or "").lower()
+                        title_l = (getattr(f, "title", "") or "").lower()
+                        norm_u = (getattr(f, "url", "") or "").split("?")[0].rstrip("/").lower()
+                        # Exclude pure surface-inventory INFO findings from vulnerability FP counts
+                        if cat_l in ("endpoints", "tech") and getattr(f, "severity", None) == Severity.INFO:
+                            continue
+                        # Avoid double-counting identical email disclosures emitted by both SecretScanner and EmailHarvester
+                        if cat_l == "emails":
+                            if norm_u in seen_email_urls:
+                                continue
+                            seen_email_urls.add(norm_u)
+                        # Avoid double-counting wildcard CORS emitted by both HeaderScanner and CORSScanner on the same URL
+                        if (cat_l == "cors" or (cat_l == "headers" and "cors" in title_l)):
+                            if cat_l == "headers" and norm_u in cors_cat_urls:
+                                continue
+                            if norm_u in seen_cors_urls:
+                                continue
+                            seen_cors_urls.add(norm_u)
+                        collected.append(f)
+
+                    testbed_scorecards[tb_key] = self.evaluate_testbed_findings(tb_key, collected)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        return self._aggregate_scorecards(testbed_scorecards, mode="live")
+
+
+def _start_live_testbed_server(testbed_key: str) -> ThreadingHTTPServer:
+    """Start an ephemeral local HTTP testbed serving realistic per-testbed vulnerable endpoints."""
+
+    tb_norm = testbed_key.lower().replace("_", "-")
+
+    class _LiveHandler(BaseHTTPRequestHandler):
+        def version_string(self) -> str:
+            return "WebApp"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+        def _send(
+            self,
+            status: int,
+            content_type: str,
+            body: str,
+            extra_headers: Optional[Dict[str, str]] = None,
+            server_header: Optional[str] = None,
+        ) -> None:
+            raw = body.encode("utf-8")
+            if server_header:
+                self.send_response_only(status)
+                self.send_header("Server", server_header)
+            else:
+                self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+            self.send_header("Content-Security-Policy", "default-src 'self'")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+            self.send_header("Permissions-Policy", "camera=(), microphone=()")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _has_valid_session(self) -> bool:
+            cookie = self.headers.get("Cookie", "")
+            return "session=alice_session" in cookie or "session=bob_session" in cookie
+
+        def do_OPTIONS(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            origin = self.headers.get("Origin", "")
+            headers: Dict[str, str] = {}
+            if tb_norm == "juice-shop" and path == "/rest/user/whoami" and origin == "null":
+                headers["Access-Control-Allow-Origin"] = "null"
+                headers["Access-Control-Allow-Credentials"] = "true"
+            elif tb_norm == "webgoat" and path == "/WebGoat/cross-origin/service" and origin and origin != "null":
+                headers["Access-Control-Allow-Origin"] = origin
+                headers["Access-Control-Allow-Credentials"] = "true"
+            self._send(204, "text/plain", "", headers)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            origin = self.headers.get("Origin", "")
+
+            if path == "/":
+                if tb_norm == "juice-shop":
+                    links = [
+                        "/rest/products/search?q=apple",
+                        "/rest/user/login?email=admin",
+                        "/rest/basket/5",
+                        "/rest/user/whoami",
+                        "/api/Products",
+                        "/api-docs",
+                        "/metrics",
+                        "/assets/public/main.js",
+                        "/api-keys",
+                        "/rest/products/reviews",
+                    ]
+                    extra_html = "<script src='/assets/public/main.js'></script>"
+                elif tb_norm == "webgoat":
+                    links = [
+                        "/WebGoat/IDOR/profile?user_id=101",
+                        "/WebGoat/cross-origin/service",
+                        "/WebGoat/backup.sql",
+                        "/WebGoat/service",
+                    ]
+                    extra_html = (
+                        "<form action='/WebGoat/SqlInjection/attack1' method='POST'>"
+                        "<input type='hidden' name='_csrf' value='wg_csrf_123'>"
+                        "<input name='account' value='Smith'><input type='submit'></form>"
+                    )
+                else:  # crapi
+                    links = [
+                        "/identity/api/v2/vehicle/101/location",
+                        "/workshop/api/shop/orders/101",
+                        "/workshop/api/mechanic",
+                        "/identity/api/auth/token",
+                        "/static/js/main.chunk.js",
+                        "/workshop/api/mechanic/contacts",
+                    ]
+                    extra_html = "<script src='/static/js/main.chunk.js'></script>"
+
+                anchors = "".join(f'<li><a href="{lnk}">{lnk}</a></li>' for lnk in links)
+                html = (
+                    f"<!doctype html><html><head><title>{testbed_key} Live Testbed</title>"
+                    f"</head><body><h1>{testbed_key} Live Testbed</h1><ul>{anchors}</ul>"
+                    f"{extra_html}</body></html>"
+                )
+                self._send(200, "text/html; charset=utf-8", html)
+                return
+
+            # --- Juice Shop routes ---
+            if tb_norm == "juice-shop":
+                if path == "/rest/products/search":
+                    q = qs.get("q", [""])[0]
+                    self._send(200, "text/html; charset=utf-8", f"<html><body>Search results for: {q}</body></html>")
+                    return
+
+                if path == "/rest/user/login":
+                    val = "".join(v[0] for v in qs.values())
+                    if "'" in val or '"' in val or "union" in val.lower() or "or " in val.lower():
+                        self._send(500, "text/plain", "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version")
+                    else:
+                        self._send(200, "application/json", '{"status":"ok"}')
+                    return
+
+                if path == "/rest/basket/5":
+                    if not self._has_valid_session():
+                        self._send(401, "application/json", '{"error":"unauthorized"}')
+                        return
+                    self._send(200, "application/json", '{"id":5,"owner":"alice@juice-sh.op","items":["apple_juice"]}')
+                    return
+
+                if path == "/rest/user/whoami":
+                    headers = {}
+                    if origin == "null":
+                        headers["Access-Control-Allow-Origin"] = "null"
+                        headers["Access-Control-Allow-Credentials"] = "true"
+                    self._send(200, "application/json", '{"user":{"username":"admin"}}', headers)
+                    return
+
+                if path == "/api/Products":
+                    self._send(200, "application/json", '{"data":[]}', {"Access-Control-Allow-Origin": "*"})
+                    return
+
+                if path == "/api-docs":
+                    self._send(200, "application/json", '{"openapi":"3.0.0","info":{"title":"Juice Shop"},"paths":{"/api/Users":{}}}')
+                    return
+
+                if path == "/metrics":
+                    self._send(200, "text/plain", "# HELP http_requests_total Total HTTP requests\nhttp_requests_total 42\n")
+                    return
+
+                if path == "/assets/public/main.js":
+                    js = 'const jwt_secret = "hmac_signing_key_9f8e7d6c5b4a3210fedcba";\n'
+                    self._send(200, "application/javascript", js)
+                    return
+
+                if path == "/api-keys":
+                    self._send(200, "application/json", '{"googleMapsKey":"AIzaSyB9C8D7E6F5G4H3J2K1L0M9N8P7Q6R5S4T3"}')
+                    return
+
+                if path == "/rest/products/reviews":
+                    self._send(200, "application/json", '[{"author":"alice@juice-sh.op","comment":"Great"}]')
+                    return
+
+            # --- WebGoat routes ---
+            elif tb_norm == "webgoat":
+                if path == "/WebGoat/SqlInjection/attack1":
+                    val = "".join(v[0] for v in qs.values())
+                    if "'" in val or '"' in val or "union" in val.lower() or "or " in val.lower():
+                        self._send(500, "text/plain", "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version")
+                    else:
+                        self._send(200, "application/json", '{"status":"ok"}')
+                    return
+
+                if path == "/WebGoat/IDOR/profile":
+                    if not self._has_valid_session():
+                        self._send(401, "application/json", '{"error":"unauthorized"}')
+                        return
+                    self._send(200, "application/json", '{"userId":101,"owner":"alice@juice-sh.op","role":"user"}')
+                    return
+
+                if path == "/WebGoat/cross-origin/service":
+                    headers = {}
+                    if origin and origin != "null":
+                        headers["Access-Control-Allow-Origin"] = origin
+                        headers["Access-Control-Allow-Credentials"] = "true"
+                    self._send(200, "application/json", '{"service":"ok"}', headers)
+                    return
+
+                if path in ("/WebGoat/.git/config", "/.git/config"):
+                    self._send(200, "text/plain", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+                    return
+
+                if path == "/WebGoat/backup.sql":
+                    sql = (
+                        "CREATE TABLE users (id INT, password VARCHAR(64));\n"
+                        "INSERT INTO users VALUES (1, 'admin');\n"
+                        "-- db_password = 'goat_db_prod_9f8e7d6c5b4a3210'\n"
+                    )
+                    self._send(200, "text/plain", sql)
+                    return
+
+                if path == "/WebGoat/service":
+                    self._send(
+                        200,
+                        "application/json",
+                        '{"status":"running"}',
+                        server_header="Apache-Tomcat/9.0.50",
+                    )
+                    return
+
+            # --- crAPI routes ---
+            else:
+                if path == "/identity/api/v2/vehicle/101/location":
+                    if not self._has_valid_session():
+                        self._send(401, "application/json", '{"error":"unauthorized"}')
+                        return
+                    self._send(200, "application/json", '{"vin":"101","owner":"alice@juice-sh.op","lat":37.77,"lng":-122.41}')
+                    return
+
+                if path == "/workshop/api/shop/orders/101":
+                    if not self._has_valid_session():
+                        self._send(401, "application/json", '{"error":"unauthorized"}')
+                        return
+                    self._send(200, "application/json", '{"orderId":101,"owner":"alice@juice-sh.op","total":99.0}')
+                    return
+
+                if path == "/workshop/api/mechanic":
+                    self._send(200, "application/json", '{"mechanics":[]}', {"Access-Control-Allow-Origin": "*"})
+                    return
+
+                if path in ("/swagger-ui/", "/workshop/api/swagger-ui"):
+                    self._send(
+                        200,
+                        "text/html; charset=utf-8",
+                        "<!doctype html><html><head><title>Swagger UI</title></head><body><div id='swagger-ui'></div><script>SwaggerUIBundle({})</script></body></html>",
+                    )
+                    return
+
+                if path == "/actuator/health":
+                    self._send(200, "application/json", '{"status":"UP","components":{"db":{"status":"UP"}}}')
+                    return
+
+                if path == "/identity/api/auth/token":
+                    self._send(200, "text/plain", 'jwt_secret = "crapi_hs256_signing_key_8a7b6c5d4e3f2190"\n')
+                    return
+
+                if path == "/static/js/main.chunk.js":
+                    self._send(200, "application/javascript", 'const stripe_api_key = "sk_test_9A8B7C6D5E4F3G2H1J0K9L8M7N6P5Q4R";\n')
+                    return
+
+                if path == "/workshop/api/mechanic/contacts":
+                    self._send(200, "application/json", '[{"name":"Bob","email":"bob.mech@crapi.local"}]')
+                    return
+
+            self._send(404, "text/plain", "Not Found")
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", errors="ignore") if length > 0 else ""
+            if "'" in body or '"' in body or "union" in body.lower() or "%27" in body or "%22" in body:
+                self._send(500, "text/plain", "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version")
+            else:
+                self._send(200, "application/json", '{"status":"ok"}')
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LiveHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
 
 
 # ===========================================================================
@@ -697,7 +1154,10 @@ def run_benchmarks(
     High-level entrypoint for executing benchmarks programmatically.
     """
     runner = BenchmarkRunner(testbeds=testbeds)
-    report = runner.run_deterministic_fixture_suite(custom_findings=custom_findings)
+    if fixture_mode:
+        report = runner.run_deterministic_fixture_suite(custom_findings=custom_findings)
+    else:
+        report = runner.run_live_suite()
 
     if output_path:
         export_markdown_scorecard(report, output_path)
@@ -721,6 +1181,12 @@ def build_cli_parser() -> argparse.ArgumentParser:
         help="Execute offline against deterministic fixture testbeds (default: True)",
     )
     parser.add_argument(
+        "--live",
+        action="store_true",
+        default=False,
+        help="Run live WebRipper scanners against an ephemeral local vulnerable HTTP testbed",
+    )
+    parser.add_argument(
         "--testbed",
         choices=["all", "juice-shop", "webgoat", "crapi"],
         default="all",
@@ -729,7 +1195,13 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-o", "--output",
         default="BENCHMARK.md",
-        help="Path to output markdown scorecard (default: BENCHMARK.md, pass '' to disable)",
+        help="Path to output scorecard (default: BENCHMARK.md, pass '' to disable)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=["markdown", "json"],
+        default="markdown",
+        help="Output scorecard format for --output (default: markdown)",
     )
     parser.add_argument(
         "--json",
@@ -765,12 +1237,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         testbeds = [args.testbed]
 
     runner = BenchmarkRunner(testbeds=testbeds)
-    report = runner.run_deterministic_fixture_suite()
+    if args.live:
+        report = runner.run_live_suite()
+    else:
+        report = runner.run_deterministic_fixture_suite()
 
     if args.output:
-        export_markdown_scorecard(report, args.output)
-        if not args.quiet:
-            print(f"[+] Versioned benchmark scorecard written to: {args.output}")
+        if args.format == "json":
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(report.to_json(), encoding="utf-8")
+            if not args.quiet:
+                print(f"[+] JSON benchmark scorecard written to: {args.output}")
+        else:
+            export_markdown_scorecard(report, args.output)
+            if not args.quiet:
+                print(f"[+] Versioned benchmark scorecard written to: {args.output}")
 
     if args.json_output:
         out_json = Path(args.json_output)

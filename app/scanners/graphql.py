@@ -28,9 +28,20 @@ DEFAULT_GRAPHQL_PATHS = [
 ]
 
 SUGGESTION_PATTERN = re.compile(
-    r'(?:did\s+you\s+mean|suggestions?|perhaps\s+you\s+meant)\s*:?\s*([^\?\n\r]+)(?:\?|$)',
+    r'(?:did\s+you\s+mean|perhaps\s+you\s+meant|suggestions?\s*:)\s*([^\?\n\r]+)(?:\?|$)',
     re.IGNORECASE,
 )
+
+_SUGGESTION_DISABLED_PATTERN = re.compile(
+    r'(?:suggestions?\s+(?:are\s+)?disabled|suggestions?\s+not\s+enabled|hidefieldsuggestions)',
+    re.IGNORECASE,
+)
+
+_SUGGESTION_STOPWORDS = frozenset({
+    "are", "is", "was", "were", "disabled", "enabled", "on", "this", "that",
+    "server", "the", "a", "an", "or", "and", "for", "of", "to", "in", "field",
+    "fields", "type", "query", "mutation", "not", "available", "none",
+})
 
 DEPTH_ERROR_PATTERN = re.compile(
     r'(?:exceeds?\s+(?:maximum\s+)?query\s+depth|depth\s+limit|too\s+deep|max(?:imum)?\s+depth)',
@@ -46,6 +57,13 @@ PRIVATE_FIELD_KEYS = {
     "email", "role", "username", "token", "secret", "balance",
     "ssn", "password", "phone", "credit_card", "address",
 }
+
+
+def _is_auth_header(name: str) -> bool:
+    hl = (name or "").strip().lower()
+    if hl in ("authorization", "cookie", "proxy-authorization", "x-api-key", "api-key", "apikey", "x-auth-token", "x-access-token"):
+        return True
+    return any(kw in hl for kw in ("auth", "token", "secret", "session", "cookie", "apikey", "api-key"))
 
 
 def _build_proof(
@@ -93,28 +111,26 @@ class GraphQLScanner(BaseScanner):
 
     def scan(self) -> ScanResult:
         start_time = time.time()
+        authorized = bool(getattr(self._settings, "authorized", False))
+        if not authorized:
+            self._log("GraphQL audit running without explicit authorized=True flag.")
         self._log(f"Starting GraphQL audit on {self._settings.url}")
 
         try:
-            try:
-                running_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                running_loop = None
-
-            if running_loop and running_loop.is_running():
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    pool.submit(lambda: asyncio.run(self._run_audit())).result()
-            else:
-                asyncio.run(self._run_audit())
+            self._run_coro_sync(self._run_audit())
         except Exception as exc:
             self._log(f"GraphQL scanner error: {exc}")
 
-        return self._build_result(start_time, target=self._settings.url)
+        return self._build_result(start_time, target=self._settings.url, authorized=authorized)
 
     # -----------------------------------------------------------------------
     # Main Async Orchestration
     # -----------------------------------------------------------------------
+
+    async def _pace(self) -> None:
+        delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
+        if delay > 0:
+            await asyncio.sleep(delay)
 
     async def _run_audit(self) -> None:
         timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
@@ -123,6 +139,9 @@ class GraphQLScanner(BaseScanner):
         proxy = self._get_proxy()
 
         candidate_urls = self._collect_candidate_urls()
+        if not candidate_urls:
+            self._log("No valid HTTP/HTTPS candidate GraphQL URLs to probe")
+            return
         self._log(f"Probing {len(candidate_urls)} candidate GraphQL endpoints")
 
         async with aiohttp.ClientSession(
@@ -175,13 +194,21 @@ class GraphQLScanner(BaseScanner):
         seen: Set[str] = set()
 
         def _add(u: str) -> None:
-            clean = u.split("?")[0].rstrip("/")
-            if clean and clean not in seen:
+            clean = (u or "").split("?")[0].strip().rstrip("/")
+            if not clean:
+                return
+            p = urlparse(clean)
+            if p.scheme not in ("http", "https") or not p.netloc:
+                return
+            if clean not in seen:
                 seen.add(clean)
                 candidates.append(clean)
 
-        raw_url = self._settings.url.strip()
+        raw_url = (self._settings.url or "").strip()
         parsed = urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return candidates
+
         base_origin = f"{parsed.scheme}://{parsed.netloc}"
         target_path = parsed.path.rstrip("/")
 
@@ -202,13 +229,18 @@ class GraphQLScanner(BaseScanner):
             _add(f"{base_origin}{path}")
 
         # Inspect captured requests from crawler
-        for req in getattr(self._report, "captured_requests", []) or []:
-            u = req.get("url", "")
+        for req in getattr(self._report, "captured_requests", None) or []:
+            if isinstance(req, dict):
+                u = req.get("url", "")
+            elif hasattr(req, "url"):
+                u = getattr(req, "url", "")
+            else:
+                continue
             if any(p in u.lower() for p in ("/graphql", "/gql", "/query")):
                 _add(u)
 
         # Inspect downloaded files for GraphQL references
-        for f in getattr(self._report, "files", []) or []:
+        for f in getattr(self._report, "files", None) or []:
             u = getattr(f, "url", "")
             if any(p in u.lower() for p in ("/graphql", "/gql", "/query")):
                 _add(u)
@@ -227,6 +259,7 @@ class GraphQLScanner(BaseScanner):
         req_headers = {"Content-Type": "application/json"}
 
         try:
+            await self._pace()
             async with session.post(url, json=probe_query, headers=req_headers, proxy=proxy) as resp:
                 text = await resp.text()
                 try:
@@ -237,16 +270,29 @@ class GraphQLScanner(BaseScanner):
                 is_gql = False
                 observed_delta = ""
                 if isinstance(data, dict):
-                    if "data" in data and isinstance(data["data"], dict) and "__typename" in data["data"]:
+                    data_obj = data.get("data")
+                    if isinstance(data_obj, dict) and "__typename" in data_obj:
                         is_gql = True
-                        observed_delta = f"Received GraphQL data envelope with __typename='{data['data']['__typename']}'"
-                    elif "errors" in data and isinstance(data["errors"], list):
-                        is_gql = True
-                        observed_delta = f"Received GraphQL errors envelope with {len(data['errors'])} error items"
+                        observed_delta = f"Received GraphQL data envelope with __typename='{data_obj['__typename']}'"
+                    elif isinstance(data.get("errors"), list) and data["errors"]:
+                        # Require GraphQL-specific error shape or message (not generic REST JSON errors)
+                        for err in data["errors"]:
+                            if isinstance(err, dict):
+                                msg = str(err.get("message", "")).lower()
+                                if (
+                                    "locations" in err
+                                    or "path" in err
+                                    or "extensions" in err
+                                    or any(k in msg for k in ("graphql", "syntax error", "cannot query field", "__typename", "validation"))
+                                ):
+                                    is_gql = True
+                                    observed_delta = f"Received GraphQL errors envelope with {len(data['errors'])} error items"
+                                    break
 
-                if not is_gql and ("GraphQL" in text or "graphql" in text or resp.headers.get("Content-Type", "").startswith("application/graphql")):
+                ct = resp.headers.get("Content-Type", "").lower()
+                if not is_gql and ct.startswith(("application/graphql", "application/graphql-response+json")):
                     is_gql = True
-                    observed_delta = "GraphQL keyword or Content-Type header observed in HTTP response"
+                    observed_delta = f"GraphQL Content-Type header observed ({ct})"
 
                 if is_gql:
                     return True, {
@@ -315,6 +361,7 @@ class GraphQLScanner(BaseScanner):
 
         for payload in (query_payload, fallback_payload):
             try:
+                await self._pace()
                 async with session.post(endpoint, json=payload, headers=req_headers, proxy=proxy) as resp:
                     text = await resp.text()
                     try:
@@ -325,7 +372,8 @@ class GraphQLScanner(BaseScanner):
                     if not isinstance(data, dict):
                         continue
 
-                    schema = data.get("data", {}).get("__schema")
+                    data_obj = data.get("data")
+                    schema = data_obj.get("__schema") if isinstance(data_obj, dict) else None
                     if isinstance(schema, dict) and "types" in schema:
                         raw_types = schema.get("types") or []
                         type_names = [t.get("name") for t in raw_types if isinstance(t, dict) and t.get("name")]
@@ -412,6 +460,7 @@ class GraphQLScanner(BaseScanner):
         for probe in probes:
             query_payload = {"query": f"{{ {probe} }}"}
             try:
+                await self._pace()
                 async with session.post(endpoint, json=query_payload, headers=req_headers, proxy=proxy) as resp:
                     text = await resp.text()
                     try:
@@ -428,17 +477,24 @@ class GraphQLScanner(BaseScanner):
 
                     for err in errors:
                         msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                        if _SUGGESTION_DISABLED_PATTERN.search(msg):
+                            continue
                         match = SUGGESTION_PATTERN.search(msg)
                         if match:
                             suggestion_text = match.group(1)
-                            # Extract quoted or word tokens
+                            # Extract quoted tokens first
                             tokens = re.findall(r'["\']([a-zA-Z0-9_]+)["\']', suggestion_text)
                             if not tokens:
-                                tokens = [
-                                    w.strip()
-                                    for w in re.split(r'[,;\s]|\bor\b|\band\b', suggestion_text)
-                                    if w.strip() and w.strip().isidentifier()
-                                ]
+                                raw_parts = re.split(r'[,;\s]+|\bor\b|\band\b', suggestion_text)
+                                tokens = []
+                                for w in raw_parts:
+                                    cleaned = w.strip(".,;:!?\"'()[] ")
+                                    if (
+                                        cleaned
+                                        and cleaned.isidentifier()
+                                        and cleaned.lower() not in _SUGGESTION_STOPWORDS
+                                    ):
+                                        tokens.append(cleaned)
                             if tokens:
                                 for t in tokens:
                                     suggested_fields.add(t)
@@ -493,21 +549,16 @@ class GraphQLScanner(BaseScanner):
         Audit 3: Query depth limiting.
         Tests queries with nested depth to verify whether depth limits are enforced.
         """
-        # Depth 12-15 nested queries
         depth_target = 12
         req_headers = {"Content-Type": "application/json"}
 
-        # Candidate deep queries: introspection-based or entity-based
         queries_to_test: List[Tuple[str, int]] = []
 
         if introspection_enabled:
-            # Recursive schema ofType query
             chain = "type { " + ("ofType { " * (depth_target - 3)) + "name" + (" }" * (depth_target - 3)) + " }"
             q_intro = f"query DeepAuditIntro {{ __schema {{ types {{ fields {{ {chain} }} }} }} }}"
             queries_to_test.append((q_intro, depth_target))
 
-        # Entity-based deep nesting
-        # Check if user/node/friend fields are available, or use generic candidates
         entity_root = "user"
         entity_child = "friends"
         if "user" not in discovered_fields and "profile" in discovered_fields:
@@ -527,6 +578,7 @@ class GraphQLScanner(BaseScanner):
         for query_str, test_depth in queries_to_test:
             payload = {"query": query_str}
             try:
+                await self._pace()
                 async with session.post(endpoint, json=payload, headers=req_headers, proxy=proxy) as resp:
                     text = await resp.text()
                     try:
@@ -550,11 +602,12 @@ class GraphQLScanner(BaseScanner):
                     if has_depth_error:
                         break
 
-                    # If the query was executed with status 200 and data returned without depth restriction:
-                    if resp.status == 200 and "data" in data and data["data"] is not None:
+                    # Only confirm missing depth limit when status is 200, non-empty data returned, and no GraphQL errors
+                    data_obj = data.get("data")
+                    if resp.status == 200 and isinstance(data_obj, dict) and bool(data_obj) and not errors:
                         unlimited_proof = {
                             "request": {"method": "POST", "url": endpoint, "body": payload},
-                            "response": {"status": resp.status, "data_keys": list(data.get("data", {}).keys())},
+                            "response": {"status": resp.status, "data_keys": list(data_obj.keys())},
                             "observed_delta": (
                                 f"Deeply nested query with depth {test_depth} was accepted and executed "
                                 "without depth limit restriction."
@@ -610,6 +663,7 @@ class GraphQLScanner(BaseScanner):
         req_headers = {"Content-Type": "application/json"}
 
         try:
+            await self._pace()
             async with session.post(endpoint, json=batch_payload, headers=req_headers, proxy=proxy) as resp:
                 text = await resp.text()
                 try:
@@ -668,17 +722,14 @@ class GraphQLScanner(BaseScanner):
     ) -> None:
         """
         Audit 5: Object-level authorization validation (BOLA / IDOR).
-        Tests query fields representing user-owned resources to verify proper authorization checks.
-        Sets confidence="VERIFIED" only when concrete proof is returned (unauthorized response
-        body revealing private records).
+        Tests query fields representing user-owned resources in an isolated unauthenticated
+        session (no default auth headers or cookies) to verify proper authorization checks.
         """
-        # Determine candidate resource query patterns
         candidate_queries: List[Tuple[str, str]] = []
 
         query_fields = types_info.get("query_fields", [])
         known_sensitive_fields = ["user", "users", "account", "profile", "order", "orders", "me", "viewer"]
 
-        # Prioritize discovered query fields
         for field in known_sensitive_fields:
             if field in query_fields or field in discovered_fields:
                 if field in ("me", "viewer"):
@@ -688,7 +739,6 @@ class GraphQLScanner(BaseScanner):
                 else:
                     candidate_queries.append((field, f"query {{ {field}(id: \"1\") {{ id email username role name }} }}"))
 
-        # Fallback candidate probes if no schema fields were identified
         if not candidate_queries:
             candidate_queries = [
                 ("user", 'query { user(id: "1") { id email username role name } }'),
@@ -698,73 +748,80 @@ class GraphQLScanner(BaseScanner):
                 ("users", 'query { users { id email username role } }'),
             ]
 
-        # Prepare unauthenticated request headers (strip auth token and cookies)
-        clean_headers = self._build_headers()
-        for k in list(clean_headers.keys()):
-            if k.lower() in ("authorization", "cookie"):
-                del clean_headers[k]
+        # Prepare strictly unauthenticated headers (strip ALL auth tokens, API keys, and cookies)
+        clean_headers = {
+            k: v for k, v in self._build_headers().items()
+            if not _is_auth_header(k)
+        }
         clean_headers["Content-Type"] = "application/json"
 
-        for resource_name, query_str in candidate_queries:
-            payload = {"query": query_str}
-            try:
-                async with session.post(endpoint, json=payload, headers=clean_headers, proxy=proxy) as resp:
-                    text = await resp.text()
-                    try:
-                        data = json.loads(text)
-                    except Exception:
-                        continue
+        # Use an isolated ClientSession + DummyCookieJar so parent session._default_headers/cookies NEVER leak!
+        iso_timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
+        iso_connector = aiohttp.TCPConnector(ssl=False)
+        async with aiohttp.ClientSession(
+            timeout=iso_timeout,
+            connector=iso_connector,
+            headers=clean_headers,
+            cookie_jar=aiohttp.DummyCookieJar(),
+        ) as unauth_session:
+            for resource_name, query_str in candidate_queries:
+                payload = {"query": query_str}
+                try:
+                    await self._pace()
+                    async with unauth_session.post(endpoint, json=payload, headers=clean_headers, proxy=proxy) as resp:
+                        text = await resp.text()
+                        try:
+                            data = json.loads(text)
+                        except Exception:
+                            continue
 
-                    if not isinstance(data, dict):
-                        continue
+                        if not isinstance(data, dict):
+                            continue
 
-                    # Check for explicit authorization errors
-                    errors = data.get("errors") or []
-                    has_auth_error = any(
-                        AUTH_ERROR_PATTERN.search(err.get("message", "") if isinstance(err, dict) else str(err))
-                        for err in errors
-                    )
-                    if has_auth_error or resp.status in (401, 403):
-                        # Authorization check properly enforced
-                        continue
+                        errors = data.get("errors") or []
+                        has_auth_error = any(
+                            AUTH_ERROR_PATTERN.search(err.get("message", "") if isinstance(err, dict) else str(err))
+                            for err in errors
+                        )
+                        if has_auth_error or resp.status in (401, 403):
+                            continue
 
-                    # Check if response data exposes private record details
-                    data_obj = data.get("data")
-                    if isinstance(data_obj, dict):
-                        resource_data = data_obj.get(resource_name)
-                        if self._contains_private_records(resource_data):
-                            finding = Finding(
-                                severity=Severity.HIGH,
-                                category="graphql",
-                                title=f"GraphQL Broken Object-Level Authorization: {resource_name}",
-                                description=(
-                                    f"Unauthenticated request to user-owned resource field '{resource_name}' on "
-                                    f"{endpoint} returned private record data without authorization verification."
-                                ),
-                                url=endpoint,
-                                confidence="VERIFIED",
-                                remediation=(
-                                    f"Enforce object-level authorization checks on the '{resource_name}' resolver "
-                                    "to verify caller authentication and ownership before returning private data."
-                                ),
-                                metadata={
-                                    "field": resource_name,
-                                    "exposed_data": resource_data,
-                                    "proof": _build_proof(
-                                        request_info={"method": "POST", "url": endpoint, "headers": clean_headers, "body": payload},
-                                        response_info={"status": resp.status, "body": resource_data},
-                                        observed_delta=(
-                                            f"Unauthenticated query returned private user record for '{resource_name}': "
-                                            f"{json.dumps(resource_data)[:300]}"
-                                        ),
+                        data_obj = data.get("data")
+                        if isinstance(data_obj, dict):
+                            resource_data = data_obj.get(resource_name)
+                            if self._contains_private_records(resource_data):
+                                finding = Finding(
+                                    severity=Severity.HIGH,
+                                    category="graphql",
+                                    title=f"GraphQL Broken Object-Level Authorization: {resource_name}",
+                                    description=(
+                                        f"Unauthenticated request to user-owned resource field '{resource_name}' on "
+                                        f"{endpoint} returned private record data without authorization verification."
                                     ),
-                                    "proof_attached": True,
-                                },
-                            )
-                            self._add_finding(finding)
-                            break
-            except Exception as exc:
-                self._log(f"Object-level authorization probe '{resource_name}' error: {exc}")
+                                    url=endpoint,
+                                    confidence="VERIFIED",
+                                    remediation=(
+                                        f"Enforce object-level authorization checks on the '{resource_name}' resolver "
+                                        "to verify caller authentication and ownership before returning private data."
+                                    ),
+                                    metadata={
+                                        "field": resource_name,
+                                        "exposed_data": resource_data,
+                                        "proof": _build_proof(
+                                            request_info={"method": "POST", "url": endpoint, "headers": clean_headers, "body": payload},
+                                            response_info={"status": resp.status, "body": resource_data},
+                                            observed_delta=(
+                                                f"Unauthenticated query returned private user record for '{resource_name}': "
+                                                f"{json.dumps(resource_data)[:300]}"
+                                            ),
+                                        ),
+                                        "proof_attached": True,
+                                    },
+                                )
+                                self._add_finding(finding)
+                                break
+                except Exception as exc:
+                    self._log(f"Object-level authorization probe '{resource_name}' error: {exc}")
 
     def _contains_private_records(self, data: Any) -> bool:
         """Check if returned data contains private user records."""

@@ -137,6 +137,71 @@ class BaseValidator:
     # HTTP Probing
     # -----------------------------------------------------------------------
 
+    def _build_request_headers(
+        self,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, str]:
+        """Build case-insensitive deduplicated headers aligned with BaseScanner._build_headers()."""
+        req_headers: Dict[str, str] = {}
+
+        def _set_ci(target: Dict[str, str], key: str, value: str) -> None:
+            kl = key.lower()
+            for existing in [ek for ek in target if ek.lower() == kl]:
+                target.pop(existing, None)
+            target[key] = value
+
+        def _get_ci(target: Dict[str, str], key: str) -> Optional[str]:
+            kl = key.lower()
+            for ek, ev in target.items():
+                if ek.lower() == kl:
+                    return ev
+            return None
+
+        custom_headers = getattr(self.settings, "custom_headers", None) or {}
+        if isinstance(custom_headers, dict):
+            for k, v in custom_headers.items():
+                if k and v is not None:
+                    _set_ci(req_headers, str(k), str(v))
+
+        if _get_ci(req_headers, "user-agent") is None:
+            ua = getattr(self.settings, "user_agent", "") or "WebRipper-Validator/5.0"
+            req_headers["User-Agent"] = ua
+
+        if _get_ci(req_headers, "accept") is None:
+            req_headers["Accept"] = "*/*"
+
+        # Merge cookies from custom_headers, custom_cookies, and auth_cookie
+        cookie_parts: List[str] = []
+        existing_cookie = _get_ci(req_headers, "cookie")
+        if existing_cookie:
+            for k in [ek for ek in req_headers if ek.lower() == "cookie"]:
+                req_headers.pop(k, None)
+            cookie_parts.append(existing_cookie)
+        custom_cookies = getattr(self.settings, "custom_cookies", "") or ""
+        if custom_cookies:
+            cookie_parts.append(custom_cookies)
+        auth_cookie = getattr(self.settings, "auth_cookie", "") or ""
+        if auth_cookie:
+            cookie_parts.append(auth_cookie)
+        if cookie_parts:
+            req_headers["Cookie"] = "; ".join(cookie_parts)
+
+        # Auth token without double-prefixing Bearer/Basic/Token
+        auth_token = (getattr(self.settings, "auth_token", "") or "").strip()
+        if auth_token:
+            if auth_token.lower().startswith(("bearer ", "basic ", "token ")):
+                _set_ci(req_headers, "Authorization", auth_token)
+            else:
+                _set_ci(req_headers, "Authorization", f"Bearer {auth_token}")
+
+        # Explicit per-request headers override settings defaults (case-insensitively)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if k and v is not None:
+                    _set_ci(req_headers, str(k), str(v))
+
+        return req_headers
+
     def send_request(
         self,
         url: str,
@@ -150,41 +215,35 @@ class BaseValidator:
         Execute an HTTP request and return a standardized HTTPResponse.
         Uses urllib.request (zero extra dependencies, fully local/fixture compatible).
         """
-        req_headers = {
-            "User-Agent": getattr(self.settings, "user_agent", "WebRipper-Validator/5.0"),
-            "Accept": "*/*",
-        }
-        if headers:
-            req_headers.update(headers)
-
-        # Auth credentials if configured in settings
-        if getattr(self.settings, "auth_cookie", "") and "Cookie" not in req_headers:
-            req_headers["Cookie"] = self.settings.auth_cookie
-        if getattr(self.settings, "auth_token", "") and "Authorization" not in req_headers:
-            req_headers["Authorization"] = f"Bearer {self.settings.auth_token}"
+        req_headers = self._build_request_headers(headers)
 
         body_bytes: Optional[bytes] = None
         if data is not None:
             if isinstance(data, dict):
                 body_bytes = urllib.parse.urlencode(data).encode("utf-8")
-                req_headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+                if not any(k.lower() == "content-type" for k in req_headers):
+                    req_headers["Content-Type"] = "application/x-www-form-urlencoded"
             elif isinstance(data, str):
                 body_bytes = data.encode("utf-8")
             elif isinstance(data, bytes):
                 body_bytes = data
 
-        timeout_sec = timeout if timeout is not None else float(getattr(self.settings, "timeout", 10))
+        raw_timeout = timeout if timeout is not None else getattr(self.settings, "timeout", 10)
+        try:
+            timeout_sec = float(raw_timeout) if raw_timeout is not None else 10.0
+        except (TypeError, ValueError):
+            timeout_sec = 10.0
+        if timeout_sec <= 0:
+            timeout_sec = 10.0
 
-        # Build opener with handlers
-        handlers: List[Any] = [urllib.request.HTTPSHandler(context=self._ssl_ctx)]
-        proxy = getattr(self.settings, "proxy", "")
-        if proxy:
-            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-        if not allow_redirects:
-            handlers.append(_NoRedirectHandler())
-
-        opener = urllib.request.build_opener(*handlers)
-        req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+        # Honor pacing delay if configured
+        raw_delay = getattr(self.settings, "delay", 0.0)
+        try:
+            delay_sec = float(raw_delay) if raw_delay is not None else 0.0
+        except (TypeError, ValueError):
+            delay_sec = 0.0
+        if delay_sec > 0:
+            time.sleep(delay_sec)
 
         t0 = time.perf_counter()
         status_code = 0
@@ -194,6 +253,17 @@ class BaseValidator:
         error_msg = ""
 
         try:
+            # Build opener with handlers
+            handlers: List[Any] = [urllib.request.HTTPSHandler(context=self._ssl_ctx)]
+            proxy = getattr(self.settings, "proxy", "")
+            if proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            if not allow_redirects:
+                handlers.append(_NoRedirectHandler())
+
+            opener = urllib.request.build_opener(*handlers)
+            req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+
             with opener.open(req, timeout=timeout_sec) as resp:
                 status_code = resp.status
                 raw_bytes = resp.read()
@@ -274,7 +344,7 @@ class BaseValidator:
         similarity = 1.0
         if baseline.body or probe.body:
             matcher = difflib.SequenceMatcher(None, baseline.body[:2000], probe.body[:2000])
-            similarity = matcher.quick_ratio()
+            similarity = matcher.ratio()
 
         meaningful = (
             status_changed

@@ -16,8 +16,10 @@ Implements the logic behind `webripper intel update`:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
+import re
 import sqlite3
 import sys
 import urllib.request
@@ -207,6 +209,21 @@ def ensure_intel_schema(conn: sqlite3.Connection) -> None:
 
         try:
             conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS scenarios_fts USING fts5(
+                    id UNINDEXED,
+                    title,
+                    tech_stack,
+                    bounty_reference,
+                    author_insight,
+                    remediation,
+                    cwe
+                )
+            """)
+        except sqlite3.OperationalError:
+            pass
+
+        try:
+            conn.execute("""
                 CREATE VIRTUAL TABLE IF NOT EXISTS intel_fts USING fts5(
                     source UNINDEXED,
                     ref_id UNINDEXED,
@@ -349,10 +366,15 @@ def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[s
         date_added = (v.get("dateAdded") or v.get("date_added") or "").strip()
 
         cwes_raw = v.get("cwes", [])
-        cwes = json.dumps(cwes_raw) if isinstance(cwes_raw, list) else str(cwes_raw)
+        if isinstance(cwes_raw, list):
+            cwes = ", ".join(str(x).strip() for x in cwes_raw if x)
+        else:
+            cwes = str(cwes_raw or "").strip()
 
         tech_text = f"{vendor} {product} {vuln_name} {short_desc}"
         tech_stack = _classify_tech(tech_text)
+        if vendor and vendor.lower() not in tech_stack:
+            tech_stack.append(vendor.lower())
 
         cur.execute("""
             INSERT OR REPLACE INTO cisa_kev
@@ -361,6 +383,7 @@ def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[s
         """, (cve_id, vendor, product, vuln_name, short_desc, action, notes, cwes, date_added, json.dumps(tech_stack)))
 
         try:
+            cur.execute("DELETE FROM intel_fts WHERE source = ? AND ref_id = ?", ("cisa_kev", cve_id))
             cur.execute("""
                 INSERT INTO intel_fts (source, ref_id, title, content, tech_stack, vuln_type, cwe)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -368,10 +391,10 @@ def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[s
                 "cisa_kev",
                 cve_id,
                 f"{cve_id}: {vuln_name}",
-                f"{vendor} {product} {short_desc} {action}",
-                " ".join(tech_stack),
-                "Active Exploit",
-                cwes,
+                f"Vendor: {vendor} {product} | {short_desc} | Action: {action}",
+                " ".join(tech_stack) + f" {vendor.lower()} {product.lower()}",
+                "Known Exploited Vulnerability",
+                cwes or "CWE-Unknown",
             ))
         except sqlite3.OperationalError:
             pass
@@ -391,8 +414,14 @@ def ingest_h1_delta(conn: sqlite3.Connection, reports: List[Dict[str, Any]]) -> 
         program = (r.get("program") or "").strip()
         title = (r.get("title") or "").strip()
         link = (r.get("link") or "").strip()
-        upvotes = int(r.get("upvotes") or 0)
-        bounty = float(r.get("bounty") or 0.0)
+        try:
+            upvotes = int(float(r.get("upvotes") or 0))
+        except (ValueError, TypeError):
+            upvotes = 0
+        try:
+            bounty = float(r.get("bounty") or 0.0)
+        except (ValueError, TypeError):
+            bounty = 0.0
         vuln_type = (r.get("vuln_type") or "").strip()
         cwe = (r.get("cwe") or _classify_cwe(vuln_type, title)).strip()
 
@@ -412,6 +441,7 @@ def ingest_h1_delta(conn: sqlite3.Connection, reports: List[Dict[str, Any]]) -> 
         """, (report_id, program, title, link, upvotes, bounty, vuln_type, cwe, json.dumps(tech_stack)))
 
         try:
+            cur.execute("DELETE FROM intel_fts WHERE source = ? AND ref_id = ?", ("hackerone", report_id))
             cur.execute("""
                 INSERT INTO intel_fts (source, ref_id, title, content, tech_stack, vuln_type, cwe)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -448,7 +478,10 @@ def ingest_nuclei_delta(conn: sqlite3.Connection, templates: List[Dict[str, Any]
         method = (t.get("method") or "GET").strip().upper()
         path = (t.get("path") or "").strip()
         matcher = (t.get("matcher") or "").strip()
-        status = int(t.get("status") or 200)
+        try:
+            status = int(t.get("status") or 200)
+        except (ValueError, TypeError):
+            status = 200
         file_path = (t.get("file_path") or "").strip()
 
         tech_stack_raw = t.get("tech_stack", [])
@@ -467,6 +500,7 @@ def ingest_nuclei_delta(conn: sqlite3.Connection, templates: List[Dict[str, Any]
         """, (t_id, name, severity, description, tags, cwe, cvss, method, path, matcher, status, file_path, json.dumps(tech_stack)))
 
         try:
+            cur.execute("DELETE FROM intel_fts WHERE source = ? AND ref_id = ?", ("nuclei", t_id))
             cur.execute("""
                 INSERT INTO intel_fts (source, ref_id, title, content, tech_stack, vuln_type, cwe)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -481,6 +515,58 @@ def ingest_nuclei_delta(conn: sqlite3.Connection, templates: List[Dict[str, Any]
             ))
         except sqlite3.OperationalError:
             pass
+
+        if (method == "GET" and path.startswith("{{BaseURL}}/")
+                and matcher and len(matcher) >= 4 and "{" not in matcher
+                and severity in ("critical", "high", "medium")):
+            clean_path = path.replace("{{BaseURL}}", "").strip()
+            if clean_path and "{" not in clean_path:
+                canary_id = f"NUC-{t_id}"
+                cat = "cves" if "cve" in t_id.lower() else "paths"
+                cvss_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+                bounty_ref = f"Nuclei Template ({t_id}) - Severity: {severity.upper()}"
+                insight_text = description or f"Automated verification probe from Nuclei template {t_id}"
+                remed_text = "Restrict unauthorized public access and apply vendor patches."
+                cur.execute("""
+                    INSERT OR REPLACE INTO scenarios
+                    (id, title, tech_stack, category, cwe, cvss_vector, probe_method,
+                     probe_path, probe_headers, probe_body, match_status, match_regex,
+                     negative_regex, bounty_reference, author_insight, remediation)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    canary_id,
+                    name[:120],
+                    json.dumps(tech_stack),
+                    cat,
+                    cwe or "CWE-200",
+                    cvss_vec,
+                    "GET",
+                    clean_path,
+                    json.dumps({}),
+                    "",
+                    json.dumps([status]),
+                    re.escape(matcher),
+                    "",
+                    bounty_ref,
+                    insight_text,
+                    remed_text,
+                ))
+                try:
+                    cur.execute("DELETE FROM scenarios_fts WHERE id = ?", (canary_id,))
+                    cur.execute("""
+                        INSERT INTO scenarios_fts (id, title, tech_stack, bounty_reference, author_insight, remediation, cwe)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        canary_id,
+                        name[:120],
+                        " ".join(tech_stack),
+                        bounty_ref,
+                        insight_text,
+                        remed_text,
+                        cwe or "CWE-200",
+                    ))
+                except sqlite3.OperationalError:
+                    pass
         count += 1
     return count
 
@@ -526,12 +612,24 @@ def update_intel(
 
         if not offline:
             selected_sources = sources or ["cisa_kev", "hackerone", "nuclei"]
-            fetch_fn = custom_fetcher or _default_http_fetch
+
+            def _invoke_fetch(url: str) -> Any:
+                if custom_fetcher is None:
+                    return _default_http_fetch(url, timeout=timeout)
+                try:
+                    sig = inspect.signature(custom_fetcher)
+                    if "timeout" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        return custom_fetcher(url, timeout=timeout)
+                except (TypeError, ValueError):
+                    pass
+                return custom_fetcher(url)
 
             # 1. Update CISA KEV
             if "cisa_kev" in selected_sources:
                 try:
-                    raw_data = fetch_fn(CISA_KEV_FEED_URL)
+                    raw_data = _invoke_fetch(CISA_KEV_FEED_URL)
                     if isinstance(raw_data, dict):
                         vulns = raw_data.get("vulnerabilities", [])
                     elif isinstance(raw_data, list):
@@ -549,7 +647,7 @@ def update_intel(
             # 2. Update HackerOne Disclosures
             if "hackerone" in selected_sources:
                 try:
-                    raw_data = fetch_fn(HACKERONE_FEED_URL)
+                    raw_data = _invoke_fetch(HACKERONE_FEED_URL)
                     if isinstance(raw_data, dict):
                         reports = raw_data.get("reports", [])
                     elif isinstance(raw_data, list):
@@ -567,7 +665,7 @@ def update_intel(
             # 3. Update Nuclei Community Templates
             if "nuclei" in selected_sources:
                 try:
-                    raw_data = fetch_fn(NUCLEI_FEED_URL)
+                    raw_data = _invoke_fetch(NUCLEI_FEED_URL)
                     if isinstance(raw_data, dict):
                         templates = raw_data.get("templates", [])
                     elif isinstance(raw_data, list):
@@ -617,6 +715,25 @@ def update_intel(
         }
     finally:
         conn.close()
+
+
+def run_intel_update(
+    db_path: Optional[Union[str, Path]] = None,
+    offline: bool = False,
+    version: Optional[str] = None,
+    custom_fetcher: Optional[Callable[[str], Any]] = None,
+    sources: Optional[List[str]] = None,
+    timeout: float = 5.0,
+) -> Dict[str, Any]:
+    """Alias wrapper for update_intel() invoked by CLI `intel update`."""
+    return update_intel(
+        db_path=db_path,
+        offline=offline,
+        version=version,
+        custom_fetcher=custom_fetcher,
+        sources=sources,
+        timeout=timeout,
+    )
 
 
 def main_update_cli(argv: Optional[List[str]] = None) -> int:

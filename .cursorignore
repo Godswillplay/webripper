@@ -25,6 +25,10 @@ recon_diff*.json
 report.html
 report.json
 
+# Large intelligence data & SQLite binaries
+app/intelligence/intel.db
+app/intelligence/data/
+
 # OS files
 .DS_Store
 Thumbs.db

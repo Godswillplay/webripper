@@ -27,10 +27,11 @@ from app.worker import RipperWorker
 class TestZAPWorkerIntegration:
     """Test OWASP ZAP passive scanning lifecycle wired into RipperWorker."""
 
-    def test_zap_passive_lifecycle_success(self):
+    def test_zap_passive_lifecycle_success(self, tmp_path):
         """Verify ZAP context enters before crawl, sets proxy, drains, harvests, and exits."""
         settings = RipperSettings(
             url="https://target.test",
+            output_dir=str(tmp_path),
             use_external_tools=True,
             enable_zap=True,
             scan_secrets=False,
@@ -120,10 +121,11 @@ class TestZAPWorkerIntegration:
         assert any("Draining ZAP passive scan queue..." in m for m in messages)
         assert any("1 candidate findings harvested" in m for m in messages)
 
-    def test_zap_graceful_fail_open_when_not_installed(self):
+    def test_zap_graceful_fail_open_when_not_installed(self, tmp_path):
         """Verify worker proceeds normally when ZAP is not installed."""
         settings = RipperSettings(
             url="https://clean.test",
+            output_dir=str(tmp_path),
             use_external_tools=True,
             enable_zap=True,
         )
@@ -146,10 +148,11 @@ class TestZAPWorkerIntegration:
         messages = [e.message for e in events]
         assert any("not detected on system; skipping ZAP" in m for m in messages)
 
-    def test_zap_graceful_fail_open_on_init_exception(self):
+    def test_zap_graceful_fail_open_on_init_exception(self, tmp_path):
         """Verify worker continues unimpeded if ZAPSessionContext raises on enter."""
         settings = RipperSettings(
             url="https://error.test",
+            output_dir=str(tmp_path),
             use_external_tools=True,
             enable_zap=True,
         )
@@ -175,10 +178,11 @@ class TestZAPWorkerIntegration:
         messages = [e.message for e in events]
         assert any("OWASP ZAP initialization notice" in m for m in messages)
 
-    def test_zap_disabled_via_enable_zap_setting(self):
+    def test_zap_disabled_via_enable_zap_setting(self, tmp_path):
         """Verify ZAP context is not touched when enable_zap=False."""
         settings = RipperSettings(
             url="https://disabled.test",
+            output_dir=str(tmp_path),
             use_external_tools=True,
             enable_zap=False,
         )
@@ -195,10 +199,11 @@ class TestZAPWorkerIntegration:
 
         mock_zap_cls.assert_not_called()
 
-    def test_zap_cleanup_on_unreachable_target(self):
+    def test_zap_cleanup_on_unreachable_target(self, tmp_path):
         """Verify ZAP session context is closed if target is unreachable."""
         settings = RipperSettings(
             url="https://dead-target.test",
+            output_dir=str(tmp_path),
             use_external_tools=True,
             enable_zap=True,
         )
@@ -223,10 +228,11 @@ class TestZAPWorkerIntegration:
         mock_zap_ctx.__exit__.assert_called_once()
         assert worker.report.unreachable is True
 
-    def test_zap_findings_flow_through_validation_and_dedup(self):
+    def test_zap_findings_flow_through_validation_and_dedup(self, tmp_path):
         """Verify ZAP findings land in recon.scan_results before ValidationEngine and Dedup."""
         settings = RipperSettings(
             url="https://target.test",
+            output_dir=str(tmp_path),
             use_external_tools=True,
             enable_zap=True,
             enable_dedup=True,

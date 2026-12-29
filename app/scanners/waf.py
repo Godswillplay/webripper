@@ -7,15 +7,21 @@ Reports WAF type, confidence, and known bypass techniques.
 
 from __future__ import annotations
 
-import re
+import asyncio
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import urlencode, urlparse, urlunparse
 
 import aiohttp
-import asyncio
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
+
+_BLOCK_STATUS_CODES = frozenset({403, 405, 406, 429, 501, 503})
+_GENERIC_WAF_NAMES = frozenset({
+    "Generic / Cloud WAF",
+    "Behavioral Application Firewall / Filter",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -128,10 +134,7 @@ class WAFScanner(BaseScanner):
 
         # Phase 2: Active detection — send suspicious request
         try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            active_results = loop.run_until_complete(self._active_probe())
-            loop.close()
+            active_results = self._run_coro_sync(self._active_probe())
             for waf_name, conf, bypass in active_results:
                 # Merge with existing or add new
                 existing = [d for d in detected if d[0] == waf_name]
@@ -142,6 +145,11 @@ class WAFScanner(BaseScanner):
                     detected.append((waf_name, conf, bypass))
         except Exception as e:
             self._log(f"Active WAF probe error: {e}")
+
+        # Skip generic/behavioral fallbacks when a specific WAF was identified
+        has_specific_waf = any(name not in _GENERIC_WAF_NAMES for name, _, _ in detected)
+        if has_specific_waf:
+            detected = [d for d in detected if d[0] not in _GENERIC_WAF_NAMES]
 
         # Create findings
         if detected:
@@ -154,6 +162,7 @@ class WAFScanner(BaseScanner):
                     description=f"{waf_name} WAF detected with {confidence}% confidence. "
                                 f"This affects scanning strategy and exploit feasibility.",
                     evidence=f"Confidence: {confidence}%",
+                    url=self._settings.url,
                     remediation="WAF detection is informational. Ensure WAF rules are properly configured and updated.",
                     metadata={
                         "waf_name": waf_name,
@@ -172,6 +181,7 @@ class WAFScanner(BaseScanner):
                 title="No WAF Detected",
                 description="No Web Application Firewall was detected protecting this target. "
                             "The application is directly exposed to attacks.",
+                url=self._settings.url,
                 remediation="Deploy a WAF (Cloudflare, AWS WAF, ModSecurity) to filter malicious traffic.",
                 metadata={
                     "exploit": "Without WAF, all attack payloads reach the application directly. SQL injection, XSS, and other attacks are not filtered at the network edge.",
@@ -187,35 +197,50 @@ class WAFScanner(BaseScanner):
 
     def _check_passive(self, waf: Dict) -> int:
         """Check crawled responses for WAF signatures. Returns confidence 0-100."""
-        confidence = 0
+        matched_headers: Set[str] = set()
+        matched_cookies: Set[str] = set()
 
         for f in self._report.files:
             if not f.response_headers:
                 continue
-            headers_lower = {k.lower(): v.lower() for k, v in f.response_headers.items()}
+            headers_lower = {
+                str(k).lower(): (
+                    "\n".join(str(x) for x in v).lower()
+                    if isinstance(v, list)
+                    else str(v or "").lower()
+                )
+                for k, v in f.response_headers.items()
+            }
 
-            # Check header patterns
+            # Check header patterns (deduplicated per header key across files)
             for header_key, pattern in waf.get("headers", {}).items():
                 val = headers_lower.get(header_key, "")
                 if val and (not pattern or pattern in val):
-                    confidence += 40
+                    matched_headers.add(header_key)
 
-            # Check cookie patterns
+            # Check cookie patterns (deduplicated per cookie pattern across files)
             cookie_header = headers_lower.get("set-cookie", "")
             for cookie_pat in waf.get("cookies", []):
                 if cookie_pat.lower() in cookie_header:
-                    confidence += 30
+                    matched_cookies.add(cookie_pat.lower())
 
+        confidence = len(matched_headers) * 40 + len(matched_cookies) * 30
         return min(confidence, 95)
 
     async def _active_probe(self) -> List[Tuple[str, int, str]]:
         """Send a suspicious request to trigger WAF block pages."""
-        results = []
-        target = self._settings.url.rstrip("/")
-        probe_url = f"{target}/?q=<script>alert(1)</script>&id=1' OR 1=1--"
+        results: List[Tuple[str, int, str]] = []
+        parsed = urlparse(self._settings.url)
+        if not parsed.scheme or not parsed.netloc:
+            return results
+
+        base_path = parsed.path or "/"
+        clean_url = urlunparse((parsed.scheme, parsed.netloc, base_path, "", "", ""))
+        query_str = urlencode({"q": "<script>alert(1)</script>", "id": "1' OR 1=1--"})
+        probe_url = urlunparse((parsed.scheme, parsed.netloc, base_path, "", query_str, ""))
 
         try:
-            timeout = aiohttp.ClientTimeout(total=10)
+            timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
             headers = self._build_headers()
             proxy = self._get_proxy()
             async with aiohttp.ClientSession(
@@ -224,19 +249,80 @@ class WAFScanner(BaseScanner):
                 max_line_size=131072,
                 max_field_size=131072,
             ) as session:
+                if self._settings.delay > 0:
+                    await asyncio.sleep(self._settings.delay)
+
                 async with session.get(probe_url, ssl=False, allow_redirects=False, proxy=proxy) as resp:
                     body = await resp.text(errors="ignore")
                     body_lower = body.lower()
+                    headers_lower = {k.lower(): v.lower() for k, v in resp.headers.items()}
+                    set_cookie_values = resp.headers.getall("Set-Cookie", []) if hasattr(resp.headers, "getall") else []
+                    cookie_header = ", ".join(set_cookie_values).lower() if set_cookie_values else headers_lower.get("set-cookie", "")
+
+                    is_block_status = resp.status in _BLOCK_STATUS_CODES
+                    baseline_cache: Optional[Tuple[int, str]] = None
+                    baseline_fetched = False
+
+                    async def _get_clean_baseline() -> Optional[Tuple[int, str]]:
+                        nonlocal baseline_cache, baseline_fetched
+                        if baseline_fetched:
+                            return baseline_cache
+                        baseline_fetched = True
+                        try:
+                            if self._settings.delay > 0:
+                                await asyncio.sleep(self._settings.delay)
+                            async with session.get(clean_url, ssl=False, allow_redirects=False, proxy=proxy) as base_resp:
+                                base_body = await base_resp.text(errors="ignore")
+                                baseline_cache = (base_resp.status, base_body.lower())
+                        except Exception as exc:
+                            self._log(f"Active WAF baseline GET error: {exc}")
+                            baseline_cache = None
+                        return baseline_cache
+
+                    matched_specific: Dict[str, Tuple[int, str]] = {}
 
                     for waf in _WAF_SIGNATURES:
-                        for pattern in waf.get("body", []):
-                            if pattern.lower() in body_lower:
-                                results.append((waf["name"], 50, waf["bypass"]))
+                        waf_conf = 0
+                        # Check headers and cookies on the active response
+                        for header_key, pattern in waf.get("headers", {}).items():
+                            val = headers_lower.get(header_key, "")
+                            if val and (not pattern or pattern in val):
+                                waf_conf += 40
+                                break
+                        for cookie_pat in waf.get("cookies", []):
+                            if cookie_pat.lower() in cookie_header:
+                                waf_conf += 30
                                 break
 
-                    # Generic WAF detection
-                    if resp.status in (403, 406, 429, 503):
-                        headers_lower = {k.lower(): v.lower() for k, v in resp.headers.items()}
+                        # Check body signatures on block status codes or significant baseline delta
+                        for pattern in waf.get("body", []):
+                            pat_lower = pattern.lower()
+                            if pat_lower in body_lower:
+                                if is_block_status:
+                                    waf_conf += 50
+                                    break
+                                base_info = await _get_clean_baseline()
+                                if base_info is not None:
+                                    base_status, base_body_lower = base_info
+                                    significant_diff = (
+                                        resp.status != base_status
+                                        or (
+                                            pat_lower not in base_body_lower
+                                            and abs(len(body_lower) - len(base_body_lower)) > max(100, int(len(base_body_lower) * 0.2))
+                                        )
+                                    )
+                                    if significant_diff:
+                                        waf_conf += 50
+                                        break
+
+                        if waf_conf > 0:
+                            matched_specific[waf["name"]] = (min(waf_conf, 95), waf["bypass"])
+
+                    for waf_name, (conf, bypass) in matched_specific.items():
+                        results.append((waf_name, conf, bypass))
+
+                    # Generic WAF detection only when no specific WAF matched on block status
+                    if is_block_status and not matched_specific:
                         found_generic = False
                         for h in ("x-waf-", "x-firewall", "x-security", "cf-ray", "x-sucuri", "x-amz"):
                             for k in headers_lower:
@@ -246,9 +332,9 @@ class WAFScanner(BaseScanner):
                                     break
                             if found_generic:
                                 break
-                        if not found_generic and not results and resp.status in (403, 406, 429):
+                        if not found_generic and resp.status in (403, 405, 406, 429):
                             results.append(("Behavioral Application Firewall / Filter", 35, f"Probe blocked with HTTP {resp.status}. Input filtering is active; test alternative character encodings and bypasses."))
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log(f"Active WAF probe error: {exc}")
 
         return results

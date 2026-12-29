@@ -8,15 +8,19 @@ and analyze attack chains natively via JSON-RPC 2.0 over stdio.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import ssl
 import sys
+import tempfile
 import time
-from typing import Any, Dict, List, Optional
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 # Setup logging to stderr to prevent corrupting stdio JSON-RPC protocol
@@ -46,11 +50,24 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Target base URL (e.g., https://example.com)"
                 },
+                "target": {
+                    "type": "string",
+                    "description": "Alias for target base URL (e.g., https://example.com)"
+                },
                 "profile": {
                     "type": "string",
                     "enum": ["quick", "standard", "aggressive"],
                     "default": "quick",
                     "description": "Scan depth profile: 'quick' (passive/fast ~10s), 'standard' (balanced depth 2), 'aggressive' (deep active audit)"
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Explicit crawl depth override (1-5)"
+                },
+                "authorized": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicit authorization confirmation for standard/aggressive or active modules"
                 },
                 "scanners": {
                     "type": "string",
@@ -60,9 +77,31 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "number",
                     "default": 0.0,
                     "description": "Inter-request delay in seconds for respectful gateway pacing"
+                },
+                "cookie": {
+                    "type": "string",
+                    "description": "Optional Cookie header value for authenticated reconnaissance"
+                },
+                "token": {
+                    "type": "string",
+                    "description": "Optional Bearer token for authenticated reconnaissance"
+                },
+                "scan_graphql": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable GraphQL schema & authorization auditor"
+                },
+                "scan_llmapp": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable AI/LLM prompt injection canary scanner"
+                },
+                "scan_mcptarget": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable Model Context Protocol target auditor"
                 }
-            },
-            "required": ["url"]
+            }
         }
     },
     {
@@ -206,23 +245,88 @@ TOOLS: List[Dict[str, Any]] = [
 # Tool Handlers
 # ---------------------------------------------------------------------------
 
+class _InvalidParamsError(ValueError):
+    """Raised when JSON-RPC tool arguments fail schema/type validation."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent urllib from automatically following 3xx redirects during canary checks."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _validate_http_target(url: str) -> Optional[str]:
+    """Validate http/https URL and block cloud metadata SSRF targets. Returns error message or None."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return f"Error: Only http:// and https:// URLs are permitted (got '{url}')."
+    host = (parsed.hostname or "").strip().lower()
+    blocked_hosts = {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "169.254.170.2",
+        "100.100.100.200",
+        "fd00:ec2::254",
+    }
+    if host in blocked_hosts:
+        return f"Error: Access to cloud metadata host '{host}' is blocked."
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_link_local:
+            return f"Error: Access to link-local IP '{host}' is blocked."
+    except ValueError:
+        pass
+    return None
+
+
 def _handle_scan(args: Dict[str, Any]) -> str:
     from ..models import RipperSettings
     from ..worker import RipperWorker
 
-    url = (args.get("url") or args.get("target") or "").strip()
-    profile = args.get("profile", "quick").strip().lower()
-    scanners_arg = args.get("scanners", "")
-    delay = float(args.get("delay", 0.0))
-    authorized = bool(args.get("authorized", False) or args.get("explicit_authorization", False))
-
+    url = str(args.get("url") or args.get("target") or "").strip()
     if not url:
-        return "Error: 'url' parameter is required."
+        return "Error: 'url' (or 'target') parameter is required."
 
-    depth = 1 if profile == "quick" else (3 if profile == "aggressive" else 2)
+    url_err = _validate_http_target(url)
+    if url_err:
+        return url_err
+
+    profile = str(args.get("profile") or "quick").strip().lower()
+    if profile not in ("quick", "standard", "aggressive"):
+        raise _InvalidParamsError(f"Invalid profile '{profile}'. Expected 'quick', 'standard', or 'aggressive'.")
+
+    scanners_arg = str(args.get("scanners") or "")
+    try:
+        delay = float(args.get("delay", 0.0) if args.get("delay") is not None else 0.0)
+    except (ValueError, TypeError) as exc:
+        raise _InvalidParamsError(f"Invalid 'delay' parameter: {exc}") from exc
+
+    raw_depth = args.get("depth")
+    if raw_depth is not None:
+        try:
+            depth = int(raw_depth)
+        except (ValueError, TypeError) as exc:
+            raise _InvalidParamsError(f"Invalid 'depth' parameter: {exc}") from exc
+    else:
+        depth = 1 if profile == "quick" else (3 if profile == "aggressive" else 2)
+
+    authorized = bool(args.get("authorized", False) or args.get("explicit_authorization", False))
+    scan_graphql = bool(args.get("scan_graphql", False))
+    scan_llmapp = bool(args.get("scan_llmapp", False))
+    scan_mcptarget = bool(args.get("scan_mcptarget", False))
+    auth_cookie = str(args.get("cookie") or args.get("auth_cookie") or "")
+    auth_token = str(args.get("token") or args.get("auth_token") or "")
+
     active_scanners = [s.strip() for s in scanners_arg.split(",") if s.strip()] if scanners_arg else []
 
-    active_requested = any(s in active_scanners for s in ("vulns", "bola", "mcptarget", "graphql", "llmapp")) or profile in ("standard", "aggressive")
+    active_requested = (
+        any(s in active_scanners for s in ("vulns", "bola", "mcptarget", "graphql", "llmapp"))
+        or profile in ("standard", "aggressive")
+        or scan_graphql
+        or scan_llmapp
+        or scan_mcptarget
+    )
     if active_requested and not authorized:
         return (
             "Refused: Active verification modules (vulns, bola, mcptarget, graphql, llmapp) "
@@ -230,27 +334,56 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             "if this target is within your authorized scope."
         )
 
-    settings = RipperSettings(
-        url=url,
-        depth=depth,
-        delay=delay,
-        scan_scenarios=True,
-        use_external_tools=False,
-    )
-    if active_scanners:
-        settings.active_scanners = active_scanners
+    explicit_out = str(args.get("output_dir") or "").strip()
+    temp_ctx = None
+    if explicit_out:
+        out_dir = explicit_out
+    else:
+        temp_ctx = tempfile.TemporaryDirectory(prefix="webripper_mcp_")
+        out_dir = temp_ctx.name
 
-    events = []
-    worker = RipperWorker(settings)
-    worker.progress.connect(lambda ev: events.append(ev))
-    worker.run()
+    try:
+        settings = RipperSettings(
+            url=url,
+            output_dir=out_dir,
+            profile=profile,
+            depth=depth,
+            delay=delay,
+            authorized=authorized,
+            auth_cookie=auth_cookie,
+            auth_token=auth_token,
+            scan_graphql=scan_graphql,
+            scan_llmapp=scan_llmapp,
+            scan_mcptarget=scan_mcptarget,
+            scan_scenarios=True,
+            use_external_tools=False,
+        )
+        if active_scanners:
+            settings.active_scanners = active_scanners
 
-    report = worker.report
-    if not report:
-        return f"Scan failed to generate report for {url}."
+        events = []
+        worker = RipperWorker(settings)
+        worker.progress.connect(lambda ev: events.append(ev))
+        worker.run()
 
-    findings = report.all_findings
-    chains = report.attack_chains
+        report = worker.report
+        if not report:
+            return f"Scan failed to generate report for {url}."
+
+        findings = report.all_findings
+        chains = report.attack_chains
+
+        try:
+            from .. import history
+            history.save_scan(findings, url, attack_chains=chains)
+        except Exception:
+            pass
+    finally:
+        if temp_ctx is not None:
+            try:
+                temp_ctx.cleanup()
+            except Exception:
+                pass
 
     crit_count = sum(1 for f in findings if f.severity.value == "CRITICAL")
     high_count = sum(1 for f in findings if f.severity.value == "HIGH")
@@ -290,25 +423,53 @@ def _handle_scan(args: Dict[str, Any]) -> str:
 def _handle_lookup_intel(args: Dict[str, Any]) -> str:
     from ..ai.tools import AgentToolbox
     toolbox = AgentToolbox(output_dir=".")
-    query = args.get("query", "")
-    tech = args.get("tech_stack", "")
-    return toolbox.execute_tool("lookup_vulnerability_intelligence", {"query": query, "tech_stack": tech})
+    query = str(args.get("query") or "")
+    tech = args.get("tech_stack")
+    raw_limit = args.get("limit", 5)
+    try:
+        limit = int(raw_limit if raw_limit is not None else 5)
+    except (ValueError, TypeError) as exc:
+        raise _InvalidParamsError(f"Invalid 'limit' parameter: {exc}") from exc
+    return toolbox.execute_tool(
+        "lookup_vulnerability_intelligence",
+        {"query": query, "tech_stack": tech, "limit": limit},
+    )
+
+
+def _join_probe_url(base_url: str, probe_path: str) -> str:
+    """Join probe_path onto base_url while preserving any existing base path segments."""
+    parsed_base = urlparse(base_url)
+    base_path = parsed_base.path.rstrip("/")
+    rel = probe_path if probe_path.startswith("/") else f"/{probe_path}"
+    if "?" in rel:
+        p_only, p_query = rel.split("?", 1)
+    else:
+        p_only, p_query = rel, ""
+    full_path = f"{base_path}{p_only}" if base_path else p_only
+    return parsed_base._replace(path=full_path, query=p_query).geturl()
 
 
 def _handle_run_canary(args: Dict[str, Any]) -> str:
     from ..intelligence.engine import get_engine
-    target_url = args.get("target_url", "").strip()
-    scenario_id = args.get("scenario_id", "").strip()
+    target_url = str(args.get("target_url") or "").strip()
+    scenario_id = str(args.get("scenario_id") or "").strip()
 
     if not target_url or not scenario_id:
         return "Error: Both 'target_url' and 'scenario_id' are required."
+
+    if args.get("authorized") is False:
+        return "Refused: Explicit authorization denied ('authorized': false)."
+
+    url_err = _validate_http_target(target_url)
+    if url_err:
+        return url_err
 
     engine = get_engine()
     recipe = engine.get_by_id(scenario_id)
     if not recipe:
         return f"Scenario ID '{scenario_id}' not found in intelligence database."
 
-    probe_url = urljoin(target_url, recipe.probe_path.lstrip("/"))
+    probe_url = _join_probe_url(target_url, recipe.probe_path)
     headers = {"User-Agent": "WebRipper-Recon/5.0 (MCP Authorized Security Assessment)"}
     if recipe.probe_headers:
         headers.update(recipe.probe_headers)
@@ -321,29 +482,51 @@ def _handle_run_canary(args: Dict[str, Any]) -> str:
     if recipe.probe_body:
         req.data = recipe.probe_body.encode("utf-8")
 
+    expect_3xx = any(300 <= s < 400 for s in (recipe.match_status or []))
     status = 0
     body = ""
+    resp_headers: Dict[str, str] = {}
     try:
-        with urlopen(req, timeout=15, context=ctx) as resp:
-            status = resp.status
-            body = resp.read().decode("utf-8", errors="ignore")[:3000]
+        if expect_3xx:
+            opener = urllib.request.build_opener(
+                _NoRedirectHandler(),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            with opener.open(req, timeout=15) as resp:
+                status = resp.status
+                body = resp.read().decode("utf-8", errors="ignore")[:3000]
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        else:
+            with urlopen(req, timeout=15, context=ctx) as resp:
+                status = resp.status
+                body = resp.read().decode("utf-8", errors="ignore")[:3000]
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
     except HTTPError as e:
         status = e.code
-        body = e.read().decode("utf-8", errors="ignore")[:3000]
+        try:
+            body = e.read().decode("utf-8", errors="ignore")[:3000]
+        except Exception:
+            body = ""
+        resp_headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
     except Exception as e:
         return f"Canary probe failed to connect: {e}"
 
     import re
     is_match = False
-    if status in recipe.match_status:
-        if recipe.match_regex:
-            is_match = bool(re.search(recipe.match_regex, body, re.IGNORECASE))
-        else:
-            is_match = True
+    search_corpus = f"{body}\n" + "\n".join(f"{k}: {v}" for k, v in resp_headers.items())
+    if status in (recipe.match_status or []):
+        if recipe.match_regex and recipe.match_regex.strip() not in ("", ".*", "^.*$", "^.*"):
+            try:
+                is_match = bool(re.search(recipe.match_regex, search_corpus, re.IGNORECASE))
+            except re.error:
+                is_match = False
 
     if is_match and recipe.negative_regex:
-        if re.search(recipe.negative_regex, body, re.IGNORECASE):
-            is_match = False
+        try:
+            if re.search(recipe.negative_regex, search_corpus, re.IGNORECASE):
+                is_match = False
+        except re.error:
+            pass
 
     result_status = "CONFIRMED VULNERABLE" if is_match else "NOT DETECTED / MITIGATED"
     return (
@@ -411,7 +594,11 @@ def _handle_get_attack_chains(args: Dict[str, Any]) -> str:
 
 def _handle_list_scans(args: Dict[str, Any]) -> str:
     from ..history import list_scans
-    limit = int(args.get("limit", 10))
+    raw_limit = args.get("limit", 10)
+    try:
+        limit = int(raw_limit if raw_limit is not None else 10)
+    except (ValueError, TypeError) as exc:
+        raise _InvalidParamsError(f"Invalid 'limit' parameter: {exc}") from exc
     scans = list_scans(limit=limit)
     if not scans:
         return "No scan history records found in local database."
@@ -427,42 +614,78 @@ def _handle_list_scans(args: Dict[str, Any]) -> str:
 
 def _handle_watch_poll(args: Dict[str, Any]) -> str:
     from ..watch.engine import WatchEngine, WatchConfig, TargetConfig
-    target = args.get("target", "").strip()
+    target = str(args.get("target") or "").strip()
     authorized = bool(args.get("authorized", False))
     if not target:
         return "Error: 'target' is required."
     if not authorized:
         return "Error: Explicit authorization required ('authorized': true) to monitor this target."
-    cfg = WatchConfig(targets=[TargetConfig(url=target, authorized=True)], schedule_interval="1h")
-    engine = WatchEngine(cfg)
-    report = engine.run_cycle_for_target(TargetConfig(url=target, authorized=True))
-    if not report:
-        return f"Watch poll cycle executed for {target}. No drift detected."
-    return f"Watch cycle completed for {target}. New findings: {len(report.diff.new_findings)}, Resolved: {len(report.diff.resolved_findings)}."
+    url_err = _validate_http_target(target)
+    if url_err:
+        return url_err
+
+    watch_dir = (
+        str(args.get("output_dir") or "").strip()
+        or os.environ.get("WEBRIPPER_WATCH_DIR", "").strip()
+        or os.path.join(os.path.expanduser("~"), ".webripper", "watch")
+    )
+    tgt_cfg = TargetConfig(url=target, authorised=True)
+    cfg = WatchConfig(targets=[tgt_cfg], default_interval_seconds=3600.0, output_dir=watch_dir)
+    engine = WatchEngine(cfg, output_dir=watch_dir)
+    briefing = engine.execute_cycle(tgt_cfg)
+    return (
+        f"Watch cycle completed for {target}. "
+        f"New findings: {len(briefing.new_findings)}, "
+        f"Resolved: {len(briefing.resolved_findings)}, "
+        f"Changed: {len(briefing.changed_findings)}."
+    )
 
 
 def _handle_diff_scans(args: Dict[str, Any]) -> str:
     from ..watch.diff import HistoricalDiffEngine
-    b_path = args.get("baseline_path", "").strip()
-    c_path = args.get("current_path", "").strip()
-    if not os.path.exists(b_path) or not os.path.exists(c_path):
+    b_path = str(args.get("baseline_path") or "").strip()
+    c_path = str(args.get("current_path") or "").strip()
+    if not b_path or not c_path:
+        return "Error: Both 'baseline_path' and 'current_path' are required."
+    if "\x00" in b_path or "\x00" in c_path:
+        return "Error: Invalid file path."
+
+    b_resolved = Path(b_path).expanduser().resolve()
+    c_resolved = Path(c_path).expanduser().resolve()
+    if not b_resolved.is_file() or not c_resolved.is_file():
         return "Error: Baseline or current scan path not found."
-    with open(b_path, "r", encoding="utf-8") as f:
-        b_data = json.load(f)
-    with open(c_path, "r", encoding="utf-8") as f:
-        c_data = json.load(f)
-    diff = HistoricalDiffEngine().diff_scans(b_data, c_data)
+    if b_resolved.suffix.lower() != ".json" or c_resolved.suffix.lower() != ".json":
+        return "Error: Scan diff files must have a .json extension."
+
+    try:
+        with open(b_resolved, "r", encoding="utf-8") as f:
+            b_data = json.load(f)
+        with open(c_resolved, "r", encoding="utf-8") as f:
+            c_data = json.load(f)
+    except Exception as exc:
+        return f"Error reading scan JSON: {exc}"
+
+    for label, payload in (("baseline", b_data), ("current", c_data)):
+        if not isinstance(payload, (dict, list)):
+            return f"Error: Invalid {label} scan JSON structure."
+        if isinstance(payload, dict) and not any(
+            k in payload for k in ("findings", "scans", "scan_results", "all_findings", "url", "target", "target_url")
+        ):
+            return f"Error: {label} JSON does not appear to be a WebRipper scan report."
+
+    diff = HistoricalDiffEngine().compare(b_data, c_data)
     return diff.to_markdown()
 
 
 def _handle_dismiss_finding(args: Dict[str, Any]) -> str:
     from ..intelligence.feedback import dismiss_finding
-    rule_id = args.get("rule_id", "").strip()
-    target = args.get("target", "").strip()
-    rationale = args.get("rationale", "Dismissed via MCP")
+    rule_id = str(args.get("rule_id") or "").strip()
+    target = str(args.get("target") or "").strip()
+    rationale = str(args.get("rationale") or "Dismissed via MCP")
+    action = str(args.get("action") or "suppress")
     if not rule_id:
         return "Error: 'rule_id' is required."
-    dismiss_finding(pattern_type="rule_id", target=target, rule_id=rule_id, rationale=rationale)
+    dismiss_finding(pattern_type="*", target=target, rule_id=rule_id, rationale=rationale, action=action)
     return f"Rule '{rule_id}' has been dismissed in local profile feedback."
 
 
@@ -476,18 +699,38 @@ def _handle_get_feedback_stats(args: Dict[str, Any]) -> str:
 # JSON-RPC 2.0 Dispatcher
 # ---------------------------------------------------------------------------
 
-def process_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Process single JSON-RPC 2.0 request and return response dict."""
-    msg_id = request.get("id")
-    method = request.get("method", "")
-    params = request.get("params", {})
+def process_request(request: Any) -> Optional[Union[Dict[str, Any], List[Dict[str, Any]]]]:
+    """Process a JSON-RPC 2.0 request (single dict or batch list) and return response."""
+    if isinstance(request, list):
+        if not request:
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: empty batch"}}
+        batch_responses: List[Dict[str, Any]] = []
+        for item in request:
+            resp = process_request(item)
+            if isinstance(resp, dict):
+                batch_responses.append(resp)
+        return batch_responses if batch_responses else None
 
-    if not method:
-        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32600, "message": "Invalid Request: missing method"}}
+    if not isinstance(request, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}}
+
+    msg_id = request.get("id")
+    method = request.get("method")
+    raw_params = request.get("params")
+
+    if not isinstance(method, str) or not method.strip():
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32600, "message": "Invalid Request: missing or non-string method"}}
 
     # Notifications do not require responses
     if msg_id is None or method.startswith("notifications/"):
         return None
+
+    if raw_params is None:
+        params: Dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": "Invalid params: params must be an object"}}
 
     if method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
@@ -579,7 +822,23 @@ def process_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     if method == "tools/call":
         tool_name = params.get("name")
-        args = params.get("arguments", {})
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: tool 'name' must be a non-empty string"},
+            }
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            args: Dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
+            }
 
         try:
             if tool_name == "webripper_scan":
@@ -622,6 +881,12 @@ def process_request(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     ]
                 }
             }
+        except _InvalidParamsError as ipe:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": f"Invalid params: {ipe}"},
+            }
         except Exception as e:
             logger.error(f"Error executing tool {tool_name}: {e}")
             return {
@@ -651,33 +916,70 @@ class WebRipperMCPServer:
         return process_request(request)
 
 
+def _write_mcp_message(payload: Any, use_content_length: bool = False) -> None:
+    """Write a JSON-RPC response using either NDJSON or Content-Length framing."""
+    encoded = json.dumps(payload, separators=(",", ":"), default=str)
+    if use_content_length:
+        raw_bytes = encoded.encode("utf-8")
+        frame = f"Content-Length: {len(raw_bytes)}\r\n\r\n{encoded}"
+        sys.stdout.write(frame)
+    else:
+        sys.stdout.write(encoded + "\n")
+    sys.stdout.flush()
+
+
 def run_mcp_server() -> int:
-    """Run MCP server loop over stdin/stdout."""
+    """Run MCP server loop over stdin/stdout (supports NDJSON and Content-Length framing)."""
     logger.info(f"Starting {SERVER_NAME} v{SERVER_VERSION} MCP Server over stdio...")
 
-    # Set stdout to unbuffered or flush after each message
-    for line in sys.stdin:
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+
         line_clean = line.strip()
         if not line_clean:
             continue
 
+        use_content_length = False
+        req_id = None
         try:
-            request = json.loads(line_clean)
+            if line_clean.lower().startswith("content-length:"):
+                use_content_length = True
+                length_val = int(line_clean.split(":", 1)[1].strip())
+                # Consume remaining header lines until blank line
+                while True:
+                    hdr_line = sys.stdin.readline()
+                    if not hdr_line or hdr_line.strip() == "":
+                        break
+                raw_payload = sys.stdin.read(length_val)
+                if not raw_payload:
+                    break
+                request = json.loads(raw_payload)
+            else:
+                request = json.loads(line_clean)
+
+            if isinstance(request, dict):
+                req_id = request.get("id")
+
             response = process_request(request)
             if response is not None:
-                resp_json = json.dumps(response, separators=(',', ':'), default=str)
-                sys.stdout.write(resp_json + "\n")
-                sys.stdout.flush()
+                _write_mcp_message(response, use_content_length=use_content_length)
         except json.JSONDecodeError as err:
             err_resp = {
                 "jsonrpc": "2.0",
                 "id": None,
                 "error": {"code": -32700, "message": f"Parse error: {err}"}
             }
-            sys.stdout.write(json.dumps(err_resp, default=str) + "\n")
-            sys.stdout.flush()
+            _write_mcp_message(err_resp, use_content_length=use_content_length)
         except Exception as general_err:
             logger.error(f"Unexpected MCP server error: {general_err}")
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": f"Internal error: {general_err}"}
+            }
+            _write_mcp_message(err_resp, use_content_length=use_content_length)
 
     return 0
 

@@ -328,10 +328,14 @@ def generate_browser_headers(
     user_agent: Optional[str] = None,
     custom_headers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
-    """Generate realistic Chrome browser headers including Sec-Ch-Ua client hints."""
+    """Generate realistic browser headers, matching Sec-Ch-Ua client hints to Chromium UAs only."""
     profile = STEALTH_PROFILES[0]
-    if user_agent and not user_agent.lower().startswith("webripper"):
-        ua = user_agent
+    is_chromium = True
+    ua_clean = (user_agent or "").strip()
+    ua_lower_check = ua_clean.lower()
+    if ua_clean and ua_lower_check != "webripper-recon/5.0" and not ua_lower_check.startswith(("http://", "https://")):
+        ua = ua_clean
+        ua_lower = ua.lower()
         platform = '"Windows"'
         if "Macintosh" in ua or "Mac OS" in ua:
             platform = '"macOS"'
@@ -339,7 +343,16 @@ def generate_browser_headers(
             platform = '"Linux"'
         elif "Android" in ua:
             platform = '"Android"'
-        sec_ch_ua = profile["sec_ch_ua"]
+        is_explicit_non_chrome = (
+            any(tok in ua_lower for tok in ("firefox/", "curl/", "python-", "wget/", "go-http-client", "okhttp", "trident/", "msie ", "webripper"))
+            or ("safari/" in ua_lower and not any(c in ua_lower for c in ("chrome/", "chromium/", "edg/")))
+            or ("gecko/" in ua_lower and not any(c in ua_lower for c in ("chrome/", "chromium/", "edg/", "applewebkit/")))
+        )
+        is_chromium = not is_explicit_non_chrome
+        if "Edg/" in ua:
+            sec_ch_ua = STEALTH_PROFILES[1]["sec_ch_ua"]
+        else:
+            sec_ch_ua = profile["sec_ch_ua"]
         mobile = "?1" if "Mobile" in ua else "?0"
     else:
         ua = profile["user_agent"]
@@ -359,15 +372,16 @@ def generate_browser_headers(
         "Accept-Language": "en-US,en;q=0.9",
         "Accept-Encoding": encodings,
         "DNT": "1",
-        "Sec-Ch-Ua": sec_ch_ua,
-        "Sec-Ch-Ua-Mobile": mobile,
-        "Sec-Ch-Ua-Platform": platform,
         "Sec-Fetch-Dest": "document",
         "Sec-Fetch-Mode": "navigate",
         "Sec-Fetch-Site": "none",
         "Sec-Fetch-User": "?1",
         "Upgrade-Insecure-Requests": "1",
     }
+    if is_chromium:
+        headers["Sec-Ch-Ua"] = sec_ch_ua
+        headers["Sec-Ch-Ua-Mobile"] = mobile
+        headers["Sec-Ch-Ua-Platform"] = platform
 
     if custom_headers:
         headers.update(custom_headers)
@@ -499,12 +513,13 @@ class AutoThrottle:
         new_delay = max((curr + target_delay) / 2.0, target_delay)
 
         if is_blocked:
-            retry_after = parse_retry_after(headers or {})
-            if retry_after is not None and retry_after > 0:
-                penalty = min(retry_after, self.max_delay)
-            else:
-                penalty = max(curr * BLOCK_BACKOFF_FACTOR, 2.0)
-            new_delay = max(curr, penalty)
+            if self.block_backoff:
+                retry_after = parse_retry_after(headers or {})
+                if retry_after is not None and retry_after > 0:
+                    penalty = min(retry_after, self.max_delay)
+                else:
+                    penalty = max(curr * BLOCK_BACKOFF_FACTOR, 2.0)
+                new_delay = max(curr, penalty)
         elif not ok:
             new_delay = max(new_delay, curr * 1.5, 1.0)
 
@@ -619,7 +634,12 @@ class NetworkRecorder:
     ) -> List[Dict[str, Any]]:
         """Search captured network requests by pattern or type."""
         results = []
-        regex = re.compile(url_pattern, re.IGNORECASE) if url_pattern else None
+        regex = None
+        if url_pattern:
+            try:
+                regex = re.compile(url_pattern, re.IGNORECASE)
+            except re.error:
+                regex = re.compile(re.escape(url_pattern), re.IGNORECASE)
 
         for rec in reversed(self._records.values()):
             if regex and not regex.search(rec["url"]):

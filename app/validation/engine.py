@@ -38,6 +38,7 @@ class ValidationEngine:
         self.progress_callback = progress_callback
 
         # Initialize validators in prioritized order
+        self._canary_validator = CanaryValidator(self.settings)
         self.validators: List[BaseValidator] = [
             XSSValidator(self.settings),
             SQLiValidator(self.settings),
@@ -45,8 +46,30 @@ class ValidationEngine:
             OpenRedirectValidator(self.settings),
             ExposedFilesValidator(self.settings),
             SecretsValidator(self.settings),
-            CanaryValidator(self.settings),
+            self._canary_validator,
         ]
+
+    def _select_validator(self, finding: Finding) -> Optional[BaseValidator]:
+        """Select the highest-priority validator for a finding.
+
+        Scenario findings (identified by 'scenario_id' in metadata) are always
+        dispatched to CanaryValidator before generic category validators.
+        """
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        if "scenario_id" in meta:
+            try:
+                if self._canary_validator.can_validate(finding):
+                    return self._canary_validator
+            except Exception as err:
+                logger.debug("CanaryValidator match error: %s", err)
+
+        for val in self.validators:
+            try:
+                if val.can_validate(finding):
+                    return val
+            except Exception as err:
+                logger.debug("Validator match error for %s: %s", val.name, err)
+        return None
 
     def _emit(self, event_type: EventType, message: str, phase: str = "Validating") -> None:
         """Emit progress event if callback is registered."""
@@ -81,15 +104,11 @@ class ValidationEngine:
 
         for sr in recon.scan_results:
             for finding in sr.findings:
-                # Find matching validator
-                matching_validator = None
-                for val in self.validators:
-                    try:
-                        if val.can_validate(finding):
-                            matching_validator = val
-                            break
-                    except Exception as err:
-                        logger.debug("Validator match error for %s: %s", val.name, err)
+                meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+                if meta.get("downranked") is True:
+                    continue
+
+                matching_validator = self._select_validator(finding)
 
                 if matching_validator:
                     candidates_evaluated += 1
@@ -116,7 +135,19 @@ class ValidationEngine:
 
     def validate_finding(self, finding: Finding) -> Finding:
         """Validate a single candidate finding."""
-        for val in self.validators:
-            if val.can_validate(finding):
-                return val.validate(finding)
-        return finding
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        if meta.get("downranked") is True:
+            return finding
+
+        matching_validator = self._select_validator(finding)
+        if not matching_validator:
+            return finding
+        try:
+            return matching_validator.validate(finding)
+        except Exception as exc:
+            logger.error("Validation error on finding '%s' with %s: %s", finding.title, matching_validator.name, exc)
+            finding.confidence = "POSSIBLE"
+            if not isinstance(getattr(finding, "metadata", None), dict):
+                finding.metadata = {}
+            finding.metadata["validation_error"] = str(exc)
+            return finding

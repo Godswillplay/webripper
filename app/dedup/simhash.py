@@ -64,6 +64,23 @@ def _fnv64(token: str) -> int:
     return int.from_bytes(digest[:8], byteorder="big", signed=False)
 
 
+_RE_UUID_INLINE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_RE_HASH_INLINE = re.compile(r"\b[0-9a-f]{16,64}\b", re.IGNORECASE)
+_RE_INT_INLINE = re.compile(r"\b\d+\b")
+
+
+def _normalize_text_for_simhash(text: str) -> str:
+    """Collapse UUIDs, hex hashes, and standalone integer IDs inside titles/evidence."""
+    norm = (text or "").lower()
+    norm = _RE_UUID_INLINE.sub(" _uuid_ ", norm)
+    norm = _RE_HASH_INLINE.sub(" _hash_ ", norm)
+    norm = _RE_INT_INLINE.sub(" _id_ ", norm)
+    return norm
+
+
 def compute_finding_simhash(
     category: str,
     title: str,
@@ -74,10 +91,10 @@ def compute_finding_simhash(
     Compute a deterministic 64-bit SimHash locality-sensitive fingerprint.
 
     Weights:
-      - title tokens: 3
+      - title tokens (ID/UUID/hash normalized): 3
       - endpoint shape: 3
       - category: 2
-      - evidence 3-gram shingles (whitespace normalized, truncated to 200 chars): 1
+      - evidence 3-gram shingles (ID/UUID/hash & whitespace normalized, truncated to 200 chars): 1
     """
     v = [0] * 64
     features: List[Tuple[str, int]] = []
@@ -88,16 +105,17 @@ def compute_finding_simhash(
     else:
         features.append(("cat:general", 2))
 
-    # Title tokens weight = 3
-    for tok in re.findall(r"\w+", (title or "").lower()):
+    # Title tokens weight = 3 (normalize IDs/UUIDs/hashes in title too)
+    norm_title = _normalize_text_for_simhash(title)
+    for tok in re.findall(r"\w+", norm_title):
         features.append((f"title:{tok}", 3))
 
     # Endpoint shape weight = 3
     if endpoint_shape:
         features.append((f"shape:{endpoint_shape}", 3))
 
-    # Evidence shingle features weight = 1 (whitespace normalized, truncated to 200 chars)
-    clean_ev = re.sub(r"\s+", " ", (evidence or "").strip().lower())[:200]
+    # Evidence shingle features weight = 1 (normalized, truncated to 200 chars)
+    clean_ev = re.sub(r"\s+", " ", _normalize_text_for_simhash(evidence).strip())[:200]
     words = clean_ev.split()
     for i in range(len(words) - 2):
         shingle = f"ev:{words[i]}_{words[i+1]}_{words[i+2]}"

@@ -1,1 +1,1 @@
-"""WebRipper Recon 4.0 — External tool integration layer."""
+"""WebRipper Recon 5.0 — External tool integration layer."""

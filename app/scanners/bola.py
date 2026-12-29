@@ -150,7 +150,9 @@ def extract_object_id_candidates(captured_requests_or_urls: List[Any]) -> List[D
         if not url or not (url.startswith("http://") or url.startswith("https://")):
             continue
 
-        method = req.get("method", "GET").upper()
+        method = (req.get("method") or "GET").upper()
+        if method in ("UNKNOWN", "ROUTE"):
+            method = "GET"
         if not is_safe_method_or_dry_run(method, req):
             continue
 
@@ -190,15 +192,15 @@ def extract_object_id_candidates(captured_requests_or_urls: List[Any]) -> List[D
                     id_location = f"query:{k}"
                     break
 
-        # 4. Check JSON body if provided
-        if not obj_id and req.get("body"):
-            body_raw = req["body"]
+        # 4. Check JSON/form body if provided (check both 'body' and NetworkRecorder 'post_data')
+        raw_req_body = req.get("body") or req.get("post_data")
+        if not obj_id and raw_req_body:
             body_dict = None
-            if isinstance(body_raw, dict):
-                body_dict = body_raw
-            elif isinstance(body_raw, str):
+            if isinstance(raw_req_body, dict):
+                body_dict = raw_req_body
+            elif isinstance(raw_req_body, str):
                 try:
-                    parsed_json = json.loads(body_raw)
+                    parsed_json = json.loads(raw_req_body)
                     if isinstance(parsed_json, dict):
                         body_dict = parsed_json
                 except Exception:
@@ -220,7 +222,7 @@ def extract_object_id_candidates(captured_requests_or_urls: List[Any]) -> List[D
                     "object_id": obj_id,
                     "id_location": id_location,
                     "headers": req.get("headers", {}),
-                    "body": req.get("body", None),
+                    "body": raw_req_body,
                     "original_status": req.get("status", 200),
                 })
 
@@ -248,7 +250,9 @@ def extract_admin_route_candidates(captured_requests_or_urls: List[Any]) -> List
         if not url or not (url.startswith("http://") or url.startswith("https://")):
             continue
 
-        method = req.get("method", "GET").upper()
+        method = (req.get("method") or "GET").upper()
+        if method in ("UNKNOWN", "ROUTE"):
+            method = "GET"
         if not is_safe_method_or_dry_run(method, req):
             continue
 
@@ -361,6 +365,47 @@ def generate_poc_curl(
     return " ".join(parts)
 
 
+_SELF_SCOPED_TOKENS = frozenset({
+    "me", "self", "current", "profile", "settings", "account", "whoami",
+})
+
+_IDENTITY_JSON_KEYS = frozenset({
+    "id", "user_id", "userid", "account_id", "accountid",
+    "email", "username", "owner", "owner_id", "tenant", "tenant_id", "sub",
+})
+
+
+def _is_auth_header_name(header_name: str) -> bool:
+    """Return True if header name carries authentication/session/API key material."""
+    hl = (header_name or "").strip().lower()
+    if hl in (
+        "cookie", "authorization", "proxy-authorization",
+        "x-api-key", "api-key", "apikey", "x-auth-token",
+        "x-access-token", "x-session-id", "x-csrf-token",
+        "x-xsrf-token", "x-user-id", "x-tenant-id", "token",
+    ):
+        return True
+    return any(kw in hl for kw in ("auth", "token", "secret", "session", "cookie", "apikey", "api-key"))
+
+
+def _distinct_caller_records(body_a: str, body_b: str) -> bool:
+    """Detect when Identity A and Identity B each received their own distinct user JSON record."""
+    if body_a == body_b:
+        return False
+    try:
+        data_a = json.loads(body_a)
+        data_b = json.loads(body_b)
+    except Exception:
+        return False
+    if not isinstance(data_a, dict) or not isinstance(data_b, dict):
+        return False
+    for k in _IDENTITY_JSON_KEYS:
+        if k in data_a and k in data_b and data_a[k] is not None and data_b[k] is not None:
+            if str(data_a[k]) != str(data_b[k]):
+                return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Differential Evaluation Logic (BOLA & BFLA)
 # ---------------------------------------------------------------------------
@@ -370,6 +415,8 @@ def evaluate_differential_response(
     resp_b: ReplayResponse,
     resp_anon: ReplayResponse,
     marker_a: str = "",
+    self_scoped: bool = False,
+    has_identity_b: bool = True,
 ) -> Tuple[bool, str, Confidence, Severity]:
     """
     Evaluate responses from Identity A (owner), Identity B (cross-tenant), and Anonymous.
@@ -382,27 +429,28 @@ def evaluate_differential_response(
     ct_a = resp_a.header("content-type")
 
     # 2. Check Anonymous access (Missing Authentication / Unauthenticated IDOR)
-    if resp_anon.status == 200 and not is_login_or_error_response(resp_anon, ct_a):
+    if not resp_anon.error and resp_anon.status == 200 and not is_login_or_error_response(resp_anon, ct_a):
         marker_in_anon = bool(marker_a and marker_a.lower() in resp_anon.body.lower())
         sim_anon = compute_body_similarity(resp_a.body, resp_anon.body)
         if marker_in_anon:
             return True, "MISSING_AUTHENTICATION_WITH_MARKER", Confidence.VERIFIED, Severity.CRITICAL
-        elif sim_anon >= 0.85:
+        elif sim_anon >= 0.85 and not _distinct_caller_records(resp_a.body, resp_anon.body):
             return True, "MISSING_AUTHENTICATION_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.CRITICAL
 
-    # 3. Check Identity B access (BOLA / IDOR)
-    if resp_b.status == 200 and not is_login_or_error_response(resp_b, ct_a):
+    # 3. Check Identity B access (BOLA / IDOR) only when a distinct Identity B is configured
+    if has_identity_b and not resp_b.error and resp_b.status == 200 and not is_login_or_error_response(resp_b, ct_a):
         marker_leaked = bool(marker_a and marker_a.lower() in resp_b.body.lower())
         sim_b = compute_body_similarity(resp_a.body, resp_b.body)
 
         if marker_leaked:
             # Absolute machine-provable proof: Identity B received Identity A's private identifier
             return True, "BOLA_VERIFIED_WITH_MARKER", Confidence.VERIFIED, Severity.CRITICAL
-        elif sim_b >= 0.85:
-            # Near identical resource payload returned to Identity B
-            return True, "BOLA_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.HIGH
-        elif sim_b >= 0.60:
-            return True, "BOLA_SUSPECTED", Confidence.LIKELY, Severity.MEDIUM
+        elif not self_scoped and not _distinct_caller_records(resp_a.body, resp_b.body):
+            if sim_b >= 0.85:
+                # Near identical resource payload returned to Identity B
+                return True, "BOLA_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.HIGH
+            elif sim_b >= 0.60:
+                return True, "BOLA_SUSPECTED", Confidence.LIKELY, Severity.MEDIUM
 
     # 4. Access control enforced (401, 403, 404, or redirected to login)
     return False, "ACCESS_CONTROL_ENFORCED", Confidence.INFO, Severity.INFO
@@ -412,6 +460,7 @@ def evaluate_bfla_response(
     resp_a: ReplayResponse,
     resp_b: ReplayResponse,
     resp_anon: ReplayResponse,
+    has_identity_b: bool = True,
 ) -> Tuple[bool, str, Confidence, Severity]:
     """
     Evaluate administrative endpoint responses across Identity A (Admin),
@@ -425,13 +474,13 @@ def evaluate_bfla_response(
     ct_a = resp_a.header("content-type")
 
     # 2. Check Anonymous access to admin endpoint
-    if resp_anon.status == 200 and not is_login_or_error_response(resp_anon, ct_a):
+    if not resp_anon.error and resp_anon.status == 200 and not is_login_or_error_response(resp_anon, ct_a):
         sim_anon = compute_body_similarity(resp_a.body, resp_anon.body)
         if sim_anon >= 0.70:
             return True, "BFLA_UNAUTHENTICATED_ADMIN_ACCESS", Confidence.VERIFIED, Severity.CRITICAL
 
     # 3. Check Standard User (Identity B) access to admin endpoint
-    if resp_b.status == 200 and not is_login_or_error_response(resp_b, ct_a):
+    if has_identity_b and not resp_b.error and resp_b.status == 200 and not is_login_or_error_response(resp_b, ct_a):
         sim_b = compute_body_similarity(resp_a.body, resp_b.body)
         if sim_b >= 0.70:
             return True, "BFLA_ADMIN_ACCESS_BY_STANDARD_USER", Confidence.VERIFIED, Severity.HIGH
@@ -533,6 +582,21 @@ class BOLAScanner(BaseScanner):
             "b_marker": b_marker,
         }
 
+    def _has_identity_a(self, cfg: Dict[str, str]) -> bool:
+        """Return True if Identity A has at least one credential (cookie, token, or auth custom header)."""
+        if cfg["a_cookie"] or cfg["a_token"]:
+            return True
+        custom_headers = getattr(self._settings, "custom_headers", None) or {}
+        if isinstance(custom_headers, dict):
+            return any(_is_auth_header_name(k) and v for k, v in custom_headers.items())
+        return False
+
+    def _has_distinct_identity_b(self, cfg: Dict[str, str]) -> bool:
+        """Return True if Identity B has non-empty credentials distinct from Identity A."""
+        if not (cfg["b_cookie"] or cfg["b_token"]):
+            return False
+        return (cfg["b_cookie"] != cfg["a_cookie"]) or (cfg["b_token"] != cfg["a_token"])
+
     def _build_identity_headers(
         self,
         identity: str,
@@ -543,18 +607,24 @@ class BOLAScanner(BaseScanner):
             "User-Agent": getattr(self._settings, "user_agent", "WebRipper-Recon/5.0"),
             "Accept": "*/*",
         }
+        id_upper = identity.upper()
+        keep_custom_auth = (id_upper == "A")
+
         if self._settings.custom_headers:
             for k, v in self._settings.custom_headers.items():
-                if k.lower() not in ("cookie", "authorization"):
+                if keep_custom_auth and k.lower() not in ("cookie", "authorization"):
+                    headers[k] = v
+                elif not _is_auth_header_name(k):
                     headers[k] = v
 
         if extra_headers:
             for k, v in extra_headers.items():
-                if k.lower() not in ("cookie", "authorization"):
+                if keep_custom_auth and k.lower() not in ("cookie", "authorization"):
+                    headers[k] = v
+                elif not _is_auth_header_name(k):
                     headers[k] = v
 
         cfg = self._get_identity_configs()
-        id_upper = identity.upper()
 
         if id_upper == "A":
             cookie = cfg["a_cookie"]
@@ -573,7 +643,7 @@ class BOLAScanner(BaseScanner):
                 auth_val = token if token.lower().startswith(("bearer ", "basic ", "token ")) else f"Bearer {token}"
                 headers["Authorization"] = auth_val
         elif id_upper in ("ANON", "ANONYMOUS"):
-            # Anonymous context has neither Cookie nor Authorization headers
+            # Anonymous context has neither Cookie, Authorization, nor API key headers
             pass
 
         return headers
@@ -602,18 +672,21 @@ class BOLAScanner(BaseScanner):
             elif isinstance(data, bytes):
                 body_bytes = data
 
-        timeout_sec = timeout if timeout is not None else float(getattr(self._settings, "timeout", 10) or 10)
+        raw_timeout = timeout if timeout is not None else getattr(self._settings, "timeout", 10)
+        try:
+            timeout_sec = float(raw_timeout) if raw_timeout is not None else 10.0
+        except (TypeError, ValueError):
+            timeout_sec = 10.0
+        if timeout_sec <= 0:
+            timeout_sec = 10.0
 
-        handlers: List[Any] = [
-            urllib.request.HTTPSHandler(context=self._ssl_ctx),
-            _NoRedirectHandler(),
-        ]
-        proxy = self._get_proxy()
-        if proxy:
-            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-
-        opener = urllib.request.build_opener(*handlers)
-        req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method.upper())
+        raw_delay = getattr(self._settings, "delay", 0.0)
+        try:
+            delay_sec = float(raw_delay) if raw_delay is not None else 0.0
+        except (TypeError, ValueError):
+            delay_sec = 0.0
+        if delay_sec > 0:
+            time.sleep(delay_sec)
 
         t0 = time.perf_counter()
         status_code = 0
@@ -622,6 +695,17 @@ class BOLAScanner(BaseScanner):
         error_msg = ""
 
         try:
+            handlers: List[Any] = [
+                urllib.request.HTTPSHandler(context=self._ssl_ctx),
+                _NoRedirectHandler(),
+            ]
+            proxy = self._get_proxy()
+            if proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+
+            opener = urllib.request.build_opener(*handlers)
+            req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method.upper())
+
             with opener.open(req, timeout=timeout_sec) as resp:
                 status_code = resp.status
                 raw_bytes = resp.read()
@@ -663,8 +747,7 @@ class BOLAScanner(BaseScanner):
         """Redact sensitive auth tokens slightly for safe display in proof."""
         clean = {}
         for k, v in headers.items():
-            k_lower = k.lower()
-            if k_lower in ("cookie", "authorization"):
+            if _is_auth_header_name(k):
                 if len(v) > 16:
                     clean[k] = f"{v[:6]}...{v[-4:]}"
                 else:
@@ -686,14 +769,16 @@ class BOLAScanner(BaseScanner):
         resp_anon: ReplayResponse,
         marker_a: str,
         poc_curl: str,
+        replay_identity_label: str = "Identity B",
     ) -> Dict[str, Any]:
         """Construct structured machine-checkable proof dictionary."""
-        sim_b = compute_body_similarity(resp_a.body, resp_b.body)
+        sim_b = compute_body_similarity(resp_a.body, resp_b.body) if resp_b.status else 0.0
         sim_anon = compute_body_similarity(resp_a.body, resp_anon.body)
         marker_leaked = bool(marker_a and marker_a.lower() in resp_b.body.lower())
 
         return {
             "scanner": "bola",
+            "validator": "bola",
             "verified_at": datetime.now(timezone.utc).isoformat(),
             "vulnerability_type": vuln_type,
             "classification": classification,
@@ -714,7 +799,7 @@ class BOLAScanner(BaseScanner):
             "replay_request": {
                 "url": url,
                 "method": method,
-                "identity": "Identity B",
+                "identity": replay_identity_label,
                 "headers": self._sanitize_headers_for_proof(headers_b),
             },
             "replay_response": {
@@ -751,6 +836,9 @@ class BOLAScanner(BaseScanner):
         cfg: Dict[str, str],
     ) -> Optional[Finding]:
         """Perform multi-identity replay for a BOLA/IDOR candidate."""
+        if not self._has_identity_a(cfg):
+            return None
+
         url = candidate["url"]
         method = candidate.get("method", "GET").upper()
         req_headers = candidate.get("headers", {})
@@ -758,8 +846,10 @@ class BOLAScanner(BaseScanner):
         obj_id = candidate.get("object_id", "")
         id_location = candidate.get("id_location", "path")
 
+        has_id_b = self._has_distinct_identity_b(cfg)
+        self_scoped = obj_id.lower() in _SELF_SCOPED_TOKENS
+
         headers_a = self._build_identity_headers("A", req_headers)
-        headers_b = self._build_identity_headers("B", req_headers)
         headers_anon = self._build_identity_headers("ANON", req_headers)
 
         # Baseline request with Identity A
@@ -767,8 +857,13 @@ class BOLAScanner(BaseScanner):
         if resp_a.status < 200 or resp_a.status >= 300:
             return None
 
-        # Cross-tenant replay with Identity B
-        resp_b = self._send_replay_request(url, method=method, headers=headers_b, data=req_body)
+        # Cross-tenant replay with Identity B only when distinct Identity B is configured
+        if has_id_b:
+            headers_b = self._build_identity_headers("B", req_headers)
+            resp_b = self._send_replay_request(url, method=method, headers=headers_b, data=req_body)
+        else:
+            headers_b = headers_anon
+            resp_b = ReplayResponse()
 
         # Unauthenticated replay with Anonymous
         resp_anon = self._send_replay_request(url, method=method, headers=headers_anon, data=req_body)
@@ -779,18 +874,30 @@ class BOLAScanner(BaseScanner):
             resp_b=resp_b,
             resp_anon=resp_anon,
             marker_a=marker_a,
+            self_scoped=self_scoped,
+            has_identity_b=has_id_b,
         )
 
         if not is_vuln:
             return None
 
-        # Construct reproduction PoC using Identity B headers
-        b_auth_headers = {}
-        if headers_b.get("Cookie"):
-            b_auth_headers["Cookie"] = headers_b["Cookie"]
-        if headers_b.get("Authorization"):
-            b_auth_headers["Authorization"] = headers_b["Authorization"]
-        poc_curl = generate_poc_curl(url, method=method, headers=b_auth_headers, data=req_body)
+        is_missing_auth = classification.startswith("MISSING_AUTHENTICATION")
+        if is_missing_auth:
+            poc_headers = {}
+            replay_label = "Anonymous"
+            replay_headers = headers_anon
+            replay_resp = resp_anon
+        else:
+            poc_headers = {}
+            if headers_b.get("Cookie"):
+                poc_headers["Cookie"] = headers_b["Cookie"]
+            if headers_b.get("Authorization"):
+                poc_headers["Authorization"] = headers_b["Authorization"]
+            replay_label = "Identity B"
+            replay_headers = headers_b
+            replay_resp = resp_b
+
+        poc_curl = generate_poc_curl(url, method=method, headers=poc_headers, data=req_body)
 
         proof = self._package_proof(
             vuln_type="BOLA",
@@ -798,30 +905,42 @@ class BOLAScanner(BaseScanner):
             url=url,
             method=method,
             headers_a=headers_a,
-            headers_b=headers_b,
+            headers_b=replay_headers,
             resp_a=resp_a,
-            resp_b=resp_b,
+            resp_b=replay_resp,
             resp_anon=resp_anon,
             marker_a=marker_a,
             poc_curl=poc_curl,
+            replay_identity_label=replay_label,
         )
 
         parsed_path = urlparse(url).path
-        sim_pct = round(compute_body_similarity(resp_a.body, resp_b.body) * 100, 1)
+        sim_pct = round(compute_body_similarity(resp_a.body, replay_resp.body) * 100, 1)
 
-        evidence_lines = [
-            f"Baseline [Identity A]: HTTP {resp_a.status} OK (Length: {len(resp_a.body)})",
-            f"Replay   [Identity B]: HTTP {resp_b.status} OK (Length: {len(resp_b.body)}, Similarity: {sim_pct}%)",
-            f"Anonymous:             HTTP {resp_anon.status}",
-        ]
-        if marker_a and marker_a.lower() in resp_b.body.lower():
-            evidence_lines.append(f"Tenant Marker Leak:    '{marker_a}' disclosed to Identity B")
+        if is_missing_auth:
+            evidence_lines = [
+                f"Baseline [Identity A]: HTTP {resp_a.status} OK (Length: {len(resp_a.body)})",
+                f"Anonymous (unauth):    HTTP {resp_anon.status} OK (Length: {len(resp_anon.body)}, Similarity: {sim_pct}%)",
+            ]
+            title = f"Missing Authentication / Unauthenticated Object Access: {parsed_path}"
+            description = (
+                f"Differential replay identified missing authentication enforcement on {url}. "
+                f"Resource accessed by Identity A was readable without credentials (HTTP {resp_anon.status})."
+            )
+        else:
+            evidence_lines = [
+                f"Baseline [Identity A]: HTTP {resp_a.status} OK (Length: {len(resp_a.body)})",
+                f"Replay   [Identity B]: HTTP {resp_b.status} OK (Length: {len(resp_b.body)}, Similarity: {sim_pct}%)",
+                f"Anonymous:             HTTP {resp_anon.status}",
+            ]
+            if marker_a and marker_a.lower() in resp_b.body.lower():
+                evidence_lines.append(f"Tenant Marker Leak:    '{marker_a}' disclosed to Identity B")
 
-        title = f"Broken Object Level Authorization (BOLA / IDOR): {parsed_path}"
-        description = (
-            f"Dual-identity differential replay identified Broken Object Level Authorization on {url}. "
-            f"Resource belonging to Identity A was readable using Identity B credentials with HTTP {resp_b.status}."
-        )
+            title = f"Broken Object Level Authorization (BOLA / IDOR): {parsed_path}"
+            description = (
+                f"Dual-identity differential replay identified Broken Object Level Authorization on {url}. "
+                f"Resource belonging to Identity A was readable using Identity B credentials with HTTP {resp_b.status}."
+            )
 
         return Finding(
             severity=severity,
@@ -854,13 +973,16 @@ class BOLAScanner(BaseScanner):
         cfg: Dict[str, str],
     ) -> Optional[Finding]:
         """Perform multi-identity replay for a BFLA administrative candidate."""
+        if not self._has_identity_a(cfg):
+            return None
+
         url = candidate["url"]
         method = candidate.get("method", "GET").upper()
         req_headers = candidate.get("headers", {})
         req_body = candidate.get("body", None)
 
+        has_id_b = self._has_distinct_identity_b(cfg)
         headers_a = self._build_identity_headers("A", req_headers)
-        headers_b = self._build_identity_headers("B", req_headers)
         headers_anon = self._build_identity_headers("ANON", req_headers)
 
         # Baseline request with Identity A (Admin)
@@ -868,8 +990,12 @@ class BOLAScanner(BaseScanner):
         if resp_a.status < 200 or resp_a.status >= 300:
             return None
 
-        # Replay with Identity B (Standard non-admin user)
-        resp_b = self._send_replay_request(url, method=method, headers=headers_b, data=req_body)
+        if has_id_b:
+            headers_b = self._build_identity_headers("B", req_headers)
+            resp_b = self._send_replay_request(url, method=method, headers=headers_b, data=req_body)
+        else:
+            headers_b = headers_anon
+            resp_b = ReplayResponse()
 
         # Replay with Anonymous
         resp_anon = self._send_replay_request(url, method=method, headers=headers_anon, data=req_body)
@@ -878,18 +1004,29 @@ class BOLAScanner(BaseScanner):
             resp_a=resp_a,
             resp_b=resp_b,
             resp_anon=resp_anon,
+            has_identity_b=has_id_b,
         )
 
         if not is_vuln:
             return None
 
-        # Construct reproduction PoC using Identity B headers
-        b_auth_headers = {}
-        if headers_b.get("Cookie"):
-            b_auth_headers["Cookie"] = headers_b["Cookie"]
-        if headers_b.get("Authorization"):
-            b_auth_headers["Authorization"] = headers_b["Authorization"]
-        poc_curl = generate_poc_curl(url, method=method, headers=b_auth_headers, data=req_body)
+        is_unauth = (classification == "BFLA_UNAUTHENTICATED_ADMIN_ACCESS")
+        if is_unauth:
+            poc_headers = {}
+            replay_label = "Anonymous"
+            replay_headers = headers_anon
+            replay_resp = resp_anon
+        else:
+            poc_headers = {}
+            if headers_b.get("Cookie"):
+                poc_headers["Cookie"] = headers_b["Cookie"]
+            if headers_b.get("Authorization"):
+                poc_headers["Authorization"] = headers_b["Authorization"]
+            replay_label = "Identity B"
+            replay_headers = headers_b
+            replay_resp = resp_b
+
+        poc_curl = generate_poc_curl(url, method=method, headers=poc_headers, data=req_body)
 
         proof = self._package_proof(
             vuln_type="BFLA",
@@ -897,28 +1034,39 @@ class BOLAScanner(BaseScanner):
             url=url,
             method=method,
             headers_a=headers_a,
-            headers_b=headers_b,
+            headers_b=replay_headers,
             resp_a=resp_a,
-            resp_b=resp_b,
+            resp_b=replay_resp,
             resp_anon=resp_anon,
             marker_a="",
             poc_curl=poc_curl,
+            replay_identity_label=replay_label,
         )
 
         parsed_path = urlparse(url).path
-        sim_pct = round(compute_body_similarity(resp_a.body, resp_b.body) * 100, 1)
+        sim_pct = round(compute_body_similarity(resp_a.body, replay_resp.body) * 100, 1)
 
-        evidence_lines = [
-            f"Baseline [Identity A Admin]: HTTP {resp_a.status} OK (Length: {len(resp_a.body)})",
-            f"Replay   [Identity B User]:  HTTP {resp_b.status} OK (Length: {len(resp_b.body)}, Similarity: {sim_pct}%)",
-            f"Anonymous:                   HTTP {resp_anon.status}",
-        ]
-
-        title = f"Broken Function Level Authorization (BFLA): {parsed_path} Accessible by Standard User"
-        description = (
-            f"Dual-identity differential replay identified Broken Function Level Authorization on administrative endpoint {url}. "
-            f"Identity B (standard non-admin user) received HTTP {resp_b.status} OK with administrative data."
-        )
+        if is_unauth:
+            evidence_lines = [
+                f"Baseline [Identity A Admin]: HTTP {resp_a.status} OK (Length: {len(resp_a.body)})",
+                f"Anonymous (unauth):          HTTP {resp_anon.status} OK (Length: {len(resp_anon.body)}, Similarity: {sim_pct}%)",
+            ]
+            title = f"Broken Function Level Authorization (BFLA): {parsed_path} Accessible Without Auth"
+            description = (
+                f"Differential replay identified unauthenticated access to administrative endpoint {url}. "
+                f"Anonymous caller received HTTP {resp_anon.status} OK with administrative data."
+            )
+        else:
+            evidence_lines = [
+                f"Baseline [Identity A Admin]: HTTP {resp_a.status} OK (Length: {len(resp_a.body)})",
+                f"Replay   [Identity B User]:  HTTP {resp_b.status} OK (Length: {len(resp_b.body)}, Similarity: {sim_pct}%)",
+                f"Anonymous:                   HTTP {resp_anon.status}",
+            ]
+            title = f"Broken Function Level Authorization (BFLA): {parsed_path} Accessible by Standard User"
+            description = (
+                f"Dual-identity differential replay identified Broken Function Level Authorization on administrative endpoint {url}. "
+                f"Identity B (standard non-admin user) received HTTP {resp_b.status} OK with administrative data."
+            )
 
         return Finding(
             severity=severity,
@@ -950,15 +1098,29 @@ class BOLAScanner(BaseScanner):
     def scan(self) -> ScanResult:
         """Execute the dual-identity differential scan across candidate endpoints."""
         start_time = time.time()
+        authorized = bool(getattr(self._settings, "authorized", False))
+        if not authorized:
+            self._log("Dual-identity differential scan running without explicit authorized=True flag.")
         self._log("Initializing dual-identity differential scan")
 
         cfg = self._get_identity_configs()
-        has_id_b = bool(cfg["b_cookie"] or cfg["b_token"])
+        has_id_a = self._has_identity_a(cfg)
+        has_id_b = self._has_distinct_identity_b(cfg)
 
-        # Gather all target candidates from report requests, files, pages, and settings
-        captured = getattr(self._report, "captured_requests", []) or []
-        files = getattr(self._report, "files", []) or []
-        pages = getattr(self._report, "pages", []) or []
+        if not has_id_a:
+            self._log("Identity A credentials not configured; skipping dual-identity replay to avoid false positives.")
+            return self._build_result(
+                start_time,
+                bola_candidates_count=0,
+                bfla_candidates_count=0,
+                dual_identity_configured=False,
+                authorized=authorized,
+            )
+
+        # Gather all target candidates from report requests, files, pages, recon endpoints, and settings
+        captured = getattr(self._report, "captured_requests", None) or []
+        files = getattr(self._report, "files", None) or []
+        pages = getattr(self._report, "pages", None) or []
 
         all_items: List[Any] = list(captured)
         for f in files:
@@ -976,6 +1138,19 @@ class BOLAScanner(BaseScanner):
         for mt in getattr(self._settings, "multi_targets", []) or []:
             if mt:
                 all_items.append({"url": mt, "method": "GET"})
+
+        if self._recon and hasattr(self._recon, "scan_results"):
+            for sr in self._recon.scan_results:
+                for f in getattr(sr, "findings", []) or []:
+                    if getattr(f, "category", "") == "endpoints":
+                        meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}
+                        cand_u = f.url or meta.get("full_url", "") or (f.title if f.title.startswith(("http://", "https://", "/")) else "")
+                        if cand_u and "${" not in cand_u:
+                            if cand_u.startswith("/") and target_url:
+                                cand_u = urljoin(target_url, cand_u)
+                            raw_method = str(meta.get("method", "GET") or "GET").upper()
+                            cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
+                            all_items.append({"url": cand_u, "method": cand_method})
 
         # Extract candidates
         bola_candidates = extract_object_id_candidates(all_items)
@@ -1009,4 +1184,5 @@ class BOLAScanner(BaseScanner):
             bola_candidates_count=len(bola_candidates),
             bfla_candidates_count=len(bfla_candidates),
             dual_identity_configured=has_id_b,
+            authorized=authorized,
         )

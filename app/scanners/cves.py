@@ -11,12 +11,15 @@ Turns "jQuery 3.2.1 detected" into "CVE-2020-11022: XSS via HTML injection (CVSS
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import urlopen, Request
-from urllib.error import URLError, HTTPError
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+from packaging.version import InvalidVersion, Version
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -53,7 +56,7 @@ _KNOWN_CVES: List[Tuple[str, str, str, float, str, str]] = [
 
     # Bootstrap
     ("bootstrap", "<3.4.1", "CVE-2019-8331", 6.1, "XSS in tooltip/popover data-template attribute", "3.4.1"),
-    ("bootstrap", "<4.3.1", "CVE-2019-8331", 6.1, "XSS in tooltip/popover data-template attribute", "4.3.1"),
+    ("bootstrap", ">=4.0.0, <4.3.1", "CVE-2019-8331", 6.1, "XSS in tooltip/popover data-template attribute", "4.3.1"),
     ("bootstrap", "<3.4.0", "CVE-2018-14042", 6.1, "XSS in data-target attribute of collapse plugin", "3.4.0"),
     ("bootstrap", "<3.4.0", "CVE-2018-14040", 6.1, "XSS in data-parent attribute of collapse plugin", "3.4.0"),
 
@@ -105,40 +108,117 @@ _KNOWN_CVES: List[Tuple[str, str, str, float, str, str]] = [
 ]
 
 
-def _parse_version(v: str) -> Tuple[int, ...]:
-    """Parse a version string into a comparable tuple."""
-    parts = re.findall(r'\d+', v)
-    return tuple(int(p) for p in parts) if parts else (0,)
+_LIB_ALIASES: Dict[str, str] = {
+    "vue.js": "vue",
+    "vuejs": "vue",
+    "next.js": "next",
+    "nextjs": "next",
+    "moment.js": "moment",
+    "momentjs": "moment",
+    "react.js": "react",
+    "reactjs": "react",
+    "angular.js": "angular",
+    "angularjs": "angular",
+    "jquery.js": "jquery",
+    "lodash.js": "lodash",
+    "underscore.js": "underscore",
+    "axios.js": "axios",
+    "handlebars.js": "handlebars",
+    "bootstrap.js": "bootstrap",
+    "socket.io-client": "socket.io",
+    "apache http server": "apache",
+    "httpd": "apache",
+}
+
+_MAX_NVD_QUERIES = 10
 
 
-def _version_match(detected: str, constraint: str) -> bool:
-    """Check if detected version matches a constraint like '<3.5.0'."""
-    if not detected or not constraint:
-        return False
-    # Parse constraint
-    m = re.match(r'([<>=!]+)\s*([\d.]+)', constraint)
+def _canonical_lib_name(lib_name: str) -> str:
+    """Normalize library name and resolve explicit aliases without loose substring splits."""
+    lib_lower = lib_name.lower().strip()
+    return _LIB_ALIASES.get(lib_lower, lib_lower)
+
+
+def _parse_version(v: str) -> Tuple[Tuple[int, ...], str, int, str]:
+    """Parse a version string into a comparable (nums, letter_suffix, is_final, prerelease) tuple."""
+    raw = v.strip().lstrip("vV")
+    base_part = raw.split("+", 1)[0]
+    if "-" in base_part:
+        ver_part, pre_part = base_part.split("-", 1)
+        is_final = 0
+    else:
+        ver_part, pre_part = base_part, ""
+        is_final = 1
+    m_suffix = re.match(r"^([\d.]+)([a-zA-Z]+)$", ver_part)
+    if m_suffix:
+        ver_nums_str, letter_suffix = m_suffix.group(1), m_suffix.group(2).lower()
+    else:
+        ver_nums_str, letter_suffix = ver_part, ""
+    parts = re.findall(r"\d+", ver_nums_str)
+    nums = tuple(int(p) for p in parts) if parts else (0,)
+    return (nums, letter_suffix, is_final, pre_part.lower())
+
+
+def _compare_versions(detected: str, target: str) -> Optional[int]:
+    """Compare two version strings (-1, 0, +1), honoring pre-releases and letter suffixes."""
+    d_clean = detected.strip().lstrip("vV")
+    t_clean = target.strip().lstrip("vV")
+    try:
+        dv = Version(d_clean)
+        tv = Version(t_clean)
+        if dv < tv:
+            return -1
+        if dv > tv:
+            return 1
+        return 0
+    except InvalidVersion:
+        d_nums, d_let, d_final, d_pre = _parse_version(d_clean)
+        t_nums, t_let, t_final, t_pre = _parse_version(t_clean)
+        max_len = max(len(d_nums), len(t_nums))
+        d_pad = d_nums + (0,) * (max_len - len(d_nums))
+        t_pad = t_nums + (0,) * (max_len - len(t_nums))
+        d_key = (d_pad, d_let, d_final, d_pre)
+        t_key = (t_pad, t_let, t_final, t_pre)
+        if d_key < t_key:
+            return -1
+        if d_key > t_key:
+            return 1
+        return 0
+
+
+def _single_version_match(detected: str, constraint: str) -> bool:
+    """Check if detected version matches a single constraint like '<3.5.0'."""
+    m = re.match(r"([<>=!]+)\s*([0-9][0-9A-Za-z.\-+]*)", constraint.strip())
     if not m:
         return False
     op, target = m.group(1), m.group(2)
-    d = list(_parse_version(detected))
-    t = list(_parse_version(target))
-    max_len = max(len(d), len(t))
-    d.extend([0] * (max_len - len(d)))
-    t.extend([0] * (max_len - len(t)))
-    d_tuple = tuple(d)
-    t_tuple = tuple(t)
+    cmp_val = _compare_versions(detected, target)
+    if cmp_val is None:
+        return False
 
     if op == "<":
-        return d_tuple < t_tuple
+        return cmp_val < 0
     if op == "<=":
-        return d_tuple <= t_tuple
+        return cmp_val <= 0
     if op == ">":
-        return d_tuple > t_tuple
+        return cmp_val > 0
     if op == ">=":
-        return d_tuple >= t_tuple
-    if op == "==" or op == "=":
-        return d_tuple == t_tuple
+        return cmp_val >= 0
+    if op in ("==", "="):
+        return cmp_val == 0
+    if op == "!=":
+        return cmp_val != 0
     return False
+
+
+def _version_match(detected: str, constraint: str) -> bool:
+    """Check if detected version matches single or comma-separated constraints."""
+    if not detected or not constraint:
+        return False
+    parts = [p.strip() for p in constraint.split(",") if p.strip()]
+    if not parts:
+        return False
+    return all(_single_version_match(detected, part) for part in parts)
 
 
 class CVEScanner(BaseScanner):
@@ -164,9 +244,16 @@ class CVEScanner(BaseScanner):
         self._log(f"Mapping {len(techs)} detected technologies to CVE database...")
 
         cve_count = 0
+        seen_cves: Set[Tuple[str, str]] = set()
         for lib_name, version in techs.items():
+            if not version:
+                continue
             matches = self._check_local_db(lib_name, version)
             for cve_id, cvss, desc, fix_ver in matches:
+                dedup_key = (cve_id, lib_name.lower())
+                if dedup_key in seen_cves:
+                    continue
+                seen_cves.add(dedup_key)
                 cve_count += 1
                 sev = (Severity.CRITICAL if cvss >= 9.0 else
                        Severity.HIGH if cvss >= 7.0 else
@@ -177,6 +264,7 @@ class CVEScanner(BaseScanner):
                     title=f"{cve_id}: {lib_name} {version}",
                     description=f"{desc}. Detected version {version} is vulnerable (fixed in {fix_ver}).",
                     evidence=f"Library: {lib_name} {version}\nCVE: {cve_id}\nCVSS: {cvss}\nFixed in: {fix_ver}",
+                    url=self._settings.url,
                     confidence="LIKELY",
                     remediation=f"Upgrade {lib_name} to version {fix_ver} or later.",
                     metadata={
@@ -196,39 +284,62 @@ class CVEScanner(BaseScanner):
                     },
                 ))
 
-        # Try NVD API for remaining tech with no local matches
+        # Try NVD API for remaining versioned tech with no local matches
+        nvd_queries = 0
         for lib_name, version in techs.items():
-            if not self._has_local_match(lib_name):
-                nvd_cves = self._query_nvd(lib_name, version)
-                for cve_id, cvss, desc in nvd_cves[:3]:  # Limit to top 3
-                    cve_count += 1
-                    sev = (Severity.CRITICAL if cvss >= 9.0 else
-                           Severity.HIGH if cvss >= 7.0 else
-                           Severity.MEDIUM if cvss >= 4.0 else Severity.LOW)
-                    self._add_finding(Finding(
-                        severity=sev,
-                        category="cves",
-                        title=f"{cve_id}: {lib_name} {version}",
-                        description=f"NVD match: {desc[:200]}",
-                        evidence=f"Library: {lib_name} {version}\nCVE: {cve_id}\nCVSS: {cvss}",
-                        confidence="LIKELY",
-                        remediation=f"Review {cve_id} and upgrade {lib_name} if affected.",
-                        metadata={
-                            "vuln_type": "Known CVE (NVD)",
-                            "library": lib_name,
-                            "cve_id": cve_id,
-                            "cvss_score": cvss,
-                            "exploit": f"Search exploit-db or GitHub for {cve_id} PoC",
-                            "impact": desc[:200],
-                            "cwe": "CWE-1395",
-                            "owasp": "A06:2021 Vulnerable and Outdated Components",
-                            "time_to_exploit": "varies",
-                        },
-                    ))
-                time.sleep(1)  # NVD rate limit
+            if not version or self._has_local_match(lib_name):
+                continue
+            if nvd_queries >= _MAX_NVD_QUERIES:
+                break
+            if nvd_queries > 0:
+                time.sleep(max(1.0, float(self._settings.delay or 0.0)))
+            nvd_queries += 1
+
+            nvd_cves = self._query_nvd(lib_name, version)
+            for cve_id, cvss, desc in nvd_cves[:3]:  # Limit to top 3
+                dedup_key = (cve_id, lib_name.lower())
+                if dedup_key in seen_cves:
+                    continue
+                seen_cves.add(dedup_key)
+                cve_count += 1
+                sev = (Severity.CRITICAL if cvss >= 9.0 else
+                       Severity.HIGH if cvss >= 7.0 else
+                       Severity.MEDIUM if cvss >= 4.0 else Severity.LOW)
+                self._add_finding(Finding(
+                    severity=sev,
+                    category="cves",
+                    title=f"{cve_id}: {lib_name} {version}",
+                    description=f"NVD match: {desc[:200]}",
+                    evidence=f"Library: {lib_name} {version}\nCVE: {cve_id}\nCVSS: {cvss}",
+                    url=self._settings.url,
+                    confidence="LIKELY",
+                    remediation=f"Review {cve_id} and upgrade {lib_name} if affected.",
+                    metadata={
+                        "vuln_type": "Known CVE (NVD)",
+                        "library": lib_name,
+                        "detected_version": version,
+                        "fix_version": "",
+                        "cve_id": cve_id,
+                        "cvss_score": cvss,
+                        "exploit": f"Search exploit-db or GitHub for {cve_id} PoC",
+                        "impact": desc[:200],
+                        "cwe": "CWE-1395",
+                        "owasp": "A06:2021 Vulnerable and Outdated Components",
+                        "time_to_exploit": "varies",
+                    },
+                ))
 
         self._log(f"CVE scan complete: {cve_count} known vulnerabilities found")
         return self._build_result(start, checked=len(techs), cves_found=cve_count)
+
+    @staticmethod
+    def _set_tech(techs: Dict[str, str], name: str, ver: str) -> None:
+        """Record detected tech version without overwriting an existing non-empty version."""
+        key = name.lower().strip()
+        if not key:
+            return
+        if key not in techs or not techs[key]:
+            techs[key] = ver.strip()
 
     def _gather_detected_tech(self) -> Dict[str, str]:
         """Extract versioned technology detections from tech scanner results and headers."""
@@ -242,129 +353,211 @@ class CVEScanner(BaseScanner):
                         tech_name = finding.metadata.get("technology", "")
                         ver = finding.metadata.get("version", "")
                         if tech_name and ver and ver != "unknown":
-                            techs[tech_name.lower()] = ver
+                            self._set_tech(techs, tech_name, ver)
 
         # Parse tech from the downloaded files' response headers
         for f in self._report.files:
-            # Server header
-            server = f.response_headers.get("server", "") or f.response_headers.get("Server", "")
+            hdrs = getattr(f, "response_headers", None) or {}
+            if not isinstance(hdrs, dict):
+                continue
+            hdrs_lower = {
+                str(k).lower(): ("\n".join(str(x) for x in v) if isinstance(v, list) else str(v or ""))
+                for k, v in hdrs.items()
+            }
+
+            # Server header (extract all product/version tokens)
+            server = hdrs_lower.get("server", "")
             if server:
-                m = re.search(r'(Apache|nginx|IIS|LiteSpeed|PHP|OpenSSL)[/ ]*([\d.]+)', server, re.I)
-                if m:
-                    techs[m.group(1).lower()] = m.group(2)
+                for m in re.finditer(r'(Apache|nginx|IIS|LiteSpeed|PHP|OpenSSL)[/ ]+([\d.]+[a-zA-Z]?(?:-[\w.]+)?)', server, re.I):
+                    self._set_tech(techs, m.group(1), m.group(2))
 
             # X-Powered-By
-            powered = f.response_headers.get("x-powered-by", "") or f.response_headers.get("X-Powered-By", "")
+            powered = hdrs_lower.get("x-powered-by", "")
             if powered:
-                m = re.search(r'PHP/([\d.]+)', powered)
+                m = re.search(r'PHP/([\d.]+)', powered, re.I)
                 if m:
-                    techs["php"] = m.group(1)
-                m = re.search(r'ASP\.NET|Express', powered)
+                    self._set_tech(techs, "php", m.group(1))
+                m = re.search(r'ASP\.NET|Express', powered, re.I)
                 if m:
-                    techs[m.group(0).lower()] = ""
+                    self._set_tech(techs, m.group(0), "")
 
         # Parse JS library versions from downloaded JavaScript files
         for f in self._report.files:
-            if not f.local_path or not f.local_path.endswith((".js", ".mjs")):
+            if getattr(f, "error", "") or not f.local_path:
+                continue
+            ct = (getattr(f, "content_type", "") or "").lower()
+            if not (f.local_path.lower().endswith((".js", ".mjs", ".cjs")) or "javascript" in ct or "ecmascript" in ct):
                 continue
             try:
                 with open(f.local_path, "r", encoding="utf-8", errors="ignore") as fh:
                     head = fh.read(5000)  # First 5KB usually has version comments
 
-                # jQuery: /*! jQuery v3.6.0
-                m = re.search(r'jQuery\s+v?([\d.]+)', head)
+                # jQuery: /*! jQuery v3.6.0 (avoid "Requires jQuery 1.9.1")
+                m = re.search(r'(?<!Requires\s)(?<!requires\s)(?<!needs\s)(?<!with\s)(?<!for\s)\bjQuery(?:[.\-_/@ ]+v?|\s+JavaScript\s+Library\s+v?)([\d.]+)', head)
                 if m:
-                    techs["jquery"] = m.group(1)
+                    self._set_tech(techs, "jquery", m.group(1))
 
-                # Lodash: lodash 4.17.21
-                m = re.search(r'lodash[. ]+v?([\d.]+)', head, re.I)
+                # Lodash: lodash 4.17.21 / lodash-4.17.15
+                m = re.search(r'\blodash[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["lodash"] = m.group(1)
+                    self._set_tech(techs, "lodash", m.group(1))
 
-                # Angular: angular(?:js)?.*?v?([\d.]+)
-                m = re.search(r'angular(?:js)?[. ]+v?([\d.]+)', head, re.I)
+                # Angular: angular(?:js)? v1.8.0
+                m = re.search(r'\bangular(?:js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["angular"] = m.group(1)
+                    self._set_tech(techs, "angular", m.group(1))
 
-                # React: react\.(?:production|development).*?([\d.]+)
+                # React: react.production.min.js 16.4.0
                 m = re.search(r'react[.\-](?:production|development)[.\-]min.*?([\d.]+)', head, re.I)
                 if m:
-                    techs["react"] = m.group(1)
+                    self._set_tech(techs, "react", m.group(1))
 
-                # Vue: Vue.js v2.6.14
-                m = re.search(r'Vue\.js\s+v([\d.]+)', head)
+                # Vue: Vue.js v2.6.14 or Vue v3.2.47
+                m = re.search(r'\bVue(?:\.js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["vue"] = m.group(1)
+                    self._set_tech(techs, "vue", m.group(1))
 
-                # Bootstrap: Bootstrap v5.1.3
-                m = re.search(r'Bootstrap\s+v([\d.]+)', head)
+                # Bootstrap: Bootstrap v5.1.3 / bootstrap 3.3.7
+                m = re.search(r'\bBootstrap(?!-icons)[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["bootstrap"] = m.group(1)
+                    self._set_tech(techs, "bootstrap", m.group(1))
 
                 # Moment.js
-                m = re.search(r'moment(?:\.js)?\s+v?([\d.]+)', head, re.I)
+                m = re.search(r'\bmoment(?:\.js)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["moment"] = m.group(1)
+                    self._set_tech(techs, "moment", m.group(1))
 
                 # Axios
-                m = re.search(r'axios\s+v?([\d.]+)', head, re.I)
+                m = re.search(r'\baxios[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["axios"] = m.group(1)
+                    self._set_tech(techs, "axios", m.group(1))
 
                 # Handlebars
-                m = re.search(r'[Hh]andlebars\s+v?([\d.]+)', head)
+                m = re.search(r'\bHandlebars[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["handlebars"] = m.group(1)
+                    self._set_tech(techs, "handlebars", m.group(1))
 
                 # highlight.js
-                m = re.search(r'highlight\.js\s+v?([\d.]+)', head, re.I)
+                m = re.search(r'\bhighlight\.js[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["highlight.js"] = m.group(1)
+                    self._set_tech(techs, "highlight.js", m.group(1))
 
                 # Socket.IO
-                m = re.search(r'socket\.io[- ]client[/ ]([\d.]+)', head, re.I)
+                m = re.search(r'socket\.io(?:[- ]client)?[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["socket.io"] = m.group(1)
+                    self._set_tech(techs, "socket.io", m.group(1))
 
                 # DOMPurify
-                m = re.search(r'DOMPurify\s+([\d.]+)', head)
+                m = re.search(r'\bDOMPurify[.\-_/@ ]+v?([\d.]+)', head, re.I)
                 if m:
-                    techs["dompurify"] = m.group(1)
+                    self._set_tech(techs, "dompurify", m.group(1))
 
             except (OSError, IOError):
                 continue
 
-        # Also check package.json if downloaded
+        # Also check package.json if downloaded (including query-hashed package__<hash>.json)
         for f in self._report.files:
-            if f.local_path and f.local_path.endswith("package.json"):
-                try:
-                    with open(f.local_path, "r", encoding="utf-8") as fh:
-                        pkg = json.loads(fh.read())
-                    for section in ("dependencies", "devDependencies"):
-                        deps = pkg.get(section, {})
-                        for name, ver in deps.items():
-                            clean_name = name.lower().split("/")[-1]
-                            clean_ver = re.sub(r'[\^~>=<]', '', ver).strip()
-                            if clean_ver and re.match(r'\d', clean_ver):
-                                techs[clean_name] = clean_ver
-                except (OSError, json.JSONDecodeError):
-                    pass
+            if getattr(f, "error", "") or not f.local_path:
+                continue
+            basename = os.path.basename(f.local_path).lower()
+            if basename != "package.json" and not re.match(r"^package__[0-9a-f]+\.json$", basename):
+                continue
+            try:
+                with open(f.local_path, "r", encoding="utf-8") as fh:
+                    pkg = json.loads(fh.read())
+                if not isinstance(pkg, dict):
+                    continue
+                for section in ("dependencies", "devDependencies"):
+                    deps = pkg.get(section, {})
+                    if not isinstance(deps, dict):
+                        continue
+                    for name, ver in deps.items():
+                        if not isinstance(name, str) or not isinstance(ver, str):
+                            continue
+                        ver_str = ver.strip()
+                        # Reject compound ranges ("||", whitespace-separated bounds), wildcards, or URLs
+                        if not ver_str or "||" in ver_str or " " in ver_str or "*" in ver_str:
+                            continue
+                        if re.search(r"[xX]$", ver_str) or ".x" in ver_str.lower():
+                            continue
+                        m_ver = re.match(
+                            r"^[\^~>=<]*\s*(\d+(?:\.\d+){1,2}(?:-[0-9A-Za-z.\-]+)?)$",
+                            ver_str,
+                        )
+                        if not m_ver:
+                            continue
+                        clean_name = name.lower().split("/")[-1]
+                        self._set_tech(techs, clean_name, m_ver.group(1))
+            except (OSError, json.JSONDecodeError):
+                pass
 
         return techs
 
     def _check_local_db(self, lib_name: str, version: str) -> List[Tuple[str, float, str, str]]:
-        """Check local CVE database for matches."""
+        """Check local CVE database for exact/aliased package matches."""
         results = []
-        lib_lower = lib_name.lower().strip()
+        canonical = _canonical_lib_name(lib_name)
         for pattern, constraint, cve_id, cvss, desc, fix_ver in _KNOWN_CVES:
-            if (pattern == lib_lower or pattern in lib_lower.split("-") or pattern in lib_lower.split(".")) and _version_match(version, constraint):
+            if pattern == canonical and _version_match(version, constraint):
                 results.append((cve_id, cvss, desc, fix_ver))
         return results
 
     def _has_local_match(self, lib_name: str) -> bool:
         """Check if a library has any entries in the local DB."""
-        lib_lower = lib_name.lower().strip()
-        return any(p == lib_lower or p in lib_lower.split("-") or p in lib_lower.split(".") for p, *_ in _KNOWN_CVES)
+        canonical = _canonical_lib_name(lib_name)
+        return any(p == canonical for p, *_ in _KNOWN_CVES)
+
+    @staticmethod
+    def _nvd_cve_matches_version(cve: Dict[str, Any], keyword: str, version: str, desc: str) -> bool:
+        """Validate NVD CVE CPE configurations (or description fallback) against keyword/version."""
+        kw = _canonical_lib_name(keyword)
+        configs = cve.get("configurations") or []
+        if not configs:
+            return kw in desc.lower()
+
+        for cfg in configs:
+            for node in cfg.get("nodes", []):
+                for match in node.get("cpeMatch", []):
+                    if not match.get("vulnerable", True):
+                        continue
+                    criteria = (match.get("criteria") or "").lower()
+                    parts = criteria.split(":")
+                    product = parts[4] if len(parts) > 4 else ""
+                    cpe_ver = parts[5] if len(parts) > 5 else "*"
+                    if kw not in product and product not in kw:
+                        continue
+
+                    if cpe_ver not in ("*", "-", ""):
+                        if _compare_versions(version, cpe_ver) == 0:
+                            return True
+                        continue
+
+                    # Check bounded version range fields
+                    has_bound = False
+                    in_range = True
+                    vsi = match.get("versionStartIncluding")
+                    vse = match.get("versionStartExcluding")
+                    vei = match.get("versionEndIncluding")
+                    vee = match.get("versionEndExcluding")
+                    if vsi:
+                        has_bound = True
+                        if not _single_version_match(version, f">={vsi}"):
+                            in_range = False
+                    if vse:
+                        has_bound = True
+                        if not _single_version_match(version, f">{vse}"):
+                            in_range = False
+                    if vei:
+                        has_bound = True
+                        if not _single_version_match(version, f"<={vei}"):
+                            in_range = False
+                    if vee:
+                        has_bound = True
+                        if not _single_version_match(version, f"<{vee}"):
+                            in_range = False
+                    if has_bound and in_range:
+                        return True
+        return False
 
     def _query_nvd(self, keyword: str, version: str) -> List[Tuple[str, float, str]]:
         """Query NVD API for CVEs matching a keyword. Returns [(cve_id, cvss, description)]."""
@@ -374,11 +567,19 @@ class CVEScanner(BaseScanner):
             query = quote(f"{keyword} {version}")
             url = f"https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch={query}&resultsPerPage=5"
             req = Request(url, headers={
-                "User-Agent": "WebRipper-Recon/5.0",
+                "User-Agent": self._settings.user_agent or "WebRipper-Recon/5.0",
                 "Accept": "application/json",
             })
-            with urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
+            proxy = self._get_proxy()
+            timeout = self._settings.timeout
+            if proxy:
+                opener = build_opener(ProxyHandler({"http": proxy, "https": proxy}))
+                resp_ctx = opener.open(req, timeout=timeout)
+            else:
+                resp_ctx = urlopen(req, timeout=timeout)
+
+            with resp_ctx as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
 
             results = []
             for vuln in data.get("vulnerabilities", []):
@@ -386,6 +587,9 @@ class CVEScanner(BaseScanner):
                 cve_id = cve.get("id", "")
                 desc_list = cve.get("descriptions", [])
                 desc = next((d["value"] for d in desc_list if d.get("lang") == "en"), "")
+
+                if not self._nvd_cve_matches_version(cve, keyword, version, desc):
+                    continue
 
                 # Get CVSS score
                 metrics = cve.get("metrics", {})

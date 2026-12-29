@@ -51,7 +51,20 @@ class CanaryValidator(BaseValidator):
             finding.metadata["validation_note"] = "No target URL provided for scenario canary verification."
             return finding
 
-        match_regex = str(finding.metadata.get("match_regex", "")).strip()
+        meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        scenario_id = str(meta.get("scenario_id", "") or "").strip()
+
+        # Fall back to ScenarioEngine recipe when metadata lacks probe specification
+        recipe = None
+        if scenario_id and not meta.get("match_regex"):
+            try:
+                from ..intelligence import get_engine
+                recipe = get_engine().get_by_id(scenario_id)
+            except Exception:
+                recipe = None
+
+        match_regex = str(meta.get("match_regex") or (recipe.match_regex if recipe else "") or "").strip()
+        negative_regex = str(meta.get("negative_regex") or (recipe.negative_regex if recipe else "") or "").strip()
 
         # -------------------------------------------------------------------
         # 1. Code Guard: Wildcard / Empty Regex Rejection
@@ -71,22 +84,40 @@ class CanaryValidator(BaseValidator):
             finding.metadata["validation_note"] = f"Rejected: invalid match_regex syntax ({e})."
             return finding
 
-        probe_method = finding.metadata.get("probe_method", "GET").upper()
-        probe_path = finding.metadata.get("probe_path", "")
-        probe_headers = finding.metadata.get("probe_headers", {}) or {}
-        probe_body = finding.metadata.get("probe_body", "")
+        neg_pattern = None
+        if negative_regex:
+            try:
+                neg_pattern = re.compile(negative_regex, re.IGNORECASE)
+            except re.error:
+                neg_pattern = None
+
+        probe_method = str(meta.get("probe_method") or (recipe.probe_method if recipe else "GET") or "GET").upper()
+        probe_path = str(meta.get("probe_path") or (recipe.probe_path if recipe else "") or "")
+        probe_headers = meta.get("probe_headers")
+        if probe_headers is None and recipe:
+            probe_headers = recipe.probe_headers
+        probe_headers = probe_headers or {}
+        probe_body = meta.get("probe_body")
+        if probe_body is None and recipe:
+            probe_body = recipe.probe_body
+        probe_body = probe_body or ""
 
         parsed = urlparse(target_url)
+        if not parsed.scheme or not parsed.netloc:
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = "Invalid or schemeless target URL for scenario canary verification."
+            return finding
+
         base_origin = f"{parsed.scheme}://{parsed.netloc}"
 
         # Determine probe URL
         if probe_path:
-            probe_url = urljoin(base_origin, probe_path.lstrip("/"))
+            probe_url = urljoin(base_origin + "/", probe_path.lstrip("/"))
         else:
             probe_url = target_url
 
         # Baseline request: clean request to base or without probe canary headers/body
-        baseline_url = base_origin if probe_path else target_url
+        baseline_url = base_origin + "/" if probe_path else target_url
         baseline = self.send_request(baseline_url, method="GET")
 
         # Probe request: request with canary headers, body, and method
@@ -97,12 +128,22 @@ class CanaryValidator(BaseValidator):
             data=probe_body if probe_body else None,
         )
 
+        if probe.status == 0 or probe.error:
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = f"Canary probe failed: {probe.error or 'HTTP status 0'}"
+            return finding
+
         # -------------------------------------------------------------------
         # 2. Meaningful Delta Evaluation
         # -------------------------------------------------------------------
         # Corpus search: body + formatted headers
         probe_corpus = f"{probe.body}\n" + "\n".join(f"{k}: {v}" for k, v in probe.headers.items())
         baseline_corpus = f"{baseline.body}\n" + "\n".join(f"{k}: {v}" for k, v in baseline.headers.items())
+
+        if neg_pattern and neg_pattern.search(probe_corpus):
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = "Canary probe matched negative_regex exclusion pattern."
+            return finding
 
         probe_match = pattern.search(probe_corpus)
         baseline_match = pattern.search(baseline_corpus)

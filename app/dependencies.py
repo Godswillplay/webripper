@@ -28,10 +28,10 @@ class BrowserManager:
     _MARKER_FILE = "chromium_installed.marker"
 
     def __init__(self):
-        self.BROWSER_DIR.mkdir(parents=True, exist_ok=True)
-        # Set env so Playwright uses our managed location if not already overridden
+        # Only set PLAYWRIGHT_BROWSERS_PATH when a real browser binary exists inside BROWSER_DIR
         if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(self.BROWSER_DIR)
+            if self._find_managed_browser_path() is not None:
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(self.BROWSER_DIR)
 
     def is_chromium_installed(self) -> bool:
         """Check whether Playwright Chromium is available."""
@@ -58,6 +58,7 @@ class BrowserManager:
             progress_callback("Preparing Chromium download...")
 
         try:
+            self.BROWSER_DIR.mkdir(parents=True, exist_ok=True)
             env = os.environ.copy()
             env["PLAYWRIGHT_BROWSERS_PATH"] = str(self.BROWSER_DIR)
 
@@ -115,22 +116,38 @@ class BrowserManager:
                 progress_callback(f"Installation error: {e}")
             return False
 
-    def get_browser_path(self) -> Optional[Path]:
-        """Return the path to the installed Chromium executable binary, or None."""
+    @staticmethod
+    def _exe_names() -> list[str]:
         if sys.platform == "win32":
-            exe_names = ["chrome.exe"]
+            return ["chrome.exe", "chrome-headless-shell.exe"]
         elif sys.platform == "darwin":
-            exe_names = ["Chromium", "chrome"]
-        else:
-            exe_names = ["chrome", "chromium"]
+            return ["Chromium", "chrome", "chrome-headless-shell"]
+        return ["chrome", "chromium", "chrome-headless-shell"]
 
-        # Check managed directory
-        chromium_dirs = sorted(self.BROWSER_DIR.glob("chromium-*"), reverse=True)
+    def _find_managed_browser_path(self) -> Optional[Path]:
+        """Return executable path inside managed BROWSER_DIR if present, else None."""
+        if not self.BROWSER_DIR.is_dir():
+            return None
+        exe_names = self._exe_names()
+        chromium_dirs = sorted(
+            list(self.BROWSER_DIR.glob("chromium-*"))
+            + list(self.BROWSER_DIR.glob("chromium_headless_shell-*")),
+            reverse=True,
+        )
         for cdir in chromium_dirs:
             for name in exe_names:
                 for p in cdir.rglob(name):
                     if p.is_file():
                         return p
+        return None
+
+    def get_browser_path(self) -> Optional[Path]:
+        """Return the path to the installed Chromium executable binary, or None."""
+        managed = self._find_managed_browser_path()
+        if managed is not None:
+            return managed
+
+        exe_names = self._exe_names()
 
         # Check default global Playwright paths if managed directory doesn't have it
         default_pw_paths = []
@@ -154,4 +171,6 @@ class BrowserManager:
 
     def get_browser_env(self) -> dict:
         """Return environment variables needed for Playwright to find browsers."""
-        return {"PLAYWRIGHT_BROWSERS_PATH": str(self.BROWSER_DIR)}
+        if self._find_managed_browser_path() is not None:
+            return {"PLAYWRIGHT_BROWSERS_PATH": str(self.BROWSER_DIR)}
+        return {}

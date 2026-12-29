@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 import urllib.request
 from urllib.error import URLError
 from urllib.request import Request, urlopen, build_opener, ProxyHandler
@@ -70,7 +70,7 @@ class BurpManager:
         self.ca_cert_path = self.tools_dir / "burp_cacert.pem"
         self._saved_env: Optional[Dict[str, Optional[str]]] = None
 
-    def detect_burp(self) -> Dict[str, any]:
+    def detect_burp(self) -> Dict[str, Any]:
         """Detect if Burp Suite executable is present on the machine."""
         # 1. Check known directories
         for p in COMMON_BURP_PATHS:
@@ -155,18 +155,19 @@ class BurpManager:
             if b"-----BEGIN CERTIFICATE-----" in raw_cert:
                 pem_content = raw_cert.decode("utf-8", errors="ignore")
             elif raw_cert.startswith((b"\x30\x82", b"\x30\x81", b"\x30\x83", b"\x30\x84")):
-                import ssl
                 try:
                     pem_content = ssl.DER_cert_to_PEM_cert(raw_cert)
-                except Exception:
-                    import base64
-                    b64 = base64.encodebytes(raw_cert).decode("ascii")
-                    pem_content = f"-----BEGIN CERTIFICATE-----\n{b64}-----END CERTIFICATE-----\n"
+                except Exception as exc:
+                    return False, f"Invalid DER certificate response from {cert_url}: {exc}"
             else:
                 return False, f"Invalid certificate response from {cert_url}: Not a valid X.509 DER/PEM certificate."
 
-            with open(self.ca_cert_path, "w", encoding="utf-8") as f:
-                f.write(pem_content)
+            if "-----BEGIN CERTIFICATE-----" not in pem_content or "-----END CERTIFICATE-----" not in pem_content:
+                return False, f"Invalid PEM certificate content received from {cert_url}."
+
+            self.tools_dir.mkdir(parents=True, exist_ok=True)
+            with open(self.ca_cert_path, "wb") as f:
+                f.write(pem_content.replace("\r\n", "\n").encode("utf-8"))
 
             return True, str(self.ca_cert_path)
 
@@ -207,6 +208,17 @@ class BurpManager:
         else:
             for var in self.ENV_PROXY_VARS:
                 os.environ.pop(var, None)
+
+    def __enter__(self) -> "BurpManager":
+        if self.is_proxy_running():
+            if not self.ca_cert_path.is_file():
+                self.fetch_ca_certificate()
+            self.set_environment_proxies(set_ca=self.ca_cert_path.is_file())
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self.unset_environment_proxies()
+        return False
 
     def download_installer(
         self,

@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Coroutine, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
@@ -29,14 +30,18 @@ _CRITICAL_PATHS = {
     ".hg/dirstate", ".bzr/readme",
     ".env", ".env.local", ".env.production", ".env.development", ".env.staging",
     ".env.backup", ".env.bak", ".env.old",
+    ".aws/credentials", "wp-config.php", "database.yml",
     "credentials.json", "id_rsa", "id_rsa.pub",
     "backup.zip", "backup.tar.gz", "backup.sql", "backup.sql.gz",
     "db.sql", "dump.sql", "database.sql", "site.zip",
+    "www.zip", "html.zip", "public.zip",
 }
 
 _HIGH_PATHS = {
     "phpinfo.php", "info.php", "test.php",
     "wp-config.php.bak", "wp-config.php.old",
+    ".aws/config", "application.yml", "application.properties",
+    "settings.py", "config.php", "config.js",
     "error.log", "access.log", "debug.log", "app.log",
     "actuator/env", "actuator/configprops",
     "admin", "admin/", "administrator", "administrator/",
@@ -436,9 +441,9 @@ def _get_severity(path: str) -> Severity:
     if clean in _LOW_PATHS:
         return Severity.LOW
     # Fallback heuristics
-    if any(p in clean for p in (".env", ".git/", "backup", "dump.sql", "id_rsa")):
+    if any(p in clean for p in (".env", ".git/", "backup", "dump.sql", "id_rsa", ".aws/credentials", "wp-config", "database.yml")):
         return Severity.CRITICAL
-    if any(p in clean for p in ("admin", "debug", "phpinfo", ".log", ".bak")):
+    if any(p in clean for p in ("admin", "debug", "phpinfo", ".log", ".bak", "application.yml", "application.properties", "settings.py", ".aws/config")):
         return Severity.HIGH
     if any(p in clean for p in ("swagger", "api-docs", "config.", "package.json")):
         return Severity.MEDIUM
@@ -457,7 +462,7 @@ def _get_description(path: str) -> str:
 def _get_remediation(path: str) -> str:
     """Get remediation advice for the discovered path."""
     clean = path.lstrip("/").lower()
-    if ".git" in clean:
+    if ".git/" in clean or clean.endswith("/.git") or clean == ".git":
         return "Remove the .git directory from the web root or block access via server configuration."
     if ".env" in clean:
         return "Move environment files outside the web root. Block access via server configuration."
@@ -492,20 +497,32 @@ class PathScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
 
-        wordlist = load_wordlist(self._settings.wordlist_path)
+        custom_wl = getattr(self._settings, "wordlist_path", "")
+        if custom_wl and not os.path.isfile(custom_wl):
+            self._log(f"WARNING: Custom wordlist not found: {custom_wl} — falling back to default wordlist")
+
+        profile = getattr(self._settings, "profile", "standard")
+        wordlist = load_wordlist(custom_wl, profile=profile)
         self._log(f"Loaded {len(wordlist)} paths to probe")
 
-        # Build base URL
+        # Build base URL (strip known web filename leaf like /index.php, keep directory/version subpaths like /app or /v1.0)
+        _web_leaf_exts = (
+            ".html", ".htm", ".php", ".asp", ".aspx", ".jsp", ".jspx",
+            ".cgi", ".pl", ".py", ".rb", ".do", ".action", ".cfm",
+            ".shtml", ".xhtml", ".xml", ".json", ".txt", ".js",
+        )
         parsed = urlparse(self._settings.url)
-        subpath = parsed.path.rstrip("/")
+        raw_path = parsed.path or ""
+        if raw_path and not raw_path.endswith("/"):
+            last_seg = raw_path.rsplit("/", 1)[-1]
+            if last_seg.lower().endswith(_web_leaf_exts):
+                raw_path = raw_path.rsplit("/", 1)[0]
+        subpath = raw_path.rstrip("/")
         base_url = f"{parsed.scheme}://{parsed.netloc}{subpath}"
 
         # Run async probing
         try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            found = loop.run_until_complete(self._probe_all(base_url, wordlist))
-            loop.close()
+            found = self._run_coro_sync(self._probe_all(base_url, wordlist))
         except Exception as exc:
             self._log(f"Path probing error: {exc}")
             found = []
@@ -568,8 +585,22 @@ class PathScanner(BaseScanner):
         """Probe all paths with baseline calibration to eliminate false positives."""
         found: List[Dict] = []
         sem = asyncio.Semaphore(10)
+        rate_lock = asyncio.Lock()
+        last_req = [0.0]
 
-        timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 10))
+        async def _pace() -> None:
+            delay = float(self._settings.delay or 0.0)
+            if delay <= 0:
+                return
+            async with rate_lock:
+                loop = asyncio.get_running_loop()
+                now = loop.time()
+                wait = delay - (now - last_req[0])
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                last_req[0] = loop.time()
+
+        timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
         connector = aiohttp.TCPConnector(ssl=False)
 
         proxy = self._get_proxy()
@@ -584,14 +615,14 @@ class PathScanner(BaseScanner):
         ) as session:
             # --- STEP 1: Baseline calibration ---
             # Fetch a known-bad URL to fingerprint the site's "not found" behavior
-            baseline = await self._get_baseline(session, base_url, proxy)
+            baseline = await self._get_baseline(session, base_url, proxy, pace_fn=_pace)
             self._log(f"Baseline: status={baseline['status']}, "
                       f"size={baseline['content_length']}, "
                       f"redirect={baseline.get('redirect_to', 'none')}")
 
             # --- STEP 2: Probe all paths ---
             tasks = [
-                self._probe_one(session, sem, base_url, path, proxy, baseline)
+                self._probe_one(session, sem, base_url, path, proxy, baseline, pace_fn=_pace)
                 for path in wordlist
             ]
             results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -603,7 +634,11 @@ class PathScanner(BaseScanner):
         return found
 
     async def _get_baseline(
-        self, session: aiohttp.ClientSession, base_url: str, proxy: Optional[str],
+        self,
+        session: aiohttp.ClientSession,
+        base_url: str,
+        proxy: Optional[str],
+        pace_fn: Optional[Callable[[], Coroutine]] = None,
     ) -> Dict:
         """Fetch a random non-existent path to calibrate the site's 404 behavior.
 
@@ -621,11 +656,21 @@ class PathScanner(BaseScanner):
             "redirect_to": "",
         }
         try:
+            if pace_fn is not None:
+                await pace_fn()
+            elif self._settings.delay > 0:
+                await asyncio.sleep(self._settings.delay)
             async with session.get(url, allow_redirects=False, proxy=proxy) as resp:
                 baseline["status"] = resp.status
                 body = await resp.read()
                 baseline["content_length"] = len(body)
                 baseline["body_hash"] = hashlib.md5(body[:4096]).hexdigest()
+                ct_b = (resp.headers.get("Content-Type", "") or "").lower()
+                baseline["content_type"] = ct_b
+                baseline["is_html"] = (
+                    "text/html" in ct_b
+                    or body.lstrip()[:256].lower().startswith((b"<!doctype", b"<html"))
+                )
                 if resp.status in (301, 302, 307, 308):
                     baseline["redirect_to"] = resp.headers.get("Location", "")
         except Exception:
@@ -633,13 +678,25 @@ class PathScanner(BaseScanner):
 
         # Also get the homepage fingerprint
         try:
+            if pace_fn is not None:
+                await pace_fn()
+            elif self._settings.delay > 0:
+                await asyncio.sleep(self._settings.delay)
             async with session.get(base_url + "/", allow_redirects=True, proxy=proxy) as resp:
                 body = await resp.read()
                 baseline["home_length"] = len(body)
                 baseline["home_hash"] = hashlib.md5(body[:4096]).hexdigest()
+                ct_h = (resp.headers.get("Content-Type", "") or "").lower()
+                baseline["home_content_type"] = ct_h
+                baseline["home_is_html"] = (
+                    "text/html" in ct_h
+                    or body.lstrip()[:256].lower().startswith((b"<!doctype", b"<html"))
+                )
         except Exception:
             baseline["home_length"] = 0
             baseline["home_hash"] = ""
+            baseline["home_content_type"] = ""
+            baseline["home_is_html"] = False
 
         return baseline
 
@@ -651,11 +708,14 @@ class PathScanner(BaseScanner):
         path: str,
         proxy: Optional[str],
         baseline: Dict,
+        pace_fn: Optional[Callable[[], Coroutine]] = None,
     ) -> Optional[Dict]:
         """Probe a single path with false-positive filtering."""
         import hashlib
         async with sem:
-            if self._settings.delay > 0:
+            if pace_fn is not None:
+                await pace_fn()
+            elif self._settings.delay > 0:
                 await asyncio.sleep(self._settings.delay)
             url = urljoin(base_url + "/", path.lstrip("/"))
             try:
@@ -689,39 +749,65 @@ class PathScanner(BaseScanner):
                         body_hash = hashlib.md5(body[:4096]).hexdigest()
                         ct = resp.headers.get("Content-Type", "")
 
-                        # Filter: same page as baseline (soft-404)
-                        if body_hash == baseline.get("body_hash"):
-                            return None
+                        clean = path.lstrip("/").lower()
+                        ct_lower = ct.lower()
+                        body_stripped = body.lstrip()
+                        body_head_lower = body_stripped[:256].lower()
+                        is_html_body = (
+                            "text/html" in ct_lower
+                            or body_head_lower.startswith((b"<!doctype", b"<html"))
+                        )
+                        is_git_internal = (
+                            ".git/" in clean or clean.endswith("/.git") or clean == ".git"
+                        )
+                        sensitive_data_exts = (
+                            ".env", ".sql", ".bak", ".backup", ".zip",
+                            ".tar.gz", ".tar", ".tgz", ".db", ".sqlite", ".yaml",
+                            ".yml", ".ini", ".conf", ".key", ".pem", ".log",
+                            ".json", ".xml", ".txt", ".old", ".properties",
+                            ".htaccess", ".htpasswd", ".npmrc", ".toml",
+                            "id_rsa", ".pub", ".lock", ".sum", ".gradle",
+                            ".gitignore", ".gitattributes", ".dockerignore", ".ds_store",
+                        )
+                        is_non_html_path = is_git_internal or any(ext in clean for ext in sensitive_data_exts)
+                        valid_non_html_resp = (
+                            is_non_html_path
+                            and not is_html_body
+                            and bool(body_stripped)
+                        )
+
+                        # Only filter against /random baseline when baseline itself is 200 (true soft-404)
+                        if baseline.get("status") == 200:
+                            if body_hash == baseline.get("body_hash"):
+                                return None
+                            bl = baseline.get("content_length", 0)
+                            if bl > 0 and abs(body_len - bl) < bl * 0.05:
+                                if not (baseline.get("is_html") and valid_non_html_resp):
+                                    return None
 
                         # Filter: same page as homepage (catch-all route)
                         if body_hash == baseline.get("home_hash"):
                             return None
 
-                        # Filter: similar size to baseline soft-404 (within 5%)
-                        bl = baseline.get("content_length", 0)
-                        if bl > 0 and abs(body_len - bl) < bl * 0.05:
-                            return None
-
                         # Filter: similar size to homepage (within 5%)
                         hl = baseline.get("home_length", 0)
                         if hl > 200 and abs(body_len - hl) < hl * 0.05:
-                            return None
+                            if not (baseline.get("home_is_html") and valid_non_html_resp):
+                                return None
 
-                        clean = path.lstrip("/").lower()
-                        ct_lower = ct.lower()
-
-                        # Filter: Reject HTML responses for binary/config/data paths (SPA catch-all 200 OK)
-                        sensitive_data_exts = (
-                            ".env", ".git", ".sql", ".bak", ".backup", ".zip",
-                            ".tar.gz", ".tar", ".tgz", ".db", ".sqlite", ".yaml",
-                            ".yml", ".ini", ".conf", ".key", ".pem", ".log"
-                        )
-                        if any(ext in clean for ext in sensitive_data_exts):
-                            if "text/html" in ct_lower:
+                        # Filter: Reject HTML responses for binary/config/data/key paths (SPA catch-all 200 OK)
+                        if is_non_html_path:
+                            if is_html_body:
                                 return None
                             if ".env" in clean and b"=" not in body:
                                 return None
-                            if ".git" in clean and not (b"ref: refs/" in body or b"[core]" in body or b"DIRC" in body):
+                            if clean.endswith(".json") and not body_stripped.startswith((b"{", b"[")):
+                                return None
+                            if clean.endswith(".xml") and not body_stripped.startswith(b"<"):
+                                return None
+                            if is_git_internal and not (
+                                b"ref: refs/" in body or b"[core]" in body or b"DIRC" in body
+                            ):
                                 return None
 
                         # Extra validation for admin/sensitive paths:
@@ -764,36 +850,65 @@ class PathScanner(BaseScanner):
 
     @staticmethod
     def _is_homepage_redirect(location: str, base_url: str) -> bool:
-        """Check if a redirect target is just the homepage or a generic catch-all."""
+        """Check if a redirect target is just the homepage, subpath root, or generic catch-all."""
         if not location:
             return False
-        loc_lower = location.lower().rstrip("/")
-        base_lower = base_url.lower().rstrip("/")
-        parsed = urlparse(location)
-        path = parsed.path.rstrip("/").lower()
+        parsed_base = urlparse(base_url)
+        resolved = urljoin(base_url.rstrip("/") + "/", location)
+        parsed_loc = urlparse(resolved)
 
-        # Redirect to root
-        if loc_lower == base_lower or path in ("", "/"):
+        base_path = parsed_base.path.rstrip("/").lower()
+        loc_path = parsed_loc.path.rstrip("/").lower()
+
+        # Redirect to root or subpath root (e.g. /app -> /app/)
+        if (
+            parsed_loc.scheme.lower() == parsed_base.scheme.lower()
+            and parsed_loc.netloc.lower() == parsed_base.netloc.lower()
+            and loc_path == base_path
+        ):
             return True
-        # Redirect to common catch-all pages
-        if path in ("/index", "/index.html", "/index.php", "/home", "/welcome",
-                     "/404", "/not-found", "/error"):
+        if loc_path in ("", "/"):
+            return True
+
+        # Redirect to common catch-all pages (either at root or under subpath)
+        catch_alls = ("/index", "/index.html", "/index.php", "/home", "/welcome",
+                      "/404", "/not-found", "/error")
+        if loc_path in catch_alls:
+            return True
+        if base_path and any(loc_path == base_path + ca for ca in catch_alls):
             return True
         return False
 
     @staticmethod
     def _looks_like_admin_page(body: bytes) -> bool:
-        """Verify a page actually contains admin/login content, not just homepage."""
+        """Verify a page actually contains admin/login form or title signals, not just navbar links."""
         try:
-            text = body[:8192].decode("utf-8", errors="ignore").lower()
+            text = body[:16384].decode("utf-8", errors="ignore").lower()
         except Exception:
             return False
-        # Must contain at least one strong admin/login indicator
-        admin_indicators = (
-            "login", "sign in", "username", "password", "authenticate",
-            "admin panel", "dashboard", "control panel", "cms", "management",
-            "log in", "email", "two-factor", "otp", "forgot password",
-            '<input type="password"', "type=\"password\"", "type='password'",
+
+        # Password input field is a definitive login/admin signal
+        if re.search(r"<input\b[^>]*\btype\s*=\s*['\"]?password\b", text):
+            return True
+
+        # Form with authentication fields/actions
+        has_form = "<form" in text
+        if has_form and any(tok in text for tok in (
+            "username", "password", "passwd", "authenticate", "two-factor", "otp"
+        )):
+            return True
+
+        # Explicit admin product/title indicators (avoid generic navbar words like login/dashboard/email)
+        strong_admin_markers = (
+            "admin panel", "control panel", "django administration",
+            "phpmyadmin", "adminer", "cpanel", "wp-login", "webmail",
         )
-        return any(ind in text for ind in admin_indicators)
+        if any(marker in text for marker in strong_admin_markers):
+            return True
+
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.S)
+        if title_match and any(w in title_match.group(1) for w in ("admin", "login", "sign in", "console", "dashboard")):
+            return True
+
+        return False
 

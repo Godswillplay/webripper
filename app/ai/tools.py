@@ -12,6 +12,7 @@ Enables the 4B/8B model to:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 
@@ -94,6 +96,7 @@ class AgentToolbox:
                 "parameters": {
                     "query": "Search query or keyword (e.g. 'nextjs server action', 'supabase anon key', 'spring boot actuator', 'cors', 'graphql')",
                     "tech_stack": "Optional technology filter (e.g. 'next.js', 'django', 'laravel', 'firebase', 'aws')",
+                    "limit": "Maximum number of records per dataset (default 4)",
                 },
             },
         ]
@@ -124,6 +127,7 @@ class AgentToolbox:
                 return self._tool_lookup_vulnerability_intelligence(
                     args.get("query", ""),
                     args.get("tech_stack"),
+                    args.get("limit", 4),
                 )
             else:
                 return f"Error: Unknown tool '{tool_name}'."
@@ -139,24 +143,35 @@ class AgentToolbox:
         if not file_path:
             return "Error: path is required."
 
-        # Prevent directory traversal outside output_dir
+        if any(ch in file_path for ch in ("*", "?", "[", "]")):
+            return "Error: Wildcards and glob patterns are not permitted in file path."
+
+        # Prevent directory traversal and symlink escapes outside output_dir
         try:
-            target = (self.output_dir / file_path).resolve()
-            if not target.is_relative_to(self.output_dir):
-                # Search strictly inside output_dir by basename
-                matches = [m for m in self.output_dir.rglob(Path(file_path).name) if m.is_file()]
-                if matches:
-                    target = matches[0]
-                else:
+            req_path = Path(file_path)
+            if req_path.is_absolute() or ".." in req_path.parts:
+                target = (self.output_dir / req_path).resolve()
+                if not target.is_relative_to(self.output_dir):
+                    return f"Error: Access denied. '{file_path}' is outside output directory."
+            else:
+                target = (self.output_dir / req_path).resolve()
+                if not target.is_relative_to(self.output_dir):
                     return f"Error: Access denied. '{file_path}' is outside output directory."
         except Exception as e:
             return f"Error resolving file path: {e}"
 
         if not target.is_file():
-            # Try finding by basename inside output_dir if not found
-            matches = [m for m in self.output_dir.rglob(Path(file_path).name) if m.is_file()]
-            if matches:
-                target = matches[0]
+            # Only search by exact filename when path was a simple relative name (no traversal)
+            if not req_path.is_absolute() and ".." not in req_path.parts:
+                target_name = req_path.name
+                matches = [
+                    m for m in self.output_dir.rglob("*")
+                    if m.name == target_name and m.is_file() and m.resolve().is_relative_to(self.output_dir)
+                ]
+                if matches:
+                    target = matches[0].resolve()
+                else:
+                    return f"Error: '{file_path}' is not a file."
             else:
                 return f"Error: '{file_path}' is not a file."
 
@@ -188,16 +203,27 @@ class AgentToolbox:
         except re.error as e:
             return f"Invalid regex query: {e}"
 
+        skip_exts = (
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".zip", ".exe", ".pdf",
+            ".woff", ".woff2", ".db", ".sqlite", ".sqlite3", ".wasm", ".ico",
+            ".mp4", ".mp3", ".bin", ".pyc", ".dll", ".so",
+        )
         count = 0
         for root, _, files in os.walk(self.output_dir):
             for file in files:
+                if count >= 15:
+                    break
                 if extension and not file.endswith(extension):
                     continue
-                # Skip binary extensions
-                if file.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".zip", ".exe", ".pdf", ".woff2")):
+                if file.lower().endswith(skip_exts):
                     continue
 
                 full_p = os.path.join(root, file)
+                try:
+                    if os.path.getsize(full_p) > 2 * 1024 * 1024:
+                        continue
+                except OSError:
+                    continue
                 rel_p = os.path.relpath(full_p, self.output_dir)
                 try:
                     with open(full_p, "r", encoding="utf-8", errors="ignore") as f:
@@ -264,24 +290,63 @@ class AgentToolbox:
         except Exception as exc:
             return f"Browser inspection error: {exc}"
 
+    @staticmethod
+    def _validate_http_url(url: str) -> Optional[str]:
+        """Validate http/https URL and block cloud metadata SSRF destinations. Returns error string or None."""
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return f"Error: Only http:// and https:// URLs are permitted (got '{url}')."
+        host = (parsed.hostname or "").strip().lower()
+        blocked_hosts = {
+            "169.254.169.254",
+            "metadata.google.internal",
+            "169.254.170.2",
+            "100.100.100.200",
+            "fd00:ec2::254",
+        }
+        if host in blocked_hosts:
+            return f"Error: Access to cloud metadata host '{host}' is blocked."
+        try:
+            ip_obj = ipaddress.ip_address(host)
+            if ip_obj.is_link_local:
+                return f"Error: Access to link-local IP '{host}' is blocked."
+        except ValueError:
+            pass
+        return None
+
     def _tool_http_probe(
         self,
         url: str,
         method: str = "GET",
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Any] = None,
         data: Optional[Any] = None,
     ) -> str:
         """Send an active HTTP probe request."""
         if not url:
             return "Error: url is required."
 
+        url_err = self._validate_http_url(url)
+        if url_err:
+            return url_err
+
         try:
-            req_headers = headers or {"User-Agent": "Mozilla/5.0 WebRipper-AI-Agent/5.0"}
+            if isinstance(headers, str):
+                try:
+                    parsed_hdrs = json.loads(headers)
+                    req_headers = dict(parsed_hdrs) if isinstance(parsed_hdrs, dict) else {}
+                except Exception:
+                    req_headers = {}
+            elif isinstance(headers, dict):
+                req_headers = dict(headers)
+            else:
+                req_headers = {}
+
+            req_headers.setdefault("User-Agent", "Mozilla/5.0 WebRipper-AI-Agent/5.0")
             payload = None
             if data:
                 if isinstance(data, dict):
                     payload = json.dumps(data).encode("utf-8")
-                    req_headers["Content-Type"] = "application/json"
+                    req_headers.setdefault("Content-Type", "application/json")
                 else:
                     payload = str(data).encode("utf-8")
 
@@ -299,13 +364,15 @@ class AgentToolbox:
 
             try:
                 if opener:
-                    resp = opener.open(req, timeout=15)
+                    with opener.open(req, timeout=15) as resp:
+                        status = resp.status
+                        resp_headers = dict(resp.headers)
+                        body = resp.read(2000).decode("utf-8", errors="ignore")
                 else:
-                    resp = urlopen(req, timeout=15, context=ssl_ctx)
-
-                status = resp.status
-                resp_headers = dict(resp.headers)
-                body = resp.read(2000).decode("utf-8", errors="ignore")
+                    with urlopen(req, timeout=15, context=ssl_ctx) as resp:
+                        status = resp.status
+                        resp_headers = dict(resp.headers)
+                        body = resp.read(2000).decode("utf-8", errors="ignore")
             except HTTPError as exc:
                 status = exc.code
                 resp_headers = dict(exc.headers)
@@ -369,7 +436,28 @@ class AgentToolbox:
         if not bin_path or not os.path.exists(bin_path):
             return f"Error: Tool '{tool}' is not installed or not found in PATH / WebRipper tools ({tools_base})."
 
-        parsed_args = shlex.split(args, posix=False) if args else []
+        if isinstance(args, list):
+            parsed_args = [str(a) for a in args if str(a).strip()]
+        elif isinstance(args, str) and args.strip():
+            try:
+                parsed_args = shlex.split(args, posix=True)
+            except ValueError as e:
+                return f"Error parsing tool arguments: {e}"
+        else:
+            parsed_args = []
+
+        dangerous_flags = {
+            "--os-shell", "--os-pwn", "--os-bof", "--os-smbrelay", "--sql-shell",
+            "--file-read", "--file-write", "--file-dest", "--script",
+            "-il", "-on", "-ox", "-og", "-oa",
+        }
+        for arg in parsed_args:
+            arg_low = arg.lower().split("=", 1)[0]
+            if arg_low in dangerous_flags:
+                return f"Error: Dangerous flag '{arg}' is blocked in autonomous tool execution."
+            if any(tok in arg for tok in ("&&", "||", ";", "`", "$(")):
+                return f"Error: Shell metacharacters are not permitted in tool arguments ('{arg}')."
+
         if tool == "sqlmap" and "--batch" not in parsed_args:
             parsed_args.append("--batch")
 
@@ -407,22 +495,40 @@ class AgentToolbox:
                 try:
                     with open(report_file, "r", encoding="utf-8") as f:
                         data = json.load(f)
+                    raw_findings: List[Dict[str, Any]] = []
+                    for scan in (data.get("scans") or []):
+                        if isinstance(scan, dict):
+                            raw_findings.extend(scan.get("findings") or [])
+                    if not raw_findings:
+                        raw_findings = list(data.get("all_findings") or [])
+                    if not raw_findings:
+                        raw_findings = list(data.get("findings") or [])
+
                     findings = []
-                    # Parse both "scans" and "all_findings"
-                    for scan in data.get("scans", []):
-                        for f in scan.get("findings", []):
-                            findings.append(f"[{f.get('severity', 'INFO').upper()}] {f.get('title', '')} ({f.get('category', '')}) - {f.get('description', '')[:120]}")
-                    if not findings:
-                        for f in data.get("all_findings", []):
-                            findings.append(f"[{f.get('severity', 'INFO').upper()}] {f.get('title', '')} ({f.get('category', '')}) - {f.get('description', '')[:120]}")
+                    for f in raw_findings:
+                        sev = str(f.get("severity") or "INFO").upper()
+                        title = str(f.get("title") or "")
+                        cat = str(f.get("category") or "")
+                        desc = str(f.get("description") or "")[:200]
+                        f_url = f.get("url") or f.get("file_path") or ""
+                        conf = str(f.get("confidence") or "POSSIBLE").upper()
+                        line = f"[{sev}] [{conf}] {title} ({cat})"
+                        if f_url:
+                            line += f" @ {f_url}"
+                        if desc:
+                            line += f" - {desc}"
+                        findings.append(line)
+
                     chains = []
-                    for c in data.get("attack_chains", []):
+                    for c in (data.get("attack_chains") or []):
                         chains.append(f"Attack Chain: {c.get('name', '')} (Severity: {c.get('severity', '')})")
+
+                    target_val = data.get("url") or data.get("target_url") or data.get("target") or "N/A"
                     return (
-                        f"Target: {data.get('url', 'N/A')}\n"
+                        f"Target: {target_val}\n"
                         f"Risk Score: {data.get('risk_score', 'N/A')}\n"
                         f"Total Findings: {len(findings)}\n"
-                        f"Top Findings:\n" + "\n".join(findings[:15]) + "\n\n"
+                        f"Top Findings:\n" + ("\n".join(findings[:20]) if findings else "None") + "\n\n"
                         f"Attack Chains:\n" + ("\n".join(chains) if chains else "None")
                     )
                 except Exception:
@@ -439,28 +545,64 @@ class AgentToolbox:
                 "Do NOT call 'run_security_tool' with empty arguments."
             )
 
-        findings = []
+        all_f = []
         for sr in getattr(report, "scan_results", []):
-            for f in sr.findings:
-                sev_val = f.severity.value if hasattr(f.severity, "value") else str(f.severity)
-                findings.append(f"[{sev_val.upper()}] {f.title} ({f.category}) - {f.description[:120]}")
+            all_f.extend(sr.findings)
+
+        sev_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+        findings = []
+        for f in all_f:
+            sev_val = (f.severity.value if hasattr(f.severity, "value") else str(f.severity)).upper()
+            sev_counts[sev_val] = sev_counts.get(sev_val, 0) + 1
+            conf_val = (f.confidence.value if hasattr(f.confidence, "value") else str(getattr(f, "confidence", "POSSIBLE"))).upper()
+            loc = getattr(f, "url", "") or getattr(f, "file_path", "")
+            meta = getattr(f, "metadata", {}) or {}
+            cwe = meta.get("cwe", "") if isinstance(meta, dict) else ""
+            entry = f"[{sev_val}] [{conf_val}] {f.title} ({f.category})"
+            if loc:
+                entry += f" @ {loc}"
+            if cwe:
+                entry += f" [{cwe}]"
+            if getattr(f, "description", ""):
+                entry += f" - {f.description[:200]}"
+            if getattr(f, "evidence", ""):
+                entry += f" | Evidence: {f.evidence[:120]}"
+            if getattr(f, "remediation", ""):
+                entry += f" | Remediation: {f.remediation[:120]}"
+            findings.append(entry)
 
         chains = []
         for c in getattr(report, "attack_chains", []):
             c_sev = c.severity.value if hasattr(c.severity, "value") else str(c.severity)
             chains.append(f"Attack Chain: {c.name} (Severity: {c_sev}) - Steps: {len(c.steps)}")
 
+        target_url = getattr(report, "url", "") or "N/A"
+        risk_score = getattr(report, "risk_score", "N/A")
         return (
-            f"Total Findings: {len(findings)}\n"
-            f"Top Findings:\n" + "\n".join(findings[:12]) + "\n\n"
+            f"Target: {target_url}\n"
+            f"Risk Score: {risk_score}\n"
+            f"Total Findings: {len(findings)} "
+            f"(Critical: {sev_counts['CRITICAL']}, High: {sev_counts['HIGH']}, "
+            f"Medium: {sev_counts['MEDIUM']}, Low: {sev_counts['LOW']}, Info: {sev_counts['INFO']})\n"
+            f"Top Findings:\n" + ("\n".join(findings[:20]) if findings else "None") + "\n\n"
             f"Attack Chains:\n" + ("\n".join(chains) if chains else "None")
         )
 
-    def _tool_lookup_vulnerability_intelligence(self, query: str = "", tech_stack: Optional[str] = None) -> str:
+    def _tool_lookup_vulnerability_intelligence(
+        self,
+        query: str = "",
+        tech_stack: Optional[str] = None,
+        limit: int = 4,
+    ) -> str:
         """Query offline bug bounty vulnerability scenario intelligence database across 30,000+ entries."""
         try:
             from ..intelligence.engine import ScenarioEngine
             engine = ScenarioEngine()
+
+            try:
+                limit_int = max(1, min(50, int(limit)))
+            except (ValueError, TypeError):
+                limit_int = 4
 
             search_term = query or (tech_stack or "")
             if not search_term:
@@ -469,18 +611,18 @@ class AgentToolbox:
             recipes = []
             if query and tech_stack:
                 tech_list = [t.strip() for t in tech_stack.split(",") if t.strip()]
-                recipes = engine.search(query, tech_filter=tech_list, limit=4)
+                recipes = engine.search(query, tech_filter=tech_list, limit=limit_int)
             elif tech_stack:
                 tech_list = [t.strip() for t in tech_stack.split(",") if t.strip()]
-                recipes = engine.find_scenarios_for_tech(tech_list, limit=4)
+                recipes = engine.find_scenarios_for_tech(tech_list, limit=limit_int)
             elif query:
-                recipes = engine.search(query, limit=4)
+                recipes = engine.search(query, limit=limit_int)
 
             # Query real-world datasets: Nuclei, PortSwigger, HackerOne reports, CISA KEV
-            nuclei_matches = engine.search_nuclei(search_term, limit=3)
-            ps_matches = engine.search_portswigger(search_term, limit=2)
-            h1_reports = engine.search_hackerone(search_term, limit=3)
-            cisa_kevs = engine.search_cisa_kev(search_term, limit=3)
+            nuclei_matches = engine.search_nuclei(search_term, limit=limit_int)
+            ps_matches = engine.search_portswigger(search_term, limit=max(2, min(limit_int, 10)))
+            h1_reports = engine.search_hackerone(search_term, limit=limit_int)
+            cisa_kevs = engine.search_cisa_kev(search_term, limit=limit_int)
 
             total_found = len(recipes) + len(nuclei_matches) + len(ps_matches) + len(h1_reports) + len(cisa_kevs)
             if total_found == 0:
@@ -528,10 +670,12 @@ class AgentToolbox:
                 out.append("\n--- Real-World HackerOne Disclosed Reports ---")
                 for h1 in h1_reports:
                     payout = f"${h1['bounty']:,.0f}" if h1['bounty'] > 0 else "Disclosed / VDP"
+                    raw_link = str(h1.get('link') or '').strip()
+                    full_link = raw_link if raw_link.startswith(("http://", "https://")) else f"https://{raw_link}"
                     out.append(
                         f"\n[HACKERONE] {h1['title']}\n"
                         f"Program: {h1['program']} | Bounty: {payout} | Vulnerability: {h1['vuln_type']} ({h1['cwe']})\n"
-                        f"Link: https://{h1['link']}"
+                        f"Link: {full_link}"
                     )
 
             if cisa_kevs:

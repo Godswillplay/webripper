@@ -347,10 +347,13 @@ class RipReport:
             "end_time": self.end_time,
             "settings": self.settings,
             "pages_crawled": self.pages_crawled,
+            "pages": list(self.pages),
             "total_downloaded": self.total_downloaded,
             "total_failed": self.total_failed,
             "total_size": self.total_size,
             "total_size_human": _format_size(self.total_size),
+            "unreachable": self.unreachable,
+            "errors": list(self.errors),
             "summary": summary,
             "captured_requests": self.captured_requests,
             "files": [f.to_dict() for f in self.files],
@@ -380,7 +383,9 @@ class Finding:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if hasattr(self.confidence, "value"):
+        if self.confidence is None:
+            self.confidence = "POSSIBLE"
+        elif hasattr(self.confidence, "value"):
             self.confidence = str(self.confidence.value)
         elif not isinstance(self.confidence, str):
             self.confidence = str(self.confidence)
@@ -392,9 +397,11 @@ class Finding:
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "confidence":
-            if hasattr(value, "value"):
+            if value is None:
+                value = "POSSIBLE"
+            elif hasattr(value, "value"):
                 value = str(value.value)
-            elif value is not None and not isinstance(value, str):
+            elif not isinstance(value, str):
                 value = str(value)
         elif name == "severity":
             if isinstance(value, str):
@@ -563,7 +570,9 @@ class AttackChain:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if hasattr(self.confidence, "value"):
+        if self.confidence is None:
+            self.confidence = "POSSIBLE"
+        elif hasattr(self.confidence, "value"):
             self.confidence = str(self.confidence.value)
         elif not isinstance(self.confidence, str):
             self.confidence = str(self.confidence)
@@ -575,9 +584,11 @@ class AttackChain:
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "confidence":
-            if hasattr(value, "value"):
+            if value is None:
+                value = "POSSIBLE"
+            elif hasattr(value, "value"):
                 value = str(value.value)
-            elif value is not None and not isinstance(value, str):
+            elif not isinstance(value, str):
                 value = str(value)
         elif name == "severity":
             if isinstance(value, str):

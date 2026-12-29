@@ -592,17 +592,28 @@ class VulnScanner(BaseScanner):
             max_line_size=131072,
             max_field_size=131072,
         ) as session:
+            delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
             sem = asyncio.Semaphore(5)  # Conservative to avoid overwhelming target
 
-            for i, target in enumerate(targets):
+            async def _run_target(i: int, target: Dict) -> None:
                 if i % 10 == 0:
                     self._log(f"  Testing {i+1}/{len(targets)}: {target['param']}@{target['base_url'][:50]}")
+                baseline_cache: Dict[str, Tuple[int, Dict[str, str], str, str]] = {}
+                async with sem:
+                    await self._test_xss(session, None, target, proxy)
+                    await self._test_sqli(session, None, target, proxy, baseline_cache=baseline_cache)
+                    await self._test_lfi(session, None, target, proxy)
+                    await self._test_ssrf(session, None, target, proxy, baseline_cache=baseline_cache)
+                    await self._test_redirect(session, None, target, proxy)
 
-                await self._test_xss(session, sem, target, proxy)
-                await self._test_sqli(session, sem, target, proxy)
-                await self._test_lfi(session, sem, target, proxy)
-                await self._test_ssrf(session, sem, target, proxy)
-                await self._test_redirect(session, sem, target, proxy)
+            if delay > 0 or len(targets) <= 1:
+                for i, target in enumerate(targets):
+                    await _run_target(i, target)
+            else:
+                await asyncio.gather(
+                    *(_run_target(i, target) for i, target in enumerate(targets)),
+                    return_exceptions=True,
+                )
 
     async def _dispatch_target_probe(
         self,
@@ -649,6 +660,23 @@ class VulnScanner(BaseScanner):
     # XSS Testing
     # ------------------------------------------------------------------
 
+    async def _get_baseline(
+        self,
+        session: aiohttp.ClientSession,
+        target: Dict,
+        proxy: Optional[str],
+        baseline_cache: Optional[Dict[str, Tuple[int, Dict[str, str], str, str]]] = None,
+    ) -> Tuple[int, Dict[str, str], str, str]:
+        """Fetch or reuse cached baseline response for a target across checks."""
+        if baseline_cache is not None and "baseline" in baseline_cache:
+            return baseline_cache["baseline"]
+        result = await self._dispatch_target_probe(
+            session, target, target.get("original", ""), proxy, allow_redirects=True,
+        )
+        if baseline_cache is not None:
+            baseline_cache["baseline"] = result
+        return result
+
     async def _test_xss(self, session, sem, target, proxy) -> None:
         """Test for reflected XSS by injecting payloads and checking reflection.
 
@@ -660,7 +688,8 @@ class VulnScanner(BaseScanner):
         stored_canary = f"wrsxss{secrets.token_hex(6)}" if is_stored_candidate else ""
         stored_recorded = False
 
-        async with sem:
+        async def _body() -> None:
+            nonlocal stored_recorded
             for idx, payload in enumerate(_XSS_PAYLOADS):
                 probe_canary = _XSS_CANARY
                 probe_payload = payload
@@ -751,17 +780,23 @@ class VulnScanner(BaseScanner):
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     continue
 
+        if sem is not None:
+            async with sem:
+                await _body()
+        else:
+            await _body()
+
     # ------------------------------------------------------------------
     # SQL Injection Testing
     # ------------------------------------------------------------------
 
-    async def _test_sqli(self, session, sem, target, proxy) -> None:
+    async def _test_sqli(self, session, sem, target, proxy, baseline_cache=None) -> None:
         """Test for SQL injection by detecting error messages and boolean differences."""
-        async with sem:
+        async def _body() -> None:
             orig_val = target.get("original", "") or "1"
             try:
-                baseline_status, _, baseline_body, _ = await self._dispatch_target_probe(
-                    session, target, target.get("original", ""), proxy, allow_redirects=True,
+                baseline_status, _, baseline_body, _ = await self._get_baseline(
+                    session, target, proxy, baseline_cache=baseline_cache,
                 )
                 baseline_len = len(baseline_body)
             except Exception:
@@ -832,23 +867,20 @@ class VulnScanner(BaseScanner):
                     )
                     false_len = len(false_body)
 
-                    true_sim = difflib.SequenceMatcher(None, baseline_body[:2000], true_body[:2000]).ratio()
-                    false_sim = difflib.SequenceMatcher(None, baseline_body[:2000], false_body[:2000]).ratio()
-
                     true_matches = (
                         true_status == baseline_status
-                        and (
-                            abs(true_len - baseline_len) <= max(20, int(baseline_len * 0.1))
-                            and true_sim >= 0.80
-                        )
+                        and abs(true_len - baseline_len) <= max(20, int(baseline_len * 0.1))
+                        and difflib.SequenceMatcher(None, baseline_body[:2000], true_body[:2000]).ratio() >= 0.80
                     )
+                    if not true_matches:
+                        continue
                     false_diverges = (
                         false_status != baseline_status
                         or abs(false_len - baseline_len) > max(20, int(baseline_len * 0.2))
-                        or false_sim < 0.75
+                        or difflib.SequenceMatcher(None, baseline_body[:2000], false_body[:2000]).ratio() < 0.75
                     )
 
-                    if true_matches and false_diverges:
+                    if false_diverges:
                         self._add_finding(Finding(
                             severity=Severity.HIGH,
                             category="vulns",
@@ -884,6 +916,12 @@ class VulnScanner(BaseScanner):
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     continue
 
+        if sem is not None:
+            async with sem:
+                await _body()
+        else:
+            await _body()
+
     # ------------------------------------------------------------------
     # LFI Testing
     # ------------------------------------------------------------------
@@ -897,7 +935,7 @@ class VulnScanner(BaseScanner):
         if not any(fp in param_lower for fp in file_params):
             return
 
-        async with sem:
+        async def _body() -> None:
             for payload, signature in _LFI_PAYLOADS:
                 try:
                     status, _, body, url = await self._dispatch_target_probe(
@@ -937,11 +975,17 @@ class VulnScanner(BaseScanner):
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     continue
 
+        if sem is not None:
+            async with sem:
+                await _body()
+        else:
+            await _body()
+
     # ------------------------------------------------------------------
     # SSRF Testing
     # ------------------------------------------------------------------
 
-    async def _test_ssrf(self, session, sem, target, proxy) -> None:
+    async def _test_ssrf(self, session, sem, target, proxy, baseline_cache=None) -> None:
         """Test for Server-Side Request Forgery."""
         param_lower = target["param"].lower()
         url_params = ("url", "uri", "link", "href", "src", "redirect", "next",
@@ -950,11 +994,11 @@ class VulnScanner(BaseScanner):
         if not any(up in param_lower for up in url_params):
             return
 
-        async with sem:
+        async def _body() -> None:
             orig_body_lower = ""
             try:
-                _, _, orig_body, _ = await self._dispatch_target_probe(
-                    session, target, target.get("original", ""), proxy, allow_redirects=True,
+                _, _, orig_body, _ = await self._get_baseline(
+                    session, target, proxy, baseline_cache=baseline_cache,
                 )
                 orig_body_lower = orig_body.lower()
             except Exception:
@@ -1014,6 +1058,12 @@ class VulnScanner(BaseScanner):
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     continue
 
+        if sem is not None:
+            async with sem:
+                await _body()
+        else:
+            await _body()
+
     # ------------------------------------------------------------------
     # Open Redirect Testing
     # ------------------------------------------------------------------
@@ -1027,7 +1077,7 @@ class VulnScanner(BaseScanner):
         if not any(rp in param_lower for rp in redirect_params):
             return
 
-        async with sem:
+        async def _body() -> None:
             for payload in _REDIRECT_PAYLOADS:
                 try:
                     status, resp_headers, _, url = await self._dispatch_target_probe(
@@ -1068,3 +1118,9 @@ class VulnScanner(BaseScanner):
                             return
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     continue
+
+        if sem is not None:
+            async with sem:
+                await _body()
+        else:
+            await _body()

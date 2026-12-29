@@ -213,9 +213,20 @@ class CORSScanner(BaseScanner):
                         if isinstance(lp, dict) and lp.get("url"):
                             _consider_candidate(lp["url"])
 
-        # 3. Direct JS/HTML route extraction (works even without EndpointScanner)
-        for js_path in self._extract_paths_from_files():
-            _consider_candidate(js_path, force_priority=any(h in js_path.lower() for h in _API_HINTS))
+        # 3. Direct JS/HTML route extraction (skip redundant re-scan if EndpointScanner already ran)
+        has_endpoint_results = bool(
+            self._recon
+            and hasattr(self._recon, "scan_results")
+            and any(
+                (getattr(sr, "scanner_name", "") or "").lower() == "endpoints"
+                and isinstance(getattr(sr, "metadata", None), dict)
+                and "total_unique_endpoints" in sr.metadata
+                for sr in self._recon.scan_results
+            )
+        )
+        if not has_endpoint_results:
+            for js_path in self._extract_paths_from_files():
+                _consider_candidate(js_path, force_priority=any(h in js_path.lower() for h in _API_HINTS))
 
         # 4. Crawled files & pages
         files = getattr(self._report, "files", None) or getattr(self._report, "downloaded_files", None) or []
@@ -285,10 +296,7 @@ class CORSScanner(BaseScanner):
             max_line_size=131072,
             max_field_size=131072,
         ) as session:
-            for idx, test_url in enumerate(urls_to_test):
-                if idx > 0 and delay > 0:
-                    await asyncio.sleep(delay)
-
+            async def _probe_url(test_url: str) -> None:
                 # Test 1: Arbitrary origin reflection (also checks wildcard + credentials)
                 arbitrary_matched = await self._test_origin(
                     session, test_url, "https://evil-attacker.com", proxy, host_lower, probe_type="arbitrary"
@@ -303,7 +311,7 @@ class CORSScanner(BaseScanner):
 
                 # Short-circuit subdomain/prefix tests if arbitrary Origin is already reflected
                 if arbitrary_matched:
-                    continue
+                    return
 
                 # Test 3: Subdomain of target
                 if delay > 0:
@@ -318,6 +326,20 @@ class CORSScanner(BaseScanner):
                 await self._test_origin(
                     session, test_url, f"{effective_scheme}://{host_lower}.evil.com", proxy, host_lower, probe_type="prefix"
                 )
+
+            if delay > 0 or len(urls_to_test) <= 1:
+                for idx, test_url in enumerate(urls_to_test):
+                    if idx > 0 and delay > 0:
+                        await asyncio.sleep(delay)
+                    await _probe_url(test_url)
+            else:
+                sem = asyncio.Semaphore(min(6, len(urls_to_test)))
+
+                async def _bounded_probe(test_url: str) -> None:
+                    async with sem:
+                        await _probe_url(test_url)
+
+                await asyncio.gather(*(_bounded_probe(u) for u in urls_to_test), return_exceptions=True)
 
     async def _fetch_baseline_acao(
         self,

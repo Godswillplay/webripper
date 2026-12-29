@@ -542,9 +542,9 @@ def _looks_like_route_path(path: str) -> bool:
         return False
     path_only = path.split("?", 1)[0].split("#", 1)[0]
     path_lower = path_only.lower()
-    if any(path_lower.startswith(pref) for pref in _IGNORED_PATH_PREFIXES):
+    if path_lower.startswith(_IGNORED_PATH_PREFIXES):
         return False
-    if any(path_lower.endswith(ext) for ext in _STATIC_ASSET_EXTS):
+    if path_lower.endswith(_STATIC_ASSET_EXTS):
         return False
     if _RE_DATE_ONLY_PATH.match(path_only):
         return False
@@ -1162,6 +1162,7 @@ class EndpointScanner(BaseScanner):
         self,
         urls: Optional[List[str]] = None,
         max_endpoints: int = 30,
+        options_only_urls: Optional[Set[str]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """Boundedly fetch discovered in-scope endpoints and parse forms, links, JSON keys, and Allow verbs."""
         target_urls: List[str] = []
@@ -1189,15 +1190,22 @@ class EndpointScanner(BaseScanner):
             return {}
 
         try:
-            return self._run_coro_sync(self._fetch_and_parse_async(target_urls))
+            return self._run_coro_sync(
+                self._fetch_and_parse_async(target_urls, options_only_urls=options_only_urls)
+            )
         except Exception as exc:
             self._log(f"Discovered-endpoint fetch error: {exc}")
             return {}
 
-    async def _fetch_and_parse_async(self, urls: List[str]) -> Dict[str, Dict[str, Any]]:
+    async def _fetch_and_parse_async(
+        self,
+        urls: List[str],
+        options_only_urls: Optional[Set[str]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
         """Async implementation of bounded endpoint fetching and response parsing."""
         import aiohttp
 
+        opt_only = options_only_urls or set()
         results: Dict[str, Dict[str, Any]] = {}
         timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
         timeout = aiohttp.ClientTimeout(total=timeout_val)
@@ -1214,11 +1222,9 @@ class EndpointScanner(BaseScanner):
             max_line_size=131072,
             max_field_size=131072,
         ) as session:
-            for idx, url in enumerate(urls):
+            async def _fetch_one(url: str) -> None:
                 if not self._is_in_scope_url(url):
-                    continue
-                if idx > 0 and delay > 0:
-                    await asyncio.sleep(delay)
+                    return
                 parsed_resp: Dict[str, Any] = {
                     "forms": [],
                     "link_params": [],
@@ -1229,12 +1235,27 @@ class EndpointScanner(BaseScanner):
                     "status_code": 0,
                     "content_type": "",
                 }
+                if url in opt_only or url.rstrip("/") in opt_only:
+                    # Already downloaded locally: skip redundant GET and only probe OPTIONS Allow header
+                    try:
+                        async with session.options(url, allow_redirects=False, proxy=proxy) as opt_resp:
+                            parsed_resp["status_code"] = opt_resp.status
+                            opt_hdrs = {k: v for k, v in opt_resp.headers.items()}
+                            for verb in extract_allowed_methods(opt_hdrs):
+                                if verb not in parsed_resp["allowed_methods"]:
+                                    parsed_resp["allowed_methods"].append(verb)
+                    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                        return
+                    if parsed_resp["allowed_methods"]:
+                        results[url] = parsed_resp
+                    return
+
                 try:
                     async with session.get(url, allow_redirects=True, proxy=proxy) as resp:
                         parsed_resp["status_code"] = resp.status
                         final_url = str(resp.url)
                         if not self._is_in_scope_url(final_url):
-                            continue
+                            return
                         resp_hdrs = {k: v for k, v in resp.headers.items()}
                         ct = resp.headers.get("Content-Type", "") or ""
                         parsed_resp["content_type"] = ct
@@ -1252,7 +1273,7 @@ class EndpointScanner(BaseScanner):
                         else:
                             parsed_resp["allowed_methods"] = extract_allowed_methods(resp_hdrs)
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-                    continue
+                    return
 
                 # Optional safe OPTIONS verb probe for resource/profile-like endpoints
                 # when no write verb was discovered yet.
@@ -1274,6 +1295,20 @@ class EndpointScanner(BaseScanner):
                         pass
 
                 results[url] = parsed_resp
+
+            if delay > 0 or len(urls) <= 1:
+                for idx, url in enumerate(urls):
+                    if idx > 0 and delay > 0:
+                        await asyncio.sleep(delay)
+                    await _fetch_one(url)
+            else:
+                sem = asyncio.Semaphore(min(6, len(urls)))
+
+                async def _bounded_fetch(url: str) -> None:
+                    async with sem:
+                        await _fetch_one(url)
+
+                await asyncio.gather(*(_bounded_fetch(u) for u in urls), return_exceptions=True)
 
         return results
 
@@ -1574,12 +1609,40 @@ class EndpointScanner(BaseScanner):
 
         # Optional bounded fetch & parse of discovered endpoints (disabled by default for offline callers)
         if self._fetch_discovered_enabled and endpoints:
-            candidate_urls = [
-                info["full_url"]
-                for info in endpoints.values()
-                if info.get("full_url", "").startswith(("http://", "https://"))
-            ]
-            fetched_map = self.fetch_and_parse_endpoints(candidate_urls)
+            downloaded_urls: Set[str] = set()
+            for fr in all_files:
+                fr_url = (getattr(fr, "url", "") or "").split("#", 1)[0]
+                if not fr_url:
+                    continue
+                fr_status = int(getattr(fr, "status", 0) or 0)
+                fr_lp = getattr(fr, "local_path", "") or ""
+                if (fr_status == 0 or 200 <= fr_status < 300) and fr_lp and os.path.isfile(fr_lp):
+                    downloaded_urls.add(fr_url)
+                    downloaded_urls.add(fr_url.rstrip("/"))
+            candidate_urls: List[str] = []
+            options_only_urls: Set[str] = set()
+            for info in endpoints.values():
+                full_u = info.get("full_url", "")
+                if not full_u.startswith(("http://", "https://")):
+                    continue
+                norm_u = full_u.split("#", 1)[0]
+                if norm_u in downloaded_urls or norm_u.rstrip("/") in downloaded_urls:
+                    # Preserve safe OPTIONS verb discovery without re-GETting already-downloaded content
+                    has_write = bool(
+                        (info.get("methods", set()) | info.get("allowed_methods", set())) & _WRITE_HTTP_VERBS
+                    )
+                    path_lower = (urlparse(norm_u).path or "").lower()
+                    if not has_write and any(tok in path_lower for tok in _UPDATE_VERB_PROBE_HINTS):
+                        options_only_urls.add(norm_u)
+                        options_only_urls.add(norm_u.rstrip("/"))
+                        candidate_urls.append(full_u)
+                    continue
+                candidate_urls.append(full_u)
+            fetched_map = (
+                self.fetch_and_parse_endpoints(candidate_urls, options_only_urls=options_only_urls)
+                if candidate_urls
+                else {}
+            )
             for fetched_url, parsed_info in fetched_map.items():
                 pf_u = urlparse(fetched_url)
                 fk = pf_u.path or "/"

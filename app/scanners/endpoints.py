@@ -21,6 +21,7 @@ from ..bundle_discovery import (
     well_known_candidates)
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
+from ..urlutil import clean_extracted_url
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +538,11 @@ def extract_link_query_params(
     seen: Set[str] = set()
     for href in raw_hrefs:
         if href.lower().startswith(("javascript:", "mailto:", "data:", "#")):
+            continue
+        # JSON-escaped hrefs (\"https://...\") recover to the real
+        # (usually external) URL; quote/scheme-in-path garbage drops.
+        href = clean_extracted_url(href)
+        if not href:
             continue
         resolved = urljoin(page_url, href) if page_url else href
         if resolved.startswith(("http://", "https://")) and is_in_scope_fn is not None and not is_in_scope_fn(resolved):

@@ -43,6 +43,7 @@ from urllib.parse import (
 
 import aiohttp
 from .ledger import aiohttp_trace_configs
+from .urlutil import clean_extracted_url
 from bs4 import BeautifulSoup
 
 from .models import (
@@ -176,7 +177,10 @@ def _normalize_url(url: str, base: str) -> Optional[str]:
     """Resolve *url* against *base*, strip fragments, normalize ports & paths, return absolute URL or None."""
     if not url:
         return None
-    url = url.strip()
+    # Recover JSON-escaped hrefs (\"https://...\") and reject
+    # extraction garbage (quotes / scheme-in-path) instead of
+    # fetching it as a same-origin route.
+    url = clean_extracted_url(url)
     if not url or url.startswith("#"):
         return None
 

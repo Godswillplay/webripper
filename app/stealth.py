@@ -523,7 +523,14 @@ class AutoThrottle:
                     penalty = max(curr * BLOCK_BACKOFF_FACTOR, 2.0)
                 new_delay = max(curr, penalty)
         elif not ok:
-            new_delay = max(new_delay, curr * 1.5, 1.0)
+            # Path-level errors (400/500 on one route) are not domain
+            # rate-limiting: a handful of 500s must not exponentially
+            # pace every later request to the domain (measured: 11
+            # garbage-link 500s on Juice Shop /api/Products/ drove the
+            # delay to the 30s cap and serialized crawl+download).
+            # Bounded nudge only; 403/429/503 above keep full backoff,
+            # and latency/operator floor still apply via new_delay.
+            new_delay = max(new_delay, min(max(curr * 1.5, 0.25), 1.0))
 
         new_delay = min(max(new_delay, floor), self.max_delay)
         self._delays[domain] = new_delay

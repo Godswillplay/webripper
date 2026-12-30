@@ -216,17 +216,32 @@ class RipperWorker(threading.Thread):
             targets = [t.strip() for t in self.settings.multi_targets if t.strip()]
             # Seeded multi-URL mode: origin-passive work is shared
             # across same-origin targets instead of rescanned per URL.
-            self._shared_origin_dedup = len(targets) > 1 or bool(
-                getattr(self.settings, "url", "")
-                and targets
-                and self.settings.url not in targets)
+            # The CLI loops --urls with a fresh worker per target and
+            # passes one SeededRunState through settings; without
+            # adopting it here the dedup/caches never engage via CLI.
+            seeded_state = getattr(self.settings, "_seeded_run_state", None)
+            self._shared_origin_dedup = seeded_state is not None or \
+                len(targets) > 1 or bool(
+                    getattr(self.settings, "url", "")
+                    and targets
+                    and self.settings.url not in targets)
             # Seeded request economy: shared crawl/surface/candidate
             # caches across same-origin seeded URLs (opt-out flag).
             self._perf_cache = None
             if self._shared_origin_dedup and getattr(
                     self.settings, "seeded_perf_cache", True):
                 from .perf_cache import SeededPerfCache
-                self._perf_cache = SeededPerfCache()
+                if seeded_state is not None:
+                    if seeded_state.perf_cache is None:
+                        seeded_state.perf_cache = SeededPerfCache()
+                    self._perf_cache = seeded_state.perf_cache
+                else:
+                    self._perf_cache = SeededPerfCache()
+            if seeded_state is not None:
+                self._origin_passive_done = \
+                    seeded_state.origin_passive_done
+                self._origin_passive_skipped = \
+                    seeded_state.origin_passive_skipped
             if not targets:
                 targets = [self.settings.url] if self.settings.url else []
             elif self.settings.url and self.settings.url not in targets:

@@ -2033,13 +2033,21 @@ def run_cli(args: Optional[List[str]] = None) -> int:
     worst_exit_code = 0
     _EXIT_CODE_PRIORITY = {2: 60, 3: 50, 5: 40, 4: 30, 6: 20, 1: 10, 0: 0}
 
+    # One seeded-run state for the whole --urls loop: shared crawl
+    # surface, scanner memo/candidate caches and origin-passive dedup
+    # across targets (fresh worker per target would reset them).
+    seeded_state = None
+    if len(targets) > 1:
+        from .perf_cache import SeededRunState
+        seeded_state = SeededRunState()
+
     for i, url in enumerate(targets, 1):
         if len(targets) > 1 and not opts.quiet:
             print(_bold(f"\n{'='*60}"))
             print(_bold(f"  Target {i}/{len(targets)}: {_redact_url_for_display(url)}"))
             print(_bold(f"{'='*60}"))
 
-        exit_code = _scan_target(url, opts, target_index=i, total_targets=len(targets))
+        exit_code = _scan_target(url, opts, target_index=i, total_targets=len(targets), seeded_state=seeded_state)
         # Prioritize non-zero exit codes: 2 (Critical/High) > 3 (Unreachable) > 5 (WAF) > 4 (RateLimit) > 1 (Error) > 0
         if _EXIT_CODE_PRIORITY.get(exit_code, 0) > _EXIT_CODE_PRIORITY.get(worst_exit_code, 0):
             worst_exit_code = exit_code
@@ -2350,8 +2358,12 @@ def _execute_plan_file(plan_path: str, overrides: Optional[Any] = None) -> int:
     targets = [plan.target] + [t for t in plan.targets if t != plan.target]
     worst_exit_code = 0
     _EXIT_CODE_PRIORITY = {2: 60, 3: 50, 5: 40, 4: 30, 6: 20, 1: 10, 0: 0}
+    seeded_state = None
+    if len(targets) > 1:
+        from .perf_cache import SeededRunState
+        seeded_state = SeededRunState()
     for i, url in enumerate(targets, 1):
-        rc = _scan_target(url, plan_opts, target_index=i, total_targets=len(targets), auth_manager=auth_mgr)
+        rc = _scan_target(url, plan_opts, target_index=i, total_targets=len(targets), auth_manager=auth_mgr, seeded_state=seeded_state)
         if _EXIT_CODE_PRIORITY.get(rc, 0) > _EXIT_CODE_PRIORITY.get(worst_exit_code, 0):
             worst_exit_code = rc
     return worst_exit_code
@@ -3690,6 +3702,7 @@ def _scan_target(
     target_index: int = 1,
     total_targets: int = 1,
     auth_manager: Optional[Any] = None,
+    seeded_state: Optional[Any] = None,
 ) -> int:
     """Scan a single target. Returns semantic exit code."""
     try:
@@ -3961,6 +3974,9 @@ def _scan_target(
     if getattr(opts, "user_agent", ""):
         settings_kwargs["user_agent"] = opts.user_agent
     settings = RipperSettings(**settings_kwargs)
+    if seeded_state is not None:
+        # Shared across this run's seeded targets; worker adopts it.
+        settings._seeded_run_state = seeded_state
 
     _cleanup_warn = _cleanup_dry_run_warning(
         bool(getattr(opts, "live_cleanup", False)),

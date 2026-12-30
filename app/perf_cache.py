@@ -189,6 +189,30 @@ def settings_input_fingerprint(settings: Any) -> str:
     return _hash_parts(parts)
 
 
+class SeededRunState:
+    """State shared across the per-target workers of one seeded run.
+
+    The CLI loops ``--urls`` targets with a fresh worker (and fresh
+    settings) per URL, so worker-local dedup state never survived to
+    the next seeded URL and the caches below never engaged via the
+    CLI. One SeededRunState is created per multi-target CLI run and
+    handed to every target's worker via ``settings._seeded_run_state``.
+    """
+
+    def __init__(self) -> None:
+        self.perf_cache: Optional["SeededPerfCache"] = None
+        self.origin_passive_done: Dict[str, Set[str]] = {}
+        self.origin_passive_skipped: Dict[str, int] = {}
+
+    # Settings are deepcopied per seeded target; the shared state
+    # must stay the same object or sharing silently breaks.
+    def __copy__(self) -> "SeededRunState":
+        return self
+
+    def __deepcopy__(self, memo: Any) -> "SeededRunState":
+        return self
+
+
 class SeededPerfCache:
     """Per-run shared state for seeded multi-target mode."""
 

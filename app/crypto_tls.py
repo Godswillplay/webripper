@@ -22,10 +22,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import ipaddress
+import math
 import re
+import socket
+import ssl
+import time
+import urllib.parse
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .models import Finding, ScanResult, Severity
 
@@ -36,6 +42,15 @@ _MAX_SOURCE_CHARS = 2_000_000
 _MAX_SOURCE_LINES = 100_000
 _MAX_LINE_CHARS = 8192
 _MAX_POSTURE_ITEMS = 1000
+_MAX_BATCH_GCD_MODULI = 4096
+_MAX_MODULUS_BITS = 16384
+_LIVE_PROTOCOLS: Tuple[str, ...] = (
+    "TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1.0", "SSLv3",
+)
+_LIVE_WEAK_CIPHER_PROBES: Tuple[str, ...] = (
+    "RC4-SHA", "DES-CBC3-SHA", "NULL-SHA", "EXP-RC4-MD5",
+    "ADH-AES128-SHA", "AES128-SHA",
+)
 _MULTI_PART_SUFFIXES = {
     "co.uk", "gov.uk", "ac.uk", "org.uk", "com.au", "net.au", "co.nz",
     "com.br", "co.jp", "co.in", "com.cn", "co.za", "com.mx", "co.kr",
@@ -140,12 +155,47 @@ _SIG_OIDS = {
     "1.2.840.10045.4.3.3": "ecdsa-with-SHA384",
     "1.2.840.10045.4.3.4": "ecdsa-with-SHA512",
     "1.3.101.112": "Ed25519", "1.3.101.113": "Ed448",
+    # NIST FIPS 204 (ML-DSA) & FIPS 205 (SLH-DSA)
+    "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
+    "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+    "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+    "2.16.840.1.101.3.4.3.20": "SLH-DSA-SHA2-128s",
+    "2.16.840.1.101.3.4.3.21": "SLH-DSA-SHA2-128f",
+    "2.16.840.1.101.3.4.3.22": "SLH-DSA-SHA2-192s",
+    "2.16.840.1.101.3.4.3.23": "SLH-DSA-SHA2-192f",
+    "2.16.840.1.101.3.4.3.24": "SLH-DSA-SHA2-256s",
+    "2.16.840.1.101.3.4.3.25": "SLH-DSA-SHA2-256f",
+    "2.16.840.1.101.3.4.3.26": "SLH-DSA-SHAKE-128s",
+    "2.16.840.1.101.3.4.3.27": "SLH-DSA-SHAKE-128f",
+    "2.16.840.1.101.3.4.3.28": "SLH-DSA-SHAKE-192s",
+    "2.16.840.1.101.3.4.3.29": "SLH-DSA-SHAKE-192f",
+    "2.16.840.1.101.3.4.3.30": "SLH-DSA-SHAKE-256s",
+    "2.16.840.1.101.3.4.3.31": "SLH-DSA-SHAKE-256f",
 }
 _KEY_OIDS = {
     "1.2.840.113549.1.1.1": "RSA", "1.2.840.113549.1.1.10": "RSA-PSS",
     "1.2.840.10045.2.1": "EC", "1.2.840.10040.4.1": "DSA",
     "1.3.101.112": "Ed25519", "1.3.101.113": "Ed448",
     "1.3.101.110": "X25519", "1.3.101.111": "X448",
+    # NIST FIPS 203 (ML-KEM), FIPS 204 (ML-DSA) & FIPS 205 (SLH-DSA)
+    "2.16.840.1.101.3.4.4.1": "ML-KEM-512",
+    "2.16.840.1.101.3.4.4.2": "ML-KEM-768",
+    "2.16.840.1.101.3.4.4.3": "ML-KEM-1024",
+    "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
+    "2.16.840.1.101.3.4.3.18": "ML-DSA-65",
+    "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+    "2.16.840.1.101.3.4.3.20": "SLH-DSA-SHA2-128s",
+    "2.16.840.1.101.3.4.3.21": "SLH-DSA-SHA2-128f",
+    "2.16.840.1.101.3.4.3.22": "SLH-DSA-SHA2-192s",
+    "2.16.840.1.101.3.4.3.23": "SLH-DSA-SHA2-192f",
+    "2.16.840.1.101.3.4.3.24": "SLH-DSA-SHA2-256s",
+    "2.16.840.1.101.3.4.3.25": "SLH-DSA-SHA2-256f",
+    "2.16.840.1.101.3.4.3.26": "SLH-DSA-SHAKE-128s",
+    "2.16.840.1.101.3.4.3.27": "SLH-DSA-SHAKE-128f",
+    "2.16.840.1.101.3.4.3.28": "SLH-DSA-SHAKE-192s",
+    "2.16.840.1.101.3.4.3.29": "SLH-DSA-SHAKE-192f",
+    "2.16.840.1.101.3.4.3.30": "SLH-DSA-SHAKE-256s",
+    "2.16.840.1.101.3.4.3.31": "SLH-DSA-SHAKE-256f",
 }
 _CURVE_OIDS = {
     "1.2.840.10045.3.1.1": "secp192r1", "1.3.132.0.33": "secp224r1",
@@ -281,14 +331,21 @@ def parse_der_certificate(der: bytes) -> Dict[str, Any]:
     key_oid, key_params = _alg_oid(spki[0][1]) if spki else ("", None)
     key_alg = _KEY_OIDS.get(key_oid, key_oid)
     public_key: Dict[str, Any] = {"algorithm": key_alg}
+    rsa_modulus: Optional[int] = None
+    rsa_exponent: Optional[int] = None
     if len(spki) > 1 and spki[1][1]:
         bit_string = spki[1][1][1:]  # drop unused-bits byte
         if key_alg in ("RSA", "RSA-PSS"):
             try:
                 _t, rsa_body, _e = _read_tlv(bit_string, 0)
-                modulus = _children(rsa_body)[0][1].lstrip(b"\x00")
+                rsa_fields = _children(rsa_body)
+                modulus = rsa_fields[0][1].lstrip(b"\x00")
                 public_key["bits"] = (len(modulus) - 1) * 8 + modulus[0].bit_length() \
                     if modulus else 0
+                if modulus:
+                    rsa_modulus = int.from_bytes(modulus, "big")
+                if len(rsa_fields) > 1 and rsa_fields[1][1]:
+                    rsa_exponent = int.from_bytes(rsa_fields[1][1], "big")
             except (_DerError, IndexError):
                 pass
         elif key_alg == "EC":
@@ -315,6 +372,10 @@ def parse_der_certificate(der: bytes) -> Dict[str, Any]:
         "tbs_signature_algorithm": _SIG_OIDS.get(tbs_sig_oid, tbs_sig_oid),
         "public_key": public_key, "san_dns": [], "san_ip": [],
     }
+    if rsa_modulus is not None:
+        cert["rsa_modulus"] = rsa_modulus
+    if rsa_exponent is not None:
+        cert["rsa_exponent"] = rsa_exponent
     for f_tag, f_body in tbs[idx + 6:]:
         if f_tag == 0xA3:
             seq = _children(f_body)
@@ -444,6 +505,15 @@ def _normalise_cert(raw: Any) -> Dict[str, Any]:
     if "curve" not in pk and raw.get("curve"):
         pk["curve"] = raw["curve"]
     cert["public_key"] = pk
+    raw_mod = (raw.get("rsa_modulus") if "rsa_modulus" in raw
+               else raw.get("modulus", raw.get("n")))
+    if raw_mod is None and isinstance(raw.get("public_key"), dict):
+        raw_mod = raw["public_key"].get("modulus", raw["public_key"].get("n"))
+    if raw_mod is None and isinstance(raw.get("publicKey"), dict):
+        raw_mod = raw["publicKey"].get("modulus", raw["publicKey"].get("n"))
+    parsed_mod = _parse_modulus(raw_mod)
+    if parsed_mod is not None:
+        cert["rsa_modulus"] = parsed_mod
     if "is_ca" not in cert:
         bc = raw.get("basic_constraints") or raw.get("basicConstraints")
         if isinstance(bc, dict):
@@ -1365,6 +1435,954 @@ def analyze_source_crypto(source: str, filename: str = "") -> List[Finding]:
 
 
 # ---------------------------------------------------------------------------
+# Batch-GCD: shared RSA prime factor & duplicate modulus detection (offline)
+# ---------------------------------------------------------------------------
+
+def _parse_modulus(value: Any) -> Optional[int]:
+    """Parse an RSA modulus into a bounded positive integer (> 1)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        n = value
+    elif isinstance(value, (bytes, bytearray)):
+        raw = bytes(value).lstrip(b"\x00")
+        if not raw:
+            return None
+        n = int.from_bytes(raw, "big")
+    elif isinstance(value, str):
+        text = re.sub(r"[\s:_]", "", value.strip())
+        if not text:
+            return None
+        try:
+            if text.lower().startswith("0x"):
+                n = int(text, 16)
+            elif re.fullmatch(r"[0-9]+", text):
+                n = int(text, 10)
+            elif re.fullmatch(r"[0-9a-fA-F]+", text):
+                n = int(text, 16)
+            else:
+                return None
+        except ValueError:
+            return None
+    else:
+        return None
+    if n <= 1 or n.bit_length() > _MAX_MODULUS_BITS:
+        return None
+    return n
+
+
+def extract_rsa_modulus(raw: Any) -> Optional[int]:
+    """Extract a bounded RSA modulus integer from DER, PEM, or cert dict."""
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return _parse_modulus(parse_der_certificate(bytes(raw)).get("rsa_modulus"))
+        except ValueError:
+            return None
+    if isinstance(raw, str):
+        parsed = parse_pem_certificates(raw)
+        if not parsed:
+            return None
+        return _parse_modulus(parsed[0].get("rsa_modulus"))
+    if not isinstance(raw, dict):
+        return None
+    for key in ("rsa_modulus", "modulus", "n"):
+        if key in raw:
+            mod = _parse_modulus(raw.get(key))
+            if mod is not None:
+                return mod
+    for pk_key in ("public_key", "publicKey"):
+        pk = raw.get(pk_key)
+        if isinstance(pk, dict):
+            for key in ("modulus", "n"):
+                if key in pk:
+                    mod = _parse_modulus(pk.get(key))
+                    if mod is not None:
+                        return mod
+    return None
+
+
+def batch_gcd(moduli: Sequence[Any]) -> List[int]:
+    """Compute ``gcd(n_i, prod_{j != i} n_j)`` via product/remainder trees.
+
+    Clean-room implementation of Bernstein's batch-GCD algorithm (used by
+    Heninger et al. to detect weak/shared RSA primes across certificate
+    populations).  Returns a list aligned with ``moduli`` where invalid or
+    non-positive entries yield ``1``.  Bounded by ``_MAX_BATCH_GCD_MODULI``
+    and ``_MAX_MODULUS_BITS``.
+    """
+    items = list(moduli or [])[:_MAX_BATCH_GCD_MODULI]
+    if not items:
+        return []
+    out = [1] * len(items)
+    valid_indices: List[int] = []
+    valid_vals: List[int] = []
+    for idx, val in enumerate(items):
+        n = _parse_modulus(val)
+        if n is not None:
+            valid_indices.append(idx)
+            valid_vals.append(n)
+    if len(valid_vals) < 2:
+        return out
+
+    # Product tree (bottom-up)
+    tree: List[List[int]] = [valid_vals]
+    while len(tree[-1]) > 1:
+        prev = tree[-1]
+        level: List[int] = []
+        for i in range(0, len(prev), 2):
+            if i + 1 < len(prev):
+                level.append(prev[i] * prev[i + 1])
+            else:
+                level.append(prev[i])
+        tree.append(level)
+
+    # Remainder tree (top-down): parent_rem mod (node ** 2)
+    rems = tree[-1]
+    for level_idx in range(len(tree) - 2, -1, -1):
+        nodes = tree[level_idx]
+        next_rems: List[int] = []
+        for i, node in enumerate(nodes):
+            parent_rem = rems[i // 2]
+            next_rems.append(parent_rem % (node * node))
+        rems = next_rems
+
+    for pos, orig_idx in enumerate(valid_indices):
+        n = valid_vals[pos]
+        g = math.gcd(n, rems[pos] // n)
+        out[orig_idx] = g
+    return out
+
+
+def _modulus_digest(n: int) -> str:
+    length = max(1, (n.bit_length() + 7) // 8)
+    return hashlib.sha256(n.to_bytes(length, "big")).hexdigest()[:16]
+
+
+def analyze_rsa_batch_gcd(certificates: Sequence[Any]) -> List[Finding]:
+    """Detect shared RSA prime factors and reused moduli across certificates.
+
+    Never includes raw prime factors in finding evidence; reports factor
+    bit lengths, truncated SHA-256 modulus digests, and peer labels only.
+    Exact duplicate certificates (same subject, issuer, serial and modulus)
+    are ignored so repeated bundle entries do not cause false positives.
+    """
+    entries: List[Dict[str, Any]] = []
+    for raw in list(certificates or [])[:_MAX_BATCH_GCD_MODULI]:
+        if isinstance(raw, str) and "BEGIN CERTIFICATE" in raw:
+            for c in parse_pem_certificates(raw):
+                mod = extract_rsa_modulus(c)
+                if mod is not None:
+                    entries.append({
+                        "modulus": mod,
+                        "subject": c.get("subject", ""),
+                        "issuer": c.get("issuer", ""),
+                        "serial": c.get("serial"),
+                        "label": _cn(c.get("subject", "")) or c.get("subject", "") or "certificate",
+                    })
+            continue
+        try:
+            cert = _normalise_cert(raw)
+        except ValueError:
+            continue
+        mod = extract_rsa_modulus(cert)
+        if mod is None:
+            continue
+        entries.append({
+            "modulus": mod,
+            "subject": cert.get("subject", ""),
+            "issuer": cert.get("issuer", ""),
+            "serial": cert.get("serial"),
+            "label": _cn(cert.get("subject", "")) or cert.get("subject", "") or "certificate",
+        })
+    if len(entries) < 2:
+        return []
+
+    moduli = [e["modulus"] for e in entries]
+    gcds = batch_gcd(moduli)
+    flagged_indices = [i for i, g in enumerate(gcds) if g > 1]
+    if not flagged_indices:
+        return []
+
+    out: List[Finding] = []
+    shared_peers: Dict[int, List[Tuple[str, int]]] = {}
+    dup_peers: Dict[int, List[str]] = {}
+    for pos_a in range(len(flagged_indices)):
+        i = flagged_indices[pos_a]
+        ni = entries[i]["modulus"]
+        id_i = (entries[i]["subject"], entries[i]["issuer"], entries[i]["serial"])
+        for pos_b in range(pos_a + 1, len(flagged_indices)):
+            j = flagged_indices[pos_b]
+            nj = entries[j]["modulus"]
+            if ni == nj:
+                id_j = (entries[j]["subject"], entries[j]["issuer"], entries[j]["serial"])
+                if id_i != id_j:
+                    dup_peers.setdefault(i, []).append(entries[j]["label"])
+                    dup_peers.setdefault(j, []).append(entries[i]["label"])
+                continue
+            g = math.gcd(ni, nj)
+            if 1 < g < min(ni, nj):
+                shared_peers.setdefault(i, []).append((entries[j]["label"], g.bit_length()))
+                shared_peers.setdefault(j, []).append((entries[i]["label"], g.bit_length()))
+
+    for idx in sorted(shared_peers):
+        entry = entries[idx]
+        peers = shared_peers[idx]
+        peer_names = sorted({p[0] for p in peers})
+        factor_bits = max(p[1] for p in peers)
+        digest = _modulus_digest(entry["modulus"])
+        out.append(_finding(
+            "cert-rsa-shared-prime", Severity.CRITICAL,
+            f"RSA modulus shares a prime factor (batch-GCD): {entry['label']}",
+            "Two distinct RSA certificates share a non-trivial prime factor "
+            "(detected via batch-GCD), allowing private key recovery from "
+            "public certificates alone (CWE-330/CWE-326).",
+            evidence=(
+                f"subject={entry['label']} modulus_sha256={digest} "
+                f"factor_bits={factor_bits} shared_with={','.join(peer_names[:5])}"
+            ),
+            remediation=(
+                "Revoke affected certificates immediately, fix CSPRNG/entropy "
+                "seeding during key generation, and reissue with fresh keys "
+                "(prefer Ed25519/ECDSA P-256 or RSA >=2048)."
+            ),
+            cwe="CWE-330", confidence="LIKELY",
+            extra={
+                "check_id": "cert-rsa-shared-prime",
+                "cert_subject": entry["subject"],
+                "modulus_sha256": digest,
+                "factor_bits": factor_bits,
+                "shared_with": peer_names,
+            },
+        ))
+
+    for idx in sorted(dup_peers):
+        if idx in shared_peers:
+            continue
+        entry = entries[idx]
+        peer_names = sorted(set(dup_peers[idx]))
+        digest = _modulus_digest(entry["modulus"])
+        out.append(_finding(
+            "cert-rsa-duplicate-modulus", Severity.MEDIUM,
+            f"RSA modulus reused across distinct certificates: {entry['label']}",
+            "Distinct certificates share the exact same RSA modulus/public "
+            "key, expanding blast radius if a single key is compromised.",
+            evidence=(
+                f"subject={entry['label']} modulus_sha256={digest} "
+                f"reused_with={','.join(peer_names[:5])}"
+            ),
+            remediation=(
+                "Generate a unique key pair per certificate/service and rotate "
+                "the shared key."
+            ),
+            cwe="CWE-326", confidence="LIKELY",
+            extra={
+                "check_id": "cert-rsa-duplicate-modulus",
+                "cert_subject": entry["subject"],
+                "modulus_sha256": digest,
+                "reused_with": peer_names,
+            },
+        ))
+    return _dedupe(out)
+
+
+# ---------------------------------------------------------------------------
+# PQC (Post-Quantum Cryptography) inventory & readiness (CBOM-style, offline)
+# ---------------------------------------------------------------------------
+
+_PQC_SAFE_TOKENS = (
+    "ml-kem", "mlkem", "kyber", "ml-dsa", "mldsa", "dilithium",
+    "slh-dsa", "slhdsa", "sphincs", "fn-dsa", "fndsa", "falcon",
+    "frodokem", "mceliece", "classic-mceliece", "hqc", "bike",
+)
+_PQC_CLASSICAL_ASYM = (
+    "rsa", "dsa", "dh", "ffdhe", "ecdsa", "ecdh", "ecdhe", "ec",
+    "ed25519", "ed448", "x25519", "x448",
+    "secp256r1", "prime256v1", "p-256", "secp384r1", "p-384",
+    "secp521r1", "p-521", "secp256k1",
+)
+_PQC_BROKEN_TOKENS = (
+    "rc4", "arc4", "des", "3des", "des-cbc3", "null", "exp", "export",
+    "md2", "md4", "md5", "sha1", "sha-1", "secp192", "secp224",
+    "prime192", "sslv2", "sslv3",
+)
+_PQC_SOURCE_PATTERNS: Tuple[Tuple[str, str, str], ...] = (
+    (r"\b(?:ML[-_]?KEM|Kyber)\w*\b", "pqc-safe", "ML-KEM/Kyber"),
+    (r"\b(?:ML[-_]?DSA|Dilithium|SLH[-_]?DSA|SPHINCS\+?)\w*\b", "pqc-safe", "PQC-signature"),
+    (r"\b(?:X25519MLKEM768|SecP256r1MLKEM768|SecP384r1MLKEM1024|X25519Kyber768Draft00)\b", "pqc-hybrid", "Hybrid-KEX"),
+    (r"\b(?:RSA\.generate|RSAPrivateKey|rsa\.GenerateKey)\b", "quantum-vulnerable", "RSA"),
+    (r"\b(?:ecdsa|ECDSA|SECP256R1|SECP384R1|Ed25519|X25519)\b", "quantum-vulnerable", "ECC"),
+    (r"\b(?:AES[-_]?256|ChaCha20)\b", "quantum-resistant", "Symmetric-256"),
+    (r"\b(?:AES[-_]?128)\b", "transitional", "Symmetric-128"),
+)
+
+
+def _classify_pqc_group(name: str) -> Tuple[str, bool, str]:
+    """Return ``(status, is_draft, recommendation)`` for a TLS group/curve."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return "unknown", False, "Verify TLS key-exchange group."
+    is_draft = "draft" in low or "kyber" in low
+    has_pqc = any(tok in low for tok in ("mlkem", "ml-kem", "kyber", "frodokem", "sntrup", "hqc", "bike"))
+    has_classical = any(tok in low for tok in ("x25519", "x448", "secp", "p256", "p384", "p521", "p-256", "p-384", "p-521", "ffdhe"))
+    if has_pqc and has_classical:
+        rec = (
+            "Migrate from draft hybrid group to standardized X25519MLKEM768 / SecP256r1MLKEM768."
+            if is_draft else "Hybrid post-quantum key exchange active."
+        )
+        return "pqc-hybrid", is_draft, rec
+    if has_pqc:
+        return "pqc-safe", is_draft, "Post-quantum KEM active."
+    if any(b in low for b in ("secp192", "secp224", "prime192")):
+        return "broken", False, "Replace weak curve with X25519MLKEM768 (or at least X25519/P-256)."
+    if any(c in low for c in _PQC_CLASSICAL_ASYM):
+        return (
+            "quantum-vulnerable", False,
+            "Enable hybrid post-quantum key exchange (e.g., X25519MLKEM768) to mitigate Harvest-Now-Decrypt-Later risk.",
+        )
+    return "unknown", False, "Review key-exchange group against NIST FIPS 203."
+
+
+def _classify_pqc_asymmetric(name: str) -> Tuple[str, str]:
+    """Return ``(status, recommendation)`` for a cert key or signature algorithm."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return "unknown", "Verify algorithm."
+    if any(b in low for b in ("md2", "md4", "md5", "sha1", "sha-1")):
+        return "broken", "Replace broken digest/signature immediately (migrate to SHA-256+/ML-DSA)."
+    if any(tok in low for tok in _PQC_SAFE_TOKENS):
+        return "pqc-safe", "NIST post-quantum algorithm in use."
+    if any(tok in low for tok in _PQC_CLASSICAL_ASYM):
+        return (
+            "quantum-vulnerable",
+            "Plan migration to NIST FIPS 204 (ML-DSA) or FIPS 205 (SLH-DSA) / hybrid certificates.",
+        )
+    return "unknown", "Review algorithm for post-quantum readiness."
+
+
+def _classify_pqc_cipher(name: str) -> Tuple[str, str]:
+    """Return ``(status, recommendation)`` for a TLS cipher suite."""
+    raw = str(name or "").strip()
+    upper = raw.upper()
+    if not upper:
+        return "unknown", "Verify cipher suite."
+    if any(tok in upper for tok in ("RC4", "ARC4", "DES-CBC3", "3DES", "NULL", "EXP-", "EXPORT", "MD5")):
+        return "broken", "Disable broken cipher immediately; use TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256."
+    if re.search(r"(?<![A-Z0-9])DES(?![A-Z0-9])", upper):
+        return "broken", "Disable DES immediately."
+    if "SHA384" in upper or "SHA512" in upper or "AES_256" in upper or "AES256" in upper or "CHACHA20" in upper:
+        return "quantum-resistant", "Symmetric >=256-bit security resists Grover's algorithm."
+    if "AES_128" in upper or "AES128" in upper or "SHA256" in upper:
+        return "transitional", "Upgrade to AES-256-GCM-SHA384 or ChaCha20-Poly1305 for long-term Grover margin (CNSA 2.0)."
+    return "unknown", "Review cipher suite strength."
+
+
+def build_pqc_inventory(
+    certificates: Optional[Sequence[Any]] = None,
+    tls: Optional[Dict[str, Any]] = None,
+    sources: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Build a CBOM-style post-quantum cryptography inventory over supplied data."""
+    assets: List[Dict[str, Any]] = []
+
+    def add_asset(component: str, location: str, algorithm: str, status: str,
+                  recommendation: str, *, detail: str = "", draft: bool = False) -> None:
+        hndl = status in ("quantum-vulnerable", "broken") and component in (
+            "tls_kex", "certificate_key", "source_crypto",
+        )
+        risk = {
+            "broken": "critical",
+            "quantum-vulnerable": "high" if component == "tls_kex" else "medium",
+            "transitional": "low",
+            "pqc-hybrid": "low" if draft else "none",
+            "quantum-resistant": "none",
+            "pqc-safe": "none",
+        }.get(status, "unknown")
+        assets.append({
+            "component": component,
+            "location": location,
+            "algorithm": algorithm,
+            "detail": detail,
+            "pqc_status": status,
+            "draft": draft,
+            "risk": risk,
+            "hndl_risk": hndl,
+            "recommendation": recommendation,
+        })
+
+    # 1. Certificates
+    for raw in list(certificates or [])[:_MAX_CERTIFICATES]:
+        if isinstance(raw, str) and "BEGIN CERTIFICATE" in raw:
+            parsed_list = parse_pem_certificates(raw)
+        else:
+            try:
+                parsed_list = [_normalise_cert(raw)]
+            except ValueError:
+                continue
+        for cert in parsed_list:
+            loc = _cn(cert.get("subject", "")) or cert.get("subject", "") or "certificate"
+            pk = cert.get("public_key") or {}
+            alg = str(pk.get("algorithm") or "")
+            bits = pk.get("bits")
+            curve = str(pk.get("curve") or "")
+            if alg:
+                status, rec = _classify_pqc_asymmetric(curve or alg)
+                detail = f"bits={bits}" if bits else (curve or "")
+                add_asset("certificate_key", loc, alg, status, rec, detail=detail)
+            sig = str(cert.get("signature_algorithm") or "")
+            if sig:
+                status, rec = _classify_pqc_asymmetric(sig)
+                add_asset("certificate_signature", loc, sig, status, rec)
+
+    # 2. TLS posture (groups/curves + cipher suites)
+    tls_data = tls if isinstance(tls, dict) else {}
+    groups = list(tls_data.get("groups") or tls_data.get("supported_groups") or [])
+    for c in list(tls_data.get("curves") or []):
+        if c not in groups:
+            groups.append(c)
+    for grp in groups[:_MAX_POSTURE_ITEMS]:
+        status, is_draft, rec = _classify_pqc_group(str(grp))
+        add_asset("tls_kex", "tls", str(grp), status, rec,
+                  detail="draft-hybrid" if is_draft else "", draft=is_draft)
+
+    raw_ciphers = list(tls_data.get("ciphers") or tls_data.get("cipher_suites") or [])
+    if tls_data.get("cipher"):
+        c_val = tls_data["cipher"]
+        raw_ciphers.append(c_val[0] if isinstance(c_val, (list, tuple)) else c_val)
+    seen_ciphers = set()
+    for entry in raw_ciphers[:_MAX_POSTURE_ITEMS]:
+        cname = str(entry.get("name") or entry.get("cipher") or "") if isinstance(entry, dict) else str(entry)
+        if not cname or cname in seen_ciphers:
+            continue
+        seen_ciphers.add(cname)
+        status, rec = _classify_pqc_cipher(cname)
+        add_asset("tls_cipher", "tls", cname, status, rec)
+
+    # 3. Source code inventory
+    for filename, text in list((sources or {}).items())[:200]:
+        body = (text or "")[:_MAX_SOURCE_CHARS]
+        seen_src = set()
+        for pat, status, label in _PQC_SOURCE_PATTERNS:
+            for m in re.finditer(pat, body):
+                tok = m.group(0)
+                key = (label, tok)
+                if key in seen_src:
+                    continue
+                seen_src.add(key)
+                is_draft = "draft" in tok.lower() or "kyber" in tok.lower()
+                rec = {
+                    "pqc-safe": "Post-quantum primitive referenced.",
+                    "pqc-hybrid": "Migrate draft hybrid to standardized ML-KEM hybrid." if is_draft else "Hybrid PQC primitive referenced.",
+                    "quantum-vulnerable": "Plan crypto-agility migration away from classical asymmetric primitive.",
+                    "quantum-resistant": "256-bit symmetric primitive resists Grover's algorithm.",
+                    "transitional": "Prefer 256-bit symmetric keys for long-term quantum margin.",
+                }.get(status, "")
+                add_asset("source_crypto", filename, tok, status, rec,
+                          detail=label, draft=is_draft)
+
+    counts = {
+        "total": len(assets),
+        "pqc_safe": 0,
+        "pqc_hybrid": 0,
+        "quantum_resistant": 0,
+        "transitional": 0,
+        "quantum_vulnerable": 0,
+        "broken": 0,
+        "unknown": 0,
+    }
+    weights = {
+        "pqc-safe": 100,
+        "pqc-hybrid": 100,
+        "quantum-resistant": 90,
+        "transitional": 60,
+        "quantum-vulnerable": 20,
+        "broken": 0,
+        "unknown": 50,
+    }
+    score_sum = 0
+    for a in assets:
+        st = a["pqc_status"]
+        key = st.replace("-", "_")
+        if key in counts:
+            counts[key] += 1
+        w = 80 if (st == "pqc-hybrid" and a.get("draft")) else weights.get(st, 50)
+        score_sum += w
+    readiness_score = round(score_sum / len(assets)) if assets else 0
+    has_pqc = (counts["pqc_safe"] + counts["pqc_hybrid"]) > 0
+    pqc_ready = bool(
+        has_pqc
+        and counts["quantum_vulnerable"] == 0
+        and counts["broken"] == 0
+        and counts["transitional"] == 0
+    )
+    if pqc_ready:
+        tier = "pqc-ready"
+    elif counts["broken"] > 0 or (assets and readiness_score < 30):
+        tier = "critical-exposure"
+    elif readiness_score >= 60 and has_pqc:
+        tier = "hybrid-transitioning"
+    else:
+        tier = "classical-legacy"
+    counts["readiness_score"] = readiness_score
+    counts["readiness_tier"] = tier
+    return {
+        "assets": assets,
+        "summary": counts,
+        "quantum_vulnerable_count": counts["quantum_vulnerable"],
+        "pqc_ready": pqc_ready,
+        "metadata": {"schema": "webripper-pqc-inventory/v1", "tier": "observed"},
+    }
+
+
+def analyze_pqc_readiness(
+    certificates: Optional[Sequence[Any]] = None,
+    tls: Optional[Dict[str, Any]] = None,
+    sources: Optional[Dict[str, str]] = None,
+    emit_findings: bool = False,
+) -> Tuple[Dict[str, Any], List[Finding]]:
+    """Build PQC inventory and optionally emit readiness findings.
+
+    When ``emit_findings`` is False, returns only the inventory dict and an
+    empty findings list so classical clean-controls keep zero false positives.
+    """
+    inv = build_pqc_inventory(certificates=certificates, tls=tls, sources=sources)
+    if not emit_findings:
+        return inv, []
+
+    findings: List[Finding] = []
+    has_kex_group = False
+    has_pqc_group = False
+    for asset in inv["assets"]:
+        comp = asset["component"]
+        st = asset["pqc_status"]
+        alg = asset["algorithm"]
+        loc = asset["location"]
+        if comp == "tls_kex":
+            has_kex_group = True
+            if st in ("pqc-hybrid", "pqc-safe"):
+                has_pqc_group = True
+            if st == "quantum-vulnerable":
+                findings.append(_finding(
+                    "pqc-quantum-vulnerable-kex", Severity.LOW,
+                    f"Quantum-vulnerable TLS key exchange: {alg}",
+                    "Classical elliptic-curve/DH key exchange is vulnerable to "
+                    "future quantum computers (Harvest Now, Decrypt Later).",
+                    evidence=f"group={alg} status={st}",
+                    remediation=asset["recommendation"], cwe="CWE-326",
+                    confidence="LIKELY",
+                    extra={"check_id": "pqc-quantum-vulnerable-kex"},
+                ))
+            elif st == "pqc-hybrid" and asset.get("draft"):
+                findings.append(_finding(
+                    "pqc-legacy-draft-hybrid", Severity.LOW,
+                    f"Draft hybrid PQC group configured: {alg}",
+                    "Pre-standard draft hybrid group is offered; migrate to "
+                    "standardized FIPS 203 hybrid groups.",
+                    evidence=f"group={alg} draft=true",
+                    remediation=asset["recommendation"], cwe="CWE-327",
+                    confidence="LIKELY",
+                    extra={"check_id": "pqc-legacy-draft-hybrid"},
+                ))
+        elif comp == "certificate_key" and st == "quantum-vulnerable":
+            findings.append(_finding(
+                "pqc-quantum-vulnerable-key", Severity.LOW,
+                f"Quantum-vulnerable certificate key: {loc} ({alg})",
+                "Classical public key algorithm is vulnerable to Shor's algorithm.",
+                evidence=f"subject={loc} algorithm={alg} {asset['detail']}".strip(),
+                remediation=asset["recommendation"], cwe="CWE-326",
+                confidence="LIKELY",
+                extra={"check_id": "pqc-quantum-vulnerable-key"},
+            ))
+        elif comp == "certificate_signature" and st == "quantum-vulnerable":
+            findings.append(_finding(
+                "pqc-quantum-vulnerable-sig", Severity.LOW,
+                f"Quantum-vulnerable certificate signature: {loc} ({alg})",
+                "Classical certificate signature algorithm is not post-quantum safe.",
+                evidence=f"subject={loc} signature_algorithm={alg}",
+                remediation=asset["recommendation"], cwe="CWE-326",
+                confidence="LIKELY",
+                extra={"check_id": "pqc-quantum-vulnerable-sig"},
+            ))
+        elif comp == "tls_cipher" and st == "transitional":
+            findings.append(_finding(
+                "pqc-symmetric-sub256", Severity.LOW,
+                f"Symmetric cipher below 256-bit PQC margin: {alg}",
+                "128-bit symmetric suites / SHA-256 provide reduced Grover "
+                "margin compared with CNSA 2.0 guidance (AES-256/SHA-384).",
+                evidence=f"cipher={alg} status={st}",
+                remediation=asset["recommendation"], cwe="CWE-326",
+                confidence="LIKELY",
+                extra={"check_id": "pqc-symmetric-sub256"},
+            ))
+    if (isinstance(tls, dict) and (tls.get("protocols") or has_kex_group)
+            and not has_pqc_group):
+        findings.append(_finding(
+            "pqc-no-hybrid-kex", Severity.LOW,
+            "No post-quantum hybrid TLS key exchange offered",
+            "TLS posture does not advertise any ML-KEM/Kyber hybrid key "
+            "exchange group.",
+            evidence="pqc_hybrid_groups=none",
+            remediation="Enable hybrid TLS 1.3 key exchange (e.g., X25519MLKEM768).",
+            cwe="CWE-326", confidence="LIKELY",
+            extra={"check_id": "pqc-no-hybrid-kex"},
+        ))
+    return inv, _dedupe(findings)
+
+
+# ---------------------------------------------------------------------------
+# Authorized live TLS protocol probing behind LiveChecker rails
+# ---------------------------------------------------------------------------
+
+def _default_tls_prober(host: str, port: int, probe_spec: Dict[str, Any],
+                        timeout: float) -> Dict[str, Any]:
+    """Bounded stdlib TLS handshake prober (read-only, no HTTP payload)."""
+    kind = str(probe_spec.get("kind") or "protocol")
+    value = str(probe_spec.get("value") or "")
+    if kind == "metadata":
+        return {}
+
+    version_map = {}
+    if hasattr(ssl, "TLSVersion"):
+        for name in ("TLSv1_3", "TLSv1_2", "TLSv1_1", "TLSv1"):
+            if hasattr(ssl.TLSVersion, name):
+                label = name.replace("_", ".")
+                if label == "TLSv1":
+                    label = "TLSv1.0"
+                version_map[label] = getattr(ssl.TLSVersion, name)
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    if kind == "protocol":
+        if value == "SSLv3":
+            if not hasattr(ssl.TLSVersion, "SSLv3"):
+                return {"accepted": False, "error": "SSLv3 unsupported locally"}
+            proto_enum = ssl.TLSVersion.SSLv3
+        elif value in version_map:
+            proto_enum = version_map[value]
+        else:
+            return {"accepted": False, "error": f"{value} unsupported locally"}
+        try:
+            ctx.set_ciphers("ALL:@SECLEVEL=0")
+        except ssl.SSLError:
+            pass
+        try:
+            ctx.minimum_version = proto_enum
+            ctx.maximum_version = proto_enum
+        except (ValueError, ssl.SSLError) as exc:
+            return {"accepted": False, "error": str(exc)}
+    elif kind == "cipher":
+        if "TLSv1.2" in version_map:
+            ctx.minimum_version = version_map["TLSv1.2"]
+            ctx.maximum_version = version_map["TLSv1.2"]
+        try:
+            ctx.set_ciphers(f"{value}:@SECLEVEL=0")
+        except ssl.SSLError as exc:
+            return {"accepted": False, "error": str(exc)}
+    else:
+        return {"accepted": False}
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                der = ssock.getpeercert(binary_form=True)
+                parsed_cert = None
+                if der:
+                    try:
+                        parsed_cert = parse_der_certificate(der)
+                    except ValueError:
+                        parsed_cert = None
+                out: Dict[str, Any] = {
+                    "accepted": True,
+                    "version": ssock.version() or value,
+                    "cipher": ssock.cipher(),
+                }
+                comp = ssock.compression()
+                if comp is not None:
+                    out["compression"] = bool(comp)
+                alpn = ssock.selected_alpn_protocol()
+                if alpn:
+                    out["alpn"] = alpn
+                if parsed_cert is not None:
+                    out["cert"] = parsed_cert
+                return out
+    except (ssl.SSLError, ValueError, OSError, socket.timeout) as exc:
+        return {"accepted": False, "error": str(exc)[:200]}
+
+
+def analyze_crypto_tls_live(
+    targets: Sequence[Any],
+    ctx: Any = None,
+    prober: Optional[Callable[[str, int, Dict[str, Any], float], Dict[str, Any]]] = None,
+) -> ScanResult:
+    """Authorized live TLS protocol/cipher/PQC/batch-GCD probe behind rails.
+
+    Enforces ``--authorized``, explicit allowlist, ``active-probe`` approval
+    gate, kill switch, dry-run default, target/probe budgets, metadata-IP
+    denial and audit logging via :class:`app.live_specialists.LiveChecker`.
+    """
+    from .live_specialists import (
+        LiveCheckContext, LiveChecker, _resolved_metadata_block,
+    )
+    from .universal import KillSwitchEngaged
+
+    ctx = ctx or LiveCheckContext()
+    use_default = prober is None
+    probe_fn = prober or _default_tls_prober
+    checker = LiveChecker("crypto_tls", "live_crypto_tls", ctx)
+    checker.prepare(list(targets or []), list(targets or []))
+    # Normalize planned labels to TLS_PROBE (no HTTP GETs performed).
+    checker.planned = [f"TLS_PROBE {u}" for u in checker.targets]
+
+    started = time.time()
+    findings: List[Finding] = []
+    targets_detail: Dict[str, Any] = {}
+    all_certs: List[Any] = []
+    all_groups: List[str] = []
+    all_ciphers: List[Any] = []
+    all_protocols: List[str] = []
+
+    if ctx.dry_run:
+        return ScanResult(
+            scanner_name="crypto_tls",
+            description="Authorized live TLS protocol/cipher/PQC/batch-GCD probe (dry-run)",
+            scan_time=time.time() - started,
+            findings=[],
+            metadata={
+                "enabled": True, "tier": "observed",
+                "live": {**checker.metadata(), "targets_detail": {}},
+            },
+        )
+
+    def _run_probe(url: str, host: str, port: int, spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        ctx.kill_switch.check("live_crypto_tls")
+        if checker.requests_made >= ctx.max_requests:
+            if not checker._budget_noted:
+                checker._budget_noted = True
+                checker.errors.append(
+                    f"request budget exhausted ({ctx.max_requests} probes); "
+                    "remaining checks skipped")
+            return None
+        checker.requests_made += 1
+        t0 = time.time()
+        try:
+            res = probe_fn(host, port, spec, ctx.timeout) or {}
+        except KillSwitchEngaged:
+            raise
+        except Exception as exc:
+            checker.errors.append(f"TLS_PROBE {url} ({spec}): {exc}")
+            ctx.audit.record(
+                "live_crypto_tls", mode="live-specialist", target=url,
+                decision="failed", detail=f"{spec.get('kind')}:{spec.get('value')} {exc}",
+                decider=ctx.decider)
+            return {"accepted": False, "error": str(exc)[:200]}
+        ctx.audit.record(
+            "live_crypto_tls", mode="live-specialist", target=url,
+            decision="executed",
+            detail=(f"TLS_PROBE {spec.get('kind')}:{spec.get('value')} -> "
+                    f"accepted={bool(res.get('accepted'))} "
+                    f"({time.time() - t0:.2f}s)"),
+            decider=ctx.decider)
+        checker.checks.append({
+            "url": url,
+            "kind": spec.get("kind"),
+            "value": spec.get("value"),
+            "accepted": bool(res.get("accepted")),
+        })
+        return res
+
+    for url in checker.targets:
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+        display_url = f"{scheme}://{host}:{port}"
+        if scheme != "https":
+            f = checker.finding(
+                Severity.HIGH, "crypto_tls.live.cleartext_target",
+                f"Cleartext HTTP target supplied for TLS probe: {display_url}",
+                "Target uses unencrypted HTTP instead of HTTPS/TLS; traffic is "
+                "exposed in plaintext.",
+                url=display_url, category="crypto-tls",
+                evidence=f"scheme={scheme} url={display_url}",
+                remediation="Enable HTTPS with TLS 1.2+ (prefer TLS 1.3).",
+            )
+            f.metadata["crypto_kind"] = "crypto_tls.live.cleartext_target"
+            findings.append(f)
+            targets_detail[display_url] = {"scheme": scheme, "protocols": {}}
+            continue
+
+        if use_default:
+            blocked = _resolved_metadata_block(url)
+            if blocked:
+                checker.errors.append(blocked)
+                ctx.audit.record(
+                    "live_crypto_tls", mode="live-specialist", target=url,
+                    decision="denied", detail=blocked, decider=ctx.decider)
+                continue
+
+        proto_results: Dict[str, Any] = {}
+        accepted_protos: List[str] = []
+        observed_ciphers: List[Any] = []
+        observed_groups: List[str] = []
+        target_certs: List[Any] = []
+        posture_meta: Dict[str, Any] = {}
+
+        for proto in _LIVE_PROTOCOLS:
+            res = _run_probe(display_url, host, port, {"kind": "protocol", "value": proto})
+            if res is None:
+                break
+            accepted = bool(res.get("accepted"))
+            entry: Dict[str, Any] = {"accepted": accepted}
+            if res.get("cipher"):
+                entry["cipher"] = res["cipher"]
+                observed_ciphers.append(res["cipher"])
+                all_ciphers.append(res["cipher"])
+            if res.get("group"):
+                entry["group"] = res["group"]
+                observed_groups.append(str(res["group"]))
+                all_groups.append(str(res["group"]))
+            if res.get("compression") is True:
+                posture_meta["compression"] = True
+            if res.get("alpn"):
+                entry["alpn"] = res["alpn"]
+            if res.get("error"):
+                entry["error"] = str(res["error"])[:200]
+            if res.get("cert") and not target_certs:
+                target_certs.append(res["cert"])
+                all_certs.append(res["cert"])
+            proto_results[proto] = entry
+            if accepted:
+                accepted_protos.append(proto)
+                all_protocols.append(proto)
+
+        weak_cipher_results: Dict[str, Any] = {}
+        if "TLSv1.2" in accepted_protos or (not use_default and accepted_protos):
+            for cname in _LIVE_WEAK_CIPHER_PROBES:
+                res = _run_probe(display_url, host, port, {"kind": "cipher", "value": cname})
+                if res is None:
+                    break
+                if res.get("accepted"):
+                    weak_cipher_results[cname] = True
+                    observed_ciphers.append(res.get("cipher") or cname)
+                    all_ciphers.append(res.get("cipher") or cname)
+                else:
+                    weak_cipher_results[cname] = False
+
+        # Optional handshake metadata probe (custom probers can supply full flags)
+        if not use_default and checker.requests_made < ctx.max_requests:
+            meta_res = _run_probe(display_url, host, port, {"kind": "metadata", "value": "handshake"})
+            if isinstance(meta_res, dict):
+                posture_meta.update(meta_res)
+                if meta_res.get("curves"):
+                    for c in meta_res["curves"]:
+                        all_groups.append(str(c))
+                if meta_res.get("cert") and not target_certs:
+                    target_certs.append(meta_res["cert"])
+                    all_certs.append(meta_res["cert"])
+                if isinstance(meta_res.get("chain"), list) and not target_certs:
+                    target_certs.extend(meta_res["chain"])
+                    all_certs.extend(meta_res["chain"])
+
+        posture_payload: Dict[str, Any] = dict(posture_meta)
+        posture_payload["protocols"] = accepted_protos
+        posture_payload["ciphers"] = [
+            {"name": c[0], "bits": c[2] if len(c) > 2 else None}
+            if isinstance(c, (list, tuple)) else c
+            for c in observed_ciphers
+        ]
+        if observed_groups:
+            posture_payload["groups"] = observed_groups
+        # Reuse existing posture analyser (maps compression/reneg/fallback/dh/curves/ocsp)
+        for f in analyze_tls_posture(posture_payload):
+            f.url = display_url
+            f.metadata["live"] = True
+            f.metadata.setdefault("check_id", f.metadata.get("crypto_kind", ""))
+            findings.append(f)
+        # Additional live-only flags from metadata probe
+        if posture_meta.get("server_preference") is False:
+            f = checker.finding(
+                Severity.LOW, "tls-client-cipher-preference",
+                "Client cipher preference honoured",
+                "Server does not enforce cipher preference order.",
+                url=display_url, category="crypto-tls",
+                evidence="server_preference=false",
+                remediation="Enforce server cipher suite preference order.",
+                confidence="POSSIBLE",
+            )
+            f.metadata["crypto_kind"] = "tls-client-cipher-preference"
+            findings.append(f)
+        if posture_meta.get("session_tickets") is True:
+            f = checker.finding(
+                Severity.LOW, "tls-session-tickets",
+                "TLS session tickets enabled",
+                "Long-lived ticket keys weaken forward secrecy if unrotated.",
+                url=display_url, category="crypto-tls",
+                evidence="session_tickets=true",
+                remediation="Rotate session ticket keys frequently or disable tickets.",
+                confidence="POSSIBLE",
+            )
+            f.metadata["crypto_kind"] = "tls-session-tickets"
+            findings.append(f)
+
+        # Certificate chain check (skip chain-incomplete when only a leaf cert is returned)
+        if target_certs:
+            excl = {"chain-incomplete"} if len(target_certs) == 1 else None
+            for f in analyze_certificate_chain(target_certs, hostname=host,
+                                               exclude_kinds=excl):
+                f.url = display_url
+                f.metadata["live"] = True
+                f.metadata.setdefault("check_id", f.metadata.get("crypto_kind", ""))
+                findings.append(f)
+
+        targets_detail[display_url] = {
+            "scheme": scheme,
+            "protocols": proto_results,
+            "weak_ciphers": weak_cipher_results,
+            "metadata": posture_meta,
+        }
+
+    # Cross-target batch-GCD over all collected live certificates
+    gcd_findings = analyze_rsa_batch_gcd(all_certs)
+    for f in gcd_findings:
+        f.metadata["live"] = True
+        f.metadata.setdefault("check_id", f.metadata.get("crypto_kind", ""))
+        findings.append(f)
+
+    pqc_inventory = build_pqc_inventory(
+        certificates=all_certs or None,
+        tls={
+            "protocols": all_protocols,
+            "groups": all_groups,
+            "ciphers": [
+                c[0] if isinstance(c, (list, tuple)) else c
+                for c in all_ciphers
+            ],
+        } if (all_protocols or all_groups or all_ciphers) else None,
+    )
+    findings = _dedupe(findings)
+    return ScanResult(
+        scanner_name="crypto_tls",
+        description="Authorized live TLS protocol/cipher/PQC/batch-GCD probe",
+        scan_time=time.time() - started,
+        findings=findings,
+        metadata={
+            "enabled": True, "tier": "observed",
+            "live": {**checker.metadata(), "targets_detail": targets_detail},
+            "pqc_inventory": pqc_inventory,
+            "batch_gcd": {
+                "certificates_checked": len(all_certs),
+                "shared_prime_count": sum(
+                    1 for f in gcd_findings
+                    if f.metadata.get("crypto_kind") == "cert-rsa-shared-prime"),
+                "duplicate_modulus_count": sum(
+                    1 for f in gcd_findings
+                    if f.metadata.get("crypto_kind") == "cert-rsa-duplicate-modulus"),
+            },
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
 # Aggregate entry point
 # ---------------------------------------------------------------------------
 
@@ -1379,6 +2397,7 @@ def analyze_crypto_tls(certificates: Optional[Sequence[Any]] = None,
     if certificates:
         out.extend(analyze_certificate_chain(certificates, hostname=hostname,
                                              now=now, exclude_kinds=exclude_kinds))
+        out.extend(analyze_rsa_batch_gcd(certificates))
     if tls:
         out.extend(analyze_tls_posture(tls))
     for filename, text in list((sources or {}).items())[:200]:
@@ -1428,7 +2447,10 @@ class CryptoTlsScanner:
         started = time.time()
         paths = [str(p) for p in
                  (getattr(self._settings, "crypto_tls_paths", []) or [])]
-        if not paths:
+        live_targets = [str(t) for t in
+                        (getattr(self._settings, "live_crypto_tls_targets", [])
+                         or []) if str(t or "").strip()]
+        if not paths and not live_targets:
             return ScanResult(scanner_name="crypto_tls",
                               description=self.description,
                               scan_time=time.time() - started,
@@ -1491,6 +2513,37 @@ class CryptoTlsScanner:
             tls=tls or None,
             sources=sources or None,
         )
+        pqc_inventory = build_pqc_inventory(
+            certificates=certificates or None,
+            tls=tls or None,
+            sources=sources or None,
+        )
+        batch_gcd_meta = {
+            "certificates_checked": len(certificates),
+            "shared_prime_count": sum(
+                1 for f in findings
+                if f.metadata.get("crypto_kind") == "cert-rsa-shared-prime"),
+            "duplicate_modulus_count": sum(
+                1 for f in findings
+                if f.metadata.get("crypto_kind") == "cert-rsa-duplicate-modulus"),
+        }
+        live_meta: Dict[str, Any] = {}
+        if live_targets:
+            from .live_specialists import LiveCheckContext, live_denied_metadata
+            live_ctx = LiveCheckContext.from_settings(self._settings)
+            try:
+                live_result = analyze_crypto_tls_live(live_targets, ctx=live_ctx)
+                findings.extend(live_result.findings)
+                live_meta = live_result.metadata.get("live") or {}
+                if live_result.metadata.get("pqc_inventory") and not (
+                        certificates or tls or sources):
+                    pqc_inventory = live_result.metadata["pqc_inventory"]
+                if live_result.metadata.get("batch_gcd") and not certificates:
+                    batch_gcd_meta = live_result.metadata["batch_gcd"]
+            except Exception as exc:  # rails denial recorded, not a crash
+                live_meta = live_denied_metadata(
+                    "crypto_tls", "live_crypto_tls", live_targets, exc, live_ctx)
+        findings = _dedupe(findings)
         return ScanResult(
             scanner_name="crypto_tls",
             description=self.description,
@@ -1502,4 +2555,7 @@ class CryptoTlsScanner:
                             "certificates": len(certificates),
                             "findings": len(findings)},
                 "sources": examined, "errors": errors,
+                "pqc_inventory": pqc_inventory,
+                "batch_gcd": batch_gcd_meta,
+                "live": live_meta,
             })

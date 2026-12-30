@@ -350,6 +350,7 @@ class RipperSettings:
     live_smtp_targets: List[str] = field(default_factory=list)
     live_osint_targets: List[str] = field(default_factory=list)
     live_ct_endpoint: str = ""
+    live_crypto_tls_targets: List[str] = field(default_factory=list)
     live_c2_token: str = ""       # never serialized in to_dict
     enable_dedup: bool = True     # SimHash clustering and submission quality guard
     feedback_profile: str = ""    # Local feedback profile name (suppression & downranking)
@@ -552,6 +553,8 @@ class RipperSettings:
                                   for u in self.live_smtp_targets],
             "live_osint_targets": list(self.live_osint_targets),
             "live_ct_endpoint": _redact_urlish(self.live_ct_endpoint),
+            "live_crypto_tls_targets": [_redact_urlish(u)
+                                        for u in self.live_crypto_tls_targets],
             "enable_dedup": self.enable_dedup,
             "feedback_profile": self.feedback_profile,
             "hypothesis_planner_enabled": self.hypothesis_planner_enabled,

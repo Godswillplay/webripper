@@ -1,0 +1,26 @@
+{
+  "targets": {
+    "https://legacy.lab.example:443": {
+      "protocols": {
+        "TLSv1.3": {"accepted": true, "cipher": ["TLS_AES_256_GCM_SHA384", "TLSv1.3", 256], "group": "X25519"},
+        "TLSv1.2": {"accepted": true, "cipher": ["AES128-SHA", "TLSv1.2", 128], "group": "secp256r1"},
+        "TLSv1.1": {"accepted": true},
+        "TLSv1.0": {"accepted": true},
+        "SSLv3": {"accepted": true}
+      },
+      "weak_ciphers": {
+        "RC4-SHA": {"accepted": true},
+        "DES-CBC3-SHA": {"accepted": true}
+      },
+      "metadata": {
+        "compression": true,
+        "secure_renegotiation": false,
+        "tls_fallback_scsv": false,
+        "dh_bits": 1024,
+        "ocsp_stapling": false,
+        "server_preference": false,
+        "session_tickets": true
+      }
+    }
+  }
+}

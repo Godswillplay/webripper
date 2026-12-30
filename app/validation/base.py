@@ -14,6 +14,7 @@ Provides:
 from __future__ import annotations
 
 import difflib
+import http.cookiejar
 import hashlib
 import json
 import ssl
@@ -269,10 +270,21 @@ class BaseValidator:
         raw_headers: Dict[str, str] = {}
         body = ""
         error_msg = ""
+        final_url = url
 
         try:
-            # Build opener with handlers
-            handlers: List[Any] = [urllib.request.HTTPSHandler(context=self._ssl_ctx)]
+            # Build opener with handlers. A per-request cookie jar
+            # carries Set-Cookie across the redirect chain: form
+            # logins set the session cookie on the 302 to the
+            # authenticated area, and without it that area bounces
+            # straight back to the login page (auth-bypass proof
+            # then reads as denied). Fresh jar per request keeps
+            # probes isolated from each other.
+            handlers: List[Any] = [
+                urllib.request.HTTPSHandler(context=self._ssl_ctx),
+                urllib.request.HTTPCookieProcessor(
+                    http.cookiejar.CookieJar()),
+            ]
             proxy = getattr(self.settings, "proxy", "")
             if proxy:
                 handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
@@ -293,6 +305,7 @@ class BaseValidator:
 
             with opener.open(req, timeout=timeout_sec) as resp:
                 status_code = resp.status
+                final_url = resp.geturl() or url
                 raw_bytes = resp.read(_MAX_RESPONSE_BYTES)
                 body = raw_bytes.decode("utf-8", errors="ignore")
                 for k, v in resp.headers.items():
@@ -300,6 +313,7 @@ class BaseValidator:
                     resp_headers[k.lower()] = v
         except HTTPError as e:
             status_code = e.code
+            final_url = e.geturl() or url
             try:
                 raw_bytes = e.read(_MAX_RESPONSE_BYTES)
                 body = raw_bytes.decode("utf-8", errors="ignore")
@@ -343,7 +357,7 @@ class BaseValidator:
             body=body,
             body_hash=self.compute_hash(body),
             elapsed_ms=elapsed_ms,
-            url=url,
+            url=final_url,
             error=error_msg,
         )
 

@@ -99,7 +99,9 @@ class _Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:
                 ok = False
         if ok:
-            return self._send(302, "", {"Location": "/bank/home"})
+            return self._send(302, "", {
+                "Location": "/bank/home",
+                "Set-Cookie": "session=authenticated; Path=/"})
         # Empty credentials re-render silently; a real (benign) attempt
         # shows the failure banner. This asymmetry is the point.
         err = "<p>Login Failed</p>" if (uid and passw) else ""
@@ -108,7 +110,14 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path, params = self._params()
         if path == "/bank/home":
-            return self._send(200, HOME_PAGE)
+            # Authenticated area: without the session cookie set by
+            # the login redirect, bounce back to the login page.
+            if "session=authenticated" in (self.headers.get("Cookie") or ""):
+                return self._send(200, HOME_PAGE)
+            return self._send(302, "", {"Location": "/login-page"})
+        if path == "/login-page":
+            return self._send(200, LOGIN_PAGE.format(
+                err="<p>Login Failed</p>", action="/doLogin"))
         if path == "/status":
             host = params.get("HostName", "")
             return self._send(

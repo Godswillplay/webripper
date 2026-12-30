@@ -321,6 +321,20 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         aliases=("sast", "sast-whitebox"),
         universal_keys=("sast_whitebox", "sast"),
     ),
+    SpecialistModule(
+        id="network_infra",
+        title="Network infrastructure (reachability, segmentation, exposed services)",
+        module="app.network_infra", entry_point="NetworkInfraScanner",
+        input_kind="Nmap XML/text, Masscan JSON, iptables/Cisco ACL, or "
+                   "zones/hosts/rules/NAT/device/VPN/peering JSON/YAML export "
+                   "(offline; never connects)",
+        cli_flags=("--network-infra", "--net-infra"),
+        settings_fields=("network_infra_paths",),
+        report_field="network_infra", scanner_names=("network_infra",),
+        aliases=("network-infra", "net-infra", "netinfra", "segmentation",
+                 "reachability", "firewall"),
+        universal_keys=("network_infra", "net_infra"),
+    ),
 )
 
 _BY_ID: Dict[str, SpecialistModule] = {m.id: m for m in SPECIALIST_MODULES}

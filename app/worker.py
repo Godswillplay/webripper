@@ -1897,6 +1897,15 @@ class RipperWorker(threading.Thread):
                 scanners.append(IacScanner(rip_report, cfg))
             except ImportError:
                 pass
+        if (getattr(cfg, "network_infra_paths", None) or
+                active_set & {"network_infra", "network-infra", "net-infra",
+                              "netinfra", "segmentation", "reachability",
+                              "firewall"}):
+            try:
+                from .network_infra import NetworkInfraScanner
+                scanners.append(NetworkInfraScanner(rip_report, cfg))
+            except ImportError:
+                pass
         if getattr(cfg, "cloud_ciem_paths", None):
             try:
                 from .cloud_ciem import CloudCiemScanner

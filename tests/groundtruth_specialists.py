@@ -920,6 +920,52 @@ def _database_wave3_planted():
     return run
 
 
+def _network_infra_planted():
+    from app.network_infra import analyze_network_infra
+    from tests.test_wave4_network_infra import _planted_structured
+    pivot_case = {
+        "zones": [
+            {"id": "internet", "cidr": "0.0.0.0/0", "trust_level": "internet"},
+            {"id": "guest", "cidr": "10.99.0.0/24", "trust_level": "guest"},
+            {"id": "pivot", "cidr": "10.0.2.0/24", "trust_level": "app"},
+            {"id": "data", "cidr": "10.0.4.0/24", "trust_level": "data"},
+        ],
+        "firewall_rules": [
+            {"id": "a1", "action": "allow", "src": "internet", "dst": "pivot",
+             "proto": "tcp", "port": 8080},
+            {"id": "a2", "action": "allow", "src": "guest", "dst": "pivot",
+             "proto": "tcp", "port": 8080},
+            {"id": "a3", "action": "allow", "src": "pivot", "dst": "data",
+             "proto": "tcp", "port": 5432},
+        ],
+        "firewall_policy": {"default_action": "deny"},
+    }
+    flat_case = {
+        "inventory_complete": True,
+        "hosts": [
+            {"id": "web", "ip": "10.0.0.10", "role": "web",
+             "ports": [{"port": 443, "state": "open"}]},
+            {"id": "app", "ip": "10.0.0.11", "role": "app",
+             "ports": [{"port": 8080, "state": "open"}]},
+            {"id": "db", "ip": "10.0.0.12", "role": "database",
+             "ports": [{"port": 5432, "state": "open"}]},
+        ],
+        "firewall_rules": [
+            {"id": "ew1", "action": "allow", "src": "10.0.0.0/24",
+             "dst": "10.0.0.12/32", "proto": "tcp", "port": 5432},
+        ],
+    }
+
+    def run():
+        out = []
+        for data, src in ((_planted_structured(), "net-planted.json"),
+                          (pivot_case, "net-pivot.json"),
+                          (flat_case, "net-flat.json")):
+            out += _findings(analyze_network_infra(data, source=src))
+        return out
+    return run
+
+
 def _supply_wave3_planted():
     from app.supply_chain import analyse_supply_chain_files
     from tests.test_wave3_supply import ADV_PY, REQ, meta
@@ -961,6 +1007,16 @@ def _supply_wave3_planted():
 def _wave3_expected(ids, tier="observed"):
     return tuple(ExpectedIssue(cid, check_ids=(cid,), tier_ceiling=tier)
                  for cid in ids)
+def _network_infra_clean():
+    from app.network_infra import analyze_network_infra
+    from tests.test_wave4_network_infra import _clean_structured
+    return lambda: _findings(
+        analyze_network_infra(_clean_structured(), source="net-clean.json"))
+def _network_infra_expected():
+    from app.network_infra import CHECK_IDS
+    return tuple(
+        ExpectedIssue(cid, check_ids=(cid,), tier_ceiling="simulated")
+        for cid in CHECK_IDS)
 
 
 # ------------------------------------------------------------------- cases
@@ -1149,6 +1205,8 @@ PLANTED: List[PlantedCase] = [
                 _wave2_expected("saas_posture")),
     PlantedCase("iac", "tf/cfn/ansible/plan/state", _iac_planted(),
                 _wave2_expected("iac")),
+    PlantedCase("network_infra", "scan+acl+segmentation+graph",
+                _network_infra_planted(), _network_infra_expected()),
     PlantedCase("cloud", "ciem-effective-permission-graph", _ciem_planted(), (
         ExpectedIssue("effective admin",
                       check_ids=("cloud_ciem.aws_effective_admin",),
@@ -1252,6 +1310,8 @@ CLEAN: List[CleanCase] = [
     CleanCase("api_security", "api-hardened", _api_clean()),
     CleanCase("saas_posture", "tenant-hardened", _saas_clean()),
     CleanCase("iac", "terraform-hardened", _iac_clean()),
+    CleanCase("network_infra", "segmented-default-deny",
+              _network_infra_clean()),
     CleanCase("cloud", "ciem-scoped-readonly", _ciem_clean()),
     CleanCase("container_k8s", "image-hardened", _image_clean()),
     CleanCase("sast_whitebox", "source-hardened", _sast_clean()),
@@ -1587,6 +1647,69 @@ def _wave3_traps():
 
 
 TRAPS.extend(_wave3_traps())
+
+
+def _wave4_network_infra_traps():
+    from app.network_infra import analyze_network_infra
+    return [
+        TrapCase("network_infra", "explicit-deny-overrides-later-allow",
+                 lambda: _findings(analyze_network_infra({
+                     "zones": [
+                         {"id": "internet", "cidr": "0.0.0.0/0",
+                          "trust_level": "internet"},
+                         {"id": "data", "cidr": "10.0.4.0/24",
+                          "trust_level": "data"},
+                     ],
+                     "firewall_policy": {"enabled": True,
+                                         "default_action": "deny"},
+                     "firewall_rules": [
+                         {"id": "d1", "priority": 1, "action": "deny",
+                          "src": "0.0.0.0/0", "dst": "10.0.4.0/24",
+                          "proto": "any", "port": "any", "log": True},
+                         {"id": "a1", "priority": 50, "action": "allow",
+                          "src": "10.0.2.10/32", "dst": "10.0.4.10/32",
+                          "proto": "tcp", "port": 5432, "log": True},
+                     ]})),
+                 note="higher-priority explicit deny wins (fail-closed)"),
+        TrapCase("network_infra", "bastion-scoped-ssh-only",
+                 lambda: _findings(analyze_network_infra({
+                     "firewall_policy": {"enabled": True,
+                                         "default_action": "deny"},
+                     "firewall_rules": [
+                         {"id": "ssh", "action": "allow",
+                          "src": "10.100.0.10/32", "dst": "10.0.5.0/24",
+                          "proto": "tcp", "port": 22, "log": True},
+                         {"id": "deny-all", "action": "deny",
+                          "src": "0.0.0.0/0", "dst": "0.0.0.0/0",
+                          "proto": "any", "port": "any", "log": True},
+                     ]})),
+                 note="SSH allowed only from single bastion IP"),
+        TrapCase("network_infra", "closed-filtered-and-loopback-ignored",
+                 lambda: _findings(analyze_network_infra({
+                     "hosts": [
+                         {"id": "h1", "ip": "203.0.113.5",
+                          "internet_facing": True,
+                          "ports": [
+                              {"port": 22, "state": "closed"},
+                              {"port": 5432, "state": "filtered"},
+                          ]},
+                         {"id": "h2", "ip": "127.0.0.1", "zone": "app",
+                          "ports": [
+                              {"port": 6379, "state": "open",
+                               "bind": "127.0.0.1", "service": "redis"},
+                          ]},
+                     ]})),
+                 note="closed/filtered ports and loopback bindings ignored"),
+        TrapCase("network_infra", "commented-acl-lines-ignored",
+                 lambda: _findings(analyze_network_infra(
+                     "# access-list OUT extended permit ip any any\n"
+                     "! permit tcp any any eq 3389\n"
+                     "deny ip any any log\n")),
+                 note="commented permissive ACL lines are ignored"),
+    ]
+
+
+TRAPS.extend(_wave4_network_infra_traps())
 
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:

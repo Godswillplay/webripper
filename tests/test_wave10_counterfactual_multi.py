@@ -128,7 +128,7 @@ class ShopAPI:
                     return 200, '{"data":{"Products":[]}}', ""
                 return 404, '{"error":"not found"}', ""
             owner = self.carts[cid]
-            allowed = actor == owner or self.mode == "vuln" and actor
+            allowed = actor == owner or self.mode in ("vuln", "qtycap") and actor
             if not actor:
                 return 401, '{"error":"login required"}', ""
             if not allowed:
@@ -146,6 +146,8 @@ class ShopAPI:
                 return 401, '{"error":"login required"}', ""
             if self.carts.get(body.get("CartId")) != actor:
                 return 403, '{"error":"not your cart"}', ""
+            if self.mode == "qtycap" and (body.get("quantity") or 0) > 5:
+                return 400, '{"error":"quantity cap"}', ""
             self._seq += 1
             child_id = self._seq + 9000
             self.children[child_id] = {
@@ -163,7 +165,7 @@ class ShopAPI:
             if method == "GET":
                 if not actor:
                     return 401, '{"error":"login required"}', ""
-                if actor != owner and self.mode not in ("vuln", "child-vuln"):
+                if actor != owner and self.mode not in ("vuln", "child-vuln", "qtycap"):
                     return 403, '{"error":"forbidden"}', ""
                 return 200, json.dumps({"data": {"id": child_id,
                                                  **child}}), ""
@@ -309,3 +311,10 @@ def test_catalog_registers_multi_checks():
         check = catalog.get(cid)
         assert check is not None and check.lane == "counterfactual"
         assert check.tier_ceiling == "proof-gated"
+
+
+def test_quantity_capped_child_manufacture_still_confirms():
+    api = ShopAPI("qtycap")
+    result = run_counterfactual_auto(recon(), settings(), transport=api)
+    assert multi_exp(result)["outcome"] == "confirmed"
+    assert api.children == {}

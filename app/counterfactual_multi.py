@@ -433,9 +433,31 @@ def _scalars(body: str) -> set:
     return out
 
 
-def _marker_present(body: str, child_id: Any, catalog_id: Any) -> bool:
-    scalars = _scalars(body)
-    return str(child_id) in scalars and str(catalog_id) in scalars
+def _marker_present(body: str, child_id: Any, catalog_id: Any,
+                    catalog_fk: str = "") -> bool:
+    """Structured marker: one object carrying id=child_id together
+    with the catalog foreign key.  Bare scalar co-occurrence is not
+    proof -- small sequential ids collide with prices, quantities
+    and container ids in twin responses."""
+    try:
+        data = json.loads(body or "{}")
+    except ValueError:
+        return False
+    stack = [data]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            if str(cur.get("id", "")) == str(child_id):
+                for key, value in cur.items():
+                    if str(value) == str(catalog_id) and (
+                            key.lower() == catalog_fk.lower()
+                            or _FK_RE.match(key)):
+                        return True
+            stack.extend(v for v in cur.values()
+                         if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            stack.extend(x for x in cur if isinstance(x, (dict, list)))
+    return False
 
 
 def _first_id(body: str) -> str:
@@ -612,7 +634,10 @@ def run_multi_resource(runner: Any, model: Any, graph: ResourceGraph,
                 f"{needed} needed); oracle abstains before creating "
                 "disposable objects")
             return exp
-        markers = {"owner": 7, "stranger": 3}
+        # Small distinct markers: quantity-like fields are commonly
+        # capped (stock/limit validation); the child id is the proof
+        # marker, the numeric value only separates the twins.
+        markers = {"owner": 2, "stranger": 1}
         for label in ("owner", "stranger"):
             payload: Dict[str, Any] = {}
             for fld in (graph.child_create.body_fields
@@ -641,6 +666,12 @@ def run_multi_resource(runner: Any, model: Any, graph: ResourceGraph,
                 "multi-manufacture-child", label, "POST",
                 base + graph.child_collection, headers_by_label[label],
                 body=payload)
+            if status == 400 and payload.get(graph.marker_field) != 1:
+                payload[graph.marker_field] = 1
+                status, body, _, error = runner.send(
+                    "multi-manufacture-child", label, "POST",
+                    base + graph.child_collection,
+                    headers_by_label[label], body=payload)
             child_id = _first_id(body) if status in (200, 201) else ""
             if status not in (200, 201, 204) or not child_id:
                 exp["reason"] = (
@@ -659,9 +690,9 @@ def run_multi_resource(runner: Any, model: Any, graph: ResourceGraph,
             prestate[label] = observe(
                 label, f"{label}-container", "positive-control", status,
                 body, _marker_present(body, children[label]["id"],
-                                      catalog_id))
+                                      catalog_id, graph.catalog_fk))
             if label == "stranger" and _marker_present(
-                    body, owner_child, catalog_id):
+                    body, owner_child, catalog_id, graph.catalog_fk):
                 exp["reason"] = ("stranger container already contains "
                                  "the owner marker before probing; "
                                  "calibration broken, oracle abstains")
@@ -686,7 +717,8 @@ def run_multi_resource(runner: Any, model: Any, graph: ResourceGraph,
             headers_by_label["owner"])
         twin_obs = observe("owner", "nonexistent-container",
                            "negative-twin", status, body,
-                           _marker_present(body, owner_child, catalog_id))
+                           _marker_present(body, owner_child, catalog_id,
+                                        graph.catalog_fk))
         if twin_obs in ("marker", "error"):
             exp["reason"] = ("negative twin returned the marker or "
                              "errored; calibration broken, oracle "
@@ -715,7 +747,8 @@ def run_multi_resource(runner: Any, model: Any, graph: ResourceGraph,
                 _item_url(base, template, param, oid),
                 headers_by_label.get(actor, {}))
             obs = observe(actor, obj, cell, status, body,
-                          _marker_present(body, owner_child, catalog_id))
+                          _marker_present(body, owner_child, catalog_id,
+                                        graph.catalog_fk))
             if obs == "error":
                 exp["reason"] = (f"probe {actor}->{obj} errored "
                                  f"(HTTP {status}); oracle abstains")
@@ -853,7 +886,7 @@ def run_multi_resource(runner: Any, model: Any, graph: ResourceGraph,
                               containers["owner"]),
                     headers_by_label["owner"])
                 still = _marker_present(body, children["owner"]["id"],
-                                        catalog_id)
+                                        catalog_id, graph.catalog_fk)
             except Exception:
                 still, status = False, 0
             exp["cleanup"]["lifecycle_verified"] = not still

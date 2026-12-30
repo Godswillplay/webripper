@@ -163,10 +163,10 @@ flowchart TD
 | — | `container_k8s.py` | Container/K8s | Offline audit of provided Dockerfile, image config, compose, and Kubernetes manifests incl. RBAC/NetworkPolicy (`--container-k8s-dir`); authorized live anonymous-exposure checks via `--live-container-target` (§21). |
 | — | `crypto_tls.py` | Crypto/TLS | Offline analysis of provided certificates (PEM/DER), TLS posture JSON, config or source (`--crypto-tls`), incl. batch-GCD shared-prime detection and PQC readiness inventory; authorized live protocol/cipher probing via `--live-crypto-tls-target` (§21); also exercised by the `tls` and white-box lanes. |
 | — | `network_ad.py` | Network/AD | Offline analysis of provided SMB/LDAP/Kerberos/AD-graph/DNS exports (`--network-ad`); also reachable via `--universal-input` (`network_ad`/`ad_graph`/`dns` keys). |
-| — | `identity_sso.py` | Identity/SSO | Offline analysis of provided IdP exports (Entra/Okta/Google/Keycloak/Auth0), SAML metadata, OIDC discovery and SCIM config: SAML signature/encryption/NameID/IdP-initiated/cert-expiry, OIDC implicit/PKCE/redirect/token-lifetime/rotation, MFA + conditional-access gaps, guest/cross-tenant federation, SCIM scope/deprovisioning, standing privileged roles vs PIM, high-privilege consent grants, password/lockout policy; observed tier, secrets redacted (`--identity-sso`). |
+| — | `identity_sso.py` | Identity/SSO | Offline analysis of provided IdP exports (Entra/Okta/Google/Keycloak/Auth0), SAML metadata, OIDC discovery and SCIM config: SAML signature/encryption/NameID/IdP-initiated/cert-expiry, OIDC implicit/PKCE/redirect/token-lifetime/rotation, MFA + conditional-access gaps, guest/cross-tenant federation, SCIM scope/deprovisioning, standing privileged roles vs PIM, high-privilege consent grants, password/lockout policy; observed tier, secrets redacted (`--identity-sso`); authorized live OIDC/SAML/JWKS metadata discovery via `--live-identity-sso-target` (§21). |
 | — | `host_endpoint.py` | Host/Endpoint | Offline analysis of provided osquery/GPO/Intune/Jamf/EDR exports and sshd/sudoers/sysctl/auditd/service/task listings: LSASS/Credential Guard/WDigest, ASR, firewall, SMB/RDP/WinRM exposure config, patch-vs-KEV, local admins, unquoted/writable service + task privesc paths (simulated tier), sudo/SSH/kernel/auditd hardening, macOS SIP/Gatekeeper/TCC, EDR tamper/sensor/exclusions; observed tier (`--host-endpoint`). |
 | — | `cicd_pipeline.py` | CI/CD Pipeline | Offline analysis of provided GitHub Actions/GitLab CI/Jenkins/Azure DevOps definitions and branch-protection/CODEOWNERS/OIDC-trust exports: pwn-request, script injection (simulated), unpinned/untrusted actions, token permissions, OIDC subject breadth, self-hosted runner exposure, secrets in logs/artifacts/cache, cache poisoning, signing/attestation absence, branch protection/CODEOWNERS gaps; observed tier (`--cicd-pipeline`). |
-| — | `api_security_lane.py` | API Security | Provided-data API lane (promotion of the `api_security` web scanner): OpenAPI/AsyncAPI/WSDL/gRPC schema, schema-vs-live shadow/zombie endpoints, role×endpoint auth-matrix differential (simulated tier), mass assignment/excessive exposure, rate-limit, API-key lifecycle, webhook signature, GraphQL/gRPC/WebSocket config; never VERIFIED from provided data (`--api-security-paths`); live probing stays in `--api-security`. |
+| — | `api_security_lane.py` | API Security | Provided-data API lane (promotion of the `api_security` web scanner): OpenAPI/AsyncAPI/WSDL/gRPC schema, schema-vs-live shadow/zombie endpoints, role×endpoint auth-matrix differential (simulated tier), mass assignment/excessive exposure, rate-limit, API-key lifecycle, webhook signature, GraphQL/gRPC/WebSocket config; never VERIFIED from provided data (`--api-security-paths`); authorized live schema/shadow discovery via `--live-api-security-target` (§21), active API probing stays in `--api-security`. |
 | — | `saas_posture.py` | SaaS Posture | Offline analysis of provided M365/Google Workspace/Salesforce/GitHub-org/Slack admin exports: sharing defaults, guest access, marketplace/OAuth grants, audit/DLP/retention, admin sprawl, inactive accounts, forwarding rules; observed tier, absence POSSIBLE (`--saas-posture`). |
 | — | `iac.py` | Infrastructure as Code | Shared IaC parser library (Terraform HCL/plan/state, CloudFormation, ARM, Pulumi, Ansible; normalized resources with asset_id dedup key) plus thin lane: state secrets, backend encryption/locking, module/provider pinning, insecure variable defaults, plan drift/destructive changes, Ansible plaintext secrets; observed tier (`--iac`). |
 | — | `sast_whitebox.py` | SAST White-Box | Offline taint analysis of provided source (Python AST + JS/TS/Go/Java/PHP dataflow, sanitizer-aware source→sink paths, POSSIBLE ceiling; `--sast`/`--sast-whitebox`, repeatable, target optional; distinct from the `--source-dir` white-box route/guard/sink lane). Wave 3 depth also lands in existing lanes: mobile DEX/bundle/SDK inventory + signing + privacy manifest (`mobile_deep.py`), web3 Solidity AST checks + local fork-simulation tier (`web3_sim.py`), database privilege-graph paths/choke points + RLS/masking/audit/TDE gaps (`database_graph.py`), supply-chain reachability triage + provenance/attestation + SBOM/VEX ingest (`supply_reachability.py`). |
@@ -571,6 +571,8 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--live-osint-target` | — | Authorized live domain for OSINT-defense DNS/CT checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute) |
 | `--live-ct-endpoint` | — | Allowlisted CT JSON endpoint base URL for `--live-osint-target` (no query string; domain appended as path segment) |
 | `--live-crypto-tls-target` | — | Authorized live TLS endpoint URL for protocol/cipher/PQC/batch-GCD probing (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only TLS handshake) |
+| `--live-identity-sso-target` | — | Authorized live IdP issuer/base URL for OIDC/SAML metadata discovery (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent) |
+| `--live-api-security-target` | — | Authorized live API base URL for schema/shadow discovery (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent) |
 
 #### Import, watch, intel, diff & retest
 
@@ -1091,16 +1093,21 @@ WinRM is an interface stub (injectable transport, no bundled protocol).
 The lab C2 listener binds loopback/private allowlisted addresses only,
 and the agent refuses non-allowlisted controllers.
 
-### Live specialist checks (cloud / mobile / container / crypto-TLS / email / OSINT-defense)
+### Live specialist checks (cloud / mobile / container / crypto-TLS / email / OSINT-defense / identity-SSO / API-security)
 
-The cloud, mobile, container/K8s, crypto/TLS, email-security and
-OSINT-defense lanes also have authorized live modes:
+The cloud, mobile, container/K8s, crypto/TLS, email-security,
+OSINT-defense, identity/SSO and API-security lanes also have
+authorized live modes:
 `--live-cloud-target <url>`, `--live-mobile-target <url>`,
 `--live-container-target <url>`, `--live-crypto-tls-target <url>`,
 `--live-email-target <domain>`, `--live-smtp-target <host[:port]>`
 (read-only banner/EHLO/STARTTLS, never sends mail) and
 `--live-osint-target <domain>` (DNS/CT, with `--live-ct-endpoint` for
-the allowlisted CT endpoint) (all repeatable, target optional — they
+the allowlisted CT endpoint), `--live-identity-sso-target <url>`
+(OIDC/OAuth discovery, SAML metadata and advertised JWKS) and
+`--live-api-security-target <url>` (schema/docs/GraphQL/version and
+shadow-root discovery; no schema operation is invoked and no
+introspection query is sent) (all repeatable, target optional — they
 combine with provided-data inputs and with each other). These are
 read-only `GET` checks, so they use the `active-probe` approval class
 instead of `state-changing`, but every other rail is the same:
@@ -1116,7 +1123,13 @@ cloud storage anonymous listing/read; mobile `assetlinks.json` /
 `apple-app-site-association` validity, signing fingerprints, app IDs,
 wildcard paths and cleartext app domains; Docker `/containers/json`,
 kubelet `/pods`, registry `/v2/_catalog`, Kubernetes `/api` + `/version`
-and `/metrics` anonymous exposure (no secret/exec endpoints, ever).
+and `/metrics` anonymous exposure (no secret/exec endpoints, ever);
+identity/SSO implicit/password grants, PKCE advertisement, cleartext
+or mismatched-issuer endpoints, weak ID-token/JWKS keys and SAML
+metadata signing/cleartext/expiry; API schema anonymous exposure and
+weakness counts, docs-UI/GraphQL reachability, shadow/internal and
+legacy-version roots, wildcard-CORS-with-credentials and Basic-auth
+challenges (schema path names are never stored, counts only).
 Results land in each lane's report section under `live`
 (`dry_run`, `planned_requests`, `requests_made`, `checks`, `denied`,
 `audit`).

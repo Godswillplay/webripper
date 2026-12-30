@@ -253,7 +253,20 @@ def _estimate_scanner_requests(
     if name == "graphql":
         return 12 if prof == "aggressive" else 6
 
+    if name == "identity_sso":
+        # Live metadata discovery: 4 conventional documents per target
+        # plus the advertised JWKS, bounded by the lane request cap.
+        targets = len(getattr(settings, "live_identity_sso_targets", [])
+                      or [])
+        return min(64, targets * 5) if targets else 0
+
     if name == "api_security":
+        live_targets = len(
+            getattr(settings, "live_api_security_targets", []) or [])
+        if live_targets and not surface["captured_requests"]:
+            # Live schema/shadow discovery: 14 conventional GETs per
+            # target, bounded by the lane request cap.
+            return min(64, live_targets * 14)
         # Exposure GETs over up to 25 candidate endpoints, plus the
         # bounded rate-limit burst (5 endpoints x 10) when authorized.
         base = min(25, max(1, surface["captured_requests"]))

@@ -1858,6 +1858,7 @@ class RipperWorker(threading.Thread):
                 pass
         # Wave 1 lanes: identity/SSO, host/endpoint, CI/CD, API schema.
         if (getattr(cfg, "identity_sso_paths", None) or
+                getattr(cfg, "live_identity_sso_targets", None) or
                 active_set & {"identity_sso", "identity-sso", "sso",
                               "saml", "scim", "idp"}):
             try:
@@ -1881,7 +1882,8 @@ class RipperWorker(threading.Thread):
                 scanners.append(CicdPipelineScanner(rip_report, cfg))
             except ImportError:
                 pass
-        if getattr(cfg, "api_security_paths", None):
+        if (getattr(cfg, "api_security_paths", None) or
+                getattr(cfg, "live_api_security_targets", None)):
             try:
                 from .api_security_lane import ApiSecurityLaneScanner
                 scanners.append(ApiSecurityLaneScanner(rip_report, cfg))

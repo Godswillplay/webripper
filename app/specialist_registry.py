@@ -253,9 +253,11 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="identity_sso", title="Identity / SSO (IdP, SAML, OIDC, SCIM, MFA)",
         module="app.identity_sso", entry_point="IdentitySsoScanner",
         input_kind="IdP export (Entra/Okta/Google/Keycloak/Auth0), SAML "
-                   "metadata XML, OIDC discovery or SCIM config file/directory",
-        cli_flags=("--identity-sso", "--sso"),
-        settings_fields=("identity_sso_paths",),
+                   "metadata XML, OIDC discovery or SCIM config file/directory, "
+                   "or live IdP issuer/base URL for OIDC/SAML metadata "
+                   "discovery (authorized, dry-run default)",
+        cli_flags=("--identity-sso", "--sso", "--live-identity-sso-target"),
+        settings_fields=("identity_sso_paths", "live_identity_sso_targets"),
         report_field="identity_sso", scanner_names=("identity_sso",),
         aliases=("identity-sso", "sso", "saml", "oidc-idp", "scim", "idp"),
         universal_keys=("identity_sso", "sso"),
@@ -288,10 +290,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="api_security", title="API security (schema, auth matrix, lifecycle)",
         module="app.api_security_lane", entry_point="ApiSecurityLaneScanner",
         input_kind="OpenAPI/AsyncAPI/WSDL/gRPC schema, auth-matrix, "
-                   "API-key/webhook/rate-limit config file or directory "
-                   "(provided data; live probing stays in the web scanner)",
-        cli_flags=("--api-security", "--api-security-paths", "--api-schema"),
-        settings_fields=("scan_api_security", "api_security_paths"),
+                   "API-key/webhook/rate-limit config file or directory, "
+                   "or live API base URL for schema/shadow discovery "
+                   "(authorized, dry-run default; read-only GET)",
+        cli_flags=("--api-security", "--api-security-paths", "--api-schema",
+                   "--live-api-security-target"),
+        settings_fields=("scan_api_security", "api_security_paths",
+                         "live_api_security_targets"),
         report_field="api_security", scanner_names=("api_security",),
         aliases=("api-security", "api-schema", "openapi"),
         universal_keys=("api_security",),

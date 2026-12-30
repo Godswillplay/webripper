@@ -1,7 +1,8 @@
-"""Authorized live-check rails for the cloud / mobile / container lanes.
+"""Authorized live-check rails for the specialist lanes.
 
 Those lanes historically analysed only operator-provided data.  This module
-adds the bounded live counterpart shared by all three: read-only ``GET``
+adds the bounded live counterpart shared by cloud / mobile / container /
+identity-SSO / API-security (and the pattern email/OSINT/crypto-TLS follow): read-only ``GET``
 checks against operator-named endpoints, fenced by the same rails as the
 live red-team core, adapted to non-mutating probes:
 

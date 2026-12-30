@@ -389,6 +389,8 @@ class RipperSettings:
     counterfactual_spec_json: str = ""  # inline JSON spec (MCP; never serialized with canaries)
     counterfactual_budget: int = 24  # hard probe budget across counterfactual experiments
     counterfactual_severity_probe: bool = True  # after stranger-confirmed, probe anon to split severity
+    counterfactual_auto: bool = True  # no spec: auto-discover universe from OpenAPI/captured surface
+    counterfactual_max_resources: int = 2  # owned-object resources modelled/manufactured per run
     steering_file: str = ""          # MCP/operator steering directives JSON (tighten-only)
     specialist_orchestration_enabled: bool = True  # lane dispatch from hypotheses
     specialist_lane_budgets: str = ""  # e.g. "auth=100,api=50" planned requests
@@ -615,6 +617,8 @@ class RipperSettings:
             "counterfactual_spec": self.counterfactual_spec,
             "counterfactual_budget": self.counterfactual_budget,
             "counterfactual_severity_probe": self.counterfactual_severity_probe,
+            "counterfactual_auto": self.counterfactual_auto,
+            "counterfactual_max_resources": self.counterfactual_max_resources,
             "steering_file": self.steering_file,
             "specialist_orchestration_enabled": self.specialist_orchestration_enabled,
             "specialist_lane_budgets": self.specialist_lane_budgets,

@@ -118,6 +118,14 @@ class CheckCatalog:
                  "recreated (multi-operation counterfactual)",
                  "CRITICAL", "proof-gated",
                  "counterfactual-anon-delete"),
+                ("counterfactual.deleted_object_still_readable",
+                 "Deleted disposable canary object still readable "
+                 "(auto-discovered lifecycle replay, pre/post-state)",
+                 "HIGH", "proof-gated", "counterfactual-lifecycle"),
+                ("counterfactual.collection_canary_leak",
+                 "Private canary object present in unauthorized "
+                 "collection listing (auto-discovered invariant)",
+                 "HIGH", "proof-gated", "counterfactual-collection"),
             ):
                 self.register(CheckDefinition(
                     id=cid, lane="counterfactual", title=title,

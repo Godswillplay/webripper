@@ -205,12 +205,12 @@ TOOLS: List[Dict[str, Any]] = [
                 "counterfactual": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Enable twin-calibrated counterfactual authorization experiments (dry-run plan unless counterfactual_execute)"
+                    "description": "Enable twin-calibrated counterfactual authorization experiments (dry-run plan unless counterfactual_execute; without counterfactual_spec the universe is auto-discovered from the OpenAPI spec / captured session and manufactured)"
                 },
                 "counterfactual_execute": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Execute counterfactual probes; requires authorized and live_allowlist plus active-probe approval"
+                    "description": "Execute counterfactual probes; requires authorized and live_allowlist plus active-probe approval (auto-discovery manufacture also needs state-changing approval)"
                 },
                 "counterfactual_spec": {
                     "type": "object",
@@ -225,6 +225,16 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": True,
                     "description": "After a stranger-confirmed leak, spend one anonymous probe to split severity"
+                },
+                "counterfactual_auto": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Auto-discover and manufacture the counterfactual universe when no counterfactual_spec is given"
+                },
+                "counterfactual_max_resources": {
+                    "type": "integer",
+                    "default": 2,
+                    "description": "Owned-object resources modelled/manufactured per auto-discovery run"
                 },
                 "identity_a_cookie": {"type": "string", "default": "", "description": "Identity A (owner) cookie for BOLA/counterfactual"},
                 "identity_b_cookie": {"type": "string", "default": "", "description": "Identity B (stranger) cookie for BOLA/counterfactual"},
@@ -543,10 +553,9 @@ def _handle_scan(args: Dict[str, Any]) -> str:
     if cf_spec is not None and not isinstance(cf_spec, (dict, list)):
         raise _InvalidParamsError(
             "Invalid 'counterfactual_spec': expected an inline spec object")
-    if counterfactual and not cf_spec:
-        return ("Refused: counterfactual experiments need an inline "
-                "'counterfactual_spec' object (disposable identity "
-                "universe); spec files are CLI-only.")
+    # No inline spec: the universe is auto-discovered from the target
+    # OpenAPI spec / captured session and manufactured (dry-run unless
+    # counterfactual_execute + authorized + allowlist + approvals).
     auth_cookie = str(args.get("cookie") or args.get("auth_cookie") or "")
     auth_token = str(args.get("token") or args.get("auth_token") or "")
 
@@ -630,6 +639,8 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             counterfactual_spec_json=json.dumps(cf_spec) if cf_spec else "",
             counterfactual_budget=max(1, int(args.get("counterfactual_budget") or 24)),
             counterfactual_severity_probe=bool(args.get("counterfactual_severity_probe", True)),
+            counterfactual_auto=bool(args.get("counterfactual_auto", True)),
+            counterfactual_max_resources=max(1, int(args.get("counterfactual_max_resources") or 2)),
             identity_a_cookie=str(args.get("identity_a_cookie") or ""),
             identity_b_cookie=str(args.get("identity_b_cookie") or ""),
             identity_a_token=str(args.get("identity_a_token") or ""),

@@ -80,6 +80,10 @@ CHECK_IDS = (
     "counterfactual.anonymous_private_write_persisted",
     "counterfactual.stranger_private_delete_effective",
     "counterfactual.anonymous_private_delete_effective",
+    # Wave 9 auto-discovery: lifecycle replay + collection invariant
+    # over manufactured disposable objects (app.counterfactual_auto).
+    "counterfactual.deleted_object_still_readable",
+    "counterfactual.collection_canary_leak",
 )
 
 _ROLES = ("owner", "stranger", "anonymous")
@@ -1291,6 +1295,15 @@ def run_counterfactual(recon: Any, settings: Any, approval_gate: Any = None,
             transport=transport, specs=specs, provision=provision,
             cleanup=cleanup)
     raw_list = _raw_spec_list(settings)
+    if not raw_list and getattr(settings, "counterfactual_auto", True):
+        # No operator spec: manufacture the universe from the discovered
+        # OpenAPI spec and/or captured session (Wave 9 auto-discovery).
+        # Dry-run plan by default; execution behind the same rails plus
+        # state-changing approval for manufacture.
+        from .counterfactual_auto import run_counterfactual_auto
+        return run_counterfactual_auto(
+            recon, settings, approval_gate=approval_gate,
+            transport=transport)
     if not raw_list or not any(
             isinstance(r, dict) and r.get("operations") for r in raw_list):
         return _run_counterfactual_single(

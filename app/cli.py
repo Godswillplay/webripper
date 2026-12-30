@@ -978,11 +978,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--budget-discovery-requests", dest="budget_discovery_requests", type=_int_range(0, 10000000, "--budget-discovery-requests"), default=0, help="Hard discovery sub-cap within --budget-requests (0 = global cap only)")
     p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=_float_range(0.0, 86400.0, "--budget-seconds"), default=0.0, help="Hard HTTP time cap in seconds enforced in the HTTP layer (0 = unlimited)")
     p.add_argument("--chain-executor", dest="chain_executor", action="store_true", help="Enable stateful leaked-creds -> login -> authenticated re-crawl -> authz chain executor (dry-run plan only unless --chain-execute)")
-    p.add_argument("--counterfactual", dest="counterfactual", action="store_true", help="Enable twin-calibrated counterfactual authorization experiments over a disposable identity universe (dry-run plan only unless --counterfactual-execute; requires --counterfactual-spec)")
+    p.add_argument("--counterfactual", dest="counterfactual", action="store_true", help="Enable twin-calibrated counterfactual authorization experiments over a disposable identity universe (dry-run plan only unless --counterfactual-execute; without --counterfactual-spec the universe is auto-discovered from the OpenAPI spec / captured session and manufactured)")
     p.add_argument("--counterfactual-execute", dest="counterfactual_execute", action="store_true", help="Execute counterfactual probes; requires --authorized and --live-allowlist/--scope-hosts plus active-probe approval (read GET/HEAD; multi-operation write/delete only on disposable objects with verified rollback; hard budget, kill switch, audit)")
     p.add_argument("--counterfactual-spec", dest="counterfactual_spec", default="", help="JSON spec file for counterfactual experiments: identities by session source (identity_a/identity_b/anonymous, never credentials) and disposable canary objects (private twin/shared/public/deleted)")
     p.add_argument("--counterfactual-budget", dest="counterfactual_budget", type=_int_range(1, 100000, "--counterfactual-budget"), default=24, help="Hard probe budget across counterfactual experiments (default: 24)")
     p.add_argument("--no-counterfactual-severity-probe", dest="counterfactual_severity_probe", action="store_false", default=True, help="Do not spend one extra anonymous probe after a stranger-confirmed counterfactual leak to split stranger vs anonymous severity")
+    p.add_argument("--no-counterfactual-auto", dest="counterfactual_auto", action="store_false", default=True, help="Disable counterfactual universe auto-discovery (require an explicit --counterfactual-spec)")
+    p.add_argument("--counterfactual-max-resources", dest="counterfactual_max_resources", type=_int_range(1, 20, "--counterfactual-max-resources"), default=2, help="Owned-object resources modelled/manufactured per auto-discovery run (default: 2)")
     p.add_argument("--chain-execute", dest="chain_execute", action="store_true", help="Execute chain steps; requires --authorized and --live-allowlist/--scope-hosts plus state-changing approval")
     p.add_argument("--steering-file", dest="steering_file", default="", help="Steering directives JSON (MCP steer_scan; tighten-only budgets/approvals/skip/prioritise)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
@@ -2478,8 +2480,9 @@ def _specialist_only_lanes(opts) -> List[str]:
             continue
         if module.id == "counterfactual" and not (
                 getattr(opts, "counterfactual_spec", "") or "").strip():
-            # Bare --counterfactual with no spec has no universe to
-            # plan over; with a target it runs in the worker instead.
+            # Bare --counterfactual auto-discovers its universe from the
+            # target's OpenAPI/captured surface in the worker; the
+            # target-less specialist path still needs an explicit spec.
             continue
         lanes.append(module.id)
     return lanes
@@ -2580,6 +2583,10 @@ def _specialist_settings(opts) -> RipperSettings:
             1, int(getattr(opts, "counterfactual_budget", 24) or 24)),
         counterfactual_severity_probe=bool(
             getattr(opts, "counterfactual_severity_probe", True)),
+        counterfactual_auto=bool(
+            getattr(opts, "counterfactual_auto", True)),
+        counterfactual_max_resources=max(
+            1, int(getattr(opts, "counterfactual_max_resources", 2) or 2)),
         scope_hosts=getattr(opts, "scope_hosts", "") or "",
         auth_cookie=getattr(opts, "cookie", "") or "",
         auth_token=getattr(opts, "token", "") or "",
@@ -3796,6 +3803,10 @@ def _scan_target(
             1, int(getattr(opts, "counterfactual_budget", 24) or 24)),
         counterfactual_severity_probe=bool(
             getattr(opts, "counterfactual_severity_probe", True)),
+        counterfactual_auto=bool(
+            getattr(opts, "counterfactual_auto", True)),
+        counterfactual_max_resources=max(
+            1, int(getattr(opts, "counterfactual_max_resources", 2) or 2)),
         steering_file=getattr(opts, "steering_file", "") or "",
         ai_model=getattr(opts, "ai_model", "dolphin3-cyber:8b") or "dolphin3-cyber:8b",
         ai_endpoint=getattr(opts, "ai_endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",

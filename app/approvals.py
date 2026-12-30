@@ -84,6 +84,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "live_cleanup": "state-changing",
     "chain_executor": "state-changing",
     "counterfactual": "active-probe",
+    "counterfactual_auto": "state-changing",
 }
 
 _ALIASES = {"business": "business_logic", "logic": "business_logic",

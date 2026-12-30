@@ -6,6 +6,18 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Specialist Wave 4: new `network_infra` lane (32 checks): offline
+  reachability simulation (ordered first-match-wins ACL evaluation,
+  priority, CIDR containment, explicit deny precedence), multi-hop BFS
+  pivot & choke-point graph (`app/graph_engine.py`), trust-boundary
+  segmentation, exposed services (structured JSON/YAML, Nmap XML with
+  XXE refusal, Nmap text/greppable, Masscan JSON, iptables/Cisco ACL),
+  rule shadowing (bypass vs fail-closed), NAT/device/SNMP/VPN/peering
+  posture, cross-lane chain (network reachability -> internal service).
+  22 specialist lanes, check catalog 1,102 IDs, GT 394/394 planted,
+  0 clean FP, 0/32 trap FP. Provided data only; never VERIFIED from
+  provided data.
+
 - Specialist Wave 2: cloud CIEM effective-permission + privesc graph
   (28 checks, simulated policy-math tier), container image/SBOM +
   binding-scoped RBAC path graph (25), new saas_posture lane (35),

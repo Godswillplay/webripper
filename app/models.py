@@ -299,6 +299,7 @@ class RipperSettings:
     api_security_paths: List[str] = field(default_factory=list)  # Provided API schema/auth-matrix/config (offline)
     saas_posture_paths: List[str] = field(default_factory=list)  # Provided SaaS admin exports (offline)
     iac_paths: List[str] = field(default_factory=list)           # Provided IaC definitions/state/plans (offline)
+    network_infra_paths: List[str] = field(default_factory=list) # Provided network scan/config/ACL exports (offline)
     cloud_ciem_paths: List[str] = field(default_factory=list)    # Provided cloud IAM exports for CIEM graph (offline)
     container_image_paths: List[str] = field(default_factory=list)  # Provided image/OCI/RBAC exports (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
@@ -498,6 +499,7 @@ class RipperSettings:
             "api_security_paths": list(self.api_security_paths),
             "saas_posture_paths": list(self.saas_posture_paths),
             "iac_paths": list(self.iac_paths),
+            "network_infra_paths": list(self.network_infra_paths),
             "cloud_ciem_paths": list(self.cloud_ciem_paths),
             "container_image_paths": list(self.container_image_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
@@ -1049,6 +1051,7 @@ class ReconReport:
     api_security: dict = field(default_factory=dict)  # provided API schema/matrix analysis (observed/simulated)
     saas_posture: dict = field(default_factory=dict)  # provided SaaS admin-export analysis (observed)
     iac: dict = field(default_factory=dict)           # provided IaC analysis (observed)
+    network_infra: dict = field(default_factory=dict) # provided network infra/reachability/segmentation (observed/simulated)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1164,6 +1167,7 @@ class ReconReport:
             "api_security": self.api_security,
             "saas_posture": self.saas_posture,
             "iac": self.iac,
+            "network_infra": self.network_infra,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

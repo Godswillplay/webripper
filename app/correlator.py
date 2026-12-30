@@ -611,6 +611,43 @@ def correlate(report: Any) -> List[AttackChain]:
                         "and cut RBAC bind/escalate/impersonate paths.",
         ))
 
+    # --- Cross-lane (Wave 4): network_infra reachability -> internal data/DB ---
+    net_path = _by_check({"network_infra.segmentation_untrusted_to_data",
+                          "network_infra.segmentation_untrusted_to_mgmt",
+                          "network_infra.reachability_multi_hop_pivot",
+                          "network_infra.exposed_database_service",
+                          "network_infra.exposed_admin_service"})
+    internal_target = _by_check({"database.public_bind",
+                                 "database.default_credentials",
+                                 "database.missing_auth",
+                                 "network_ad.smb_signing_disabled",
+                                 "network_ad.smbv1_enabled",
+                                 "host_endpoint.ssh_root_login"})
+    if net_path is not None and internal_target is not None:
+        chains.append(AttackChain(
+            name="Network Reachability Exposure → Internal Service Compromise",
+            severity=Severity.CRITICAL,
+            steps=[
+                AttackChainStep(
+                    description="Network exposure/segmentation path: "
+                                f"{net_path.title}",
+                    finding=net_path, source="network_infra", command=""),
+                AttackChainStep(
+                    description="Internal service weakness reachable along path: "
+                                f"{internal_target.title}",
+                    finding=internal_target,
+                    source=str(getattr(internal_target, "category", "internal")),
+                    command=""),
+            ],
+            impact="External or untrusted reachability combined with an "
+                   "internal service or database weakness enables direct "
+                   "compromise or lateral pivoting across trust boundaries.",
+            time_to_exploit="Minutes once the exposed path is identified",
+            remediation="Enforce zone segmentation with default-deny ACLs, "
+                        "remove untrusted paths to data/mgmt zones, and "
+                        "harden the exposed internal service.",
+        ))
+
     # Deduplicate chains by name
     unique_chains: List[AttackChain] = []
     seen_names = set()

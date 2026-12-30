@@ -1009,6 +1009,13 @@ def run_universal_lanes(settings: Any,
             from .iac import analyze_iac
             return analyze_iac(data.get("iac") or "").to_scan_result()
         _run("iac", _iac_lane)
+    if data.get("network_infra") or data.get("net_infra"):
+        def _network_infra_lane() -> ScanResult:
+            from .network_infra import analyze_network_infra
+            return analyze_network_infra(
+                data.get("network_infra") or data.get("net_infra") or {}
+            ).to_scan_result()
+        _run("network_infra", _network_infra_lane)
     if data.get("cloud_ciem"):
         def _ciem_lane() -> ScanResult:
             from .cloud_ciem import analyze_cloud_ciem

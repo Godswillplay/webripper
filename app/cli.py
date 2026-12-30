@@ -688,6 +688,7 @@ def _validate_root_opts(opts: Any) -> List[str]:
                          ("api_security_paths", "--api-security-paths"),
                          ("saas_posture_paths", "--saas-posture"),
                          ("iac_paths", "--iac"),
+                         ("network_infra_paths", "--network-infra"),
                          ("cloud_ciem_paths", "--cloud-ciem"),
                          ("container_image_paths", "--container-image")):
         for _path in getattr(opts, _attr, []) or []:
@@ -857,6 +858,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-security-paths", "--api-schema", dest="api_security_paths", action="append", default=[], metavar="PATH", help="Opt-in provided API schema (OpenAPI/AsyncAPI/WSDL/gRPC), auth-matrix or API-key/webhook/rate-limit config file or directory for offline API security lane analysis (repeatable; target optional)")
     p.add_argument("--saas-posture", "--saas", dest="saas_posture_paths", action="append", default=[], metavar="PATH", help="Opt-in provided SaaS admin export (M365/Google Workspace/Salesforce/GitHub-org/Slack) file or directory for offline SaaS posture analysis: sharing, guests, OAuth grants, audit/DLP/retention, admin sprawl (repeatable; target optional)")
     p.add_argument("--iac", dest="iac_paths", action="append", default=[], metavar="PATH", help="Opt-in provided infrastructure-as-code file or directory (Terraform HCL/plan/state, CloudFormation, ARM, Pulumi, Ansible) for offline IaC analysis: state secrets, backend, module pinning, variable defaults (repeatable; target optional)")
+    p.add_argument("--network-infra", "--net-infra", dest="network_infra_paths", action="append", default=[], metavar="PATH", help="Opt-in provided network scan/config export (Nmap XML/text, Masscan JSON, iptables/Cisco ACL, zones/hosts/rules/NAT/devices/VPN/peering JSON/YAML) for offline reachability simulation, segmentation and exposed-service analysis (repeatable; target optional)")
     p.add_argument("--cloud-ciem", dest="cloud_ciem_paths", action="append", default=[], metavar="PATH", help="Opt-in provided cloud IAM export file or directory for offline CIEM effective-permission and privilege-escalation graph analysis (repeatable; target optional)")
     p.add_argument("--container-image", dest="container_image_paths", action="append", default=[], metavar="PATH", help="Opt-in provided container image config/OCI layout/layer listing or K8s RBAC export file or directory for offline image/SBOM and RBAC path-graph analysis (repeatable; target optional)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
@@ -1800,7 +1802,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
                 _lanes[0] in ("cloud", "network_ad", "crypto_tls",
                               "identity_sso", "host_endpoint",
                               "cicd_pipeline", "api_security",
-                              "saas_posture", "iac")
+                              "saas_posture", "iac", "network_infra")
                 or (_lanes[0] == "container_k8s"
                     and getattr(opts, "container_image_paths", None))
                 or (_lanes[0] == "mobile"
@@ -2380,6 +2382,7 @@ def _specialist_settings(opts) -> RipperSettings:
         api_security_paths=list(getattr(opts, "api_security_paths", []) or []),
         saas_posture_paths=list(getattr(opts, "saas_posture_paths", []) or []),
         iac_paths=list(getattr(opts, "iac_paths", []) or []),
+        network_infra_paths=list(getattr(opts, "network_infra_paths", []) or []),
         cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
         container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_api_security=bool(getattr(opts, "scan_api_security", False)),
@@ -2483,6 +2486,9 @@ def _specialist_scanner(lane_id: str, rip_report, settings):
     if lane_id == "iac":
         from .iac import IacScanner
         return IacScanner(rip_report, settings)
+    if lane_id == "network_infra":
+        from .network_infra import NetworkInfraScanner
+        return NetworkInfraScanner(rip_report, settings)
     raise ValueError(f"unknown specialist lane: {lane_id}")
 
 
@@ -3638,6 +3644,7 @@ def _scan_target(
         api_security_paths=list(getattr(opts, "api_security_paths", []) or []),
         saas_posture_paths=list(getattr(opts, "saas_posture_paths", []) or []),
         iac_paths=list(getattr(opts, "iac_paths", []) or []),
+        network_infra_paths=list(getattr(opts, "network_infra_paths", []) or []),
         cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
         container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),

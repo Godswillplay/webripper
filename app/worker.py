@@ -1903,6 +1903,14 @@ class RipperWorker(threading.Thread):
                 scanners.append(CloudCiemScanner(rip_report, cfg))
             except ImportError:
                 pass
+        # Wave 3 lane: SAST white-box taint analysis of provided source.
+        if (getattr(cfg, "sast_whitebox_paths", None) or
+                active_set & {"sast_whitebox", "sast", "sast-whitebox"}):
+            try:
+                from .sast_whitebox import SastWhiteboxScanner
+                scanners.append(SastWhiteboxScanner(rip_report, cfg))
+            except ImportError:
+                pass
         if getattr(cfg, "container_image_paths", None):
             try:
                 from .container_image import ContainerImageScanner

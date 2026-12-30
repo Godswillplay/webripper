@@ -84,7 +84,9 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="mobile", title="Mobile app static analysis",
         module="app.mobile", entry_point="MobileScanner",
         input_kind="Android/iOS package, directory, or config file, "
-                   "or live app domain URL (authorized, dry-run default)",
+                   "or live app domain URL (authorized, dry-run default); "
+                   "Wave 3 depth: DEX/bundle/SDK inventory, signing, "
+                   "privacy manifest (app.mobile_deep)",
         cli_flags=("--mobile-artifact", "--mobile", "--live-mobile-target"),
         settings_fields=("mobile_artifact", "live_mobile_targets"),
         report_field="mobile", scanner_names=("mobile",),
@@ -93,9 +95,15 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="supply_chain", title="Supply chain / SBOM",
         module="app.supply_chain", entry_point="analyse_supply_chain",
-        input_kind="manifest/lockfile directory (or mirrored crawl files)",
-        cli_flags=("--supply-chain", "--supply-chain-dir"),
-        settings_fields=("scan_supply_chain", "supply_chain_dir"),
+        input_kind="manifest/lockfile directory (or mirrored crawl files); "
+                   "Wave 3 depth: vulnerability reachability triage, "
+                   "provenance/attestation, SBOM/VEX ingest, registry-live "
+                   "rails (offline/dry-run default)",
+        cli_flags=("--supply-chain", "--supply-chain-dir",
+                   "--supply-source-dir", "--supply-metadata"),
+        settings_fields=("scan_supply_chain", "supply_chain_dir",
+                         "supply_chain_source_dir",
+                         "supply_chain_metadata"),
         report_field="supply_chain", scanner_names=("supply_chain",),
         aliases=("supply-chain", "sbom", "deps"),
     ),
@@ -197,7 +205,8 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="web3", title="Blockchain / Web3",
         module="app.web3", entry_point="Web3Scanner",
-        input_kind="smart-contract source, wallet/key or node RPC config file or directory",
+        input_kind="smart-contract source, wallet/key or node RPC config file or directory; "
+                   "Wave 3 depth: Solidity AST checks + local fork-simulation tier",
         cli_flags=("--web3", "--blockchain"),
         settings_fields=("web3_paths",),
         report_field="web3", scanner_names=("web3",),
@@ -207,7 +216,9 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="database", title="Database security",
         module="app.database", entry_point="DatabaseScanner",
-        input_kind="DB config/scan/query-log/backup file or directory (never connects)",
+        input_kind="DB config/scan/query-log/backup file or directory (never connects); "
+                   "Wave 3 depth: privilege-graph paths, choke points, "
+                   "RLS/masking/audit/TDE gaps (app.database_graph)",
         cli_flags=("--database",),
         settings_fields=("database_paths",),
         report_field="database", scanner_names=("database",),
@@ -293,6 +304,22 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         report_field="iac", scanner_names=("iac",),
         aliases=("terraform", "cloudformation", "ansible", "pulumi"),
         universal_keys=("iac",),
+    ),
+    SpecialistModule(
+        id="sast_whitebox", title="SAST white-box taint analysis",
+        module="app.sast_whitebox", entry_point="SastWhiteboxScanner",
+        input_kind="provided source file or directory (Python AST + "
+                   "JS/TS/Go/Java/PHP dataflow, sanitizer-aware, offline, "
+                   "POSSIBLE ceiling; distinct from --source-dir whitebox "
+                   "route/guard/sink candidates)",
+        cli_flags=("--sast", "--sast-whitebox"),
+        settings_fields=("sast_whitebox_paths",),
+        report_field="sast_whitebox", scanner_names=("sast_whitebox",),
+        # "whitebox" is deliberately NOT an alias: it is the existing
+        # --source-dir scanner name, and aliasing it here would hijack
+        # --scanners whitebox and mark this lane ran on whitebox runs.
+        aliases=("sast", "sast-whitebox"),
+        universal_keys=("sast_whitebox", "sast"),
     ),
 )
 

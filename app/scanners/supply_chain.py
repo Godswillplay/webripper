@@ -13,6 +13,7 @@ dynamic proof. Secrets/tokens in configs and lockfile URLs are redacted.
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -30,6 +31,43 @@ from ..supply_chain import (
 from .base import BaseScanner
 
 _MAX_FILE_BYTES = 16 * 1024 * 1024
+
+
+_SOURCE_EXTS = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+                ".go", ".java", ".rb", ".php", ".rs")
+_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
+              "dist", "build", "target", ".tox"}
+
+
+def _collect_source_files(root: str, limit: int = 2000) -> Dict[str, str]:
+    """Bounded source-tree read for reachability triage (offline)."""
+    out: Dict[str, str] = {}
+    base = Path(root)
+    if base.is_file():
+        candidates = [base]
+        base = base.parent
+    elif base.is_dir():
+        candidates = []
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            for fn in sorted(filenames):
+                if fn.lower().endswith(_SOURCE_EXTS):
+                    candidates.append(Path(dirpath) / fn)
+                    if len(candidates) >= limit:
+                        break
+            if len(candidates) >= limit:
+                break
+    else:
+        return out
+    for path in candidates[:limit]:
+        try:
+            if path.stat().st_size > _MAX_FILE_BYTES:
+                continue
+            rel = str(path.relative_to(base)).replace("\\", "/")
+            out[rel] = path.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, ValueError):
+            continue
+    return out
 
 
 class SupplyChainScanner(BaseScanner):
@@ -57,6 +95,20 @@ class SupplyChainScanner(BaseScanner):
         advisory_feed: Optional[List[Dict[str, Any]]] = None
         errors: List[str] = []
 
+        source_dir = (getattr(
+            self._settings, "supply_chain_source_dir", "") or "").strip()
+        metadata_path = (getattr(
+            self._settings, "supply_chain_metadata", "") or "").strip()
+        source_files = (_collect_source_files(source_dir)
+                        if source_dir else None)
+        package_metadata = None
+        if metadata_path:
+            try:
+                package_metadata = json.loads(
+                    Path(metadata_path).read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"package_metadata: {exc}")
+
         if catalog_path:
             try:
                 registry_catalog = load_registry_catalog(catalog_path)
@@ -73,6 +125,8 @@ class SupplyChainScanner(BaseScanner):
                 local_dir,
                 registry_catalog=registry_catalog,
                 advisory_feed=advisory_feed,
+                source_files=source_files,
+                package_metadata=package_metadata,
                 use_intel_db=True,
             )
             source_url_base = ""
@@ -106,6 +160,8 @@ class SupplyChainScanner(BaseScanner):
                 source_label=self._settings.url or "<mirrored-files>",
                 registry_catalog=registry_catalog,
                 advisory_feed=advisory_feed,
+                source_files=source_files,
+                package_metadata=package_metadata,
                 use_intel_db=True,
             )
             source_url_base = self._settings.url or ""
@@ -170,4 +226,7 @@ class SupplyChainScanner(BaseScanner):
             sbom_spdx=payload["sbom_spdx"],
             errors=payload["errors"],
             summary=payload["summary"],
+            reachability=payload.get("reachability", []),
+            registry_live=payload.get("registry_live", {}),
+            sbom_ingest=payload.get("sbom_ingest", {}),
         )

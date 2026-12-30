@@ -77,7 +77,7 @@ def _default_lanes() -> List[SpecialistLane]:
             "injection", "Server-side injection and request forgery",
             frozenset({"sqli", "command-injection", "deserialization",
                        "path-traversal", "ssrf"}),
-            frozenset({"vulns"})),
+            frozenset({"vulns", "sast_whitebox"})),
         SpecialistLane(
             "client", "Client-side execution, reflection and secret exposure",
             frozenset({"xss", "stored-xss", "open-redirect", "secrets"}),

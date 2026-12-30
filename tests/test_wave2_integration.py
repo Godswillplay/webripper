@@ -1,4 +1,5 @@
-"""Wave 2 integration: 21 lanes, CIEM/image depth, credential rails.
+"""Wave 2 integration: 22 lanes (Wave 3 added sast_whitebox), CIEM/image
+depth, credential rails.
 
 Registry, CLI flags, specialist-only execution, universal-input keys,
 MCP listing, check catalog, cross-lane chain and GT ratchet must agree
@@ -12,10 +13,10 @@ import json
 WAVE2 = ["saas_posture", "iac"]
 
 
-def test_registry_has_21_lanes_including_wave2():
+def test_registry_has_22_lanes_including_wave2():
     from app.specialist_registry import SPECIALIST_MODULES, get_specialist
 
-    assert len(SPECIALIST_MODULES) == 21
+    assert len(SPECIALIST_MODULES) == 22  # Wave 3: +sast_whitebox
     for lane in WAVE2:
         assert get_specialist(lane) is not None
     cloud = get_specialist("cloud")
@@ -56,7 +57,7 @@ def test_catalog_covers_wave2():
         assert set(group) <= ids
     assert len(list_checks("saas_posture")) == len(SAAS)
     assert len(list_checks("iac")) == len(IAC)
-    assert len(list_checks()) >= 1070
+    assert len(list_checks()) >= 1212  # Wave 3 catalog total
 
 
 def test_wave2_specialist_only_cli_runs(tmp_path):
@@ -91,7 +92,7 @@ def test_wave2_specialist_only_cli_runs(tmp_path):
         cov = {r["id"]: r
                for r in data["specialist_coverage"]["modules"]}
         assert cov[report_key]["status"] == "ran", (flag, cov[report_key])
-        assert data["specialist_coverage"]["summary"]["total"] == 21
+        assert data["specialist_coverage"]["summary"]["total"] == 22
 
 
 def test_wave2_combined_specialists_all_run(tmp_path):
@@ -120,7 +121,7 @@ def test_mcp_list_specialist_lanes_includes_wave2():
     text = _handle_list_specialist_lanes({})
     assert "saas_posture" in text
     assert "iac" in text
-    assert "21" in text
+    assert "22" in text
 
 
 def test_universal_keys_wave2(tmp_path):
@@ -173,7 +174,7 @@ def test_groundtruth_wave2_ratchet():
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
     total_trap_fp = sum(s.trap_findings for s in scores.values())
-    assert total_p > 295, total_p
+    assert total_p > 362, total_p  # Wave 3 GT ratchet (408)
     assert total_f == total_p, {
         m: s.missed for m, s in scores.items() if s.missed}
     assert total_fp == 0, {

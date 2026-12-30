@@ -1009,6 +1009,13 @@ def run_universal_lanes(settings: Any,
             from .iac import analyze_iac
             return analyze_iac(data.get("iac") or "").to_scan_result()
         _run("iac", _iac_lane)
+    if data.get("sast_whitebox") or data.get("sast"):
+        def _sast_lane() -> ScanResult:
+            from .sast_whitebox import analyze_sast
+            return analyze_sast(
+                data.get("sast_whitebox") or data.get("sast") or {}
+            ).to_scan_result()
+        _run("sast_whitebox", _sast_lane)
     if data.get("cloud_ciem"):
         def _ciem_lane() -> ScanResult:
             from .cloud_ciem import analyze_cloud_ciem

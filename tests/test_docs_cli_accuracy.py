@@ -149,6 +149,7 @@ LANE_EXAMPLE_TOKENS = {
     "intel": "intel verify",
     "templates": "--template-corpus",
     "whitebox": "--source-dir",
+    "sast_whitebox": "--sast",
     "reporting_sarif": "--sarif",
     "reporting_renderers": "--renderers-dir",
     "universal": "--universal-input",

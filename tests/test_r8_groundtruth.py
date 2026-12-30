@@ -29,6 +29,7 @@ EXPECTED_MODULES = {
     "physical", "privacy", "web3", "database", "email_security",
     "identity_sso", "host_endpoint", "cicd_pipeline", "api_security",
     "saas_posture", "iac",  # Wave 2
+    "sast_whitebox",  # Wave 3 (22nd lane)
 }
 # Per-module clean-control false-positive budget (measured).
 FP_BUDGET = {m: 0 for m in EXPECTED_MODULES}
@@ -70,7 +71,7 @@ def test_module_clean_control_false_positives(scores, module):
 def test_groundtruth_totals(scores):
     planted = sum(s.planted for s in scores.values())
     found = sum(s.found for s in scores.values())
-    assert planted >= 295
+    assert planted >= 408  # Wave 3 measured total
     assert found == planted, format_report(scores)
     report = format_report(scores)
     assert "TOTAL" in report and "100%" in report

@@ -595,6 +595,7 @@ def _validate_root_opts(opts: Any) -> List[str]:
             "live_container_targets", "noise_profile", "ua_rotation",
             "approval_policy", "approval_decider", "import_files",
             "scan_client_discovery", "quiet", "headless",
+            "sast_whitebox_paths",
         }
         defaults = build_parser().parse_args([])
         ignored = sorted(
@@ -689,12 +690,25 @@ def _validate_root_opts(opts: Any) -> List[str]:
                          ("saas_posture_paths", "--saas-posture"),
                          ("iac_paths", "--iac"),
                          ("cloud_ciem_paths", "--cloud-ciem"),
-                         ("container_image_paths", "--container-image")):
+                         ("container_image_paths", "--container-image"),
+                         ("sast_whitebox_paths", "--sast")):
         for _path in getattr(opts, _attr, []) or []:
             if not os.path.exists(str(_path)):
                 errors.append(f"{_flag} path does not exist: {_path}")
     _check_input_file(errors, "--registry-catalog", getattr(opts, "supply_chain_registry_catalog", ""))
     _check_input_file(errors, "--advisory-feed", getattr(opts, "supply_chain_advisory_feed", ""))
+    _check_input_dir(errors, "--supply-source-dir",
+                     getattr(opts, "supply_chain_source_dir", ""))
+    _check_input_file(errors, "--supply-metadata",
+                      getattr(opts, "supply_chain_metadata", ""))
+    if (getattr(opts, "supply_chain_source_dir", "")
+            or getattr(opts, "supply_chain_metadata", "")) and not (
+            getattr(opts, "supply_chain_dir", "")
+            or getattr(opts, "scan_supply_chain", False)
+            or opts.target or opts.url or opts.target_flag or opts.urls):
+        errors.append(
+            "--supply-source-dir/--supply-metadata need --supply-chain-dir "
+            "(or --supply-chain with a target); they would be ignored")
     _check_output_file(errors, "--sbom-out", getattr(opts, "supply_chain_sbom_out", ""))
     _check_input_dir(errors, "--snapshot-dir", opts.snapshot_dir)
     _check_output_dir(errors, "--out-dir", opts.out_dir)
@@ -857,6 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-security-paths", "--api-schema", dest="api_security_paths", action="append", default=[], metavar="PATH", help="Opt-in provided API schema (OpenAPI/AsyncAPI/WSDL/gRPC), auth-matrix or API-key/webhook/rate-limit config file or directory for offline API security lane analysis (repeatable; target optional)")
     p.add_argument("--saas-posture", "--saas", dest="saas_posture_paths", action="append", default=[], metavar="PATH", help="Opt-in provided SaaS admin export (M365/Google Workspace/Salesforce/GitHub-org/Slack) file or directory for offline SaaS posture analysis: sharing, guests, OAuth grants, audit/DLP/retention, admin sprawl (repeatable; target optional)")
     p.add_argument("--iac", dest="iac_paths", action="append", default=[], metavar="PATH", help="Opt-in provided infrastructure-as-code file or directory (Terraform HCL/plan/state, CloudFormation, ARM, Pulumi, Ansible) for offline IaC analysis: state secrets, backend, module pinning, variable defaults (repeatable; target optional)")
+    p.add_argument("--sast", "--sast-whitebox", dest="sast_whitebox_paths", action="append", default=[], metavar="PATH", help="Opt-in provided source file or directory for offline SAST white-box taint analysis (Python AST + JS/TS/Go/Java/PHP source->sink dataflow, sanitizer-aware, POSSIBLE ceiling; repeatable; target optional; distinct from --source-dir white-box candidates)")
     p.add_argument("--cloud-ciem", dest="cloud_ciem_paths", action="append", default=[], metavar="PATH", help="Opt-in provided cloud IAM export file or directory for offline CIEM effective-permission and privilege-escalation graph analysis (repeatable; target optional)")
     p.add_argument("--container-image", dest="container_image_paths", action="append", default=[], metavar="PATH", help="Opt-in provided container image config/OCI layout/layer listing or K8s RBAC export file or directory for offline image/SBOM and RBAC path-graph analysis (repeatable; target optional)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
@@ -865,6 +880,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sbom-out", dest="supply_chain_sbom_out", default="", help="Write generated SBOM JSON to this file path")
     p.add_argument("--registry-catalog", dest="supply_chain_registry_catalog", default="", help="Offline public-registry catalog JSON fixture for dependency confusion checks")
     p.add_argument("--advisory-feed", dest="supply_chain_advisory_feed", default="", help="Offline advisory JSON feed (WebRipper or OSV format) for vulnerability matching")
+    p.add_argument("--supply-source-dir", dest="supply_chain_source_dir", default="", help="Opt-in local source tree for supply-chain vulnerability reachability triage (imports/call sites; needs --supply-chain-dir or --supply-chain with a target; offline)")
+    p.add_argument("--supply-metadata", dest="supply_chain_metadata", default="", help="Opt-in package-metadata/provenance JSON file for supply-chain attestation/maintainer checks (needs --supply-chain-dir or --supply-chain with a target; offline)")
     p.add_argument("--allow-incomplete-candidates", dest="candidate_fail_on_incomplete", action="store_false", default=True, help="Do not exit 6 when the candidate reconciliation queue is incomplete")
     p.add_argument("--no-tools", action="store_true", help="Skip external tool orchestration (nmap, nuclei, etc.)")
     p.add_argument("--no-zap", dest="no_zap", action="store_true", help="Disable OWASP ZAP passive proxy inspection")
@@ -1800,7 +1817,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
                 _lanes[0] in ("cloud", "network_ad", "crypto_tls",
                               "identity_sso", "host_endpoint",
                               "cicd_pipeline", "api_security",
-                              "saas_posture", "iac")
+                              "saas_posture", "iac", "sast_whitebox")
                 or (_lanes[0] == "container_k8s"
                     and getattr(opts, "container_image_paths", None))
                 or (_lanes[0] == "mobile"
@@ -2380,6 +2397,8 @@ def _specialist_settings(opts) -> RipperSettings:
         api_security_paths=list(getattr(opts, "api_security_paths", []) or []),
         saas_posture_paths=list(getattr(opts, "saas_posture_paths", []) or []),
         iac_paths=list(getattr(opts, "iac_paths", []) or []),
+        sast_whitebox_paths=list(
+            getattr(opts, "sast_whitebox_paths", []) or []),
         cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
         container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_api_security=bool(getattr(opts, "scan_api_security", False)),
@@ -2393,6 +2412,10 @@ def _specialist_settings(opts) -> RipperSettings:
             opts, "supply_chain_registry_catalog", "") or "",
         supply_chain_advisory_feed=getattr(
             opts, "supply_chain_advisory_feed", "") or "",
+        supply_chain_source_dir=getattr(
+            opts, "supply_chain_source_dir", "") or "",
+        supply_chain_metadata=getattr(
+            opts, "supply_chain_metadata", "") or "",
         authorized=bool(getattr(opts, "authorized", False)),
         live_execute=bool(getattr(opts, "live_execute", False)),
         live_allowlist=getattr(opts, "live_allowlist", "") or "",
@@ -2483,6 +2506,9 @@ def _specialist_scanner(lane_id: str, rip_report, settings):
     if lane_id == "iac":
         from .iac import IacScanner
         return IacScanner(rip_report, settings)
+    if lane_id == "sast_whitebox":
+        from .sast_whitebox import SastWhiteboxScanner
+        return SastWhiteboxScanner(rip_report, settings)
     raise ValueError(f"unknown specialist lane: {lane_id}")
 
 
@@ -2628,6 +2654,8 @@ def _execute_supply_chain_only(opts) -> int:
         supply_chain_sbom_out=getattr(opts, "supply_chain_sbom_out", "") or "",
         supply_chain_registry_catalog=getattr(opts, "supply_chain_registry_catalog", "") or "",
         supply_chain_advisory_feed=getattr(opts, "supply_chain_advisory_feed", "") or "",
+        supply_chain_source_dir=getattr(opts, "supply_chain_source_dir", "") or "",
+        supply_chain_metadata=getattr(opts, "supply_chain_metadata", "") or "",
     )
     result = SupplyChainScanner(RipReport(url=""), settings).scan()
     report = ReconReport(
@@ -2645,6 +2673,9 @@ def _execute_supply_chain_only(opts) -> int:
         "files_matched": meta.get("files_matched", []),
         "dependencies": meta.get("dependencies", []),
         "registries": meta.get("registries", []),
+        "reachability": meta.get("reachability", []),
+        "registry_live": meta.get("registry_live", {}),
+        "sbom_ingest": meta.get("sbom_ingest", {}),
         "errors": meta.get("errors", []),
         "summary": meta.get("summary", {}),
     }
@@ -3638,6 +3669,8 @@ def _scan_target(
         api_security_paths=list(getattr(opts, "api_security_paths", []) or []),
         saas_posture_paths=list(getattr(opts, "saas_posture_paths", []) or []),
         iac_paths=list(getattr(opts, "iac_paths", []) or []),
+        sast_whitebox_paths=list(
+            getattr(opts, "sast_whitebox_paths", []) or []),
         cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
         container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
@@ -3646,6 +3679,8 @@ def _scan_target(
         supply_chain_sbom_out=getattr(opts, "supply_chain_sbom_out", "") or "",
         supply_chain_registry_catalog=getattr(opts, "supply_chain_registry_catalog", "") or "",
         supply_chain_advisory_feed=getattr(opts, "supply_chain_advisory_feed", "") or "",
+        supply_chain_source_dir=getattr(opts, "supply_chain_source_dir", "") or "",
+        supply_chain_metadata=getattr(opts, "supply_chain_metadata", "") or "",
         candidate_fail_on_incomplete=bool(getattr(opts, "candidate_fail_on_incomplete", True)),
         authorized=bool(getattr(opts, "authorized", False)),
         mode=getattr(opts, "mode", "scanner") or "scanner",

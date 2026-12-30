@@ -259,6 +259,8 @@ class RipperSettings:
     supply_chain_sbom_out: str = ""     # Output path for generated SBOM JSON
     supply_chain_registry_catalog: str = ""  # Optional local public-registry catalog JSON
     supply_chain_advisory_feed: str = ""     # Optional local offline advisory feed JSON
+    supply_chain_source_dir: str = ""   # Optional source tree for reachability triage
+    supply_chain_metadata: str = ""     # Optional package-metadata/provenance JSON file
     scan_scenarios: bool = True   # Real-world bug bounty scenario intelligence
     scan_bola: bool = False       # Dual-identity differential BOLA/IDOR and BFLA (requires auth credentials)
     scan_llmapp: bool = False     # AI/LLM prompt injection canary scanner (active module)
@@ -299,6 +301,7 @@ class RipperSettings:
     api_security_paths: List[str] = field(default_factory=list)  # Provided API schema/auth-matrix/config (offline)
     saas_posture_paths: List[str] = field(default_factory=list)  # Provided SaaS admin exports (offline)
     iac_paths: List[str] = field(default_factory=list)           # Provided IaC definitions/state/plans (offline)
+    sast_whitebox_paths: List[str] = field(default_factory=list)  # Provided source files/dirs for SAST taint analysis (offline)
     cloud_ciem_paths: List[str] = field(default_factory=list)    # Provided cloud IAM exports for CIEM graph (offline)
     container_image_paths: List[str] = field(default_factory=list)  # Provided image/OCI/RBAC exports (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
@@ -449,6 +452,8 @@ class RipperSettings:
             "supply_chain_sbom_out": self.supply_chain_sbom_out,
             "supply_chain_registry_catalog": self.supply_chain_registry_catalog,
             "supply_chain_advisory_feed": self.supply_chain_advisory_feed,
+            "supply_chain_source_dir": self.supply_chain_source_dir,
+            "supply_chain_metadata": self.supply_chain_metadata,
             "scan_scenarios": self.scan_scenarios,
             "scan_bola": self.scan_bola,
             "scan_llmapp": self.scan_llmapp,
@@ -498,6 +503,7 @@ class RipperSettings:
             "api_security_paths": list(self.api_security_paths),
             "saas_posture_paths": list(self.saas_posture_paths),
             "iac_paths": list(self.iac_paths),
+            "sast_whitebox_paths": list(self.sast_whitebox_paths),
             "cloud_ciem_paths": list(self.cloud_ciem_paths),
             "container_image_paths": list(self.container_image_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
@@ -1049,6 +1055,7 @@ class ReconReport:
     api_security: dict = field(default_factory=dict)  # provided API schema/matrix analysis (observed/simulated)
     saas_posture: dict = field(default_factory=dict)  # provided SaaS admin-export analysis (observed)
     iac: dict = field(default_factory=dict)           # provided IaC analysis (observed)
+    sast_whitebox: dict = field(default_factory=dict)  # provided-source SAST taint analysis (observed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1164,6 +1171,7 @@ class ReconReport:
             "api_security": self.api_security,
             "saas_posture": self.saas_posture,
             "iac": self.iac,
+            "sast_whitebox": self.sast_whitebox,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

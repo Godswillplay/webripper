@@ -147,7 +147,10 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="forensics", title="Forensics / incident response",
         module="app.forensics", entry_point="ForensicsScanner",
-        input_kind="log/event/artifact-listing file or directory",
+        input_kind="log/event/artifact-listing file or directory; "
+                   "Wave 5 depth: Windows EVTX/XML, binary artifacts "
+                   "(PE/ELF/LNK/Prefetch), Sigma YAML rules, cross-source "
+                   "correlation (offline, observed tier)",
         cli_flags=("--forensics",),
         settings_fields=("forensics_paths",),
         report_field="forensics", scanner_names=("forensics",),

@@ -261,12 +261,13 @@ class ForensicEvent:
 def _finding(sev: Severity, kind: str, title: str, description: str, *,
              evidence: str = "", confidence: str = "LIKELY",
              file_path: str = "", **meta: Any) -> Finding:
+    safe_conf = confidence if confidence != "VERIFIED" else "LIKELY"
     metadata: Dict[str, Any] = {"tier": TIER, "mode_lane": CATEGORY,
-                                "kind": kind}
+                                "kind": kind, "check_id": kind}
     metadata.update(meta)
     return Finding(severity=sev, category=CATEGORY, title=title,
                    description=description, evidence=redact_text(evidence, 400),
-                   file_path=file_path, confidence=confidence,
+                   file_path=file_path, confidence=safe_conf,
                    metadata=metadata, tier=TIER,
                    remediation="Correlate with the full provided evidence "
                                "set and the asset owner before treating "
@@ -303,8 +304,17 @@ _EVENT_ID_RE = re.compile(r"(?i)event(?:id|_id)?\s*[:=]?\s*(\d{4})\b")
 
 _EVENT_ID_KINDS = {
     "4624": "auth_success", "4625": "auth_failure",
-    "4672": "privilege_use", "4720": "account_created",
-    "4732": "group_change", "1102": "log_cleared",
+    "4648": "explicit_creds", "4672": "privilege_use",
+    "4688": "exec", "4697": "service_install", "4698": "scheduled_task",
+    "4720": "account_created", "4726": "account_deleted",
+    "4728": "group_change", "4732": "group_change", "4756": "group_change",
+    "4768": "kerberos", "4769": "kerberos", "4771": "kerberos",
+    "4776": "ntlm_auth", "1102": "log_cleared", "104": "log_cleared",
+    "7045": "service_install", "4103": "powershell_module",
+    "4104": "script_block",
+    "1": "exec", "3": "network_connect", "8": "remote_thread",
+    "10": "process_access", "11": "file_create",
+    "12": "registry_event", "13": "registry_event", "14": "registry_event",
 }
 
 _KIND_KEYWORDS: List[Tuple[str, Tuple[str, ...]]] = [
@@ -359,20 +369,22 @@ def _event_from_dict(data: Dict[str, Any], *, source: str, line_no: int,
                 break
     actor = ""
     for key in ("user", "username", "actor", "account", "principal",
-                "target_user"):
+                "target_user", "SubjectUserName", "TargetUserName"):
         if data.get(key):
             actor = str(data[key])
             break
     src_ip = ""
     for key in ("src_ip", "source_ip", "ip", "remote_addr", "client_ip",
-                "source_address"):
+                "source_address", "IpAddress", "SourceIp"):
         if data.get(key):
             src_ip = str(data[key])
             break
     host = str(data.get("host") or data.get("hostname") or
-               data.get("computer") or "")
+               data.get("computer") or data.get("Computer") or "")
     message = str(data.get("message") or data.get("msg") or
-                  data.get("event") or data.get("action") or "")
+                  data.get("event") or data.get("action") or
+                  data.get("CommandLine") or data.get("ScriptBlockText") or
+                  data.get("ImagePath") or "")
     kind_hint = str(data.get("event") or data.get("action") or
                     data.get("kind") or data.get("type") or "")
     event_id = str(data.get("event_id") or data.get("EventID") or "")
@@ -388,6 +400,10 @@ def _event_from_dict(data: Dict[str, Any], *, source: str, line_no: int,
         if isinstance(val, (str, int, float, bool)) and key not in (
                 "ts", "timestamp", "@timestamp", "time", "message", "msg"):
             fields[str(key)] = redact_text(val) if isinstance(val, str) else val
+    if event_id:
+        fields["EventID"] = event_id
+    if "NewProcessName" in fields and "Image" not in fields:
+        fields["Image"] = fields["NewProcessName"]
     # normalise geo / web field names
     for src, dst in (("latitude", "lat"), ("longitude", "lon"),
                      ("lng", "lon"), ("ua", "user_agent"),
@@ -1282,8 +1298,192 @@ def correlate_events(events: Sequence[ForensicEvent], *,
     return findings[:MAX_FINDINGS]
 
 
-# --------------------------------------------------------------------------
-# Artifact inventory
+def correlate_cross_source(
+    events: Sequence[ForensicEvent],
+    *,
+    allowlist: Optional[Iterable[str]] = None,
+    sigma_findings: Optional[Sequence[Finding]] = None,
+    window_seconds: int = 1800,
+    extended_window_seconds: int = 3600,
+) -> List[Finding]:
+    """Wave 5 cross-source correlation over normalized events and Sigma hits."""
+    from .forensics_evtx import _PRIVILEGED_GROUPS, _SUSPICIOUS_CMD_RE, _SUSPICIOUS_PS_RE
+
+    findings: List[Finding] = []
+    timed = sorted([e for e in events if e.ts], key=lambda e: e.ts)
+
+    # 1. Auth failures -> privilege escalation (same actor or host)
+    fails_by_actor: Dict[str, List[ForensicEvent]] = defaultdict(list)
+    priv_events: List[ForensicEvent] = []
+    for e in timed:
+        if e.kind == "auth_failure" and e.actor:
+            fails_by_actor[e.actor].append(e)
+        elif e.kind in ("privilege_use", "sudo", "group_change"):
+            priv_events.append(e)
+    for priv in priv_events:
+        if not priv.actor:
+            continue
+        prior = [
+            f for f in fails_by_actor.get(priv.actor, [])
+            if 0 <= (priv.ts - f.ts).total_seconds() <= window_seconds
+        ]
+        if len(prior) >= 3:
+            findings.append(_finding(
+                Severity.HIGH, "corr-auth-fail-then-priv-esc",
+                f"Auth failures followed by privilege activity for {priv.actor}",
+                f"{priv.actor} had {len(prior)} failed logins within "
+                f"{window_seconds // 60} minutes before {priv.kind}"
+                + (f" on {priv.host}" if priv.host else "") + ".",
+                evidence=priv.message, actor=priv.actor, host=priv.host,
+                failure_count=len(prior), at=_iso(priv.ts),
+            ))
+
+    # 2. Account created -> privileged group membership or auth success
+    created = [e for e in timed if e.kind == "account_created"]
+    for acct_ev in created:
+        new_user = str(acct_ev.fields.get("TargetUserName") or acct_ev.actor or "").strip()
+        if not new_user:
+            continue
+        low_user = new_user.lower()
+        for ev in timed:
+            delta = (ev.ts - acct_ev.ts).total_seconds()
+            if delta < 0 or delta > extended_window_seconds:
+                continue
+            if ev.kind == "group_change":
+                grp = str(ev.fields.get("TargetUserName") or "").strip().lower()
+                member = str(ev.fields.get("MemberName") or ev.message).lower()
+                if low_user in member and (grp in _PRIVILEGED_GROUPS or not grp):
+                    findings.append(_finding(
+                        Severity.HIGH, "corr-account-created-then-priv",
+                        f"Newly created account added to privileged group: {new_user}",
+                        f"Account {new_user} was created and added to "
+                        f"{ev.fields.get('TargetUserName') or 'a group'} within "
+                        f"{int(delta // 60)} minute(s).",
+                        evidence=ev.message, actor=new_user, host=ev.host,
+                        group=str(ev.fields.get("TargetUserName") or ""),
+                        minutes=round(delta / 60, 1),
+                    ))
+                    break
+
+    # 3. Suspicious exec / script -> persistence (service / task / Run key)
+    def _is_suspicious_exec(ev: ForensicEvent) -> bool:
+        if ev.kind == "exec":
+            cmd = str(ev.fields.get("CommandLine") or ev.message)
+            return bool(_SUSPICIOUS_CMD_RE.search(cmd))
+        if ev.kind == "script_block":
+            sb = str(ev.fields.get("ScriptBlockText") or ev.message)
+            return bool(_SUSPICIOUS_PS_RE.search(sb))
+        return False
+
+    susp_by_host: Dict[str, List[ForensicEvent]] = defaultdict(list)
+    persist_by_host: Dict[str, List[ForensicEvent]] = defaultdict(list)
+    for e in timed:
+        if not e.host:
+            continue
+        if _is_suspicious_exec(e):
+            susp_by_host[e.host].append(e)
+        if e.kind in ("service_install", "scheduled_task"):
+            persist_by_host[e.host].append(e)
+        elif e.kind == "registry_event":
+            tgt = str(e.fields.get("TargetObject") or e.message).lower()
+            if "\\currentversion\\run" in tgt:
+                persist_by_host[e.host].append(e)
+    for host, p_evs in sorted(persist_by_host.items()):
+        s_evs = susp_by_host.get(host) or []
+        if not s_evs:
+            continue
+        for p in p_evs:
+            prior = [s for s in s_evs if 0 <= (p.ts - s.ts).total_seconds() <= window_seconds]
+            if prior:
+                delta = (p.ts - prior[-1].ts).total_seconds()
+                findings.append(_finding(
+                    Severity.HIGH, "corr-exec-then-persistence",
+                    f"Suspicious execution followed by persistence on {host}",
+                    f"Suspicious execution on {host} was followed "
+                    f"{int(delta // 60)} minute(s) later by {p.kind}.",
+                    evidence=p.message, host=host, actor=p.actor,
+                    persistence_kind=p.kind, minutes=round(delta / 60, 1),
+                ))
+                break
+
+    # 4. Suspicious activity -> audit log cleared (anti-forensics)
+    susp_kinds = {
+        "account_created", "group_change", "service_install",
+        "scheduled_task", "remote_thread", "process_access",
+    }
+    clears = [e for e in timed if e.kind == "log_cleared" and e.host]
+    for clr in clears:
+        prior = [
+            e for e in timed
+            if e.host == clr.host
+            and e is not clr
+            and 0 <= (clr.ts - e.ts).total_seconds() <= extended_window_seconds
+            and (e.kind in susp_kinds or _is_suspicious_exec(e))
+        ]
+        if prior:
+            findings.append(_finding(
+                Severity.CRITICAL, "corr-log-cleared-after-activity",
+                f"Audit log cleared after suspicious activity on {clr.host}",
+                f"Audit log clearing on {clr.host} followed "
+                f"{len(prior)} suspicious event(s) within "
+                f"{extended_window_seconds // 60} minutes.",
+                evidence=clr.message, host=clr.host, actor=clr.actor,
+                prior_count=len(prior), at=_iso(clr.ts),
+            ))
+
+    # 5. Public IOC shared across >= 2 distinct input sources
+    ioc_sources: Dict[Tuple[str, str], set] = defaultdict(set)
+    allow = {str(a).strip().lower() for a in (allowlist or []) if str(a).strip()}
+    for e in events:
+        if not e.source:
+            continue
+        blob_parts = [e.src_ip, e.message]
+        for k in ("IpAddress", "SourceIp", "CommandLine", "ScriptBlockText", "url", "path"):
+            v = e.fields.get(k)
+            if v:
+                blob_parts.append(str(v))
+        for ioc in extract_iocs(" ".join(blob_parts), allowlist=allow):
+            if ioc.type in ("ipv4", "ipv6", "domain", "url", "sha256", "sha1", "md5"):
+                ioc_sources[(ioc.type, ioc.value.lower())].add(e.source)
+    for (itype, ival), srcs in sorted(ioc_sources.items()):
+        if len(srcs) >= 2:
+            findings.append(_finding(
+                Severity.MEDIUM, "corr-ioc-shared-across-sources",
+                f"IOC {ival} observed across {len(srcs)} sources",
+                f"Public indicator ({itype}) {ival} appeared across multiple "
+                f"independent evidence sources: {', '.join(sorted(srcs)[:6])}.",
+                evidence=f"{itype}={ival} sources={', '.join(sorted(srcs)[:6])}",
+                ioc_type=itype, ioc_value=ival, sources=sorted(srcs)[:10],
+                confidence="LIKELY",
+            ))
+
+    # 6. Sigma multi-rule chain sharing host or actor
+    if sigma_findings:
+        by_entity: Dict[Tuple[str, str], Dict[str, Finding]] = defaultdict(dict)
+        for sf in sigma_findings:
+            sid = str(sf.metadata.get("sigma_id") or "")
+            if not sid:
+                continue
+            for host in sf.metadata.get("hosts") or []:
+                if host:
+                    by_entity[("host", host)][sid] = sf
+            for actor in sf.metadata.get("actors") or []:
+                if actor:
+                    by_entity[("actor", actor)][sid] = sf
+        for (etype, eval_), rule_map in sorted(by_entity.items()):
+            if len(rule_map) >= 2:
+                ids = sorted(rule_map.keys())
+                titles = [str(rule_map[i].metadata.get("sigma_title") or i) for i in ids[:5]]
+                findings.append(_finding(
+                    Severity.HIGH, "corr-sigma-chain",
+                    f"Multi-stage Sigma alert chain on {etype} {eval_}",
+                    f"{len(ids)} distinct Sigma rules matched {etype} '{eval_}': "
+                    f"{', '.join(titles)}.",
+                    evidence=", ".join(titles),
+                    entity_type=etype, entity=eval_, sigma_ids=ids[:20],
+                    confidence="LIKELY",
+                ))
+    return findings[:MAX_FINDINGS]
 # --------------------------------------------------------------------------
 
 _EXEC_EXTS = {".exe", ".dll", ".scr", ".com", ".bat", ".cmd", ".ps1",
@@ -1578,7 +1778,11 @@ _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
 
 def _finalize(findings: List[Finding], iocs: List[IOC],
               events: List[ForensicEvent], sources: List[str],
-              errors: List[str]) -> ForensicsResult:
+              errors: List[str], *,
+              evtx_records: int = 0,
+              binary_artifacts: Optional[List[Dict[str, Any]]] = None,
+              sigma_rule_count: int = 0,
+              sigma_match_count: int = 0) -> ForensicsResult:
     seen = set()
     unique: List[Finding] = []
     for f in findings:
@@ -1591,8 +1795,13 @@ def _finalize(findings: List[Finding], iocs: List[IOC],
                                str(f.metadata.get("kind"))))
     unique = unique[:MAX_FINDINGS]
     timeline = build_timeline(events)
+    bin_list = list(binary_artifacts or [])
     summary = {
         "events": len(events),
+        "evtx_records": evtx_records,
+        "binary_artifacts": len(bin_list),
+        "sigma_rules": sigma_rule_count,
+        "sigma_matches": sigma_match_count,
         "findings": len(unique),
         "by_severity": dict(Counter(f.severity.value for f in unique)),
         "by_kind": dict(Counter(str(f.metadata.get("kind"))
@@ -1603,27 +1812,49 @@ def _finalize(findings: List[Finding], iocs: List[IOC],
         "sources": list(sources),
         "tier": TIER,
     }
-    return ForensicsResult(findings=unique, iocs=iocs, events=events,
-                           timeline=timeline, summary=summary,
-                           errors=errors, sources=sources)
+    res = ForensicsResult(findings=unique, iocs=iocs, events=events,
+                          timeline=timeline, summary=summary,
+                          errors=errors, sources=sources)
+    res.binary_artifact_details = bin_list  # type: ignore[attr-defined]
+    return res
 
 
 def analyze_forensics(data: Any, *, default_year: Optional[int] = None,
-                      allowlist: Optional[Iterable[str]] = None
+                      allowlist: Optional[Iterable[str]] = None,
+                      sigma_rules: Optional[Any] = None,
+                      use_builtin_sigma: bool = True
                       ) -> ForensicsResult:
     """Analyse a provided bundle.
 
     Accepted shapes: raw log text; a list of log lines / event dicts /
     artifact dicts; or a dict with ``logs`` ({name: text|lines} or list),
-    ``events``, ``artifacts``/``files``, ``autoruns``, ``text`` (extra
-    IOC source text) and ``allowlist``.
+    ``events``, ``artifacts``/``files``, ``autoruns``, ``evtx_files``,
+    ``binary_artifacts``, ``sigma_rules``, ``text`` (extra IOC source text)
+    and ``allowlist``.
     """
+    from .forensics_evtx import (
+        analyze_evtx_events,
+        parse_binary_artifact_bytes,
+        parse_evtx_bytes,
+        parse_evtx_xml,
+    )
+    from .forensics_sigma import (
+        BUILTIN_SIGMA_RULES,
+        evaluate_sigma_rules,
+        load_sigma_rules,
+    )
+
     events: List[ForensicEvent] = []
     artifact_findings: List[Finding] = []
+    binary_details: List[Dict[str, Any]] = []
     ioc_lines: List[str] = []
     sources: List[str] = []
     errors: List[str] = []
     allow = list(allowlist or [])
+    evtx_records = 0
+    extra_sigma_sources: List[Any] = []
+    if sigma_rules is not None:
+        extra_sigma_sources.append(sigma_rules)
 
     def add_logs(name: str, payload: Any) -> None:
         sources.append(name)
@@ -1660,12 +1891,54 @@ def analyze_forensics(data: Any, *, default_year: Optional[int] = None,
             add_logs("logs", list(logs))
         if data.get("events"):
             sources.append("events")
-            events.extend(parse_log_lines(list(data["events"]),
-                                          source="events",
-                                          default_year=default_year))
-            ioc_lines.extend(json.dumps(e, default=str)
-                             for e in data["events"]
-                             if isinstance(e, dict))
+            ev_list = list(data["events"])
+            # Preserve already-parsed ForensicEvent objects.
+            raw_ev = []
+            for item in ev_list:
+                if isinstance(item, ForensicEvent):
+                    events.append(item)
+                    if item.message:
+                        ioc_lines.append(item.message)
+                else:
+                    raw_ev.append(item)
+            if raw_ev:
+                events.extend(parse_log_lines(raw_ev,
+                                              source="events",
+                                              default_year=default_year))
+                ioc_lines.extend(json.dumps(e, default=str)
+                                 for e in raw_ev
+                                 if isinstance(e, dict))
+        evtx_records += int(data.get("evtx_records") or 0)
+        for item in data.get("evtx_files") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "evtx")
+            sources.append(name)
+            if item.get("bytes") is not None:
+                parsed = parse_evtx_bytes(item["bytes"], source=name)
+            elif item.get("xml") is not None:
+                parsed = parse_evtx_xml(str(item["xml"]), source=name)
+            else:
+                continue
+            events.extend(parsed.events)
+            evtx_records += parsed.records
+            errors.extend(parsed.errors)
+        for item in data.get("binary_artifacts") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("bytes") is not None or item.get("data") is not None:
+                name = str(item.get("name") or item.get("path") or "artifact")
+                raw = item["bytes"] if item.get("bytes") is not None else item["data"]
+                info = parse_binary_artifact_bytes(raw, name=name)
+                artifact_findings.extend(info.findings)
+                binary_details.append(info.to_dict())
+                errors.extend(info.errors)
+            elif item.get("type"):
+                binary_details.append(dict(item))
+        if data.get("binary_findings"):
+            artifact_findings.extend(data["binary_findings"])
+        if data.get("sigma_rules"):
+            extra_sigma_sources.append(data["sigma_rules"])
         artifacts = data.get("artifacts", data.get("files"))
         if artifacts is not None or data.get("autoruns"):
             sources.append("artifacts")
@@ -1678,21 +1951,54 @@ def analyze_forensics(data: Any, *, default_year: Optional[int] = None,
     else:
         errors.append(f"unsupported forensics input: {type(data).__name__}")
 
-    findings = (analyze_auth(events) + analyze_web(events) +
-                correlate_events(events) + artifact_findings)
+    compiled_rules = list(BUILTIN_SIGMA_RULES) if use_builtin_sigma else []
+    for src in extra_sigma_sources:
+        loaded, s_errs = load_sigma_rules(src)
+        compiled_rules.extend(loaded)
+        errors.extend(s_errs)
+    sigma_findings = evaluate_sigma_rules(events, compiled_rules) if compiled_rules and events else []
+
+    evtx_findings = analyze_evtx_events(events)
     iocs = extract_iocs(ioc_lines, allowlist=allow)
-    return _finalize(findings, iocs, events, sources, errors)
+    corr_findings = (
+        correlate_events(events)
+        + correlate_cross_source(events, allowlist=allow, sigma_findings=sigma_findings)
+    )
+    findings = (
+        analyze_auth(events)
+        + analyze_web(events)
+        + evtx_findings
+        + sigma_findings
+        + corr_findings
+        + artifact_findings
+    )
+    return _finalize(
+        findings, iocs, events, sources, errors,
+        evtx_records=evtx_records,
+        binary_artifacts=binary_details,
+        sigma_rule_count=len(compiled_rules),
+        sigma_match_count=len(sigma_findings),
+    )
 
 
 def analyze_forensics_paths(paths: Sequence[str], *,
                             default_year: Optional[int] = None,
                             allowlist: Optional[Iterable[str]] = None
                             ) -> ForensicsResult:
-    """Analyse provided files/directories (logs, JSON bundles, listings).
+    """Analyse provided files/directories (logs, EVTX, PE/ELF/LNK/Prefetch,
+    Sigma YAML, JSON bundles, listings).
 
-    Bounded: at most MAX_FILES files, MAX_FILE_BYTES each.  Unreadable
-    paths are recorded in ``errors`` rather than raising.
+    Bounded: at most MAX_FILES files, MAX_FILE_BYTES each (32 MB for EVTX).
+    Unreadable paths are recorded in ``errors`` rather than raising.
     """
+    from .forensics_evtx import (
+        MAX_EVTX_BYTES,
+        detect_binary_artifact_type,
+        parse_binary_artifact_bytes,
+        parse_evtx_bytes,
+        parse_evtx_xml,
+    )
+
     files: List[str] = []
     errors: List[str] = []
     for raw in list(paths or [])[:MAX_FILES]:
@@ -1713,20 +2019,65 @@ def analyze_forensics_paths(paths: Sequence[str], *,
         else:
             errors.append(f"{path}: not found")
     merged_logs: Dict[str, Any] = {}
-    bundle: Dict[str, Any] = {"logs": merged_logs, "events": [],
-                              "artifacts": [], "autoruns": []}
+    bundle: Dict[str, Any] = {
+        "logs": merged_logs,
+        "events": [],
+        "artifacts": [],
+        "autoruns": [],
+        "binary_artifacts": [],
+        "binary_findings": [],
+        "sigma_rules": [],
+        "evtx_records": 0,
+    }
     for path in files[:MAX_FILES]:
         name = os.path.basename(path)
+        lower = name.lower()
         try:
-            if os.path.getsize(path) > MAX_FILE_BYTES:
+            cap = MAX_EVTX_BYTES if lower.endswith(".evtx") else MAX_FILE_BYTES
+            if os.path.getsize(path) > cap:
                 errors.append(f"{name}: skipped, exceeds size cap")
                 continue
-            with open(path, encoding="utf-8", errors="ignore") as fh:
-                text = fh.read()
+            with open(path, "rb") as fh:
+                raw_bytes = fh.read()
         except OSError as exc:
             errors.append(f"{name}: {exc.strerror or exc}")
             continue
-        lower = name.lower()
+        btype = detect_binary_artifact_type(raw_bytes)
+        if btype == "evtx" or lower.endswith(".evtx"):
+            parsed = parse_evtx_bytes(raw_bytes, source=name)
+            bundle["events"].extend(parsed.events)
+            bundle["evtx_records"] += parsed.records
+            errors.extend(parsed.errors)
+            continue
+        if btype in ("pe", "elf", "lnk", "prefetch", "prefetch_compressed"):
+            info = parse_binary_artifact_bytes(raw_bytes, name=name)
+            bundle["binary_artifacts"].append(info.to_dict())
+            bundle["binary_findings"].extend(info.findings)
+            errors.extend(info.errors)
+            continue
+        text = raw_bytes.decode("utf-8", errors="ignore")
+        if lower.endswith((".yml", ".yaml")):
+            if ".sigma." in lower or ("detection:" in text and "condition:" in text):
+                from .forensics_sigma import load_sigma_rules
+                loaded_docs_text = text
+                # Parse immediately to validate and collect rules as dicts/raw
+                _r, _e = load_sigma_rules(loaded_docs_text)
+                if _e:
+                    errors.extend(f"{name}: {e}" for e in _e)
+                elif _r:
+                    from .ingest import parse_yaml_bounded
+                    pv = parse_yaml_bounded(loaded_docs_text).value
+                    if isinstance(pv, list):
+                        bundle["sigma_rules"].extend(pv)
+                    elif isinstance(pv, dict):
+                        bundle["sigma_rules"].append(pv)
+                continue
+        if lower.endswith(".xml") and ("<Events" in text or "<Event " in text or "<Event>" in text):
+            parsed = parse_evtx_xml(text, source=name)
+            bundle["events"].extend(parsed.events)
+            bundle["evtx_records"] += parsed.records
+            errors.extend(parsed.errors)
+            continue
         if lower.endswith(".json"):
             try:
                 doc = json.loads(text)
@@ -1735,7 +2086,8 @@ def analyze_forensics_paths(paths: Sequence[str], *,
                 continue
             if isinstance(doc, dict) and any(
                     k in doc for k in ("logs", "events", "artifacts",
-                                       "files", "autoruns", "allowlist")):
+                                       "files", "autoruns", "allowlist",
+                                       "sigma_rules")):
                 sub_logs = doc.get("logs") or {}
                 if isinstance(sub_logs, dict):
                     merged_logs.update(sub_logs)
@@ -1745,6 +2097,9 @@ def analyze_forensics_paths(paths: Sequence[str], *,
                 bundle["artifacts"].extend(
                     doc.get("artifacts") or doc.get("files") or [])
                 bundle["autoruns"].extend(doc.get("autoruns") or [])
+                if doc.get("sigma_rules"):
+                    sr = doc["sigma_rules"]
+                    bundle["sigma_rules"].extend(sr if isinstance(sr, list) else [sr])
             elif isinstance(doc, list) and doc and all(
                     isinstance(d, dict) and _entry_path(d) and not (
                         d.get("event") or d.get("ts"))
@@ -1763,6 +2118,12 @@ def analyze_forensics_paths(paths: Sequence[str], *,
     if not bundle["artifacts"] and not bundle["autoruns"]:
         bundle.pop("artifacts")
         bundle.pop("autoruns")
+    if not bundle["sigma_rules"]:
+        bundle.pop("sigma_rules")
+    if not bundle["binary_artifacts"]:
+        bundle.pop("binary_artifacts")
+    if not bundle["binary_findings"]:
+        bundle.pop("binary_findings")
     result = analyze_forensics(bundle, default_year=default_year,
                                allowlist=allowlist)
     result.errors = errors + result.errors

@@ -2212,6 +2212,271 @@ def _wave4_privacy_traps():
 TRAPS.extend(_wave4_privacy_traps())
 
 
+def _wave5_forensics_gt():
+    import hashlib
+    from pathlib import Path
+
+    from app.forensics import ForensicEvent, analyze_forensics
+    from app.forensics_evtx import analyze_binary_artifacts, parse_evtx_xml
+    from app.forensics_sigma import evaluate_sigma_rules, load_sigma_rules
+    from tests.test_wave5_forensics_sigma import (
+        _build_elf_bytes,
+        _build_evtx_bytes,
+        _build_lnk_bytes,
+        _build_pe_bytes,
+        _build_prefetch_bytes,
+    )
+
+    fx = Path(__file__).resolve().parent / "fixtures" / "forensics"
+    attack_xml = (fx / "evtx_attack.xml").read_text(encoding="utf-8")
+    clean_xml = (fx / "evtx_clean.xml").read_text(encoding="utf-8")
+    sigma_yml = (fx / "sigma_rules.yml").read_text(encoding="utf-8")
+
+    # Deterministic high-entropy bytes for packing check / .rsrc trap.
+    stream = bytearray()
+    seed = b"wave5-gt-entropy"
+    while len(stream) < 8192:
+        seed = hashlib.sha256(seed).digest()
+        stream.extend(seed)
+    packed = bytes(stream[:8192])
+
+    bad_pe = _build_pe_bytes(
+        [(".UPX0", packed, len(packed), 0xE0000020)],
+        timestamp=2500000000,
+        overlay=b"Z" * 120_000,
+    )
+    rsrc_pe = _build_pe_bytes([
+        (".text", b"\x90" * 1024, 1024, 0x60000020),
+        (".rsrc", packed, len(packed), 0x40000040),
+    ])
+    bad_elf = _build_elf_bytes(exec_stack=True, rwx_section=True)
+    bad_lnk = _build_lnk_bytes(
+        rel_path=r"..\..\Windows\System32\powershell.exe",
+        args="-w hidden -enc ZQBjAGgAbwA=",
+        show_cmd=7,
+    )
+    bad_pf = _build_prefetch_bytes("CERTUTIL.EXE")
+
+    corr_bundle = {
+        "events": [
+            {"ts": "2026-12-01T10:00:00Z", "event_id": 4625, "user": "carol",
+             "host": "WS1", "src_ip": "203.0.113.99"},
+            {"ts": "2026-12-01T10:01:00Z", "event_id": 4625, "user": "carol",
+             "host": "WS1", "src_ip": "203.0.113.99"},
+            {"ts": "2026-12-01T10:02:00Z", "event_id": 4625, "user": "carol",
+             "host": "WS1", "src_ip": "203.0.113.99"},
+            {"ts": "2026-12-01T10:08:00Z", "event_id": 4672, "user": "carol",
+             "host": "WS1"},
+            {"ts": "2026-12-01T11:00:00Z", "event_id": 4720,
+             "SubjectUserName": "admin", "TargetUserName": "tempadm",
+             "host": "DC1"},
+            {"ts": "2026-12-01T11:05:00Z", "event_id": 4728,
+             "SubjectUserName": "admin", "TargetUserName": "Domain Admins",
+             "MemberName": "CN=tempadm", "host": "DC1"},
+            {"ts": "2026-12-01T12:00:00Z", "event_id": 4688, "host": "WS2",
+             "user": "dave", "CommandLine": "powershell.exe -enc ZQBjAGgAbwA="},
+            {"ts": "2026-12-01T12:04:00Z", "event_id": 7045, "host": "WS2",
+             "ServiceName": "EvilSvc",
+             "ImagePath": r"C:\Users\Public\evil.exe"},
+            {"ts": "2026-12-01T12:10:00Z", "event_id": 1102, "host": "WS2",
+             "user": "dave"},
+        ],
+        "logs": {
+            "access.log": (
+                '203.0.113.99 - - [01/Dec/2026:10:00:00 +0000] '
+                '"GET /login HTTP/1.1" 200 100 "-" "Mozilla/5.0"'
+            ),
+            "vpn.log": (
+                "2026-12-01T10:02:00Z host vpn: connect "
+                "src_ip=203.0.113.99 user=carol"
+            ),
+        },
+        "sigma_rules": sigma_yml,
+    }
+
+    evtx_bin = _build_evtx_bytes([{
+        "event_id": 4688,
+        "time": "2026-12-01T10:00:00Z",
+        "computer": "WS01",
+        "data": {
+            "SubjectUserName": "eve",
+            "NewProcessName": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "CommandLine": "powershell.exe -enc ZQBjAGgAbwA=",
+        },
+    }])
+
+    planted = [
+        PlantedCase(
+            "forensics", "evtx-xml-and-binary-evtx",
+            lambda: _findings(analyze_forensics({
+                "evtx_files": [
+                    {"name": "attack.xml", "xml": attack_xml},
+                    {"name": "sec.evtx", "bytes": evtx_bin},
+                ],
+                "use_builtin_sigma": True,
+            })),
+            (
+                ExpectedIssue("EVTX suspicious process exec",
+                              check_ids=("evtx-suspicious-process-exec",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("EVTX account created",
+                              check_ids=("evtx-account-created",),
+                              min_severity="MEDIUM", tier_ceiling="observed"),
+                ExpectedIssue("EVTX privileged group change",
+                              check_ids=("evtx-privileged-group-change",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("EVTX service installed",
+                              check_ids=("evtx-service-installed",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("EVTX PowerShell ScriptBlock",
+                              check_ids=("evtx-powershell-script-block",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("EVTX LSASS process access",
+                              check_ids=("evtx-process-access-lsass",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("EVTX audit log cleared",
+                              check_ids=("evtx-log-cleared",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("Built-in Sigma match",
+                              check_ids=("sigma-rule-match",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+            ),
+        ),
+        PlantedCase(
+            "forensics", "binary-artifacts-pe-elf-lnk-pf",
+            lambda: analyze_binary_artifacts([
+                {"name": "drop.exe", "bytes": bad_pe},
+                {"name": "bad.elf", "bytes": bad_elf},
+                {"name": "inv.lnk", "bytes": bad_lnk},
+                {"name": "CERTUTIL.EXE-12345678.pf", "bytes": bad_pf},
+            ]),
+            (
+                ExpectedIssue("PE RWX section",
+                              check_ids=("binary-pe-rwx-section",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("PE packed section",
+                              check_ids=("binary-pe-packed-section",),
+                              min_severity="MEDIUM", tier_ceiling="observed"),
+                ExpectedIssue("PE suspicious timestamp",
+                              check_ids=("binary-pe-suspicious-timestamp",),
+                              min_severity="LOW", tier_ceiling="observed"),
+                ExpectedIssue("PE large overlay",
+                              check_ids=("binary-pe-overlay-large",),
+                              min_severity="LOW", tier_ceiling="observed"),
+                ExpectedIssue("ELF executable stack",
+                              check_ids=("binary-elf-exec-stack",),
+                              min_severity="MEDIUM", tier_ceiling="observed"),
+                ExpectedIssue("ELF RWX section",
+                              check_ids=("binary-elf-rwx-section",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("LNK suspicious target",
+                              check_ids=("binary-lnk-suspicious-target",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("Prefetch LOLBin execution",
+                              check_ids=("binary-prefetch-suspicious-exec",),
+                              min_severity="MEDIUM", tier_ceiling="observed"),
+            ),
+        ),
+        PlantedCase(
+            "forensics", "sigma-and-cross-source-correlation",
+            lambda: _findings(analyze_forensics(corr_bundle)),
+            (
+                ExpectedIssue("Auth failures then priv esc",
+                              check_ids=("corr-auth-fail-then-priv-esc",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("Account created then priv group",
+                              check_ids=("corr-account-created-then-priv",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("Exec then persistence",
+                              check_ids=("corr-exec-then-persistence",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+                ExpectedIssue("Log cleared after suspicious activity",
+                              check_ids=("corr-log-cleared-after-activity",),
+                              min_severity="CRITICAL", tier_ceiling="observed"),
+                ExpectedIssue("IOC shared across sources",
+                              check_ids=("corr-ioc-shared-across-sources",),
+                              min_severity="MEDIUM", tier_ceiling="observed"),
+                ExpectedIssue("Multi-stage Sigma chain",
+                              check_ids=("corr-sigma-chain",),
+                              min_severity="HIGH", tier_ceiling="observed"),
+            ),
+        ),
+    ]
+
+    clean = [
+        CleanCase(
+            "forensics", "evtx-clean-xml",
+            lambda: _findings(analyze_forensics({
+                "evtx_files": [{"name": "clean.xml", "xml": clean_xml}],
+            })),
+        ),
+    ]
+
+    traps = [
+        TrapCase(
+            "forensics", "pe-high-entropy-rsrc-only",
+            lambda: analyze_binary_artifacts([
+                {"name": "iconed.exe", "bytes": rsrc_pe},
+            ]),
+            note="compressed PNG/icon in .rsrc must not trigger packing alert",
+        ),
+        TrapCase(
+            "forensics", "evtx-xxe-doctype-refused",
+            lambda: _findings(analyze_forensics({
+                "evtx_files": [{
+                    "name": "xxe.xml",
+                    "xml": '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><Events/>',
+                }],
+            })),
+            note="XXE DOCTYPE internal subset refused with zero findings",
+        ),
+        TrapCase(
+            "forensics", "sigma-logsource-mismatch",
+            lambda: evaluate_sigma_rules(
+                [ForensicEvent(
+                    kind="web_request",
+                    fields={"path": "/search?q=powershell",
+                            "CommandLine": "powershell -enc AAA="},
+                )],
+                load_sigma_rules([{
+                    "title": "Proc Only", "id": "t-proc", "level": "high",
+                    "logsource": {"category": "process_creation"},
+                    "detection": {"s": {"CommandLine|contains": "powershell"},
+                                  "condition": "s"},
+                }])[0],
+            ),
+            note="process_creation Sigma rule must not fire on web_request",
+        ),
+        TrapCase(
+            "forensics", "single-source-ioc-no-cross-source-corr",
+            lambda: _findings(analyze_forensics({
+                "logs": {
+                    "access.log": "\n".join(
+                        f'203.0.113.77 - - [01/Dec/2026:10:0{i}:00 +0000] '
+                        f'"GET /page{i} HTTP/1.1" 200 100 "-" "Mozilla/5.0"'
+                        for i in range(5)
+                    ),
+                },
+            })),
+            note="repeated benign IOC in single source must not trigger cross-source corr",
+        ),
+        TrapCase(
+            "forensics", "evtx-benign-nonpriv-group",
+            lambda: _findings(analyze_forensics({
+                "evtx_files": [{"name": "clean.xml", "xml": clean_xml}],
+            })),
+            note="non-privileged group change + notepad 4688 + Get-Date 4104 stay silent",
+        ),
+    ]
+    return planted, clean, traps
+
+
+_W5_F_PLANTED, _W5_F_CLEAN, _W5_F_TRAPS = _wave5_forensics_gt()
+PLANTED.extend(_W5_F_PLANTED)
+CLEAN.extend(_W5_F_CLEAN)
+TRAPS.extend(_W5_F_TRAPS)
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

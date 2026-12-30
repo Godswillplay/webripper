@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Events>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4688</EventID>
+      <TimeCreated SystemTime="2026-12-01T09:00:00.000Z"/>
+      <Computer>WKSTN-01.corp.invalid</Computer>
+      <Channel>Security</Channel>
+    </System>
+    <EventData>
+      <Data Name="SubjectUserName">alice</Data>
+      <Data Name="NewProcessName">C:\Windows\System32\notepad.exe</Data>
+      <Data Name="CommandLine">notepad.exe C:\Users\alice\Documents\notes.txt</Data>
+    </EventData>
+  </Event>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-PowerShell"/>
+      <EventID>4104</EventID>
+      <TimeCreated SystemTime="2026-12-01T09:01:00.000Z"/>
+      <Computer>WKSTN-01.corp.invalid</Computer>
+      <Channel>Microsoft-Windows-PowerShell/Operational</Channel>
+    </System>
+    <EventData>
+      <Data Name="ScriptBlockText">Get-Date -Format o</Data>
+    </EventData>
+  </Event>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4732</EventID>
+      <TimeCreated SystemTime="2026-12-01T09:02:00.000Z"/>
+      <Computer>WKSTN-01.corp.invalid</Computer>
+      <Channel>Security</Channel>
+    </System>
+    <EventData>
+      <Data Name="SubjectUserName">helpdesk</Data>
+      <Data Name="TargetUserName">Printer Users</Data>
+      <Data Name="MemberName">CN=alice,CN=Users,DC=corp,DC=invalid</Data>
+    </EventData>
+  </Event>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="System"/>
+      <EventID>7045</EventID>
+      <TimeCreated SystemTime="2026-12-01T09:03:00.000Z"/>
+      <Computer>WKSTN-01.corp.invalid</Computer>
+      <Channel>System</Channel>
+    </System>
+    <EventData>
+      <Data Name="ServiceName">AcmeAgent</Data>
+      <Data Name="ImagePath">"C:\Program Files\Acme\agent.exe" --service</Data>
+    </EventData>
+  </Event>
+</Events>

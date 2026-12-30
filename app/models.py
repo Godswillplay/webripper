@@ -214,6 +214,9 @@ class RipperSettings:
     auto_auth_a_password: str = ""
     auto_auth_b_username: str = ""
     auto_auth_b_password: str = ""
+    auto_auth_victim_username: str = ""  # disposable pw-change victim
+    auto_auth_victim_password: str = ""
+    auth_test_disposable: bool = False   # auth_test_* is disposable, not operator's
     auth_login_url: str = ""
     auth_logout_url: str = ""
     auth_reset_url: str = ""

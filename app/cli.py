@@ -228,7 +228,7 @@ def _validate_proxy_url(raw: Any) -> str:
 # Actual scanner names (app/scanners/*, templates, whitebox) plus the
 # family names plan files may use and the aliases the worker resolves.
 _VALID_SCANNERS = frozenset({
-    "access", "api_security", "auth_session", "bola", "business_logic", "client_discovery", "cookies", "counterfactual",
+    "access", "api_security", "auth_flow", "auth_session", "bola", "business_logic", "client_discovery", "cookies", "counterfactual",
     "cors", "cves", "dns", "emails", "endpoints", "forms", "github_dork",
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",

@@ -1352,7 +1352,12 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
 # (URL/params) does. Static, bounded, never executes JS.
 # ---------------------------------------------------------------------------
 
-_MAX_SCRIPT_FETCH = 12          # same-origin script bundles per scan
+# Same-origin script bundles per scan, index scripts + lazy chunks
+# combined.  A real Angular index references ~7 scripts/modulepreloads
+# and its main bundle lazy-loads ~8 more component chunks (plus
+# chunk-of-chunk refs); 12 starved the lazy chunks that carry API
+# surface, so the budget covers both with headroom.
+_MAX_SCRIPT_FETCH = 24
 _MAX_SCRIPT_BYTES = 4_000_000   # per fetched bundle
 _MAX_MAP_FETCH = 6              # source maps followed per scan
 _MAX_MAP_BYTES = 8_000_000      # per fetched source map
@@ -2772,6 +2777,7 @@ class EndpointScanner(BaseScanner):
         if base_tag and base_tag.get("href"):
             base = urljoin(base, str(base_tag["href"]).strip())
         candidates: List[str] = []
+        seen_paths: Set[str] = set()
         for tag in soup.find_all("script", src=True):
             candidates.append(str(tag["src"]))
         for tag in soup.find_all("link", href=True):
@@ -2789,12 +2795,17 @@ class EndpointScanner(BaseScanner):
                 continue
             if not self._is_in_scope_url(resolved):
                 continue
-            path = urlparse(resolved).path.lower()
+            parsed = urlparse(resolved)
+            path = parsed.path.lower()
             if not path.endswith((".js", ".mjs", ".cjs")):
                 continue
-            norm = resolved.split("#", 1)[0]
-            if norm not in srcs:
-                srcs.append(norm)
+            # Cache-busting query variants (?v=1, ?v=2, ...) are the
+            # same bundle: dedupe by path so they cannot eat the
+            # whole fetch budget.
+            key = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            if key not in seen_paths:
+                seen_paths.add(key)
+                srcs.append(resolved.split("#", 1)[0])
         return srcs
 
     async def _fetch_scripts_async(

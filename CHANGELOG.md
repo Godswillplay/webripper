@@ -14,7 +14,7 @@ All notable changes to WebRipper are recorded here. The version below is
   XXE refusal, Nmap text/greppable, Masscan JSON, iptables/Cisco ACL),
   rule shadowing (bypass vs fail-closed), NAT/device/SNMP/VPN/peering
   posture, cross-lane chain (network reachability -> internal service).
-  23 specialist lanes, check catalog 1,244 IDs, GT 440/440 planted,
+  23 specialist lanes, check catalog 1,244 IDs, GT 458/458 planted,
   0 clean FP, 0/32 trap FP. Provided data only; never VERIFIED from
   provided data.
 

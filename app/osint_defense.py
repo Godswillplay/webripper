@@ -1887,7 +1887,12 @@ class OsintDefenseScanner:
         start = time.time()
         paths = list(getattr(self._settings, "osint_defense_paths", [])
                      or [])
-        if not paths:
+        live_domains = [str(t) for t in
+                        (getattr(self._settings, "live_osint_targets", [])
+                         or []) if str(t or "").strip()]
+        ct_endpoint = str(
+            getattr(self._settings, "live_ct_endpoint", "") or "").strip()
+        if not paths and not live_domains:
             result = ScanResult(scanner_name="osint_defense",
                                 description=self.description,
                                 metadata={"enabled": False})
@@ -1895,8 +1900,311 @@ class OsintDefenseScanner:
             return result
         owned = list(getattr(self._settings, "osint_owned_domains", [])
                      or [])
-        analysis = analyze_osint_defense_paths(paths, owned_domains=owned)
-        scan = analysis.to_scan_result()
+        findings: List[Finding] = []
+        meta: Dict[str, Any] = {"enabled": True, "tier": TIER}
+        if paths:
+            analysis = analyze_osint_defense_paths(paths, owned_domains=owned)
+            findings.extend(analysis.findings)
+            meta.update({
+                "summary": analysis.summary,
+                "lookalikes": analysis.lookalikes,
+                "email_auth": analysis.email_auth,
+                "exposure": analysis.exposure,
+                "sources": list(analysis.sources),
+                "errors": list(analysis.errors),
+            })
+        if live_domains:
+            from .live_specialists import (LiveCheckContext,
+                                           live_denied_metadata)
+            live_ctx = LiveCheckContext.from_settings(self._settings)
+            try:
+                live_result = analyze_osint_defense_live(
+                    domains=live_domains,
+                    owned_domains=owned,
+                    ct_endpoint=ct_endpoint,
+                    ctx=live_ctx,
+                )
+                findings.extend(live_result.findings)
+                meta["live"] = live_result.metadata.get("live") or {}
+            except Exception as exc:  # rails denial recorded, not a crash
+                meta["live"] = live_denied_metadata(
+                    "osint_defense", "live_osint_defense",
+                    live_domains, exc, live_ctx)
+        meta.setdefault("summary", {"findings": len(findings), "tier": TIER})
+        scan = ScanResult(
+            scanner_name="osint_defense",
+            description=self.description,
+            findings=findings,
+            metadata=meta,
+        )
         scan.scan_time = time.time() - start
-        scan.metadata["enabled"] = True
         return scan
+
+
+# ---------------------------------------------------------------------------
+# Authorized live DNS + CT checks (bounded, allowlisted, dry-run default)
+# ---------------------------------------------------------------------------
+
+LIVE_CHECK_IDS = (
+    "osint_defense.live.ct_lookalike_domain",
+    "osint_defense.live.ct_sensitive_subdomain",
+    "osint_defense.live.ct_wildcard_cert",
+    "osint_defense.live.ct_unauthorized_issuer",
+    "osint_defense.live.dns_caa_missing",
+    "osint_defense.live.dns_dangling_cname",
+    "osint_defense.live.dns_spf_permissive",
+    "osint_defense.live.dns_dmarc_unenforced",
+)
+
+_SENSITIVE_CT_LABELS = (
+    "admin", "staging", "stage", "dev", "internal", "intranet",
+    "jenkins", "gitlab", "vpn", "vault", "grafana", "kibana",
+    "debug", "preprod", "uat", "phpmyadmin", "db", "corp",
+)
+
+
+def _ct_names_from_entries(entries: List[Dict[str, Any]]) -> List[str]:
+    names: List[str] = []
+    seen = set()
+    for entry in entries:
+        raw_vals = [str(entry.get("common_name") or "")]
+        nv = entry.get("name_value")
+        if isinstance(nv, list):
+            raw_vals.extend(str(x) for x in nv)
+        elif nv:
+            raw_vals.extend(str(nv).splitlines())
+        for raw in raw_vals:
+            clean = raw.strip().lower().rstrip(".")
+            if not clean or clean in seen:
+                continue
+            seen.add(clean)
+            names.append(clean)
+            if len(names) >= 1000:
+                return names
+    return names
+
+
+def analyze_osint_defense_live(
+    domains: Sequence[str] = (),
+    *,
+    owned_domains: Sequence[str] = (),
+    ct_endpoint: str = "",
+    expected_issuers: Sequence[str] = (),
+    ctx: Any = None,
+    dns_resolver: Any = None,
+    transport: Any = None,
+) -> ScanResult:
+    """Authorized live DNS + CT log exposure/impersonation checks.
+
+    Dry-run by default: plans every DNS and CT HTTP GET request and audits
+    the decision without sending traffic until ``ctx.execute`` is True.
+    """
+    from .live_email_osint import (
+        LiveProtocolChecker,
+        build_ct_query_url,
+        normalize_live_domain,
+        parse_ct_entries,
+    )
+    from .live_specialists import LiveCheckContext, normalize_live_target
+
+    live_ctx = ctx or LiveCheckContext()
+    norm_domains = list(dict.fromkeys(
+        normalize_live_domain(d) for d in (domains or []) if str(d or "").strip()
+    ))
+    owned = [normalize_domain(d) for d in (owned_domains or norm_domains)
+             if normalize_domain(d)]
+    ct_base = normalize_live_target(ct_endpoint) if str(
+        ct_endpoint or "").strip() else ""
+    issuers_norm = [str(i).strip().lower() for i in (expected_issuers or [])
+                    if str(i).strip()]
+
+    hosts_to_check = list(norm_domains)
+    planned: List[str] = []
+    ct_urls: Dict[str, str] = {}
+    for dom in norm_domains:
+        planned.extend([
+            f"DNS CAA {dom}",
+            f"DNS CNAME {dom}",
+            f"DNS TXT {dom}",
+            f"DNS TXT _dmarc.{dom}",
+        ])
+        if ct_base:
+            ct_url = build_ct_query_url(ct_base, dom)
+            ct_urls[dom] = ct_url
+            planned.append(f"GET {ct_url}")
+    if ct_base:
+        hosts_to_check.append(ct_base)
+
+    checker = LiveProtocolChecker(
+        "osint_defense", "live_osint_defense", live_ctx,
+        dns_resolver=dns_resolver, transport=transport,
+    )
+    checker.prepare(norm_domains, hosts_to_check, planned)
+    started = time.time()
+    findings: List[Finding] = []
+
+    for dom in norm_domains:
+        if live_ctx.dry_run:
+            continue
+        caa_vals = checker.query_dns(dom, "CAA")
+        if caa_vals is not None and not caa_vals:
+            findings.append(checker.finding(
+                Severity.LOW, "osint_defense.live.dns_caa_missing",
+                f"No CAA record published for {dom}",
+                "Without a CAA record any public CA may issue certificates "
+                "for this domain.",
+                url=f"dns://{dom}", evidence=f"domain={dom} caa=none",
+                remediation="Publish CAA issue/issuewild records restricting "
+                            "authorised certificate authorities."))
+
+        cname_vals = checker.query_dns(dom, "CNAME") or []
+        for cname in cname_vals[:3]:
+            target = normalize_domain(cname)
+            if not target:
+                continue
+            a_vals = checker.query_dns(target, "A")
+            aaaa_vals = checker.query_dns(target, "AAAA")
+            if a_vals is not None and aaaa_vals is not None and \
+                    not a_vals and not aaaa_vals:
+                findings.append(checker.finding(
+                    Severity.MEDIUM, "osint_defense.live.dns_dangling_cname",
+                    f"Dangling CNAME target for {dom}: {target}",
+                    f"Live CNAME for {dom} points to {target}, which returned "
+                    "no A or AAAA records (potential subdomain takeover).",
+                    url=f"dns://{dom}",
+                    evidence=f"domain={dom} cname={target}",
+                    remediation="Remove the stale CNAME or reclaim the "
+                                "target resource."))
+
+        txt_vals = checker.query_dns(dom, "TXT") or []
+        if any(re.search(r"(?<!\S)\+?all(?!\S)", v.lower())
+               for v in txt_vals if v.lower().startswith("v=spf1")):
+            findings.append(checker.finding(
+                Severity.HIGH, "osint_defense.live.dns_spf_permissive",
+                f"Permissive SPF (+all) on live domain {dom}",
+                "Live SPF TXT record authorises any IP address to spoof "
+                f"mail as {dom}.",
+                url=f"dns://{dom}", evidence=f"domain={dom} spf=+all",
+                remediation=_REMEDIATION["mail"]))
+
+        dmarc_vals = checker.query_dns(f"_dmarc.{dom}", "TXT")
+        if dmarc_vals is not None:
+            dmarc_txt = [v for v in dmarc_vals
+                         if v.lower().startswith("v=dmarc1")]
+            if not dmarc_txt or any(
+                    (_tags(v).get("p") or "").lower() == "none"
+                    for v in dmarc_txt):
+                findings.append(checker.finding(
+                    Severity.MEDIUM, "osint_defense.live.dns_dmarc_unenforced",
+                    f"DMARC missing or p=none on live domain {dom}",
+                    "Live DMARC record is absent or monitor-only (p=none), "
+                    "providing no spoofing enforcement.",
+                    url=f"dns://{dom}",
+                    evidence=f"domain={dom} dmarc={'missing' if not dmarc_txt else 'p=none'}",
+                    remediation=_REMEDIATION["mail"]))
+
+        ct_url = ct_urls.get(dom)
+        if ct_url:
+            resp = checker.http_get(ct_url)
+            if resp is not None and resp.status == 200:
+                entries = parse_ct_entries(resp)
+                names = _ct_names_from_entries(entries)
+                seen_lookalikes = set()
+                seen_sensitive = set()
+                seen_wildcards = set()
+                seen_issuers = set()
+                for name in names:
+                    is_wildcard = name.startswith("*.")
+                    bare = name[2:] if is_wildcard else name
+                    if is_wildcard and any(
+                            bare == o or bare.endswith("." + o)
+                            for o in owned):
+                        if name not in seen_wildcards:
+                            seen_wildcards.add(name)
+                            findings.append(checker.finding(
+                                Severity.LOW,
+                                "osint_defense.live.ct_wildcard_cert",
+                                f"Wildcard certificate observed in CT: {name}",
+                                "Wildcard certificates broaden blast radius if "
+                                "a private key is compromised.",
+                                url=ct_url, evidence=f"ct_name={name}",
+                                confidence="POSSIBLE",
+                                remediation="Prefer scoped per-service "
+                                            "certificates where practical."))
+                    if any(bare.endswith("." + o) for o in owned):
+                        labels = set()
+                        for o in owned:
+                            if bare.endswith("." + o):
+                                sub = bare[:-(len(o) + 1)]
+                                labels.update(
+                                    p for p in re.split(r"[.-]", sub) if p)
+                        sens_hits = sorted(labels & set(_SENSITIVE_CT_LABELS))
+                        if sens_hits and bare not in seen_sensitive:
+                            seen_sensitive.add(bare)
+                            findings.append(checker.finding(
+                                Severity.LOW,
+                                "osint_defense.live.ct_sensitive_subdomain",
+                                f"Sensitive subdomain exposed in CT: {bare}",
+                                "Certificate Transparency logs publicly reveal "
+                                f"internal/sensitive naming ({', '.join(sens_hits)}).",
+                                url=ct_url,
+                                evidence=f"subdomain={bare} tags={','.join(sens_hits)}",
+                                remediation="Avoid encoding internal topology "
+                                            "in publicly trusted certificate "
+                                            "SANs where possible."))
+                    else:
+                        best = None
+                        for own in owned:
+                            hit = score_lookalike(own, bare)
+                            if best is None or hit["score"] > best["score"]:
+                                best = hit
+                        if best and best["score"] >= 40 and \
+                                bare not in seen_lookalikes:
+                            seen_lookalikes.add(bare)
+                            sev = (Severity.HIGH if best["score"] >= 80 else
+                                   Severity.MEDIUM if best["score"] >= 60 else
+                                   Severity.LOW)
+                            findings.append(checker.finding(
+                                sev, "osint_defense.live.ct_lookalike_domain",
+                                f"CT lookalike domain observed: {bare} "
+                                f"(score {best['score']})",
+                                "Certificate Transparency entry resembles "
+                                f"owned domain {best['owned']}: "
+                                + "; ".join(best["reasons"]) + ".",
+                                url=ct_url,
+                                evidence=f"candidate={bare} owned={best['owned']} "
+                                         f"score={best['score']}",
+                                remediation=_REMEDIATION["domain"]))
+                if issuers_norm:
+                    for entry in entries:
+                        issuer = str(entry.get("issuer_name") or "").strip()
+                        if not issuer:
+                            continue
+                        issuer_low = issuer.lower()
+                        if not any(exp in issuer_low for exp in issuers_norm):
+                            if issuer not in seen_issuers:
+                                seen_issuers.add(issuer)
+                                findings.append(checker.finding(
+                                    Severity.MEDIUM,
+                                    "osint_defense.live.ct_unauthorized_issuer",
+                                    f"Unexpected CA issuer in CT for {dom}",
+                                    "CT log lists a certificate issued by a CA "
+                                    "not in the operator's expected issuer list.",
+                                    url=ct_url,
+                                    evidence=f"domain={dom} issuer={issuer[:120]}",
+                                    remediation="Verify whether issuance was "
+                                                "authorised and tighten CAA "
+                                                "records."))
+
+    return ScanResult(
+        scanner_name="osint_defense",
+        description="Authorized live DNS/CT checks "
+                    "(observed tier, bounded, dry-run default)",
+        scan_time=time.time() - started,
+        findings=findings,
+        metadata={
+            "enabled": True,
+            "tier": TIER,
+            "live": checker.metadata(),
+        },
+    )

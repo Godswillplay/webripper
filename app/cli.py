@@ -568,6 +568,32 @@ def _validate_root_opts(opts: Any) -> List[str]:
             except ValueError as exc:
                 errors.append(f"{_flag}: {exc}")
         setattr(opts, _attr, _clean)
+    for _attr, _flag in (("live_email_targets", "--live-email-target"),
+                         ("live_osint_targets", "--live-osint-target")):
+        _clean = []
+        for _raw in getattr(opts, _attr, []) or []:
+            try:
+                from .live_email_osint import normalize_live_domain
+                _clean.append(normalize_live_domain(_raw))
+            except ValueError as exc:
+                errors.append(f"{_flag}: {exc}")
+        setattr(opts, _attr, _clean)
+    _clean_smtp = []
+    for _raw in getattr(opts, "live_smtp_targets", []) or []:
+        try:
+            from .live_email_osint import normalize_live_smtp_target
+            _h, _p = normalize_live_smtp_target(_raw)
+            _clean_smtp.append(f"{_h}:{_p}")
+        except ValueError as exc:
+            errors.append(f"--live-smtp-target: {exc}")
+    opts.live_smtp_targets = _clean_smtp
+    _raw_ct = getattr(opts, "live_ct_endpoint", "") or ""
+    if _raw_ct.strip():
+        try:
+            from .live_specialists import normalize_live_target
+            opts.live_ct_endpoint = normalize_live_target(_raw_ct)
+        except ValueError as exc:
+            errors.append(f"--live-ct-endpoint: {exc}")
     if opts.sarif_all and not opts.sarif_output and not (
             opts.output and opts.output.lower().endswith(".sarif")):
         errors.append("--sarif-all requires --sarif (or -o <file>.sarif); "
@@ -592,7 +618,9 @@ def _validate_root_opts(opts: Any) -> List[str]:
             "live_public_key", "live_cleanup_registry",
             "live_recording_path", "live_c2_host", "live_c2_port",
             "live_c2_agent_id", "live_cloud_targets", "live_mobile_targets",
-            "live_container_targets", "noise_profile", "ua_rotation",
+            "live_container_targets", "live_email_targets",
+            "live_smtp_targets", "live_osint_targets", "live_ct_endpoint",
+            "noise_profile", "ua_rotation",
             "approval_policy", "approval_decider", "import_files",
             "scan_client_discovery", "quiet", "headless",
             "sast_whitebox_paths",
@@ -973,6 +1001,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--live-cloud-target", dest="live_cloud_targets", action="append", default=[], metavar="URL", help="Authorized live cloud anonymous-exposure check target URL (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent)")
     p.add_argument("--live-mobile-target", dest="live_mobile_targets", action="append", default=[], metavar="URL", help="Authorized live mobile app-domain URL for app-link verification checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET)")
     p.add_argument("--live-container-target", dest="live_container_targets", action="append", default=[], metavar="URL", help="Authorized live Docker/kubelet/registry/Kubernetes API base URL for anonymous-exposure checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET)")
+    p.add_argument("--live-email-target", dest="live_email_targets", action="append", default=[], metavar="DOMAIN", help="Authorized live domain for email-security DNS/MTA-STS checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute)")
+    p.add_argument("--live-smtp-target", dest="live_smtp_targets", action="append", default=[], metavar="HOST[:PORT]", help="Authorized live SMTP target for read-only banner/EHLO/STARTTLS checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; never sends mail)")
+    p.add_argument("--live-osint-target", dest="live_osint_targets", action="append", default=[], metavar="DOMAIN", help="Authorized live domain for OSINT-defense DNS/CT checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute)")
+    p.add_argument("--live-ct-endpoint", dest="live_ct_endpoint", default="", metavar="URL", help="Allowlisted CT JSON endpoint base URL for --live-osint-target (no query string; domain appended as path segment)")
     p.add_argument("--noise", dest="noise_profile", choices=["quiet", "normal", "loud"], default="normal", help="Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay")
     p.add_argument("--ua-rotation", dest="ua_rotation", action="store_true", help="Rotate User-Agent between requests (default: off, stable identity)")
     p.add_argument("--approval-policy", dest="approval_policy", default="", help="Approval policy per action class, e.g. 'active-probe=ask,state-changing=deny' (classes: passive, active-probe, state-changing; policies: auto, ask, deny)")
@@ -1826,7 +1858,12 @@ def run_cli(args: Optional[List[str]] = None) -> int:
                 or (_lanes[0] == "mobile"
                     and getattr(opts, "live_mobile_targets", None))
                 or (_lanes[0] == "container_k8s"
-                    and getattr(opts, "live_container_targets", None))):
+                    and getattr(opts, "live_container_targets", None))
+                or (_lanes[0] == "email_security"
+                    and (getattr(opts, "live_email_targets", None)
+                         or getattr(opts, "live_smtp_targets", None)))
+                or (_lanes[0] == "osint_defense"
+                    and getattr(opts, "live_osint_targets", None))):
             # mobile/container with only provided data keep their
             # dedicated executors below; live targets route here so the
             # rails + report section are shared.
@@ -2367,6 +2404,10 @@ def _specialist_only_lanes(opts) -> List[str]:
         if module.id == "api_security" and not (
                 getattr(opts, "api_security_paths", None)):
             continue
+        if module.id == "osint_defense" and not (
+                getattr(opts, "osint_defense_paths", None)
+                or getattr(opts, "live_osint_targets", None)):
+            continue
         lanes.append(module.id)
     return lanes
 
@@ -2429,6 +2470,10 @@ def _specialist_settings(opts) -> RipperSettings:
                                  or []),
         live_container_targets=list(
             getattr(opts, "live_container_targets", []) or []),
+        live_email_targets=list(getattr(opts, "live_email_targets", []) or []),
+        live_smtp_targets=list(getattr(opts, "live_smtp_targets", []) or []),
+        live_osint_targets=list(getattr(opts, "live_osint_targets", []) or []),
+        live_ct_endpoint=getattr(opts, "live_ct_endpoint", "") or "",
         approval_policy=getattr(opts, "approval_policy", "") or "",
         approval_decider=getattr(opts, "approval_decider", "operator")
         or "operator",
@@ -2846,6 +2891,10 @@ def _execute_whitebox_only(opts) -> int:
         live_cloud_targets=list(getattr(opts, "live_cloud_targets", []) or []),
         live_mobile_targets=list(getattr(opts, "live_mobile_targets", []) or []),
         live_container_targets=list(getattr(opts, "live_container_targets", []) or []),
+        live_email_targets=list(getattr(opts, "live_email_targets", []) or []),
+        live_smtp_targets=list(getattr(opts, "live_smtp_targets", []) or []),
+        live_osint_targets=list(getattr(opts, "live_osint_targets", []) or []),
+        live_ct_endpoint=getattr(opts, "live_ct_endpoint", "") or "",
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",
@@ -3727,6 +3776,10 @@ def _scan_target(
         live_cloud_targets=list(getattr(opts, "live_cloud_targets", []) or []),
         live_mobile_targets=list(getattr(opts, "live_mobile_targets", []) or []),
         live_container_targets=list(getattr(opts, "live_container_targets", []) or []),
+        live_email_targets=list(getattr(opts, "live_email_targets", []) or []),
+        live_smtp_targets=list(getattr(opts, "live_smtp_targets", []) or []),
+        live_osint_targets=list(getattr(opts, "live_osint_targets", []) or []),
+        live_ct_endpoint=getattr(opts, "live_ct_endpoint", "") or "",
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",

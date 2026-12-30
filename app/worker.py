@@ -985,6 +985,7 @@ class RipperWorker(threading.Thread):
                         "exposure": meta.get("exposure", {}),
                         "sources": meta.get("sources", []),
                         "errors": meta.get("errors", []),
+                        "live": meta.get("live", {}),
                     }
                     break
         except Exception as exc:
@@ -1045,12 +1046,13 @@ class RipperWorker(threading.Thread):
             for sr in recon.scan_results:
                 if str(getattr(sr, "scanner_name", "")).lower() == "email_security":
                     meta = sr.metadata if isinstance(sr.metadata, dict) else {}
-                    if meta.get("summary"):
+                    if meta.get("summary") or meta.get("live"):
                         recon.email_security = {
                             "summary": meta.get("summary", {}),
                             "mail_auth": meta.get("mail_auth", {}),
                             "sources": meta.get("sources", []),
                             "errors": meta.get("errors", []),
+                            "live": meta.get("live", {}),
                         }
                     break
         except Exception as exc:
@@ -1764,8 +1766,9 @@ class RipperWorker(threading.Thread):
                 scanners.append(WirelessScanner(rip_report, cfg, self._on_progress))
             except ImportError:
                 pass
-        # Opt-in OSINT/social-engineering defense lane: provided data only.
+        # Opt-in OSINT/social-engineering defense lane: provided data or authorized live.
         if (getattr(cfg, "osint_defense_paths", None) or
+                getattr(cfg, "live_osint_targets", None) or
                 active_set & {"osint_defense", "osint-defense",
                               "phishing-defense", "impersonation"}):
             try:
@@ -1810,8 +1813,10 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
-        # Opt-in email/messaging lane: provided mail/chat data only.
+        # Opt-in email/messaging lane: provided mail/chat data or authorized live.
         if (getattr(cfg, "email_security_paths", None) or
+                getattr(cfg, "live_email_targets", None) or
+                getattr(cfg, "live_smtp_targets", None) or
                 active_set & {"email_security", "email-security",
                               "messaging-security", "messaging", "bec",
                               "mail"}):

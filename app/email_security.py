@@ -1587,7 +1587,13 @@ class EmailSecurityScanner:
         start = time.time()
         paths = list(getattr(self._settings, "email_security_paths", [])
                      or [])
-        if not paths:
+        live_domains = [str(t) for t in
+                        (getattr(self._settings, "live_email_targets", [])
+                         or []) if str(t or "").strip()]
+        live_smtp = [str(t) for t in
+                     (getattr(self._settings, "live_smtp_targets", [])
+                      or []) if str(t or "").strip()]
+        if not paths and not live_domains and not live_smtp:
             result = ScanResult(scanner_name="email_security",
                                 description=self.description,
                                 metadata={"enabled": False})
@@ -1595,8 +1601,453 @@ class EmailSecurityScanner:
             return result
         owned = list(getattr(self._settings, "osint_owned_domains", [])
                      or [])
-        analysis = analyze_email_security_paths(paths, owned_domains=owned)
-        scan = analysis.to_scan_result()
+        findings: List[Finding] = []
+        meta: Dict[str, Any] = {"enabled": True, "tier": TIER}
+        if paths:
+            analysis = analyze_email_security_paths(paths, owned_domains=owned)
+            findings.extend(analysis.findings)
+            meta.update({
+                "summary": analysis.summary,
+                "mail_auth": analysis.mail_auth,
+                "sources": list(analysis.sources),
+                "errors": list(analysis.errors),
+            })
+        if live_domains or live_smtp:
+            from .live_specialists import (LiveCheckContext,
+                                           live_denied_metadata)
+            live_ctx = LiveCheckContext.from_settings(self._settings)
+            try:
+                live_result = analyze_email_security_live(
+                    domains=live_domains,
+                    smtp_targets=live_smtp,
+                    ctx=live_ctx,
+                )
+                findings.extend(live_result.findings)
+                meta["live"] = live_result.metadata.get("live") or {}
+            except Exception as exc:  # rails denial recorded, not a crash
+                meta["live"] = live_denied_metadata(
+                    "email_security", "live_email_security",
+                    list(live_domains) + list(live_smtp), exc, live_ctx)
+        meta.setdefault("summary", {"findings": len(findings), "tier": TIER})
+        scan = ScanResult(
+            scanner_name="email_security",
+            description=self.description,
+            findings=findings,
+            metadata=meta,
+        )
         scan.scan_time = time.time() - start
-        scan.metadata["enabled"] = True
         return scan
+
+
+# ---------------------------------------------------------------------------
+# Authorized live DNS + SMTP checks (bounded, allowlisted, dry-run default)
+# ---------------------------------------------------------------------------
+
+LIVE_CHECK_IDS = (
+    "email_security.live.dns_spf_missing",
+    "email_security.live.dns_spf_permissive",
+    "email_security.live.dns_spf_permerror_lookups",
+    "email_security.live.dns_dmarc_missing",
+    "email_security.live.dns_dmarc_unenforced",
+    "email_security.live.dns_dmarc_external_rua_unauth",
+    "email_security.live.dns_dkim_missing",
+    "email_security.live.dns_dkim_weak_key",
+    "email_security.live.dns_mx_unresolvable",
+    "email_security.live.dns_mta_sts_missing",
+    "email_security.live.dns_tls_rpt_missing",
+    "email_security.live.mta_sts_policy_insecure",
+    "email_security.live.smtp_banner_version",
+    "email_security.live.smtp_no_starttls",
+    "email_security.live.smtp_auth_cleartext",
+    "email_security.live.smtp_vrfy_expn_advertised",
+    "email_security.live.smtp_weak_tls",
+    "email_security.live.smtp_tls_cert_invalid",
+    "email_security.live.smtp_tls_handshake_failed",
+)
+
+_LIVE_SMTP_VERSION_RE = re.compile(
+    r"(?i)(?:postfix|exim|sendmail|opensmtpd|haraka|exchange|dovecot|"
+    r"microsoft esmtp mail service)\s+v?\d+\.\d+"
+    r"|\b\d+\.\d+\.\d+\b"
+)
+_LIVE_WEAK_TLS = ("sslv2", "sslv3", "tlsv1", "tlsv1.0", "tlsv1.1")
+_LIVE_SPF_KIND_MAP = {
+    "spf-missing": "email_security.live.dns_spf_missing",
+    "spf-plus-all": "email_security.live.dns_spf_permissive",
+    "spf-include-plus-all": "email_security.live.dns_spf_permissive",
+    "spf-too-many-lookups": "email_security.live.dns_spf_permerror_lookups",
+    "spf-include-cycle": "email_security.live.dns_spf_permerror_lookups",
+    "dmarc-missing": "email_security.live.dns_dmarc_missing",
+    "dmarc-p-none": "email_security.live.dns_dmarc_unenforced",
+    "dkim-missing": "email_security.live.dns_dkim_missing",
+    "dkim-weak-key": "email_security.live.dns_dkim_weak_key",
+    "dkim-revoked-key": "email_security.live.dns_dkim_weak_key",
+    "mta-sts-missing": "email_security.live.dns_mta_sts_missing",
+    "tls-rpt-missing": "email_security.live.dns_tls_rpt_missing",
+}
+
+
+def _follow_spf_includes(
+    checker: Any,
+    spf_value: str,
+    domain: str,
+    collected: List[Dict[str, str]],
+    seen: set,
+    depth: int = 0,
+) -> None:
+    if depth >= 6:
+        return
+    for token in str(spf_value or "").split():
+        low = token.lower()
+        target = ""
+        if low.startswith("include:"):
+            target = normalize_domain(token.split(":", 1)[1])
+        elif low.startswith("redirect="):
+            target = normalize_domain(token.split("=", 1)[1])
+        if not target or target in seen:
+            continue
+        seen.add(target)
+        res = checker.query_dns(target, "TXT")
+        if not res:
+            continue
+        for val in res:
+            collected.append({"name": target, "type": "TXT", "value": val})
+            if val.lower().startswith("v=spf1"):
+                _follow_spf_includes(
+                    checker, val, domain, collected, seen, depth + 1)
+
+
+def _check_mta_sts_policy_live(
+    checker: Any,
+    domain: str,
+    mx_hosts: List[str],
+    findings: List[Finding],
+) -> None:
+    url = f"https://mta-sts.{domain}/.well-known/mta-sts.txt"
+    resp = checker.http_get(url)
+    if resp is None:
+        return
+    if resp.status != 200:
+        findings.append(checker.finding(
+            Severity.MEDIUM, "email_security.live.mta_sts_policy_insecure",
+            f"MTA-STS policy fetch failed for {domain} (HTTP {resp.status})",
+            f"DNS advertises _mta-sts.{domain} but fetching {url} returned "
+            f"HTTP {resp.status}, so senders cannot enforce TLS policy.",
+            url=url, area="mail-auth",
+            evidence=f"status={resp.status} domain={domain}",
+            remediation=_REMEDIATION["mail-auth"]))
+        return
+    policy: Dict[str, Any] = {}
+    policy_mx: List[str] = []
+    for raw in resp.text.splitlines():
+        if ":" not in raw:
+            continue
+        k, v = raw.split(":", 1)
+        kl = k.strip().lower()
+        vv = v.strip()
+        if kl == "mx":
+            policy_mx.append(vv.lower().rstrip("."))
+        else:
+            policy[kl] = vv
+    issues: List[str] = []
+    if policy.get("version", "").lower() != "stsv1":
+        issues.append("missing/invalid version: STSv1")
+    mode = policy.get("mode", "").lower()
+    if mode in ("none", "testing", ""):
+        issues.append(f"mode={mode or 'missing'}")
+    try:
+        max_age = int(policy.get("max_age", "0"))
+    except ValueError:
+        max_age = 0
+    if max_age < 86400:
+        issues.append(f"short max_age={max_age}")
+    if mx_hosts and policy_mx:
+        for mx in mx_hosts:
+            matched = any(
+                mx == pat or (pat.startswith("*.") and mx.endswith(pat[1:]))
+                for pat in policy_mx)
+            if not matched:
+                issues.append(f"mx mismatch: {mx}")
+                break
+    if issues:
+        findings.append(checker.finding(
+            Severity.MEDIUM, "email_security.live.mta_sts_policy_insecure",
+            f"Insecure MTA-STS policy for {domain}",
+            f"Live MTA-STS policy at {url} has issue(s): "
+            + "; ".join(issues) + ".",
+            url=url, area="mail-auth",
+            evidence="; ".join(issues),
+            remediation="Publish a valid version: STSv1, mode: enforce, "
+                        "max_age >= 86400 policy listing all active MX hosts."))
+
+
+def analyze_email_security_live(
+    domains: Sequence[str] = (),
+    smtp_targets: Sequence[str] = (),
+    *,
+    ctx: Any = None,
+    dkim_selectors: Sequence[str] = (),
+    dns_resolver: Any = None,
+    smtp_probe: Any = None,
+    transport: Any = None,
+) -> ScanResult:
+    """Authorized live DNS/MTA-STS/SMTP checks behind existing rails.
+
+    Dry-run by default: plans every DNS/SMTP/HTTP request and audits the
+    decision without sending packets until ``ctx.execute`` is True.
+    """
+    from .live_email_osint import (
+        DEFAULT_DKIM_SELECTORS,
+        LiveProtocolChecker,
+        normalize_live_domain,
+        normalize_live_smtp_target,
+    )
+    from .live_specialists import LiveCheckContext
+
+    live_ctx = ctx or LiveCheckContext()
+    norm_domains = list(dict.fromkeys(
+        normalize_live_domain(d) for d in (domains or []) if str(d or "").strip()
+    ))
+    norm_smtp = list(dict.fromkeys(
+        normalize_live_smtp_target(s) for s in (smtp_targets or [])
+        if str(s or "").strip()
+    ))
+    selectors = tuple(
+        s.strip().lower() for s in (dkim_selectors or DEFAULT_DKIM_SELECTORS)
+        if str(s or "").strip()
+    )[:10]
+
+    display_targets = list(norm_domains) + [f"{h}:{p}" for h, p in norm_smtp]
+    hosts_to_check = list(norm_domains) + [h for h, _ in norm_smtp]
+    planned: List[str] = []
+    for dom in norm_domains:
+        planned.extend([
+            f"DNS MX {dom}",
+            f"DNS TXT {dom}",
+            f"DNS TXT _dmarc.{dom}",
+            f"DNS TXT _mta-sts.{dom}",
+            f"DNS TXT _smtp._tls.{dom}",
+        ])
+        for sel in selectors:
+            planned.append(f"DNS TXT {sel}._domainkey.{dom}")
+    for host, port in norm_smtp:
+        planned.append(f"SMTP EHLO {host}:{port}")
+
+    checker = LiveProtocolChecker(
+        "email_security", "live_email_security", live_ctx,
+        dns_resolver=dns_resolver, smtp_probe=smtp_probe, transport=transport,
+    )
+    checker.prepare(display_targets, hosts_to_check, planned)
+    started = time.time()
+    findings: List[Finding] = []
+    mail_auth_posture: Dict[str, Dict[str, Any]] = {}
+
+    for dom in norm_domains:
+        if live_ctx.dry_run:
+            continue
+        records: List[Dict[str, str]] = []
+        mx_vals = checker.query_dns(dom, "MX") or []
+        for v in mx_vals:
+            records.append({"name": dom, "type": "MX", "value": v})
+        txt_vals = checker.query_dns(dom, "TXT") or []
+        for v in txt_vals:
+            records.append({"name": dom, "type": "TXT", "value": v})
+            if v.lower().startswith("v=spf1"):
+                _follow_spf_includes(
+                    checker, v, dom, records, {dom}, depth=0)
+        dmarc_vals = checker.query_dns(f"_dmarc.{dom}", "TXT") or []
+        for v in dmarc_vals:
+            records.append({"name": f"_dmarc.{dom}", "type": "TXT", "value": v})
+        mta_sts_vals = checker.query_dns(f"_mta-sts.{dom}", "TXT") or []
+        for v in mta_sts_vals:
+            records.append(
+                {"name": f"_mta-sts.{dom}", "type": "TXT", "value": v})
+        tls_rpt_vals = checker.query_dns(f"_smtp._tls.{dom}", "TXT") or []
+        for v in tls_rpt_vals:
+            records.append(
+                {"name": f"_smtp._tls.{dom}", "type": "TXT", "value": v})
+        for sel in selectors:
+            qname = f"{sel}._domainkey.{dom}"
+            dkim_vals = checker.query_dns(qname, "TXT") or []
+            for v in dkim_vals:
+                records.append({"name": qname, "type": "TXT", "value": v})
+
+        mx_hosts = [
+            v.split()[-1].lower().rstrip(".")
+            for v in mx_vals
+            if v.strip() and v.split()[-1].strip() != "."
+        ]
+        null_mx = bool(mx_vals) and all(
+            v.split()[-1:] == ["."] for v in mx_vals)
+        spf_hard_fail = any(
+            re.search(r"(?<!\S)-all(?!\S)", v.lower())
+            for v in txt_vals if v.lower().startswith("v=spf1"))
+        no_mail = null_mx and spf_hard_fail
+
+        for mx in mx_hosts[:5]:
+            a_vals = checker.query_dns(mx, "A")
+            aaaa_vals = checker.query_dns(mx, "AAAA")
+            if a_vals is not None and aaaa_vals is not None and \
+                    not a_vals and not aaaa_vals:
+                findings.append(checker.finding(
+                    Severity.MEDIUM, "email_security.live.dns_mx_unresolvable",
+                    f"MX host {mx} does not resolve for {dom}",
+                    f"Live MX record points to {mx}, which returned neither "
+                    "A nor AAAA records.",
+                    url=f"dns://{dom}", area="mail-auth",
+                    evidence=f"domain={dom} mx={mx}",
+                    remediation="Update or remove stale MX records pointing "
+                                "to unresolvable hosts."))
+
+        auth_findings, posture = analyze_email_auth(
+            {"domain": dom, "inventory_complete": True,
+             "dkim_checked": True, "records": records},
+            domain=dom,
+        )
+        mail_auth_posture.update(posture)
+        seen_live_ids = set()
+        for f in auth_findings:
+            kind = str(f.metadata.get("kind") or "")
+            mapped = _LIVE_SPF_KIND_MAP.get(kind)
+            if mapped and mapped not in seen_live_ids:
+                seen_live_ids.add(mapped)
+                findings.append(checker.finding(
+                    f.severity, mapped, f.title, f.description,
+                    url=f"dns://{dom}", evidence=f.evidence,
+                    confidence=f.confidence, area="mail-auth",
+                    remediation=f.remediation or _REMEDIATION["mail-auth"]))
+
+        # DMARC external rua authorization check (allowlisted targets only)
+        if not no_mail and dmarc_vals:
+            for rua_addr in re.findall(
+                    r"mailto:([^,;!\s]+)", dmarc_vals[0], re.I)[:3]:
+                if "@" not in rua_addr:
+                    continue
+                rua_dom = normalize_domain(rua_addr.rsplit("@", 1)[1])
+                if rua_dom and rua_dom != dom and \
+                        not rua_dom.endswith("." + dom):
+                    auth_name = f"{dom}._report._dmarc.{rua_dom}"
+                    auth_vals = checker.query_dns(auth_name, "TXT")
+                    if auth_vals is not None and not any(
+                            v.lower().startswith("v=dmarc1")
+                            for v in auth_vals):
+                        findings.append(checker.finding(
+                            Severity.LOW,
+                            "email_security.live.dns_dmarc_external_rua_unauth",
+                            f"External DMARC rua {rua_dom} lacks auth record "
+                            f"for {dom}",
+                            f"DMARC sends aggregate reports to {rua_dom}, but "
+                            f"{auth_name} returned no v=DMARC1 authorization "
+                            "record.",
+                            url=f"dns://{dom}", area="mail-auth",
+                            evidence=f"domain={dom} rua-domain={rua_dom}",
+                            remediation="Publish 'v=DMARC1;' TXT at "
+                                        f"{auth_name} or move rua in-domain."))
+
+        if not no_mail and any(
+                v.lower().startswith("v=stsv1") for v in mta_sts_vals):
+            _check_mta_sts_policy_live(checker, dom, mx_hosts, findings)
+
+    for host, port in norm_smtp:
+        if live_ctx.dry_run:
+            continue
+        res = checker.probe_smtp(host, port)
+        if res is None:
+            continue
+        banner = str(res.get("banner") or "")
+        caps = [str(c) for c in (res.get("ehlo_caps") or [])]
+        caps_up = [c.upper() for c in caps]
+        starttls = bool(res.get("starttls_supported"))
+        target_uri = f"smtp://{host}:{port}"
+
+        if banner and _LIVE_SMTP_VERSION_RE.search(banner):
+            findings.append(checker.finding(
+                Severity.LOW, "email_security.live.smtp_banner_version",
+                f"SMTP banner discloses server version ({host}:{port})",
+                "Live SMTP greeting reveals software/version details that "
+                "assist vulnerability matching.",
+                url=target_uri, area="mail-server",
+                evidence=redact_text(banner, 160),
+                remediation=_REMEDIATION["mail-server"]))
+
+        if not starttls:
+            findings.append(checker.finding(
+                Severity.HIGH, "email_security.live.smtp_no_starttls",
+                f"SMTP server does not advertise STARTTLS ({host}:{port})",
+                "EHLO response omits STARTTLS, exposing inbound/outbound "
+                "mail traffic and authentication to interception.",
+                url=target_uri, area="mail-server",
+                evidence=f"host={host}:{port} starttls=false",
+                remediation=_REMEDIATION["mail-server"]))
+
+        auth_caps = [c for c in caps_up if c.startswith("AUTH")]
+        if auth_caps and not starttls and any(
+                m in " ".join(auth_caps) for m in ("PLAIN", "LOGIN")):
+            findings.append(checker.finding(
+                Severity.HIGH, "email_security.live.smtp_auth_cleartext",
+                f"SMTP AUTH PLAIN/LOGIN offered without STARTTLS "
+                f"({host}:{port})",
+                "Server advertises plaintext authentication mechanisms "
+                "without STARTTLS support.",
+                url=target_uri, area="mail-server",
+                evidence=f"host={host}:{port} auth={auth_caps[0][:80]}",
+                remediation=_REMEDIATION["mail-server"]))
+
+        enum_caps = [c for c in ("VRFY", "EXPN")
+                     if any(cap.split()[0] == c for cap in caps_up if cap)]
+        if enum_caps:
+            findings.append(checker.finding(
+                Severity.LOW, "email_security.live.smtp_vrfy_expn_advertised",
+                f"SMTP advertises {'/'.join(enum_caps)} ({host}:{port})",
+                "VRFY/EXPN allow mailbox/list enumeration by unauthenticated "
+                "clients.",
+                url=target_uri, area="mail-server",
+                evidence=f"caps={','.join(enum_caps)}",
+                remediation=_REMEDIATION["mail-server"]))
+
+        if starttls:
+            tls_ver = str(res.get("tls_version") or "").strip()
+            cert_err = str(res.get("cert_error") or "").strip()
+            tls_err = str(res.get("tls_error") or "").strip()
+            if tls_ver and tls_ver.lower() in _LIVE_WEAK_TLS:
+                findings.append(checker.finding(
+                    Severity.MEDIUM, "email_security.live.smtp_weak_tls",
+                    f"SMTP STARTTLS negotiated weak protocol {tls_ver} "
+                    f"({host}:{port})",
+                    "Mail transport TLS should require TLS 1.2 or newer.",
+                    url=target_uri, area="mail-server",
+                    evidence=f"tls_version={tls_ver}",
+                    remediation=_REMEDIATION["mail-server"]))
+            if cert_err:
+                findings.append(checker.finding(
+                    Severity.MEDIUM, "email_security.live.smtp_tls_cert_invalid",
+                    f"SMTP STARTTLS certificate validation failed "
+                    f"({host}:{port})",
+                    "Senders enforcing MTA-STS/DANE reject invalid or "
+                    "self-signed mail certificates.",
+                    url=target_uri, area="mail-server",
+                    evidence=redact_text(cert_err, 160),
+                    remediation=_REMEDIATION["mail-server"]))
+            elif tls_err:
+                findings.append(checker.finding(
+                    Severity.MEDIUM,
+                    "email_security.live.smtp_tls_handshake_failed",
+                    f"SMTP STARTTLS handshake failed ({host}:{port})",
+                    "Server advertised STARTTLS but the TLS upgrade failed.",
+                    url=target_uri, area="mail-server",
+                    evidence=redact_text(tls_err, 160),
+                    remediation=_REMEDIATION["mail-server"]))
+
+    return ScanResult(
+        scanner_name="email_security",
+        description="Authorized live DNS/MTA-STS/SMTP checks "
+                    "(observed tier, bounded, dry-run default)",
+        scan_time=time.time() - started,
+        findings=findings,
+        metadata={
+            "enabled": True,
+            "tier": TIER,
+            "mail_auth": mail_auth_posture,
+            "live": checker.metadata(),
+        },
+    )

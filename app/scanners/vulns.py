@@ -772,8 +772,28 @@ class VulnScanner(BaseScanner):
         payload: str,
         proxy: Optional[str],
         allow_redirects: bool = True,
+        overrides: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Dict[str, str], str, str]:
-        """Dispatch a GET or POST (form/JSON) probe with per-request delay pacing."""
+        status, headers, body, url, _final = \
+            await self._dispatch_probe_full(
+                session, target, payload, proxy,
+                allow_redirects=allow_redirects, overrides=overrides)
+        return status, headers, body, url
+
+    async def _dispatch_probe_full(
+        self,
+        session: aiohttp.ClientSession,
+        target: Dict,
+        payload: str,
+        proxy: Optional[str],
+        allow_redirects: bool = True,
+        overrides: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Dict[str, str], str, str, str]:
+        """Dispatch a probe; also returns the final URL after redirects.
+
+        ``overrides`` replaces sibling form fields (e.g. the password
+        field during an auth-bypass differential) in the same request.
+        """
         delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
         if delay > 0:
             await asyncio.sleep(delay)
@@ -783,6 +803,8 @@ class VulnScanner(BaseScanner):
         base_url = target["base_url"]
         all_params = dict(target.get("all_params") or {})
         all_params[target["param"]] = payload
+        if overrides:
+            all_params.update(overrides)
 
         req_headers: Dict[str, str] = {}
         if method == "POST":
@@ -816,7 +838,7 @@ class VulnScanner(BaseScanner):
             else:
                 cm = session.post(base_url, data=all_params, headers=req_headers or None, allow_redirects=allow_redirects, proxy=proxy)
         else:
-            effective_url = _inject_param(base_url, target.get("all_params") or {}, target["param"], payload)
+            effective_url = _inject_param(base_url, all_params, target["param"], payload)
             cm = session.get(effective_url, allow_redirects=allow_redirects, proxy=proxy)
 
         self._requests_sent = getattr(self, "_requests_sent", 0) + 1
@@ -829,7 +851,8 @@ class VulnScanner(BaseScanner):
                 url=effective_url,
                 metadata={"method": method, "parameter": target.get("param", "")},
             )
-            return resp.status, resp_headers, body, effective_url
+            return (resp.status, resp_headers, body, effective_url,
+                    str(resp.url))
 
     # ------------------------------------------------------------------
     # XSS Testing
@@ -1025,6 +1048,17 @@ class VulnScanner(BaseScanner):
     async def _test_sqli(self, session, sem, target, proxy, baseline_cache=None) -> None:
         """Test for SQL injection by detecting error messages and boolean differences."""
         async def _body() -> None:
+            # Auth-form targets: every SQLi payload against a login
+            # form is a credential attempt, so the whole check is
+            # authorized-gated there (generic error/boolean payloads
+            # included, not just the bypass differential).
+            from ..injection_probes import pick_auth_fields
+            auth_fields = pick_auth_fields(
+                target["param"], target.get("all_params") or {},
+                urlparse(target["base_url"]).path)
+            if auth_fields and not getattr(
+                    self._settings, "authorized", False):
+                return
             orig_val = target.get("original", "") or "1"
             try:
                 baseline_status, _, baseline_body, _ = await self._get_baseline(
@@ -1100,60 +1134,83 @@ class VulnScanner(BaseScanner):
                     metadata=meta,
                 )
 
-            # Auth-bypass differential (JSON/form login shape): baseline is
-            # a denial, a comment-terminated OR probe succeeds, and the
-            # false-condition control stays denied. Candidate only --
-            # the validator replays the same differential for VERIFIED.
-            denial_markers = ("invalid credentials", "invalid username",
-                              "login failed", "authentication failed",
-                              "unauthorized", "access denied",
-                              "user not found", "username does not exist",
-                              "user does not exist", "no such user",
-                              "password is not correct", "invalid password",
-                              "incorrect password", '"status": "fail"',
-                              '"status":"fail"')
-            baseline_denied = (
-                baseline_status in (400, 401, 403)
-                or any(mk in baseline_body.lower() for mk in denial_markers)
+            # Auth-form SQLi bypass differential. Credential attempts
+            # are authorized-gated: without authorized=True no bypass
+            # payload is sent to a login form at all. The baseline is
+            # a benign nonexistent identity (never a guessed real
+            # credential): classic form apps re-render silently on
+            # empty fields, so an original-value baseline carries no
+            # denial signal and a marker-gated check never runs.
+            # Success is judged relative to that denied baseline
+            # (final URL after redirects + markers) with a
+            # false-condition control; see app.injection_probes.
+            from ..injection_probes import (
+                AUTH_BYPASS_PAIRS, AuthResponse, auth_bypass_confirmed,
             )
-            if baseline_denied:
-                for true_payload, false_payload in (
-                        ("' OR 1=1--", "' OR 1=2--"),
-                        ("' OR '1'='1'--", "' OR '1'='2'--")):
+            if auth_fields:
+                identity_field, password_field = auth_fields
+                dedupe_key = (target.get("method", "GET"),
+                              target["base_url"], identity_field)
+                done = getattr(self, "_auth_bypass_done", None)
+                if done is None:
+                    done = self._auth_bypass_done = set()
+                if dedupe_key not in done:
+                    done.add(dedupe_key)
+                    probe_target = dict(target)
+                    probe_target["param"] = identity_field
+                    benign_user = "wr_no_such_user_" + secrets.token_hex(4)
+                    benign_pass = "WrWrong!" + secrets.token_hex(4)
+
+                    async def _auth_probe(value):
+                        overrides = {}
+                        if password_field:
+                            overrides[password_field] = benign_pass
+                        st, _h, bd, _u, final = \
+                            await self._dispatch_probe_full(
+                                session, probe_target, value, proxy,
+                                allow_redirects=True,
+                                overrides=overrides)
+                        return AuthResponse(st, final, bd)
+
                     try:
-                        t_status, _, t_body, t_url = \
-                            await self._dispatch_target_probe(
-                                session, target, true_payload, proxy,
-                                allow_redirects=True)
-                        if t_status not in (200, 201) or any(
-                                mk in t_body.lower() for mk in denial_markers):
-                            continue
-                        if not re.search(
-                                r'"(?:token|access_token|auth_token|session|auth|jwt)"\s*:'
-                                r'|logged.?in|welcome|dashboard',
-                                t_body, re.IGNORECASE):
-                            continue
-                        f_status, _, f_body, _ = \
-                            await self._dispatch_target_probe(
-                                session, target, false_payload, proxy,
-                                allow_redirects=True)
-                        if f_status in (200, 201) and not any(
-                                mk in f_body.lower() for mk in denial_markers):
-                            continue  # control also succeeds: not SQLi proof
-                        self._add_finding(_sqli_finding(
-                            true_payload,
-                            "auth-bypass differential",
-                            f"Baseline: HTTP {baseline_status} (denied)\n"
-                            f"Payload: {true_payload} -> HTTP {t_status} "
-                            f"(auth success marker)\n"
-                            f"Control: {false_payload} -> HTTP {f_status} (denied)",
-                            t_url,
-                            {"payload_true": true_payload,
-                             "payload_false": false_payload},
-                        ))
-                        return
+                        auth_baseline = await _auth_probe(benign_user)
                     except (aiohttp.ClientError, asyncio.TimeoutError):
-                        continue
+                        auth_baseline = None
+                    if auth_baseline is not None and \
+                            auth_baseline.looks_denied():
+                        for true_payload, false_payload in \
+                                AUTH_BYPASS_PAIRS:
+                            try:
+                                t_resp = await _auth_probe(true_payload)
+                                if not t_resp.is_success_vs(auth_baseline):
+                                    continue
+                                f_resp = await _auth_probe(false_payload)
+                            except (aiohttp.ClientError,
+                                    asyncio.TimeoutError):
+                                continue
+                            if not auth_bypass_confirmed(
+                                    auth_baseline, t_resp, f_resp):
+                                continue
+                            self._add_finding(_sqli_finding(
+                                true_payload,
+                                "auth-bypass differential",
+                                f"Baseline (benign nonexistent user): "
+                                f"HTTP {auth_baseline.status} "
+                                f"{auth_baseline.path} (denied)\n"
+                                f"Payload: {true_payload} -> HTTP "
+                                f"{t_resp.status} {t_resp.path} "
+                                f"(auth success)\n"
+                                f"Control: {false_payload} -> HTTP "
+                                f"{f_resp.status} {f_resp.path} (denied)",
+                                target["base_url"],
+                                {"payload_true": true_payload,
+                                 "payload_false": false_payload,
+                                 "auth_form": True,
+                                 "identity_field": identity_field,
+                                 "password_field": password_field,
+                                 "parameter": identity_field},
+                            ))
+                            return
 
             # Test error-based SQLi (incl. UNION column-count oracle)
             status_oracle: Optional[Tuple[str, int, str]] = None
@@ -1698,6 +1755,16 @@ class VulnScanner(BaseScanner):
         "ip", "ping", "lookup", "nslookup", "dig", "val", "expression",
         "expr", "calc", "calculate", "input", "query", "search", "q",
         "name", "target", "address", "url", "file", "path",
+        # Page/include selectors reach shell file-read contexts
+        # (cat '<dir>/<content>') in classic form apps.
+        "content", "page", "include", "template", "doc", "view",
+    )
+    # Strong hints also get the (slower) time differential when the
+    # output canary cannot be seen (output-suppressed sinks).
+    _CMDI_TIME_HINTS = (
+        "cmd", "command", "exec", "shell", "domain", "host", "hostname",
+        "ip", "ping", "lookup", "nslookup", "dig", "target", "address",
+        "content", "page", "file", "path",
     )
     _CMDI_PATH_HINTS = (
         "cmd", "command", "exec", "shell", "ping", "lookup", "nslookup",
@@ -1706,21 +1773,8 @@ class VulnScanner(BaseScanner):
 
     @staticmethod
     def _cmdi_payloads(original: str, tok: str, a: int, b: int):
-        """(style, payload, expected) canaries; product never literal."""
-        base = original if original and len(original) <= 64 \
-            and not any(c in original for c in ";|&$`'\"<>") else "127.0.0.1"
-        expected = f"wrcmd{tok}{a * b}"
-        echo = f"echo wrcmd{tok}$(( {a} * {b} ))"
-        return [
-            ("shell", f"{base}; {echo}", expected),
-            ("shell", f"{base} && {echo}", expected),
-            ("shell", f"{base} | {echo}", expected),
-            ("shell", f"$({echo})", expected),
-            ("shell", f"`{echo}`", expected),
-            ("shell", f"{base}\n{echo}", expected),
-            ("eval", f"'wrcmd{tok}'+str({a}*{b})", expected),
-            ("eval", f"'wrcmd{tok}'+({a}*{b})", expected),
-        ]
+        from ..injection_probes import cmdi_payloads
+        return cmdi_payloads(original, tok, a, b)
 
     async def _test_command_injection(self, session, sem, target, proxy,
                                       baseline_cache=None) -> None:
@@ -1738,9 +1792,14 @@ class VulnScanner(BaseScanner):
             return
 
         async def _body() -> None:
+            from ..injection_probes import (
+                cmdi_marker_present, cmdi_time_payloads)
+            baseline_elapsed = None
             try:
+                _t0 = time.monotonic()
                 _, _, baseline_body, _ = await self._get_baseline(
                     session, target, proxy, baseline_cache=baseline_cache)
+                baseline_elapsed = time.monotonic() - _t0
             except Exception:
                 baseline_body = ""
             tok = secrets.token_hex(3)
@@ -1759,7 +1818,7 @@ class VulnScanner(BaseScanner):
                     continue
                 if status == 0:
                     continue
-                if expected in body.replace(payload, ""):
+                if cmdi_marker_present(body, payload, expected):
                     self._add_finding(Finding(
                         severity=Severity.CRITICAL,
                         category="vulns",
@@ -1797,6 +1856,81 @@ class VulnScanner(BaseScanner):
                         },
                     ))
                     return
+
+            # Time differential for output-suppressed sinks (status
+            # services that run a utility and discard its output).
+            # Only strong hints, only on a fast baseline, and the
+            # zero-delay control with the same separator shape must
+            # stay fast -- a merely slow endpoint cannot pass.
+            if not (any(h in param_lower for h in self._CMDI_TIME_HINTS)
+                    or any(h in path_lower
+                           for h in self._CMDI_PATH_HINTS)):
+                return
+            if baseline_elapsed is None or baseline_elapsed > 1.5:
+                return
+            delay = 3
+
+            async def _timed(payload):
+                t0 = time.monotonic()
+                st, _h, _bd, u = await self._dispatch_target_probe(
+                    session, target, payload, proxy,
+                    allow_redirects=True)
+                return st, time.monotonic() - t0, u
+
+            for payload, control in cmdi_time_payloads(
+                    target.get("original", "") or "", delay):
+                try:
+                    st, elapsed, url = await _timed(payload)
+                    if st == 0 or elapsed < baseline_elapsed + delay - 0.7:
+                        continue
+                    _cst, c_elapsed, _cu = await _timed(control)
+                    if c_elapsed > baseline_elapsed + 1.5:
+                        continue
+                    # Repeat once: a single slow response is not proof.
+                    st2, elapsed2, url = await _timed(payload)
+                    if st2 == 0 or elapsed2 < baseline_elapsed + delay - 0.7:
+                        continue
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    continue
+                self._add_finding(Finding(
+                    severity=Severity.CRITICAL,
+                    category="vulns",
+                    title=(f"Command Injection: {target['param']} @ "
+                           f"{urlparse(target['base_url']).path}"),
+                    description=(
+                        f"Command injection candidate in parameter "
+                        f"'{target['param']}' via time differential: a "
+                        f"{delay}s sleep payload delayed the response "
+                        f"twice while the zero-delay control stayed "
+                        f"fast; output appears suppressed. "
+                        f"Proof-based validation replays the "
+                        f"differential."),
+                    evidence=(
+                        f"Baseline {baseline_elapsed:.2f}s, payload "
+                        f"{payload!r} {elapsed:.2f}s / {elapsed2:.2f}s, "
+                        f"control {control!r} {c_elapsed:.2f}s"),
+                    url=url[:2000],
+                    confidence="LIKELY",
+                    remediation=(
+                        "Never pass user input to a shell. Use "
+                        "argument-array APIs with an allowlist for "
+                        "utility inputs (host/domain/page)."),
+                    metadata={
+                        "vuln_type": "Command Injection",
+                        "parameter": target["param"],
+                        "payload": payload,
+                        "original": target.get("original", ""),
+                        "all_params": dict(target.get("all_params") or {}),
+                        "content_type": target.get("content_type", "query"),
+                        "method": target.get("method", "GET"),
+                        "cmdi_style": "time",
+                        "csrf_header": target.get("csrf_header", ""),
+                        "page_url": target.get("page_url", ""),
+                        "cwe": "CWE-78",
+                        "owasp": "A03:2021 Injection",
+                    },
+                ))
+                return
 
         if sem is not None:
             async with sem:

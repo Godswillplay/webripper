@@ -236,10 +236,15 @@ class SQLiValidator(BaseValidator):
             new_query = urlencode(probe_params, doseq=True)
             return urllib.parse.urlunparse(parsed._replace(query=new_query))
 
-        def _send_probe(injected_val: str, timeout: Optional[float] = None) -> Tuple[str, HTTPResponse]:
+        def _send_probe(injected_val: str, timeout: Optional[float] = None,
+                        overrides: Optional[Dict[str, str]] = None,
+                        probe_param: Optional[str] = None,
+                        ) -> Tuple[str, HTTPResponse]:
             if is_post:
                 payload_dict = dict(base_post_params)
-                payload_dict[param] = injected_val
+                payload_dict[probe_param or param] = injected_val
+                if overrides:
+                    payload_dict.update(overrides)
                 if content_type == "json":
                     resp = self.send_request(
                         target_url,
@@ -256,10 +261,26 @@ class SQLiValidator(BaseValidator):
                         timeout=timeout,
                     )
                 return target_url, resp
-            probe_url = build_probe_url(injected_val)
+            probe_params = dict(params)
+            probe_params[probe_param or param] = [injected_val]
+            if overrides:
+                for k, v in overrides.items():
+                    probe_params[k] = [v]
+            probe_url = urllib.parse.urlunparse(
+                parsed._replace(query=urlencode(probe_params, doseq=True)))
             return probe_url, self.send_request(probe_url, method="GET", timeout=timeout)
 
         req_method = "POST" if is_post else "GET"
+
+        # Auth-form candidates are credential attempts: without
+        # explicit authorization nothing is replayed at all.
+        if meta.get("auth_form") and not bool(
+                getattr(self.settings, "authorized", False)):
+            finding.confidence = "POSSIBLE"
+            finding.metadata["validation_note"] = (
+                "Auth-form SQLi candidate not replayed: credential "
+                "attempts require --authorized.")
+            return finding
 
         # -------------------------------------------------------------------
         # 1. Baseline Request (clean benign parameter value, never payload)
@@ -271,67 +292,90 @@ class SQLiValidator(BaseValidator):
             return finding
 
         # -------------------------------------------------------------------
-        # 1b. Auth-bypass differential + scanner-payload replay, each with
-        #     a negative control. JSON/form login SQLi rarely shows a
-        #     boolean length delta (denied vs denied), but a
-        #     comment-terminated OR probe that returns an auth success
-        #     while the false-condition control stays denied is proof.
+        # 1b. Auth-form bypass differential, authorized-gated.
+        # Credential attempts (injection payloads against a login
+        # form) only run with explicit authorization. Baseline is a
+        # benign nonexistent identity -- classic form apps re-render
+        # silently on empty fields, so the original empty values
+        # carry no denial signal. Success is judged relative to the
+        # denied baseline (final URL + markers) with a
+        # false-condition control (app.injection_probes).
         # -------------------------------------------------------------------
-        denial_markers = ("invalid credentials", "invalid username",
-                          "login failed", "authentication failed",
-                          "unauthorized", "access denied")
+        from ..injection_probes import (
+            AUTH_BYPASS_PAIRS, AuthResponse, auth_bypass_confirmed,
+            pick_auth_fields,
+        )
+        import secrets as _secrets
+        authorized = bool(getattr(self.settings, "authorized", False))
+        if meta.get("auth_form"):
+            auth_fields = (str(meta.get("identity_field") or param),
+                           str(meta.get("password_field") or ""))
+        else:
+            auth_fields = pick_auth_fields(
+                param, base_post_params or {
+                    k: (v[0] if v else "") for k, v in params.items()},
+                parsed.path)
+        if authorized and auth_fields:
+            identity_field, password_field = auth_fields
+            benign_user = "wr_no_such_user_" + _secrets.token_hex(4)
+            benign_pass = "WrWrong!" + _secrets.token_hex(4)
+            overrides = ({password_field: benign_pass}
+                         if password_field else None)
 
-        def _denied(resp: HTTPResponse) -> bool:
-            return resp.status in (401, 403) or any(
-                mk in (resp.body or "").lower() for mk in denial_markers)
+            def _auth_probe(value: str):
+                url, resp = _send_probe(
+                    value, overrides=overrides,
+                    probe_param=identity_field)
+                return url, AuthResponse(resp.status, resp.url, resp.body), resp
 
-        def _auth_success(resp: HTTPResponse) -> bool:
-            return (
-                resp.status in (200, 201)
-                and not _denied(resp)
-                and bool(re.search(
-                    r'"(?:token|access_token|session|auth)"\s*:'
-                    r'|logged.?in|welcome|dashboard',
-                    resp.body or "", re.IGNORECASE))
-            )
-
-        if _denied(baseline):
-            true_payload = str(meta.get("payload_true") or "' OR 1=1--")
-            false_payload = str(meta.get("payload_false") or "' OR 1=2--")
-            for tp, fp in ((true_payload, false_payload),
-                           ("' OR '1'='1'--", "' OR '1'='2'--")):
-                t_url, t_resp = _send_probe(tp)
-                if t_resp.error or not _auth_success(t_resp):
-                    continue
-                f_url, f_resp = _send_probe(fp)
-                if f_resp.error or not _denied(f_resp):
-                    continue  # control also succeeds: not proof
-                self.package_proof(
-                    finding=finding,
-                    request_info={
-                        "method": req_method,
-                        "url": t_url,
-                        "parameter": param,
-                        "payload_true": tp,
-                        "payload_false": fp,
-                        "content_type": content_type or "query",
-                        "verification_type": "auth_bypass_differential",
-                    },
-                    response_info={
-                        "status_baseline": baseline.status,
-                        "status_true": t_resp.status,
-                        "status_false": f_resp.status,
-                        "hash_true": t_resp.body_hash,
-                        "hash_false": f_resp.body_hash,
-                    },
-                    observed_delta=(
-                        f"Auth-bypass differential confirmed: baseline denied "
-                        f"(HTTP {baseline.status}), TRUE probe {tp!r} returned "
-                        f"auth success (HTTP {t_resp.status}), FALSE control "
-                        f"{fp!r} stayed denied (HTTP {f_resp.status})."
-                    ),
-                )
-                return finding
+            _b_url, auth_baseline, _b_resp = _auth_probe(benign_user)
+            if auth_baseline.looks_denied():
+                pairs = []
+                if meta.get("payload_true") and meta.get("payload_false"):
+                    pairs.append((str(meta["payload_true"]),
+                                  str(meta["payload_false"])))
+                pairs.extend(p for p in AUTH_BYPASS_PAIRS
+                             if p not in pairs)
+                for tp, fp in pairs:
+                    t_url, t_resp, t_raw = _auth_probe(tp)
+                    if t_raw.error or not t_resp.is_success_vs(auth_baseline):
+                        continue
+                    _f_url, f_resp, f_raw = _auth_probe(fp)
+                    if f_raw.error or not auth_bypass_confirmed(
+                            auth_baseline, t_resp, f_resp):
+                        continue
+                    self.package_proof(
+                        finding=finding,
+                        request_info={
+                            "method": req_method,
+                            "url": t_url,
+                            "parameter": identity_field,
+                            "payload_true": tp,
+                            "payload_false": fp,
+                            "content_type": content_type or "query",
+                            "verification_type": "auth_bypass_differential",
+                        },
+                        response_info={
+                            "status_baseline": auth_baseline.status,
+                            "path_baseline": auth_baseline.path,
+                            "status_true": t_resp.status,
+                            "path_true": t_resp.path,
+                            "status_false": f_resp.status,
+                            "path_false": f_resp.path,
+                            "hash_true": t_raw.body_hash,
+                            "hash_false": f_raw.body_hash,
+                        },
+                        observed_delta=(
+                            f"Auth-bypass differential confirmed: benign "
+                            f"nonexistent user denied (HTTP "
+                            f"{auth_baseline.status} {auth_baseline.path}), "
+                            f"TRUE probe {tp!r} reached auth success "
+                            f"(HTTP {t_resp.status} {t_resp.path}), "
+                            f"FALSE control {fp!r} stayed denied "
+                            f"(HTTP {f_resp.status} {f_resp.path})."
+                        ),
+                    )
+                    return finding
 
         # Replay the scanner's own payload: a strong SQL error absent in
         # both baseline and an escaped-quote negative control is proof.

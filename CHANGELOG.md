@@ -6,6 +6,14 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Specialist Wave 6 final audit: benchmark/CWE/MITRE ATT&CK mapping for
+  the check catalog (`app/benchmark_mapping.py`; framework families
+  only, no invented clause numbers; CWE 1,358/1,431, ATT&CK 598/1,431,
+  benchmark 1,431/1,431) surfaced in `checks list`, report
+  `specialist_coverage` and MCP `list_specialist_lanes`; per-lane
+  D1-D5 depth ratings with GT scores (`app/lane_depth.py`, README
+  table guard-checked against the GT harness; no lane is D4);
+  stale-claim sweep (spec lane count, live-specialist lane list).
 - Specialist Wave 5: forensics EVTX/binary-artifact parsers + Sigma
   engine subset + cross-source correlation; new `detection_soc`
   (28 checks), `binary_malware` (31), `backup_resilience` (26) and

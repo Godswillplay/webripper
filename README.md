@@ -592,7 +592,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 * **SARIF & renderers**: `--sarif <path>` writes SARIF 2.1.0 (VERIFIED + LIKELY by default; `--sarif-all` adds POSSIBLE/INFO). `--renderers-dir <dir>` writes human-review drafts (HackerOne-style, CSV, GitHub/Jira issues; `--renderer-formats` selects) and never auto-submits.
 * **Sessions, auth, plans, skills, browser session**: `--session-db`/`--session-id`/`--resume` persist and resume scan state in SQLite without redoing completed scanner families. `--auth-context` + `--auth-contexts-file` define named auth contexts, validated via `--auth-probe-url`/`--auth-probe-marker`; `--browser-session <file>` imports an exported browser session (cookie-editor/EditThisCookie/Playwright storage state) as auth contexts, with values never written to reports. `--plan <file>` runs a YAML/JSON automation plan; `--skills-dir`, `--auto-skills` and `--list-skills` manage markdown skill packs that suggest/enable scanners.
 * **Template corpus**: `--template-dir` runs your YAML HTTP check templates; `--template-corpus` runs the built-in original corpus (154 checks), filtered by `--template-tags`, `--template-severity`, `--template-kev-only` and capped by `--template-budget`. `--no-template-clustering`/`--no-template-calibration` opt out of request deduplication and soft-404 host calibration.
-* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); the 27 specialist modules (provided-data, plus authorized live checks for cloud/mobile/container) (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT, wireless, OSINT defense, physical, privacy, Web3, database, email security, identity/SSO, host/endpoint, CI/CD pipeline, API security, SaaS posture, IaC, SAST white-box, network infrastructure, detection engineering & SOC, binary/malware triage, backup/DR resilience, AI/LLM/MCP security) are described by one registry (`app/specialist_registry.py`), can be combined without a target, and every report carries a `specialist_coverage` summary (ran / skipped / no-input per lane); the check catalog holds 1431 catalogued check definitions (`checks list [--lane X]`) and the specialist ground-truth harness measures 616/616 planted issues found with 0 clean/trap false positives; `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.* **JWT / OAuth / access / business-logic**: `--jwt`/`--no-jwt` and `--oauth`/`--no-oauth` are on by default (their active replays/probes need `--authorized`); `--access`/`--no-access` controls forwarding-header trust + SSRF canary checks; `--business-logic` is state-changing and opt-in only.
+* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); the 27 specialist modules (provided-data, plus authorized live checks for cloud/mobile/container/crypto-TLS/email/OSINT-defense) (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT, wireless, OSINT defense, physical, privacy, Web3, database, email security, identity/SSO, host/endpoint, CI/CD pipeline, API security, SaaS posture, IaC, SAST white-box, network infrastructure, detection engineering & SOC, binary/malware triage, backup/DR resilience, AI/LLM/MCP security) are described by one registry (`app/specialist_registry.py`), can be combined without a target, and every report carries a `specialist_coverage` summary (ran / skipped / no-input per lane); the check catalog holds 1431 catalogued check definitions (`checks list [--lane X]`) and the specialist ground-truth harness measures 616/616 planted issues found with 0 clean/trap false positives; `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.* **JWT / OAuth / access / business-logic**: `--jwt`/`--no-jwt` and `--oauth`/`--no-oauth` are on by default (their active replays/probes need `--authorized`); `--access`/`--no-access` controls forwarding-header trust + SSRF canary checks; `--business-logic` is state-changing and opt-in only.
 * **Engagement memory, approvals, noise, import, client discovery**: runs are recorded per target in engagement memory (`--engagement-db`, `--no-engagement-memory` opts out; see `history` below). `--approval-policy` sets per-action-class policy (`passive`, `active-probe`, `state-changing` × `auto`/`ask`/`deny`) with `--approval-decider` recorded on decisions. `--noise {quiet,normal,loud}` and `--ua-rotation` shape request footprint (noise never loosens an explicit `--delay`). `--import <file>` (repeatable) imports HAR/raw-HTTP recorded traffic as scan surface; `--no-client-discovery` disables client-side JS/source-map discovery.
 * **Universal & live flags**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`/`--kill-switch-file`, `--beacon-*` and `--evasion-*` drive the universal lanes; the `--live-*` family plus `--cleanup` drives live execution (§21).
 
@@ -934,6 +934,65 @@ Current deterministic fixture benchmark performance across 37 modelled testbed t
 * **Overall $F_1$ Score**: $0.9014$ ($90.14\%$)
 * Comprehensive benchmark results are tracked in [BENCHMARK.md](BENCHMARK.md).
 
+### Specialist lane depth ratings & benchmark mapping
+
+Depth scale: **D1** = pattern/config checks on provided text; **D2** =
+structured multi-format parsing + cross-field correlation; **D3** = D2 +
+graph/path analysis, live checks, or differential proof; **D4** =
+dedicated-tool parity (own discovery, own intel, own ground truth of at
+least 100 planted cases); **D5** = measurably better than the reference
+tool. Half steps mark lanes part-way to the next rung. Honest current
+state: **no lane is D4** -- the largest per-lane ground-truth corpus is
+well below 100 planted cases and lanes analyse provided data rather
+than discovering assets themselves. Ratings live in `app/lane_depth.py`;
+catalog counts are derived from the check catalog and GT counts are
+guard-checked against `tests/groundtruth_specialists.py`, so this table
+cannot silently go stale.
+
+| Lane | Depth | Catalog checks | GT planted | GT traps | Basis |
+|---|---|---:|---:|---:|---|
+| `cloud` | D3 | 132 | 15 | 4 | CIEM effective-permission/path analysis plus authorized live anonymous-exposure checks; GT still thin for the lane's size. |
+| `mobile` | D2.5 | 53 | 14 | 4 | APK/IPA + DEX/bundle/SDK inventory and live app-link checks; no bytecode taint or dynamic lane. |
+| `supply_chain` | D3 | 55 | 15 | 1 | SBOM (CycloneDX/SPDX), offline CVE/KEV matching, reachability triage and provenance checks; no registry-live discovery. |
+| `network_ad` | D2.5 | 19 | 12 | 0 | ADCS ESC family, DCSync/shadow-credential holders and attack-path/choke-point analysis on exports; thinnest GT of the graph lanes, no traps yet. |
+| `container_k8s` | D3 | 103 | 22 | 1 | Manifest/RBAC/NetworkPolicy audit, image config/SBOM lane and live Docker/kubelet/registry/K8s anonymous-exposure checks. |
+| `crypto_tls` | D3 | 73 | 26 | 5 | Cert-chain/weak-alg analysis plus authorized live TLS probing; no PQC-readiness or HSM depth. |
+| `forensics` | D2.5 | 55 | 28 | 5 | EVTX/binary-artifact parsers, Sigma-rule subset and cross-source correlation; no memory/disk forensics. |
+| `iot_ot` | D2 | 60 | 11 | 0 | Firmware/rootfs/config and OT protocol artifact checks; no firmware unpacking or protocol fuzzing, thin GT, no traps. |
+| `wireless` | D2 | 85 | 5 | 0 | Wi-Fi/BLE/Zigbee/Z-Wave survey and config analysis, passive only by design; thinnest GT of any lane. |
+| `osint_defense` | D2.5 | 63 | 14 | 1 | Phishing-kit/lookalike/email-auth analysis plus authorized live DNS/CT checks; defensive only, nothing generated. |
+| `physical` | D1.5 | 55 | 10 | 0 | Badge/USB/BIOS/disk-encryption export checks; smallest lane, export-shape dependent, no facility-systems depth. |
+| `privacy` | D2.5 | 96 | 22 | 3 | Checksum-validated PII, tracker/consent differential analysis and retention checks; no live consent-flow crawling. |
+| `web3` | D2.5 | 53 | 9 | 4 | Solidity AST checks plus local fork-simulation tier and key/RPC exposure; thin GT, no DeFi protocol depth. |
+| `database` | D2.5 | 89 | 22 | 4 | Multi-engine posture plus privilege-graph paths/choke points, RLS/masking/audit/TDE gaps; never connects to a database. |
+| `email_security` | D2.5 | 54 | 14 | 4 | Mail/chat config, header forensics and BEC heuristics plus authorized live DNS/SMTP banner checks; never sends mail. |
+| `identity_sso` | D2.5 | 49 | 45 | 3 | IdP/SAML/OIDC/SCIM/MFA/consent posture with the second-largest GT corpus; no identity graph or live IdP checks. |
+| `host_endpoint` | D2.5 | 47 | 47 | 3 | Host hardening/EDR posture with the largest GT corpus; export-based, no live host collection. |
+| `cicd_pipeline` | D2.5 | 38 | 38 | 2 | Workflow/pipeline integrity checks (pwn-request, script injection, OIDC scope, runner exposure); provided data only. |
+| `api_security` | D3 | 39 | 38 | 1 | Schema + auth-matrix differential analysis and lifecycle/shadow-endpoint checks; live probing stays in the web lane. |
+| `saas_posture` | D2.5 | 35 | 35 | 1 | M365/Workspace/Salesforce/GitHub-org/Slack tenant posture; export-based, no live tenant collection. |
+| `iac` | D2.5 | 17 | 16 | 1 | Terraform/CFN/ARM/Pulumi/Ansible analysis; smallest catalog of the newer lanes, no plan/state graph depth yet. |
+| `sast_whitebox` | D3 | 17 | 14 | 1 | Multi-language AST/taint source-to-sink analysis with sanitizer awareness; POSSIBLE ceiling, thin GT. |
+| `network_infra` | D3 | 32 | 32 | 4 | Reachability simulation (ordered ACL evaluation), multi-hop pivot/choke-point graph and segmentation checks on exports. |
+| `detection_soc` | D2.5 | 28 | 28 | 4 | ATT&CK coverage mapping, rule-quality and alert-tuning analysis; no live SIEM collection. |
+| `binary_malware` | D2.5 | 31 | 31 | 4 | PE/ELF static triage with YARA-like rule evaluation; no unpacking, emulation or detonation. |
+| `backup_resilience` | D2 | 26 | 26 | 3 | Backup/DR posture (immutability, isolation, restore-test evidence); structured config checks, no restore execution. |
+| `ai_llm_mcp` | D2.5 | 27 | 27 | 3 | MCP tool/server config, RAG, prompt-injection and guardrail posture; live probing stays in the llm/mcp-target lanes. |
+
+Benchmark mapping (`app/benchmark_mapping.py`): every catalogued check
+names the framework family its lane is audited against (CIS, OWASP,
+NIST, IETF SPF/DKIM/DMARC, SLSA, MITRE ATT&CK/ATLAS as applicable) --
+framework families only, never invented clause numbers. CWE coverage is
+1358/1431 catalogued definitions and MITRE ATT&CK technique
+coverage is 598/1431; checks no rule
+honestly covers (pure inventory, attack-indicator detections) stay
+unmapped rather than being stretched. Mapping is visible in
+`checks list [--lane X]`, in each report's `specialist_coverage`
+(per-lane `depth_rating`, `frameworks`, `checks_mapped_cwe`,
+`checks_mapped_attack`, plus a `benchmark_mapping` summary), and in the
+MCP `list_specialist_lanes` tool.
+
+
 ---
 
 ## 19. CI/CD Pipeline Integration (GitHub Actions)
@@ -1028,11 +1087,16 @@ WinRM is an interface stub (injectable transport, no bundled protocol).
 The lab C2 listener binds loopback/private allowlisted addresses only,
 and the agent refuses non-allowlisted controllers.
 
-### Live specialist checks (cloud / mobile / container)
+### Live specialist checks (cloud / mobile / container / crypto-TLS / email / OSINT-defense)
 
-The cloud, mobile, container/K8s and crypto/TLS lanes also have authorized live
-modes: `--live-cloud-target <url>`, `--live-mobile-target <url>`,
-`--live-container-target <url>` and `--live-crypto-tls-target <url>` (all repeatable, target optional — they
+The cloud, mobile, container/K8s, crypto/TLS, email-security and
+OSINT-defense lanes also have authorized live modes:
+`--live-cloud-target <url>`, `--live-mobile-target <url>`,
+`--live-container-target <url>`, `--live-crypto-tls-target <url>`,
+`--live-email-target <domain>`, `--live-smtp-target <host[:port]>`
+(read-only banner/EHLO/STARTTLS, never sends mail) and
+`--live-osint-target <domain>` (DNS/CT, with `--live-ct-endpoint` for
+the allowlisted CT endpoint) (all repeatable, target optional — they
 combine with provided-data inputs and with each other). These are
 read-only `GET` checks, so they use the `active-probe` approval class
 instead of `state-changing`, but every other rail is the same:

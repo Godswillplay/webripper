@@ -1,0 +1,174 @@
+"""Per-lane depth ratings (D1-D5), published in the README.
+
+Scale (specialist plan section 1.2): D1 = pattern/config checks on
+provided text; D2 = structured multi-format parsing + cross-field
+correlation; D3 = D2 + graph/path analysis, live checks, or
+differential proof; D4 = dedicated-tool parity (own discovery, own
+intel, own ground truth >= 100 planted cases); D5 = measurably better
+than the reference tool.  Half steps mark lanes part-way to the next
+rung.  No lane is D4 today: the largest ground-truth corpus is far
+below 100 planted cases per lane and lanes analyse provided data
+rather than discovering assets themselves.
+
+``gt_planted`` / ``gt_traps`` are a snapshot of
+``tests/groundtruth_specialists.py``; catalog check counts are derived
+live from the check catalog in :func:`depth_table_rows`.  The Wave 6
+guard test compares the snapshot against the harness, so landing a
+new lane or new GT cases fails the guard until this table (and the
+README table generated from it) is reconciled -- by design.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, List, Tuple
+
+
+@dataclass(frozen=True)
+class LaneDepth:
+    lane: str
+    rating: str                 # "D2", "D2.5", ...
+    gt_planted: int
+    gt_traps: int
+    features: Tuple[str, ...]   # D3-qualifying: graph/live/taint/sim/diff
+    rationale: str
+
+    @property
+    def rating_value(self) -> float:
+        return float(self.rating[1:])
+
+
+def _d(lane, rating, planted, traps, features, rationale):
+    return LaneDepth(lane, rating, planted, traps, tuple(features),
+                     rationale)
+
+
+LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
+    _d("cloud", "D3", 15, 4, ("graph", "live"),
+       "CIEM effective-permission/path analysis plus authorized live "
+       "anonymous-exposure checks; GT still thin for the lane's size."),
+    _d("mobile", "D2.5", 14, 4, ("live",),
+       "APK/IPA + DEX/bundle/SDK inventory and live app-link checks; "
+       "no bytecode taint or dynamic lane."),
+    _d("supply_chain", "D3", 15, 1, ("graph", "intel"),
+       "SBOM (CycloneDX/SPDX), offline CVE/KEV matching, reachability "
+       "triage and provenance checks; no registry-live discovery."),
+    _d("network_ad", "D2.5", 12, 0, ("graph",),
+       "ADCS ESC family, DCSync/shadow-credential holders and attack-"
+       "path/choke-point analysis on exports; thinnest GT of the "
+       "graph lanes, no traps yet."),
+    _d("container_k8s", "D3", 22, 1, ("live", "graph"),
+       "Manifest/RBAC/NetworkPolicy audit, image config/SBOM lane and "
+       "live Docker/kubelet/registry/K8s anonymous-exposure checks."),
+    _d("crypto_tls", "D3", 26, 5, ("live",),
+       "Cert-chain/weak-alg analysis plus authorized live TLS probing; "
+       "no PQC-readiness or HSM depth."),
+    _d("forensics", "D2.5", 28, 5, ("correlation",),
+       "EVTX/binary-artifact parsers, Sigma-rule subset and cross-"
+       "source correlation; no memory/disk forensics."),
+    _d("iot_ot", "D2", 11, 0, (),
+       "Firmware/rootfs/config and OT protocol artifact checks; no "
+       "firmware unpacking or protocol fuzzing, thin GT, no traps."),
+    _d("wireless", "D2", 5, 0, (),
+       "Wi-Fi/BLE/Zigbee/Z-Wave survey and config analysis, passive "
+       "only by design; thinnest GT of any lane."),
+    _d("osint_defense", "D2.5", 14, 1, ("live",),
+       "Phishing-kit/lookalike/email-auth analysis plus authorized "
+       "live DNS/CT checks; defensive only, nothing generated."),
+    _d("physical", "D1.5", 10, 0, (),
+       "Badge/USB/BIOS/disk-encryption export checks; smallest lane, "
+       "export-shape dependent, no facility-systems depth."),
+    _d("privacy", "D2.5", 22, 3, ("differential",),
+       "Checksum-validated PII, tracker/consent differential analysis "
+       "and retention checks; no live consent-flow crawling."),
+    _d("web3", "D2.5", 9, 4, ("taint", "sim"),
+       "Solidity AST checks plus local fork-simulation tier and key/"
+       "RPC exposure; thin GT, no DeFi protocol depth."),
+    _d("database", "D2.5", 22, 4, ("graph",),
+       "Multi-engine posture plus privilege-graph paths/choke points, "
+       "RLS/masking/audit/TDE gaps; never connects to a database."),
+    _d("email_security", "D2.5", 14, 4, ("live",),
+       "Mail/chat config, header forensics and BEC heuristics plus "
+       "authorized live DNS/SMTP banner checks; never sends mail."),
+    _d("identity_sso", "D2.5", 45, 3, (),
+       "IdP/SAML/OIDC/SCIM/MFA/consent posture with the second-largest "
+       "GT corpus; no identity graph or live IdP checks."),
+    _d("host_endpoint", "D2.5", 47, 3, (),
+       "Host hardening/EDR posture with the largest GT corpus; "
+       "export-based, no live host collection."),
+    _d("cicd_pipeline", "D2.5", 38, 2, (),
+       "Workflow/pipeline integrity checks (pwn-request, script "
+       "injection, OIDC scope, runner exposure); provided data only."),
+    _d("api_security", "D3", 38, 1, ("differential", "graph"),
+       "Schema + auth-matrix differential analysis and lifecycle/"
+       "shadow-endpoint checks; live probing stays in the web lane."),
+    _d("saas_posture", "D2.5", 35, 1, (),
+       "M365/Workspace/Salesforce/GitHub-org/Slack tenant posture; "
+       "export-based, no live tenant collection."),
+    _d("iac", "D2.5", 16, 1, (),
+       "Terraform/CFN/ARM/Pulumi/Ansible analysis; smallest catalog "
+       "of the newer lanes, no plan/state graph depth yet."),
+    _d("sast_whitebox", "D3", 14, 1, ("taint",),
+       "Multi-language AST/taint source-to-sink analysis with "
+       "sanitizer awareness; POSSIBLE ceiling, thin GT."),
+    _d("network_infra", "D3", 32, 4, ("sim", "graph"),
+       "Reachability simulation (ordered ACL evaluation), multi-hop "
+       "pivot/choke-point graph and segmentation checks on exports."),
+    _d("detection_soc", "D2.5", 28, 4, ("correlation",),
+       "ATT&CK coverage mapping, rule-quality and alert-tuning "
+       "analysis; no live SIEM collection."),
+    _d("binary_malware", "D2.5", 31, 4, (),
+       "PE/ELF static triage with YARA-like rule evaluation; no "
+       "unpacking, emulation or detonation."),
+    _d("backup_resilience", "D2", 26, 3, (),
+       "Backup/DR posture (immutability, isolation, restore-test "
+       "evidence); structured config checks, no restore execution."),
+    _d("ai_llm_mcp", "D2.5", 27, 3, (),
+       "MCP tool/server config, RAG, prompt-injection and guardrail "
+       "posture; live probing stays in the llm/mcp-target lanes."),
+]}
+
+
+def depth_table_rows() -> List[Dict[str, Any]]:
+    """README depth-table rows, in registry order, counts derived."""
+    from collections import Counter
+
+    from .check_catalog import list_checks
+    from .specialist_registry import SPECIALIST_MODULES
+
+    catalog = Counter(c.lane for c in list_checks())
+    rows: List[Dict[str, Any]] = []
+    for module in SPECIALIST_MODULES:
+        entry = LANE_DEPTH.get(module.id)
+        if entry is None:
+            # A lane landed without a rating: surface it loudly in the
+            # table instead of silently omitting it.
+            rows.append({
+                "lane": module.id, "rating": "unrated",
+                "catalog_checks": catalog.get(module.id, 0),
+                "gt_planted": 0, "gt_traps": 0, "features": (),
+                "rationale": "No depth rating yet -- reconcile "
+                             "app/lane_depth.py.",
+            })
+            continue
+        rows.append({
+            "lane": entry.lane, "rating": entry.rating,
+            "catalog_checks": catalog.get(entry.lane, 0),
+            "gt_planted": entry.gt_planted, "gt_traps": entry.gt_traps,
+            "features": entry.features, "rationale": entry.rationale,
+        })
+    return rows
+
+
+def format_depth_table() -> str:
+    """Markdown depth table exactly as published in the README."""
+    lines = [
+        "| Lane | Depth | Catalog checks | GT planted | GT traps | "
+        "Basis |",
+        "|---|---|---:|---:|---:|---|",
+    ]
+    for row in depth_table_rows():
+        lines.append(
+            f"| `{row['lane']}` | {row['rating']} | "
+            f"{row['catalog_checks']} | {row['gt_planted']} | "
+            f"{row['gt_traps']} | {row['rationale']} |")
+    return "\n".join(lines)

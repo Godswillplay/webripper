@@ -81,7 +81,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1566  # Wave8 flagship multi-op counterfactual
+    assert len(list_checks()) == 1568  # Wave9 counterfactual auto lifecycle+collection
 
 
 def test_sast_specialist_only_cli_run(tmp_path):

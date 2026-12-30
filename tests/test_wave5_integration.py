@@ -54,7 +54,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 1566  # Wave8 flagship multi-op counterfactual
+    assert len(list_checks()) == 1568  # Wave9 counterfactual auto lifecycle+collection
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

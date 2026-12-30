@@ -38,7 +38,7 @@ webripper/
 │   │                                # Provided-data specialist lane modules
 │   ├── universal.py / live_redteam.py / live_specialists.py
 │   │                                # Universal modes; live-execution lanes
-│   ├── correlator.py                # 17 correlated attack chains engine
+│   ├── correlator.py                # 23 correlated attack chains engine
 │   ├── report.py / renderers.py / sarif.py
 │   │                                # HTML/JSON reports, drafts, SARIF export
 │   ├── intelligence/                # intel.db (30,380 records), engine, updater

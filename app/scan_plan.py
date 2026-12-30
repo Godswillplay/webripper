@@ -89,6 +89,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "live_c2": "active_vulns",
     "live_evasion": "active_vulns",
     "live_cleanup": "active_vulns",
+    "chain_executor": "authz",
     # Non-scanner traffic sources recorded in the exchange ledger
     "crawler": "discovery",
     "validator": "other",

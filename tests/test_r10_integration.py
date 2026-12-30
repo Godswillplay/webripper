@@ -41,6 +41,7 @@ GATED_SCANNERS = {
     "redteam_post_exploitation",
     "live_c2", "live_cleanup", "live_credential_audit", "live_evasion",
     "live_lateral_ssh", "live_persistence", "live_privesc", "live_session",
+    "chain_executor",  # gated: --chain-executor + allowlist/approval rails
 }
 # Non-scanner traffic sources recorded in the ledger / plan files.
 LEDGER_SOURCES = {"crawler", "validator", "chains", "auth", "imported",

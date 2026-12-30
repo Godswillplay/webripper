@@ -7,18 +7,25 @@ config (JS/TS/Python/env/keystore text) and node RPC configuration
 Nothing is contacted: no chain, node, RPC endpoint or wallet is ever
 reached, no transaction is built or sent, and no key is used.
 
-Findings are tiered ``observed`` and static heuristics are capped at
-confidence ``POSSIBLE`` -- a pattern in provided source is a lead for
-manual review, never dressed up as verified exploitability.  Private
-keys and mnemonics are redacted to a SHA-256 fingerprint before they
-can reach evidence, descriptions, metadata or summaries, and all
-inputs are size/count bounded.
+Static findings are tiered ``observed`` and capped at confidence
+``POSSIBLE`` -- a pattern in provided source is a lead for manual
+review, never dressed up as verified exploitability.  When (and only
+when) the operator provides an explicit local simulation model or
+fixture, the deterministic EVM-lite simulator in ``app.web3_sim`` may
+add tier ``simulated`` findings (confidence at most ``LIKELY``, with a
+step trace) confirming a reentrancy/access-control flaw inside that
+model; simulation alone is never VERIFIED/proof-gated.  Private keys
+and mnemonics are redacted to a SHA-256 fingerprint before they can
+reach evidence, descriptions, metadata or summaries, and all inputs
+are size/count bounded.
 
-Known limits: this is a lexical/structural heuristic pass, not a
-compiler or symbolic executor.  It does not resolve imports,
-inheritance, internal call graphs or cross-function reentrancy, does
-not validate BIP-39 checksums, and cannot tell a testnet fixture from
-production config -- hence the POSSIBLE ceiling.
+Known limits: the Solidity pass (``app.web3_ast``) is an AST-ish
+structural parser, not a compiler or symbolic executor.  It models
+contracts/functions/modifiers/state variables/call graphs in the
+provided source, but does not resolve imports or inherited bodies
+beyond conventional guard names, does not validate BIP-39 checksums,
+and cannot tell a testnet fixture from production config -- hence
+the static POSSIBLE ceiling.
 """
 
 from __future__ import annotations
@@ -34,6 +41,18 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .forensics import redact_text as _forensics_redact
 from .models import Finding, ScanResult, Severity
+from .web3_ast import (
+    ContractDef,
+    FunctionDef,
+    has_access_guard,
+    has_reentrancy_guard,
+    parse_solidity,
+    provenance,
+    reachable_entries,
+    split_top_level,
+    storage_layout,
+)
+from .web3_sim import SimResult, simulate_contract_model
 
 MAX_FILES = 200
 MAX_FILE_BYTES = 2_000_000
@@ -45,6 +64,123 @@ EVIDENCE_CHARS = 400
 TIER = "observed"
 CATEGORY = "web3"
 AREAS = ("contract", "wallet", "rpc")
+
+# --------------------------------------------------------------------------
+# Check catalog (lane='web3').  Static checks are tier ``observed`` with
+# a POSSIBLE confidence ceiling; the two simulation checks are tier
+# ``simulated`` and only fire on an explicit local model/fixture.
+# --------------------------------------------------------------------------
+
+def _def(check_id: str, severity: str, title: str,
+         tier: str = "observed") -> Dict[str, Any]:
+    return {"id": check_id, "lane": CATEGORY, "severity": severity,
+            "title": title, "tier": tier,
+            "confidence_ceiling": "LIKELY" if tier == "simulated"
+            else "POSSIBLE"}
+
+
+CHECK_DEFS: Tuple[Dict[str, Any], ...] = (
+    _def("web3-reentrancy", "CRITICAL",
+         "External call before state update (reentrancy / CEI)"),
+    _def("web3-unchecked-call-return", "HIGH",
+         "Unchecked low-level call/send/delegatecall return value"),
+    _def("web3-delegatecall-user-input", "CRITICAL",
+         "delegatecall to caller-supplied target"),
+    _def("web3-delegatecall-settable-target", "HIGH",
+         "delegatecall target settable without access control"),
+    _def("web3-access-control-gap", "HIGH",
+         "Privileged state-changing function without access control"),
+    _def("web3-unprotected-initialize", "CRITICAL",
+         "initialize without initializer/version guard"),
+    _def("web3-initializer-not-disabled", "MEDIUM",
+         "Upgradeable implementation does not disable initializers"),
+    _def("web3-unprotected-upgrade", "CRITICAL",
+         "Upgrade function without access control"),
+    _def("web3-uups-authorize-unguarded", "CRITICAL",
+         "UUPS _authorizeUpgrade without access control"),
+    _def("web3-proxy-admin-separation", "HIGH",
+         "Transparent proxy admin/logic separation missing"),
+    _def("web3-storage-layout-collision", "HIGH",
+         "Storage layout collision between provided versions"),
+    _def("web3-oracle-spot-price", "HIGH",
+         "Spot AMM reserve price used as oracle"),
+    _def("web3-oracle-stale-answer", "HIGH",
+         "Chainlink answer used without staleness checks"),
+    _def("web3-flashloan-single-block", "HIGH",
+         "Single-block balance dependence (flash-loan manipulable)"),
+    _def("web3-slippage-unprotected", "HIGH",
+         "Swap/liquidity call with zero/absent slippage bound"),
+    _def("web3-deadline-unprotected", "MEDIUM",
+         "Swap/liquidity call with ineffective deadline"),
+    _def("web3-erc20-unchecked-return", "HIGH",
+         "ERC20 transfer/transferFrom/approve return ignored"),
+    _def("web3-erc20-fee-on-transfer", "MEDIUM",
+         "Deposit credits requested amount (fee-on-transfer assumption)"),
+    _def("web3-erc20-transferfrom-no-allowance", "CRITICAL",
+         "transferFrom moves balances without allowance check"),
+    _def("web3-erc20-approve-race", "MEDIUM",
+         "approve allowance change race (nonzero to nonzero)"),
+    _def("web3-eip712-domain-separator", "HIGH",
+         "EIP-712 domain separator missing chainId/verifyingContract"),
+    _def("web3-signature-replay", "HIGH",
+         "Signature accepted without nonce/used-digest replay guard"),
+    _def("web3-signature-malleability", "MEDIUM",
+         "ecrecover without s-range/v malleability checks"),
+    _def("web3-governance-no-timelock", "HIGH",
+         "Governance execution without timelock delay"),
+    _def("web3-governance-quorum", "HIGH",
+         "Governance quorum zero/absent threshold"),
+    _def("web3-multisig-threshold", "HIGH",
+         "Multisig threshold 0/1-of-n or unreachable"),
+    _def("web3-multisig-owner-overlap", "HIGH",
+         "Multisig duplicate/overlapping owners"),
+    _def("web3-tx-origin-auth", "HIGH", "tx.origin authentication"),
+    _def("web3-selfdestruct", "CRITICAL", "selfdestruct reachable"),
+    _def("web3-weak-randomness", "HIGH", "Weak on-chain randomness"),
+    _def("web3-timestamp-dependence", "MEDIUM",
+         "block.timestamp dependence in outcome selection"),
+    _def("web3-integer-overflow", "MEDIUM",
+         "Unchecked arithmetic (pre-0.8 pragma / unchecked block)"),
+    _def("web3-old-solidity-pragma", "MEDIUM",
+         "Solidity pragma allows pre-0.8 compiler"),
+    _def("web3-hardcoded-private-key", "CRITICAL",
+         "Hardcoded private key in code/config"),
+    _def("web3-private-key-in-env", "CRITICAL",
+         "Private key in env-style config"),
+    _def("web3-hardcoded-mnemonic", "CRITICAL",
+         "Hardcoded mnemonic/seed phrase"),
+    _def("web3-mnemonic-in-env", "CRITICAL",
+         "Mnemonic/seed phrase in env-style config"),
+    _def("web3-known-test-key", "CRITICAL",
+         "Well-known test private key"),
+    _def("web3-known-test-mnemonic", "CRITICAL",
+         "Well-known test mnemonic"),
+    _def("web3-insecure-key-storage", "HIGH",
+         "Insecure key storage (browser/plaintext/permissions)"),
+    _def("web3-env-not-gitignored", "HIGH",
+         "Secret-bearing .env not covered by .gitignore"),
+    _def("web3-rpc-open", "HIGH", "JSON-RPC bound non-locally"),
+    _def("web3-rpc-no-auth", "HIGH",
+         "Open JSON-RPC without authentication"),
+    _def("web3-rpc-personal-api", "CRITICAL",
+         "RPC personal API module enabled"),
+    _def("web3-rpc-debug-api", "HIGH", "RPC debug API module enabled"),
+    _def("web3-rpc-admin-api", "HIGH", "RPC admin API module enabled"),
+    _def("web3-rpc-miner-api", "MEDIUM", "RPC miner API on open RPC"),
+    _def("web3-rpc-unlocked-accounts", "CRITICAL",
+         "Node accounts unlocked / insecure unlock"),
+    _def("web3-rpc-cors-wildcard", "HIGH", "RPC CORS wildcard origin"),
+    _def("web3-rpc-vhosts-wildcard", "MEDIUM", "RPC vhosts wildcard"),
+    _def("web3-rpc-engine-no-jwt", "HIGH",
+         "Engine/auth RPC non-local without JWT"),
+    _def("web3-sim-reentrancy-confirmed", "CRITICAL",
+         "Reentrancy confirmed in local simulation model",
+         tier="simulated"),
+    _def("web3-sim-access-control-confirmed", "CRITICAL",
+         "Access-control flaw confirmed in local simulation model",
+         tier="simulated"),
+)
+CHECK_IDS: Tuple[str, ...] = tuple(d["id"] for d in CHECK_DEFS)
 
 _REMEDIATION = {
     "contract": "Review the flagged pattern in context, apply "
@@ -102,7 +238,8 @@ def _finding(sev: Severity, area: str, kind: str, title: str,
              description: str, *, evidence: str = "", source: str = "",
              line_no: int = 0, **meta: Any) -> Finding:
     metadata: Dict[str, Any] = {"tier": TIER, "mode_lane": CATEGORY,
-                                "kind": kind, "area": area,
+                                "kind": kind, "check_id": kind,
+                                "area": area,
                                 "source": source, "line": line_no}
     metadata.update(meta)
     # Static heuristics: POSSIBLE is the ceiling, never VERIFIED.
@@ -477,6 +614,1147 @@ _ARITH_RE = re.compile(
     r"[A-Za-z_0-9(]")
 
 
+# --------------------------------------------------------------------------
+# AST-based contract checks (Wave 3).  Guard recognition is by modifier
+# body when the modifier is defined in the provided source (a fake
+# onlyOwner/nonReentrant with an empty body does not count) and by
+# conventional name only when it is imported/not provided.
+# --------------------------------------------------------------------------
+
+_PRIV_STATE_RE = re.compile(
+    r"(owner|admin|treasury|oracle|fee|price|rate|paused|"
+    r"implementation|impl|controller|operator|vault|signer|minter|"
+    r"pauser|governance|timelock|quorum|threshold|recipient|keeper|"
+    r"guardian|manager|proxy|token|limit|cap)$|"
+    r"^(owner|admin|treasury|oracle|fee|paused|implementation|"
+    r"controller|operator|signer|minter|pauser|governance|timelock|"
+    r"quorum|threshold|guardian|manager)", re.I)
+_VALUE_STATE_RE = re.compile(
+    r"(?i)balance|credit|share|debt|collateral|deposit|stake|total|"
+    r"reserve|allowance|claimed|paid|reward")
+_SELF_SERVICE_FNS = {
+    "approve", "setApprovalForAll", "transfer", "transferFrom",
+    "deposit", "withdraw", "claim", "stake", "unstake", "redeem",
+    "borrow", "repay", "mintShares",
+}
+_SELF_SERVICE_VARS = {"balances", "allowances", "allowance", "credits",
+                      "shares", "debt", "deposits", "stakes"}
+
+
+def _method_calls(body: str, methods: Sequence[str]
+                  ) -> List[Tuple[str, int, List[str], str]]:
+    """(method, offset, args, receiver) for .method(...) calls."""
+    out: List[Tuple[str, int, List[str], str]] = []
+    pattern = re.compile(
+        r"([A-Za-z_][\w]*(?:\s*\([^()]*\))?)\s*\.\s*(" +
+        "|".join(methods) + r")\s*\(")
+    for m in pattern.finditer(body):
+        paren = body.find("(", m.end() - 1)
+        depth = 0
+        end = len(body)
+        for i in range(paren, min(len(body), paren + 4096)):
+            if body[i] == "(":
+                depth += 1
+            elif body[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        args = split_top_level(body[paren + 1:end]) if end > paren \
+            else []
+        out.append((m.group(2), m.start(), args, m.group(1)))
+        if len(out) >= 200:
+            break
+    return out
+
+
+def _stmt_prefix(body: str, offset: int) -> str:
+    start = max(body.rfind(";", 0, offset), body.rfind("{", 0, offset),
+                body.rfind("}", 0, offset)) + 1
+    return body[start:offset]
+
+
+def _assigned_vars(prefix: str) -> List[str]:
+    m = re.search(r"\(?\s*([\w\s,]+?)\)?\s*=[^=]", prefix)
+    if not m:
+        return []
+    return [w for w in re.findall(r"[A-Za-z_]\w*", m.group(1))
+            if w not in ("bool", "bytes", "memory", "uint256", "uint",
+                         "address")]
+
+
+def _return_is_checked(fn: FunctionDef, call_offset: int,
+                       prefix: str) -> bool:
+    if re.search(r"\b(require|if|assert|return)\s*\(", prefix):
+        return True
+    lhs = _assigned_vars(prefix)
+    if not lhs:
+        return False
+    rest = fn.body[call_offset:]
+    for var in lhs:
+        v = re.escape(var)
+        if re.search(r"\b(require|assert)\s*\(\s*!?\s*" + v + r"\b",
+                     rest):
+            return True
+        if re.search(r"\bif\s*\(\s*!?\s*" + v + r"\b", rest):
+            return True
+        if re.search(r"\breturn\b[^;]*\b" + v + r"\b", rest):
+            return True
+        if re.search(r"\b(_?check\w*|_?require\w*|verify\w*)\s*\("
+                     r"[^)]*\b" + v + r"\b", rest):
+            return True
+        if re.search(r"\b" + v + r"\s*\?", rest):
+            return True
+    return False
+
+
+def _expanded_events(contract: ContractDef, entry: FunctionDef,
+                     depth: int = 0, path: Tuple[str, ...] = ()
+                     ) -> List[Tuple[str, str, FunctionDef, int]]:
+    """Ordered (kind, name, origin_fn, offset) events, inlining
+    internal calls (bounded depth, cycle-safe).  Kinds: read, write,
+    external."""
+    items: List[Tuple[int, str, str]] = []
+    for off, name in entry.state_reads:
+        items.append((off, "read", name))
+    for off, name in entry.state_writes:
+        items.append((off, "write", name))
+    for call in entry.external_calls:
+        if call.method in ("call", "send", "delegatecall"):
+            items.append((call.offset, "external", call.method))
+    internal_at: List[Tuple[int, str]] = []
+    for name in entry.internal_calls:
+        for m in re.finditer(r"(?<![\w.])" + re.escape(name) + r"\s*\(",
+                             entry.body):
+            internal_at.append((m.start(), name))
+    items.sort()
+    internal_at.sort()
+    events: List[Tuple[str, str, FunctionDef, int]] = []
+    merged = sorted([(off, 0, kind, name) for off, kind, name in items]
+                    + [(off, 1, "internal", name)
+                       for off, name in internal_at])
+    for off, _order, kind, name in merged:
+        if len(events) >= 2000:
+            break
+        if kind == "internal":
+            if depth < 4 and name not in path:
+                target = contract.function(name)
+                if target is not None and target.has_body:
+                    events.extend(_expanded_events(
+                        contract, target, depth + 1,
+                        path + (entry.name,)))
+            continue
+        events.append((kind, name, entry, off))
+    return events
+
+
+def _check_reentrancy(contract: ContractDef, add) -> None:
+    for entry in contract.functions:
+        if not entry.has_body or not entry.is_public:
+            continue
+        if entry.name in ("constructor", "fallback", "receive"):
+            continue
+        if entry.mutability in ("view", "pure"):
+            continue
+        events = _expanded_events(contract, entry)
+        reads_before: set = set()
+        writes_before: set = set()
+        flagged = False
+        for idx, (kind, name, origin, off) in enumerate(events):
+            if flagged:
+                break
+            if kind == "read":
+                reads_before.add(name)
+            elif kind == "write":
+                writes_before.add(name)
+            elif kind == "external":
+                if has_reentrancy_guard(entry, contract) or \
+                        has_reentrancy_guard(origin, contract, off):
+                    continue
+                for kind2, var, _origin2, _off2 in events[idx + 1:]:
+                    if kind2 != "write":
+                        continue
+                    if var in reads_before or (
+                            var not in writes_before
+                            and _VALUE_STATE_RE.search(var)):
+                        add(Severity.CRITICAL, "web3-reentrancy",
+                            f"External call before state update in "
+                            f"{entry.name}() (reentrancy pattern)",
+                            f"{entry.name}() makes an external "
+                            f".{name} call"
+                            + (f" via {origin.name}()"
+                               if origin.name != entry.name else "")
+                            + f" and only afterwards writes '{var}'. "
+                            "If the callee re-enters, it sees stale "
+                            "state (checks-effects-interactions "
+                            "violation). No reentrancy guard (by "
+                            "modifier body or conventional name) or "
+                            "inline lock was recognised.",
+                            origin.body_offset + off,
+                            function=entry.name,
+                            via=origin.name)
+                        flagged = True
+                        break
+
+
+def _check_unchecked_calls(contract: ContractDef, add) -> None:
+    for fn in contract.functions:
+        if not fn.has_body:
+            continue
+        for call in fn.external_calls:
+            if call.method not in ("call", "send", "delegatecall"):
+                continue
+            if call.method == "delegatecall" and \
+                    fn.name in ("fallback", "receive"):
+                continue  # proxy fallback: success handled in assembly
+            prefix = _stmt_prefix(fn.body, call.offset)
+            if _return_is_checked(fn, call.offset, prefix):
+                continue
+            add(Severity.HIGH, "web3-unchecked-call-return",
+                f"Unchecked .{call.method} return value in {fn.name}()",
+                f"The result of the low-level .{call.method} call in "
+                f"{fn.name}() is not used in a require/if/assert/"
+                "return check on its success flag (assignment or "
+                "logging alone does not count), so a failed call can "
+                "be silently treated as success.",
+                fn.body_offset + call.offset, function=fn.name)
+
+
+def _state_writers(contract: ContractDef) -> Dict[str, List[FunctionDef]]:
+    writers: Dict[str, List[FunctionDef]] = {}
+    for fn in contract.functions:
+        if not fn.has_body:
+            continue
+        for _off, var in fn.state_writes:
+            writers.setdefault(var, [])
+            if fn not in writers[var]:
+                writers[var].append(fn)
+    return writers
+
+
+def _check_delegatecall(contract: ContractDef, add) -> None:
+    writers = _state_writers(contract)
+    entries = reachable_entries(contract)
+    for fn in contract.functions:
+        if not fn.has_body or fn.name not in entries:
+            continue
+        for call in fn.external_calls:
+            if call.method != "delegatecall":
+                continue
+            tags = provenance(fn, contract, call.receiver)
+            guarded = has_access_guard(fn, contract, call.offset)
+            param_tags = [t for t in tags
+                          if t.startswith("param:")]
+            if (param_tags or "msg.sender" in tags) and not guarded:
+                target = param_tags[0].split(":", 1)[1] \
+                    if param_tags else "msg.sender"
+                add(Severity.CRITICAL, "web3-delegatecall-user-input",
+                    f"delegatecall to caller-supplied target in "
+                    f"{fn.name}()",
+                    f"{fn.name}() delegatecalls '{target}', which "
+                    "provenance analysis traces to caller input "
+                    "(directly or through a local alias), with no "
+                    "access guard. delegatecall runs the target's "
+                    "code in this contract's storage context, so a "
+                    "supplied target can rewrite ownership/state.",
+                    fn.body_offset + call.offset, function=fn.name)
+                continue
+            for tag in tags:
+                if not tag.startswith("state:"):
+                    continue
+                var = tag.split(":", 1)[1]
+                unguarded_setters = [
+                    w.name for w in writers.get(var, [])
+                    if w.is_public and w.name != "constructor"
+                    and not has_access_guard(w, contract)]
+                if unguarded_setters:
+                    add(Severity.HIGH,
+                        "web3-delegatecall-settable-target",
+                        f"delegatecall target '{var}' settable "
+                        f"without access control (used in {fn.name}())",
+                        f"{fn.name}() delegatecalls the state "
+                        f"variable '{var}', but {unguarded_setters} "
+                        "can rewrite it without recognised access "
+                        "control. Whoever sets the target controls "
+                        "code executing in this contract's storage "
+                        "context. Make the target immutable or guard "
+                        "every setter.",
+                        fn.body_offset + call.offset,
+                        function=fn.name, state_var=var)
+
+
+def _privileged_vars(contract: ContractDef) -> Dict[str, str]:
+    """state var -> why privileged (name / inferred from guarded writers)."""
+    privileged: Dict[str, str] = {}
+    for var in contract.state_vars:
+        if _PRIV_STATE_RE.search(var.name):
+            privileged[var.name] = "privileged name"
+    for fn in contract.functions:
+        if not (fn.has_body and fn.is_public):
+            continue
+        if fn.name in ("constructor",) or _INIT_RE.match(fn.name):
+            continue
+        for off, var in fn.state_writes:
+            if has_access_guard(fn, contract, off):
+                privileged.setdefault(
+                    var, f"only written under access control "
+                         f"({fn.name}) elsewhere")
+    return privileged
+
+
+def _write_is_self_scoped(fn: FunctionDef, off: int, var: str) -> bool:
+    tail = fn.body[off:off + 200]
+    return bool(re.match(
+        r"" + re.escape(var) +
+        r"\s*\[\s*(msg\.sender|_msgSender\(\)|sender)\s*\]", tail))
+
+
+def _check_access_control(contract: ContractDef, add) -> None:
+    privileged = _privileged_vars(contract)
+    for fn in contract.functions:
+        if not fn.has_body or not fn.is_public:
+            continue
+        if fn.name in ("constructor", "fallback", "receive"):
+            continue
+        if fn.mutability in ("view", "pure"):
+            continue
+        if _INIT_RE.match(fn.name) and fn.name != "init":
+            continue  # initializer check owns this
+        if _UPGRADE_RE.match(fn.name):
+            continue  # upgrade check owns this
+        sensitive = bool(_SENSITIVE_RE.match(fn.name)) and \
+            fn.name != "setApprovalForAll"
+        priv_writes = [(off, var) for off, var in fn.state_writes
+                       if var in privileged
+                       and not _write_is_self_scoped(fn, off, var)]
+        if fn.name in _SELF_SERVICE_FNS and priv_writes and all(
+                var in _SELF_SERVICE_VARS for _off, var in priv_writes):
+            priv_writes = []
+        full_balance = fn.name == "withdraw" and \
+            "address(this).balance" in fn.body
+        if not (sensitive or priv_writes or full_balance):
+            continue
+        first_effect = min([off for off, _v in priv_writes]
+                           + [c.offset for c in fn.external_calls]
+                           + [len(fn.body)])
+        if has_access_guard(fn, contract, first_effect):
+            continue
+        if full_balance and not sensitive and not priv_writes:
+            add(Severity.HIGH, "web3-access-control-gap",
+                "withdraw() sends the full contract balance without "
+                "access control",
+                "withdraw() transfers address(this).balance with no "
+                "recognised access control or per-user balance "
+                "accounting, suggesting anyone can drain the "
+                "contract.",
+                fn.offset, function=fn.name)
+            continue
+        critical = bool(_SENSITIVE_CRITICAL.match(fn.name)) or any(
+            re.search(r"(?i)owner|admin|implementation", var)
+            for _off, var in priv_writes)
+        reasons = []
+        if sensitive:
+            reasons.append("a sensitive name")
+        for _off, var in priv_writes[:3]:
+            reasons.append(f"writes privileged state '{var}' "
+                           f"({privileged[var]})")
+        add(Severity.CRITICAL if critical else Severity.HIGH,
+            "web3-access-control-gap",
+            f"Privileged function {fn.name}() has no recognised "
+            "access control",
+            f"{fn.name}() is {fn.visibility} and state-changing "
+            f"with {'; '.join(reasons) or 'privileged effects'}, "
+            "but no access-control modifier (judged by its body "
+            "when defined here), inline msg.sender/role check, or "
+            "guard helper call before the effect was recognised. "
+            "If it is meant to be privileged, anyone can call it.",
+            fn.offset, function=fn.name)
+
+
+def _initializer_guarded(fn: FunctionDef, contract: ContractDef) -> bool:
+    for name in fn.modifiers:
+        if name.lower() in ("initializer", "reinitializer"):
+            mod = contract.modifier(name)
+            if mod is None:
+                return True  # imported Initializable modifier
+            if re.search(r"initiali[sz]ed|_version|version", mod.body,
+                         re.I):
+                return True
+            return False  # defined here but does not check state
+    body = fn.body
+    version_check = re.search(
+        r"(require|if)\s*\([^)]*(!\s*_?initiali[sz]ed|"
+        r"_?initiali[sz]ed\s*==\s*false|_?version\s*<|"
+        r"initiali[sz]edVersion)", body, re.I)
+    sets_flag = re.search(
+        r"(?<![\w.])(_?initiali[sz]ed|_?version)\w*\s*=(?!=)", body)
+    return bool(version_check and sets_flag)
+
+
+def _check_initializer_upgrade(contract: ContractDef, add) -> None:
+    bases = " ".join(contract.bases)
+    upgradeable_base = bool(re.search(
+        r"Initializable|UUPSUpgradeable|ERC1967", bases))
+    has_initializer_fn = False
+    for fn in contract.functions:
+        if not fn.has_body:
+            continue
+        if fn.name == "_authorizeUpgrade":
+            if not has_access_guard(fn, contract):
+                add(Severity.CRITICAL, "web3-uups-authorize-unguarded",
+                    "UUPS _authorizeUpgrade without access control",
+                    "_authorizeUpgrade() is the only gate on UUPS "
+                    "upgrades and it has no recognised onlyOwner/"
+                    "role/sender check, so anyone can upgrade the "
+                    "implementation to arbitrary code.",
+                    fn.offset, function=fn.name)
+            continue
+        if not fn.is_public or fn.name in ("constructor", "fallback",
+                                           "receive"):
+            continue
+        if _INIT_RE.match(fn.name) and fn.name != "init":
+            has_initializer_fn = True
+            if not _initializer_guarded(fn, contract):
+                guarded = has_access_guard(fn, contract)
+                add(Severity.MEDIUM if guarded else Severity.CRITICAL,
+                    "web3-unprotected-initialize",
+                    f"initialize-style function {fn.name}() without "
+                    "initializer guard",
+                    f"{fn.name}() is {fn.visibility} with no "
+                    "initializer/reinitializer modifier or "
+                    "initialized/version flag check"
+                    + (" (access control present, but "
+                       "re-initialisation by a privileged caller "
+                       "remains possible)." if guarded else
+                       " and no recognised access control; anyone "
+                       "may be able to (re-)initialise the contract "
+                       "and seize ownership."),
+                    fn.offset, function=fn.name)
+        elif _UPGRADE_RE.match(fn.name) and \
+                not has_access_guard(fn, contract):
+            add(Severity.CRITICAL, "web3-unprotected-upgrade",
+                f"Upgrade function {fn.name}() without access control",
+                f"{fn.name}() can change the implementation/logic "
+                "contract and has no recognised onlyOwner/onlyProxy/"
+                "role guard; an unprotected upgrade path is full "
+                "contract takeover.",
+                fn.offset, function=fn.name)
+    if upgradeable_base and has_initializer_fn:
+        ctor = contract.function("constructor")
+        disabled = ctor is not None and \
+            "_disableInitializers" in ctor.body
+        if not disabled:
+            add(Severity.MEDIUM, "web3-initializer-not-disabled",
+                "Upgradeable implementation does not call "
+                "_disableInitializers()",
+                "This contract inherits an upgradeable/initializable "
+                "base and exposes initialize(), but its constructor "
+                "does not call _disableInitializers(). The bare "
+                "implementation contract itself can be initialised "
+                "by anyone (and, for UUPS, potentially upgraded/"
+                "destroyed). Disable initializers in the "
+                "implementation constructor.",
+                contract.offset, function="constructor")
+    # Transparent-proxy admin/logic separation.
+    transparent = "TransparentUpgradeableProxy" in bases or (
+        "proxy" in contract.name.lower()
+        and contract.function("fallback") is not None)
+    if transparent and contract.kind == "contract":
+        fallback = contract.function("fallback")
+        receive = contract.function("receive")
+        logic = [f for f in contract.functions
+                 if f.is_public and f.has_body
+                 and f.name not in ("constructor", "fallback",
+                                    "receive", "upgradeTo",
+                                    "upgradeToAndCall", "changeAdmin",
+                                    "admin", "implementation")]
+        separated = False
+        for fn in (fallback, receive):
+            if fn is not None and re.search(
+                    r"msg\.sender\s*!=\s*\w*admin|ifAdmin|"
+                    r"_checkProxyAdmin|admin\s*!=\s*msg\.sender",
+                    fn.body, re.I):
+                separated = True
+        has_admin = any(re.search(r"(?i)admin", v.name)
+                        for v in contract.state_vars) or \
+            "TransparentUpgradeableProxy" in bases
+        if has_admin and not separated and \
+                (fallback is not None or logic):
+            add(Severity.HIGH, "web3-proxy-admin-separation",
+                "Transparent proxy admin can reach logic functions",
+                "This transparent-proxy-like contract exposes logic/"
+                "fallback entry points with no admin-separation "
+                "check (admin must be restricted to upgrade/admin "
+                "functions and barred from logic, e.g. ifAdmin / "
+                "msg.sender != admin). Selector clashes and admin "
+                "calls into logic break the transparent proxy "
+                "safety model.",
+                contract.offset, function="fallback")
+
+
+# --- storage layout -------------------------------------------------------
+
+def _layout_vars(data: Any) -> List[Any]:
+    if isinstance(data, ContractDef):
+        return list(data.state_vars)
+    if isinstance(data, (list, tuple)):
+        return list(data)
+    if isinstance(data, dict):
+        for key in ("state_vars", "layout", "variables", "storage"):
+            if isinstance(data.get(key), (list, tuple)):
+                return list(data[key])
+        return []
+    if isinstance(data, str):
+        unit = parse_solidity(data)
+        best: List[Any] = []
+        for contract in unit.contracts:
+            if len(contract.state_vars) > len(best):
+                best = list(contract.state_vars)
+        return best
+    return []
+
+
+def _norm_type(type_text: str) -> str:
+    text = " ".join(str(type_text or "").split())
+    text = text.replace("address payable", "address")
+    text = re.sub(r"\buint\b", "uint256", text)
+    text = re.sub(r"\bint\b", "int256", text)
+    return text
+
+
+def _layout_problems(old_vars: List[Any], new_vars: List[Any]
+                     ) -> List[str]:
+    old = storage_layout(old_vars)
+    new = storage_layout(new_vars)
+    problems: List[str] = []
+    new_by_name = {e.name: e for e in new}
+    old_by_name = {e.name: e for e in old}
+    for entry in old:
+        if entry.name == "__gap":
+            replacement = new_by_name.get("__gap")
+            if replacement is None:
+                # Gap fully consumed is fine only if nothing after
+                # the old gap moved (checked per-variable below).
+                continue
+            old_end = entry.slot + max(1, (entry.size + 31) // 32)
+            new_end = replacement.slot + max(
+                1, (replacement.size + 31) // 32)
+            if new_end != old_end:
+                problems.append(
+                    f"__gap end moved from slot {old_end} to "
+                    f"{new_end} (gap not shrunk by exactly the "
+                    "added variables)")
+            continue
+        replacement = new_by_name.get(entry.name)
+        if replacement is None:
+            renamed = [e for e in new
+                       if e.slot == entry.slot
+                       and e.offset == entry.offset
+                       and _norm_type(e.type) == _norm_type(entry.type)
+                       and e.name not in old_by_name]
+            if not renamed:
+                problems.append(
+                    f"'{entry.name}' (slot {entry.slot}) removed")
+            continue
+        if replacement.slot != entry.slot or \
+                replacement.offset != entry.offset:
+            problems.append(
+                f"'{entry.name}' moved slot {entry.slot}."
+                f"{entry.offset} -> {replacement.slot}."
+                f"{replacement.offset}")
+        elif _norm_type(replacement.type) != _norm_type(entry.type):
+            problems.append(
+                f"'{entry.name}' type changed {entry.type} -> "
+                f"{replacement.type} at slot {entry.slot}")
+    return problems
+
+
+def analyze_storage_layout(old: Any, new: Any, *,
+                           source: str = "provided"
+                           ) -> List[Finding]:
+    """Compare two provided contract versions / layout fixtures.
+
+    Each side may be Solidity source, a list of ``{"name", "type"}``
+    layout entries, or a dict carrying such a list.  Appending new
+    variables (or consuming ``__gap`` exactly) is clean; reordering,
+    inserting before existing variables, removing, retyping, or
+    mis-shrinking ``__gap`` is a layout collision.
+    """
+    problems = _layout_problems(_layout_vars(old), _layout_vars(new))
+    if not problems:
+        return []
+    return [_finding(
+        Severity.HIGH, "contract", "web3-storage-layout-collision",
+        "Storage layout collision between provided versions",
+        "The new version's storage layout is incompatible with the "
+        "old one: " + "; ".join(problems[:6]) + ". Behind a proxy "
+        "this reinterprets existing storage (owner/balances can be "
+        "read from the wrong slots). Append new variables only, or "
+        "consume __gap by exactly the added slot count.",
+        evidence="; ".join(problems[:4]), source=source, line_no=1)]
+
+
+def _version_stem(name: str) -> Tuple[str, Optional[int]]:
+    m = re.match(r"^(.*?)[Vv](\d+)$", name)
+    if m:
+        return m.group(1), int(m.group(2))
+    return name, None
+
+
+def _check_storage_pairs(contracts: List[ContractDef], add) -> None:
+    for i, first in enumerate(contracts):
+        for second in contracts[i + 1:]:
+            stem_a, ver_a = _version_stem(first.name)
+            stem_b, ver_b = _version_stem(second.name)
+            if stem_a != stem_b or ver_a is None or ver_b is None \
+                    or ver_a == ver_b:
+                continue
+            old, new = (first, second) if ver_a < ver_b \
+                else (second, first)
+            problems = _layout_problems(list(old.state_vars),
+                                        list(new.state_vars))
+            if problems:
+                add(Severity.HIGH, "web3-storage-layout-collision",
+                    f"Storage layout collision {old.name} -> "
+                    f"{new.name}",
+                    "The new version's storage layout is "
+                    "incompatible: " + "; ".join(problems[:6]) +
+                    ". Behind a proxy this reinterprets existing "
+                    "storage. Append only, or consume __gap exactly.",
+                    new.offset, function="")
+
+
+# --- oracle / flash-loan / slippage ---------------------------------------
+
+def _check_oracle(contract: ContractDef, add) -> None:
+    contract_text = " ".join(f.body for f in contract.functions)
+    has_twap = bool(re.search(
+        r"\b(observe|consult|cumulative|twap|getTimeWeighted|"
+        r"priceCumulative)", contract_text, re.I))
+    for fn in contract.functions:
+        if not fn.has_body:
+            continue
+        body = fn.body
+        if re.search(r"\blatestAnswer\s*\(", body):
+            add(Severity.HIGH, "web3-oracle-stale-answer",
+                f"Deprecated latestAnswer() without staleness data "
+                f"in {fn.name}()",
+                "latestAnswer() returns no updatedAt/round data, so "
+                "a stale or incomplete Chainlink answer cannot be "
+                "detected. Use latestRoundData() and validate "
+                "answer > 0, answeredInRound >= roundId and "
+                "block.timestamp - updatedAt within the heartbeat.",
+                fn.body_offset + body.find("latestAnswer"),
+                function=fn.name)
+        for m in re.finditer(r"\blatestRoundData\s*\(|\bgetRoundData\s*\(",
+                             body):
+            prefix = _stmt_prefix(body, m.start())
+            tuple_m = re.search(r"\(([^()]*)\)\s*=[^=]*$", prefix)
+            updated_var = "updatedAt"
+            answered_var = ""
+            if tuple_m:
+                slots = [s.strip() for s in tuple_m.group(1).split(",")]
+                def _slot_var(idx: int) -> str:
+                    if idx >= len(slots):
+                        return ""
+                    idents = [w for w in re.findall(
+                        r"[A-Za-z_]\w*", slots[idx])
+                        if w not in ("uint80", "uint256", "int256",
+                                     "uint", "int")]
+                    return idents[-1] if idents else ""
+                updated_var = _slot_var(3)
+                answered_var = _slot_var(4)
+            rest = body[m.start():]
+            fresh = False
+            if updated_var:
+                for stmt in re.split(r";", rest):
+                    if re.search(r"\b(require|if)\b", stmt) and \
+                            re.search(r"\b" + re.escape(updated_var)
+                                      + r"\b", stmt) and \
+                            "block.timestamp" in stmt:
+                        fresh = True
+                        break
+            if not fresh:
+                add(Severity.HIGH, "web3-oracle-stale-answer",
+                    f"Chainlink answer used without staleness check "
+                    f"in {fn.name}()",
+                    f"{fn.name}() reads latestRoundData() but no "
+                    "freshness validation on updatedAt (heartbeat) "
+                    "was recognised"
+                    + ("" if answered_var else
+                       ", and answeredInRound is discarded")
+                    + ". A stale/incomplete round can price "
+                    "collateral, mints or liquidations off an old "
+                    "answer. Validate answer > 0, answeredInRound "
+                    ">= roundId and updatedAt within the feed "
+                    "heartbeat.",
+                    fn.body_offset + m.start(), function=fn.name)
+        # Spot AMM price.
+        spot = re.search(r"\b(getReserves|slot0)\s*\(", body)
+        if spot and not has_twap and not re.search(
+                r"twap|consult|observe", fn.name, re.I):
+            prefix = _stmt_prefix(body, spot.start())
+            tuple_m = re.search(r"\(([^()]*)\)\s*=[^=]*$", prefix)
+            reserve_vars: List[str] = []
+            if tuple_m:
+                for slot in tuple_m.group(1).split(",")[:2]:
+                    idents = [w for w in re.findall(
+                        r"[A-Za-z_]\w*", slot)
+                        if not re.fullmatch(r"u?int\d*", w)]
+                    if idents:
+                        reserve_vars.append(idents[-1])
+            arithmetic = any(re.search(
+                r"\b" + re.escape(v) + r"\b[^;]*[*/]|[*/][^;]*\b"
+                + re.escape(v) + r"\b", body) for v in reserve_vars)
+            price_context = bool(re.search(
+                r"(?i)price|value|collateral|liquidat|borrow|mint|"
+                r"repay|quote|worth", fn.name + " " + body[:2000]))
+            if arithmetic or price_context:
+                add(Severity.HIGH, "web3-oracle-spot-price",
+                    f"Spot AMM reserve price used as oracle in "
+                    f"{fn.name}()",
+                    f"{fn.name}() derives value from instantaneous "
+                    "pair reserves/slot0. Spot reserves are "
+                    "manipulable within one block (flash loan), so "
+                    "pricing collateral/mints/liquidations off them "
+                    "is exploitable. Use a TWAP or a validated "
+                    "external feed.",
+                    fn.body_offset + spot.start(), function=fn.name)
+
+
+def _check_flashloan(contract: ContractDef, add) -> None:
+    for fn in contract.functions:
+        if not fn.has_body or not fn.is_public:
+            continue
+        body = fn.body
+        if re.search(r"getPastVotes|getPastTotalSupply|checkpoint|"
+                     r"snapshot", body):
+            continue
+        locked = bool(re.search(
+            r"lockedUntil|lockUntil|vesting|stakeTime|depositBlock|"
+            r"unlockTime|cooldown", body))
+        sender_balance = re.search(
+            r"balanceOf\s*\(\s*msg\.sender\s*\)", body)
+        context = bool(re.search(
+            r"(?i)vote|governance|proposal|reward|claim|airdrop|"
+            r"eligib|weight|quorum", fn.name + " " + body[:1500]))
+        if sender_balance and context and not locked:
+            add(Severity.HIGH, "web3-flashloan-single-block",
+                f"Single-block balance dependence in {fn.name}()",
+                f"{fn.name}() bases voting/reward/eligibility "
+                "weight on the caller's instantaneous token "
+                "balanceOf. A flash loan can inflate that balance "
+                "for exactly one block/transaction. Use a past-block "
+                "snapshot (getPastVotes/checkpoints) or a lock/"
+                "vesting period.",
+                fn.body_offset + sender_balance.start(),
+                function=fn.name)
+            continue
+        self_balance = re.search(
+            r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)", body)
+        value_context = bool(re.search(
+            r"(?i)collateral|borrow|liquidat|totalAssets|"
+            r"convertToShares|sharePrice|pricePerShare",
+            fn.name + " " + body[:1500]))
+        if self_balance and value_context and not re.search(
+                r"decimalsOffset|virtual|\+ 1\)|\+1\)", body):
+            add(Severity.HIGH, "web3-flashloan-single-block",
+                f"Single-block contract-balance dependence in "
+                f"{fn.name}()",
+                f"{fn.name}() values collateral/shares from the "
+                "contract's instantaneous token balanceOf. "
+                "Donations/flash loans can move that balance "
+                "within one transaction. Track internal accounting "
+                "or use snapshot/TWAP pricing with virtual offsets.",
+                fn.body_offset + self_balance.start(),
+                function=fn.name)
+
+
+_SWAP_ARG_LAYOUT = {
+    # method -> (min_out_arg_index, deadline_arg_index)
+    "swapExactTokensForTokens": (1, 4),
+    "swapExactTokensForETH": (1, 4),
+    "swapExactETHForTokens": (0, 3),
+    "swapTokensForExactTokens": (1, 4),
+    "swapTokensForExactETH": (1, 4),
+    "swapETHForExactTokens": (0, 3),
+    "addLiquidity": (4, 7),
+    "addLiquidityETH": (2, 5),
+    "removeLiquidity": (2, 5),
+    "removeLiquidityETH": (1, 4),
+}
+
+
+def _check_slippage_deadline(contract: ContractDef, add) -> None:
+    for fn in contract.functions:
+        if not fn.has_body:
+            continue
+        if re.search(r"amountOutMinimum\s*:\s*0\b", fn.body) or \
+                re.search(r"amountInMaximum\s*:\s*type\s*\(",
+                          fn.body):
+            add(Severity.HIGH, "web3-slippage-unprotected",
+                f"Swap with no slippage bound in {fn.name}()",
+                f"{fn.name}() builds swap params with "
+                "amountOutMinimum 0 (or an unbounded "
+                "amountInMaximum), accepting any execution price "
+                "(sandwich/MEV exposure). Set a caller-supplied "
+                "bound from a quote with explicit tolerance.",
+                fn.offset, function=fn.name)
+        if re.search(r"deadline\s*:\s*(block\.timestamp|now)\b",
+                     fn.body):
+            add(Severity.MEDIUM, "web3-deadline-unprotected",
+                f"Swap with ineffective deadline in {fn.name}()",
+                f"{fn.name}() sets the swap deadline to "
+                "block.timestamp, which never expires, so the "
+                "transaction can be held and executed later at a "
+                "stale price. Pass a caller-supplied deadline.",
+                fn.offset, function=fn.name)
+        for method, off, args, _recv in _method_calls(
+                fn.body, tuple(_SWAP_ARG_LAYOUT)):
+            min_idx, deadline_idx = _SWAP_ARG_LAYOUT[method]
+            if min_idx < len(args):
+                min_arg = args[min_idx].strip()
+                if min_arg in ("0", "0 ether") or re.fullmatch(
+                        r"type\s*\(\s*u?int\d*\s*\)\s*\.\s*max",
+                        min_arg):
+                    add(Severity.HIGH, "web3-slippage-unprotected",
+                        f"Swap with no slippage bound in {fn.name}()",
+                        f"{fn.name}() calls {method} with a "
+                        f"minimum-output/maximum-input argument of "
+                        f"'{min_arg}', accepting any execution price "
+                        "(sandwich/MEV exposure). Pass a caller-"
+                        "supplied amountOutMin derived from a quote "
+                        "with an explicit tolerance.",
+                        fn.body_offset + off, function=fn.name)
+            if deadline_idx < len(args):
+                deadline = args[deadline_idx].strip()
+                if deadline in ("block.timestamp", "now") or \
+                        re.fullmatch(r"type\s*\(\s*u?int\d*\s*\)\s*"
+                                     r"\.\s*max", deadline):
+                    add(Severity.MEDIUM, "web3-deadline-unprotected",
+                        f"Swap with ineffective deadline in "
+                        f"{fn.name}()",
+                        f"{fn.name}() calls {method} with deadline "
+                        f"'{deadline}', which never expires, so the "
+                        "transaction can be held and executed later "
+                        "at a stale price. Pass a caller-supplied "
+                        "deadline close to submission time.",
+                        fn.body_offset + off, function=fn.name)
+
+
+# --- ERC20 quirks ---------------------------------------------------------
+
+def _receiver_is_ether(contract: ContractDef, receiver: str) -> bool:
+    base = re.split(r"[.\[(]", receiver.strip())[0].strip()
+    if base in ("msg", "payable", "address"):
+        return True
+    var = contract.state_var(base)
+    if var is not None and var.type.startswith("address"):
+        return True
+    return False
+
+
+def _check_erc20(contract: ContractDef, add) -> None:
+    has_allowance = any(v.name == "allowance"
+                        for v in contract.state_vars)
+    for fn in contract.functions:
+        if not fn.has_body:
+            continue
+        body = fn.body
+        for method, off, args, receiver in _method_calls(
+                body, ("transfer", "transferFrom", "approve")):
+            if _receiver_is_ether(contract, receiver):
+                continue
+            prefix = _stmt_prefix(body, off)
+            if _return_is_checked(fn, off, prefix):
+                continue
+            add(Severity.HIGH, "web3-erc20-unchecked-return",
+                f"ERC20 {method} return value ignored in {fn.name}()",
+                f"{fn.name}() ignores the boolean return of ERC20 "
+                f"{method}. Some tokens return false instead of "
+                "reverting (and some return nothing), so a failed "
+                "transfer can be treated as success. Use SafeERC20 "
+                "or check the return value.",
+                fn.body_offset + off, function=fn.name)
+        # Fee-on-transfer: credit the requested amount after transferFrom.
+        transfer_in = re.search(
+            r"\b(safeTransferFrom|transferFrom)\s*\(", body)
+        if transfer_in and fn.name not in ("transferFrom",):
+            delta = bool(re.search(
+                r"balanceOf\s*\(\s*address\s*\(\s*this\s*\)\s*\)"
+                r"[^;]*-[^;]*balanceOf|received\s*=", body))
+            credit = re.search(
+                r"(?<![\w.])(balances|credits|shares|deposits)"
+                r"\s*\[[^\]]*\]\s*\+=\s*([A-Za-z_]\w*)", body)
+            if credit and not delta and credit.group(2) in fn.params:
+                add(Severity.MEDIUM, "web3-erc20-fee-on-transfer",
+                    f"Deposit credits requested amount in {fn.name}() "
+                    "(fee-on-transfer assumption)",
+                    f"{fn.name}() pulls tokens with transferFrom and "
+                    f"credits the requested '{credit.group(2)}' "
+                    "without measuring the balance delta. Fee-on-"
+                    "transfer/rebasing tokens deliver less, leaving "
+                    "the contract under-collateralised. Credit "
+                    "balanceOf-after minus balanceOf-before.",
+                    fn.body_offset + credit.start(),
+                    function=fn.name)
+        if fn.name == "transferFrom" and has_allowance:
+            moves = any(var in ("balances", "balanceOf")
+                        for _off, var in fn.state_writes)
+            checks = bool(re.search(
+                r"allowance\s*\[[^\]]*\]\s*\[\s*msg\.sender\s*\]|"
+                r"_spendAllowance|_approve\s*\(", body))
+            if moves and not checks:
+                add(Severity.CRITICAL,
+                    "web3-erc20-transferfrom-no-allowance",
+                    "transferFrom moves balances without allowance "
+                    "check",
+                    "transferFrom() debits the source balance with "
+                    "no recognised allowance[from][msg.sender] "
+                    "check/decrement, so anyone can move anyone "
+                    "else's tokens.",
+                    fn.offset, function=fn.name)
+        if fn.name == "approve" and has_allowance:
+            writes = any(var == "allowance"
+                         for _off, var in fn.state_writes)
+            zero_guard = bool(re.search(
+                r"(require|if)\s*\([^)]*(==\s*0|!=\s*0)[^)]*"
+                r"allowance|allowance[^;]*(require|if)[^;]*==\s*0",
+                body))
+            if writes and not zero_guard:
+                add(Severity.MEDIUM, "web3-erc20-approve-race",
+                    "approve() allowance change race",
+                    "approve() overwrites a possibly-nonzero "
+                    "allowance directly; a spender can front-run "
+                    "the change and spend both the old and new "
+                    "allowance. Require resetting to zero first or "
+                    "provide increase/decreaseAllowance.",
+                    fn.offset, function=fn.name)
+
+
+# --- EIP-712 / signatures -------------------------------------------------
+
+def _check_signatures(contract: ContractDef, add) -> None:
+    text = " ".join(f.body for f in contract.functions)
+    uses_ecrecover = bool(re.search(r"\becrecover\s*\(", text))
+    uses_ecdsa_lib = bool(re.search(r"ECDSA\s*\.\s*(recover|tryRecover)",
+                                    text))
+    if not (uses_ecrecover or uses_ecdsa_lib):
+        return
+    bases = " ".join(contract.bases)
+    oz_eip712 = bool(re.search(r"EIP712|ERC20Permit|Permit", bases)) \
+        or "_hashTypedDataV4" in text \
+        or bool(re.search(r"\bDOMAIN_SEPARATOR\s*\(\s*\)|"
+                          r"\bdomainSeparator\s*\(\s*\)", text))
+    domain_fn = contract.function("domainSeparator") or \
+        contract.function("DOMAIN_SEPARATOR") or \
+        contract.function("_domainSeparatorV4")
+    domain_text = domain_fn.body if domain_fn else ""
+    ctor = contract.function("constructor")
+    if ctor is not None and re.search(r"DOMAIN_SEPARATOR|domainSeparator",
+                                      ctor.body):
+        domain_text += " " + ctor.body
+    constant_domain = any(
+        v.name == "DOMAIN_SEPARATOR" and v.constant
+        for v in contract.state_vars)
+    if not oz_eip712:
+        missing = []
+        if constant_domain and not domain_text:
+            missing = ["chainId", "verifyingContract"]
+        elif domain_text:
+            if "block.chainid" not in domain_text and \
+                    "chainid" not in domain_text.lower().replace(
+                        " ", ""):
+                # The typehash string names chainId but the value
+                # must be encoded; stripped strings leave the field
+                # list, so look for the actual value expression.
+                if not re.search(r"block\.chainid|_chainId|chainId\s*[,)]",
+                                 domain_text):
+                    missing.append("chainId")
+            if "address(this)" not in domain_text.replace(" ", "") \
+                    and "verifyingContract" not in domain_text:
+                missing.append("verifyingContract")
+        else:
+            missing = ["chainId", "verifyingContract"]
+        if missing:
+            add(Severity.HIGH, "web3-eip712-domain-separator",
+                "EIP-712 domain separator missing "
+                + "/".join(missing),
+                "Signatures are verified without a domain separator "
+                "binding " + " and ".join(missing) + ", so a "
+                "signature can be replayed across chains and/or "
+                "contracts. Build the separator from the EIP712Domain "
+                "typehash with block.chainid and address(this) "
+                "(or inherit a vetted EIP712 implementation).",
+                contract.offset, function="")
+    for fn in contract.functions:
+        if not fn.has_body:
+            continue
+        body = fn.body
+        if not re.search(r"\becrecover\s*\(|ECDSA\s*\.\s*recover",
+                         body):
+            continue
+        nonce_guard = bool(re.search(
+            r"nonces?\s*\[[^\]]*\]\s*(?:\+\+|\+=)|_useNonce|"
+            r"used\w*\s*\[[^\]]*\]\s*=\s*true|"
+            r"require\s*\(\s*!\s*used", body))
+        if not nonce_guard:
+            add(Severity.HIGH, "web3-signature-replay",
+                f"Signature accepted without replay guard in "
+                f"{fn.name}()",
+                f"{fn.name}() verifies a signature with no nonce "
+                "increment or used-digest marking recognised, so "
+                "the same signature can be submitted repeatedly. "
+                "Bind a per-signer nonce (incremented on use) or "
+                "mark digests used, and include a deadline.",
+                fn.offset, function=fn.name)
+        if re.search(r"\becrecover\s*\(", body) and not uses_ecdsa_lib:
+            s_check = bool(re.search(
+                r"\bs\s*<=\s*0x7|SECP256K1|secp256k1|_s\s*>|"
+                r"s\s*>\s*0x7", body))
+            if not s_check:
+                zero_check = "address(0)" in body.replace(" ", "")
+                add(Severity.MEDIUM, "web3-signature-malleability",
+                    f"ecrecover without malleability checks in "
+                    f"{fn.name}()",
+                    f"{fn.name}() uses raw ecrecover with no "
+                    "recognised s lower-half-range (or v in {27,28}) "
+                    "validation"
+                    + ("" if zero_check else
+                       " and no recovered != address(0) check")
+                    + "; malleated (r, n-s) signatures recover the "
+                    "same signer with a different digest, defeating "
+                    "digest-based replay marks. Use a vetted ECDSA "
+                    "recover that enforces low-s.",
+                    fn.offset, function=fn.name)
+
+
+# --- governance / multisig (source) ---------------------------------------
+
+def _check_governance_multisig(contract: ContractDef, add) -> None:
+    text = " ".join(f.body for f in contract.functions)
+    bases = " ".join(contract.bases)
+    governance_like = bool(re.search(
+        r"(?i)governor|governance", contract.name + " " + bases)) or \
+        bool(re.search(r"\b(propose|castVote|queue)\s*\(", text)) or \
+        any(re.search(r"(?i)quorum|timelock", v.name)
+            for v in contract.state_vars)
+    if governance_like:
+        for var in contract.state_vars:
+            if re.search(r"(?i)quorum", var.name) and \
+                    var.initializer.strip() in ("0", "0 ether"):
+                add(Severity.HIGH, "web3-governance-quorum",
+                    f"Governance quorum is zero ({var.name})",
+                    f"{var.name} is initialised to 0, so proposals "
+                    "can pass with no meaningful participation. Set "
+                    "a quorum fraction of total supply and snapshot "
+                    "voting power at proposal creation.",
+                    var.offset, function="")
+            if re.search(r"(?i)(timelock|mindelay|delay)", var.name) \
+                    and var.initializer.strip() in ("0", "0 days",
+                                                    "0 seconds"):
+                add(Severity.HIGH, "web3-governance-no-timelock",
+                    f"Governance timelock delay is zero ({var.name})",
+                    f"{var.name} is initialised to 0, so executed "
+                    "proposals take effect immediately with no "
+                    "exit/review window. Route execution through a "
+                    "timelock with a meaningful minimum delay.",
+                    var.offset, function="")
+        for fn in contract.functions:
+            if fn.name == "quorum" and re.search(
+                    r"return\s+0\s*;", fn.body):
+                add(Severity.HIGH, "web3-governance-quorum",
+                    "Governance quorum() returns zero",
+                    "quorum() returns 0, so proposals pass without "
+                    "meaningful participation.",
+                    fn.offset, function=fn.name)
+            if fn.name in ("execute", "executeProposal") and \
+                    fn.is_public and fn.has_body:
+                timelock_guard = has_access_guard(fn, contract) and \
+                    bool(re.search(r"(?i)timelock",
+                                   " ".join(fn.modifiers) + fn.body))
+                eta_check = bool(re.search(
+                    r"block\.timestamp\s*>=\s*\w*(eta|ready|delay|"
+                    r"timelock)", fn.body, re.I))
+                timelock_base = bool(re.search(
+                    r"Timelock|GovernorTimelock", bases))
+                if not (timelock_guard or eta_check or timelock_base):
+                    add(Severity.HIGH, "web3-governance-no-timelock",
+                        "Governance execute() without timelock",
+                        "execute() runs proposal calls with no "
+                        "recognised timelock gate (onlyTimelock, "
+                        "eta/delay check, or timelock base), so a "
+                        "passed (or flash-loan-forced) proposal "
+                        "executes immediately. Queue through a "
+                        "timelock with a minimum delay.",
+                        fn.offset, function=fn.name)
+    # Multisig.
+    owners_var = next((v for v in contract.state_vars
+                       if v.name in ("owners", "signers")), None)
+    threshold_var = next((v for v in contract.state_vars
+                          if re.search(r"(?i)threshold|required",
+                                       v.name)), None)
+    multisig_like = bool(re.search(r"(?i)multisig|multi_?sig",
+                                   contract.name + " " + bases)) or \
+        (owners_var is not None and threshold_var is not None)
+    if multisig_like and threshold_var is not None:
+        init = threshold_var.initializer.strip()
+        if init in ("0", "1"):
+            add(Severity.HIGH, "web3-multisig-threshold",
+                f"Multisig threshold is {init} "
+                f"({threshold_var.name})",
+                f"{threshold_var.name} is {init} for a multi-owner "
+                "wallet, so a single key (or none) can execute "
+                "transactions -- the multisig provides no "
+                "protection. Set a threshold of at least 2 and "
+                "below/at the owner count.",
+                threshold_var.offset, function="")
+        for fn in contract.functions:
+            m = re.search(
+                r"(confirmations?|approvals?|signatures?)\w*\s*>=\s*1\b",
+                fn.body)
+            if m and init not in ("", "1"):
+                add(Severity.HIGH, "web3-multisig-threshold",
+                    f"Multisig execution checks >= 1 confirmation "
+                    f"in {fn.name}()",
+                    f"{fn.name}() accepts a single confirmation "
+                    f"despite {threshold_var.name}={init}, "
+                    "bypassing the configured threshold.",
+                    fn.body_offset + m.start(), function=fn.name)
+    if multisig_like:
+        for fn in contract.functions:
+            if re.match(r"(?i)add_?owner|add_?signer", fn.name) and \
+                    fn.has_body:
+                dup_check = bool(re.search(
+                    r"require\s*\(\s*!\s*isOwner|require\s*\(\s*!"
+                    r"\s*isSigner|already.*owner", fn.body, re.I))
+                if not dup_check:
+                    add(Severity.HIGH, "web3-multisig-owner-overlap",
+                        f"addOwner without duplicate check in "
+                        f"{fn.name}()",
+                        f"{fn.name}() adds an owner with no "
+                        "recognised duplicate (isOwner) check; the "
+                        "same address counted twice can meet the "
+                        "threshold alone. Reject existing owners.",
+                        fn.offset, function=fn.name)
+    # Literal owner/admin overlap in a proxy/multisig context.
+    literals: Dict[str, str] = {}
+    for var in contract.state_vars:
+        m = re.fullmatch(r"0x[0-9a-fA-F]{40}",
+                         var.initializer.strip())
+        if m and re.search(r"(?i)owner|admin", var.name):
+            literals[var.name] = var.initializer.strip().lower()
+    values = list(literals.values())
+    if len(values) != len(set(values)) and (
+            multisig_like or "proxy" in contract.name.lower()):
+        add(Severity.HIGH, "web3-multisig-owner-overlap",
+            "Same address holds owner and admin roles",
+            "The same literal address is assigned to multiple "
+            "owner/admin roles, collapsing the separation those "
+            "roles are meant to provide.",
+            contract.offset, function="")
+
+
 def _contract_findings(doc: _Doc) -> List[Finding]:
     raw = doc.text[:MAX_TEXT_CHARS]
     if doc.hint != "contract" and not re.search(
@@ -497,247 +1775,138 @@ def _contract_findings(doc: _Doc) -> List[Finding]:
     if pre08:
         m = re.search(r"pragma\s+solidity[^;]*;", src)
         add(Severity.MEDIUM, "web3-old-solidity-pragma",
-            "Solidity pragma allows pre-0.8 compiler (no built-in overflow checks)",
+            "Solidity pragma allows pre-0.8 compiler (no built-in "
+            "overflow checks)",
             "The pragma permits a pre-0.8 compiler, where integer "
             "arithmetic wraps silently instead of reverting; use "
             "SafeMath or upgrade the pragma to ^0.8.0 or later.",
             m.start() if m else 0)
-    for fn in _parse_functions(src):
-        body, base = fn.body, fn.body_offset
-        guarded = _is_guarded(fn)
-        public = fn.visibility in ("external", "public")
-        locals_ = _locals(fn)
-        fn_line = fn.offset
-
-        # --- reentrancy: external call before a state write ----------
-        non_reentrant = any("nonreentrant" in m.lower() or
-                            "reentrancy" in m.lower()
-                            for m in fn.modifiers)
-        if not non_reentrant:
-            for call in _EXT_CALL_RE.finditer(body):
-                if call.group(1) == "transfer":
-                    continue  # 2300-gas stipend; CEI still preferred
-                for write in _STATE_WRITE_RE.finditer(body):
-                    if write.start() <= call.start():
-                        continue
-                    name = write.group(1) or write.group(2) or \
-                        write.group(3)
-                    if name in locals_ or name in ("ok", "success",
-                                                   "sent"):
-                        continue
-                    add(Severity.CRITICAL, "web3-reentrancy",
-                        f"External call before state update in "
-                        f"{fn.name}() (reentrancy pattern)",
-                        f"{fn.name}() makes an external "
-                        f".{call.group(1)} call and only afterwards "
-                        f"writes '{name}'. If the callee re-enters, it "
-                        "sees stale state (classic checks-effects-"
-                        "interactions violation). No nonReentrant "
-                        "guard was recognised.",
-                        base + call.start(), function=fn.name)
-                    break
-                else:
-                    continue
-                break
-
-        # --- unchecked low-level call return --------------------------
-        for call in _EXT_CALL_RE.finditer(body):
-            if call.group(1) == "transfer":
-                continue  # reverts on failure
-            if call.group(1) == "delegatecall" and \
-                    fn.name in ("fallback", "receive"):
-                continue  # proxy fallback: success handled in assembly
-            stmt_start = max(body.rfind(";", 0, call.start()),
-                             body.rfind("{", 0, call.start()),
-                             body.rfind("}", 0, call.start())) + 1
-            prefix = body[stmt_start:call.start()]
-            if re.search(r"\b(require|if|assert|return)\s*\(", prefix):
+    unit = parse_solidity(raw)
+    _check_storage_pairs(unit.contracts, add)
+    for contract in unit.contracts:
+        if contract.kind == "interface":
+            continue
+        _check_reentrancy(contract, add)
+        _check_unchecked_calls(contract, add)
+        _check_delegatecall(contract, add)
+        _check_access_control(contract, add)
+        _check_initializer_upgrade(contract, add)
+        _check_oracle(contract, add)
+        _check_flashloan(contract, add)
+        _check_slippage_deadline(contract, add)
+        _check_erc20(contract, add)
+        _check_signatures(contract, add)
+        _check_governance_multisig(contract, add)
+        for fn in contract.functions:
+            if not fn.has_body:
                 continue
-            assign = re.search(r"\(?\s*([\w\s,]+?)\)?\s*=[^=]", prefix)
-            if assign:
-                lhs = [w for w in re.findall(r"[A-Za-z_]\w*",
-                                             assign.group(1))
-                       if w not in ("bool", "bytes", "memory")]
-                rest = body[call.end():]
-                checked = any(
-                    re.search(r"\b(require|if|assert)\s*\(\s*!?\s*"
-                              + re.escape(v) + r"\b", rest) or
-                    re.search(r"\breturn\b[^;]*\b" + re.escape(v) +
-                              r"\b", rest)
-                    for v in lhs)
-                if checked or not lhs:
-                    continue
-            add(Severity.HIGH, "web3-unchecked-call-return",
-                f"Unchecked .{call.group(1)} return value in "
-                f"{fn.name}()",
-                f"The result of the low-level .{call.group(1)} call "
-                f"in {fn.name}() is not checked (no require/if on the "
-                "success flag), so a failed transfer can be silently "
-                "treated as success.",
-                base + call.start(), function=fn.name)
-
-        # --- tx.origin authentication ---------------------------------
-        for m in re.finditer(r"\btx\.origin\b", body):
-            stmt = _line_text(body, m.start())
-            auth = bool(re.search(r"==|!=|require|if\s*\(", stmt))
-            add(Severity.HIGH if auth else Severity.MEDIUM,
-                "web3-tx-origin-auth",
-                f"tx.origin used in {fn.name}()",
-                "tx.origin is the externally-owned account that "
-                "started the transaction, not the immediate caller; "
-                "using it for authorization is phishable via an "
-                "intermediary contract. Use msg.sender with explicit "
-                "access control.",
-                base + m.start(), function=fn.name)
-            break
-
-        # --- delegatecall to user input -------------------------------
-        for m in re.finditer(
-                r"([A-Za-z_]\w*(?:\[[^\]]*\])?)\s*\.\s*delegatecall\b",
-                body):
-            receiver = re.split(r"[\[.]", m.group(1))[0]
-            if receiver in fn.params or receiver in ("msg",):
-                add(Severity.CRITICAL, "web3-delegatecall-user-input",
-                    f"delegatecall to caller-supplied target in "
-                    f"{fn.name}()",
-                    f"{fn.name}() delegatecalls '{receiver}', which "
-                    "comes from caller input; delegatecall runs the "
-                    "target's code in this contract's storage context, "
-                    "so a supplied target can rewrite ownership/state.",
+            body, base = fn.body, fn.body_offset
+            guarded = has_access_guard(fn, contract)
+            # tx.origin
+            for m in re.finditer(r"\btx\.origin\b", body):
+                stmt = _line_text(body, m.start())
+                auth = bool(re.search(r"==|!=|require|if\s*\(", stmt))
+                add(Severity.HIGH if auth else Severity.MEDIUM,
+                    "web3-tx-origin-auth",
+                    f"tx.origin used in {fn.name}()",
+                    "tx.origin is the externally-owned account that "
+                    "started the transaction, not the immediate "
+                    "caller; using it for authorization is phishable "
+                    "via an intermediary contract. Use msg.sender "
+                    "with explicit access control.",
                     base + m.start(), function=fn.name)
-
-        # --- selfdestruct ---------------------------------------------
-        for m in re.finditer(r"\b(selfdestruct|suicide)\s*\(", body):
-            add(Severity.MEDIUM if guarded else Severity.CRITICAL,
-                "web3-selfdestruct",
-                f"selfdestruct in {fn.name}()"
-                + (" (access-controlled)" if guarded
-                   else " without recognised access control"),
-                "selfdestruct destroys the contract and force-sends "
-                "its balance; reachable without access control it is "
-                "a permanent kill switch for anyone. It also breaks "
-                "proxies/invariants that assume the code exists.",
-                base + m.start(), function=fn.name)
-            break
-
-        # --- unprotected initialize / upgrade -------------------------
-        if public and _INIT_RE.match(fn.name) and \
-                fn.name not in ("init",):
-            has_initializer = any(
-                m.lower() in ("initializer", "reinitializer")
-                for m in fn.modifiers)
-            if not has_initializer:
-                add(Severity.MEDIUM if guarded else Severity.CRITICAL,
-                    "web3-unprotected-initialize",
-                    f"initialize-style function {fn.name}() without "
-                    "initializer guard",
-                    f"{fn.name}() is {fn.visibility} with no "
-                    "initializer/reinitializer modifier"
-                    + (" (access control present, but re-initialisation "
-                       "by a privileged caller remains possible)."
-                       if guarded else
-                       " and no recognised access control; anyone may "
-                       "be able to (re-)initialise the contract and "
-                       "seize ownership."),
-                    fn_line, function=fn.name)
-        elif public and _UPGRADE_RE.match(fn.name) and not guarded:
-            add(Severity.CRITICAL, "web3-unprotected-upgrade",
-                f"Upgrade function {fn.name}() without access control",
-                f"{fn.name}() can change the implementation/logic "
-                "contract and has no recognised onlyOwner/onlyProxy/"
-                "role guard; an unprotected upgrade path is full "
-                "contract takeover.",
-                fn_line, function=fn.name)
-        # --- access-control gaps on sensitive functions ---------------
-        elif public and fn.mutability not in ("view", "pure") and \
-                not guarded and _SENSITIVE_RE.match(fn.name) and \
-                fn.name != "setApprovalForAll":
-            sev = Severity.CRITICAL if _SENSITIVE_CRITICAL.match(
-                fn.name) else Severity.HIGH
-            add(sev, "web3-access-control-gap",
-                f"Sensitive function {fn.name}() has no recognised "
-                "access control",
-                f"{fn.name}() is {fn.visibility} and state-changing "
-                "with a sensitive name, but no onlyOwner/onlyRole/"
-                "auth modifier or msg.sender check was recognised. "
-                "If it is meant to be privileged, anyone can call it.",
-                fn_line, function=fn.name)
-        elif public and fn.name == "withdraw" and not guarded and \
-                "address(this).balance" in body:
-            add(Severity.HIGH, "web3-access-control-gap",
-                "withdraw() sends the full contract balance without "
-                "access control",
-                "withdraw() transfers address(this).balance with no "
-                "recognised access control or per-user balance "
-                "accounting, suggesting anyone can drain the "
-                "contract.",
-                fn_line, function=fn.name)
-
-        # --- weak randomness ------------------------------------------
-        weak = None
-        for pat in (r"\bblockhash\s*\(", r"\bblock\.prevrandao\b",
-                    r"\bblock\.difficulty\b",
-                    r"\b(?:keccak256|sha256|sha3)\s*\([^;]*"
-                    r"\b(?:block\.timestamp|block\.number|msg\.sender|"
-                    r"blockhash)\b"):
-            weak = re.search(pat, body)
-            if weak:
                 break
-        if weak:
-            add(Severity.HIGH, "web3-weak-randomness",
-                f"Weak on-chain randomness in {fn.name}()",
-                f"{fn.name}() derives a value from blockhash/"
-                "prevrandao/timestamp/block number/msg.sender. "
-                "Validators and callers can predict or influence "
-                "these; use a verifiable randomness source (e.g. "
-                "VRF) or commit-reveal for anything of value.",
-                base + weak.start(), function=fn.name)
-
-        # --- block.timestamp dependence -------------------------------
-        if not weak:
-            for m in re.finditer(r"\bblock\.timestamp\b|\bnow\b", body):
-                stmt_start = max(body.rfind(";", 0, m.start()),
-                                 body.rfind("{", 0, m.start())) + 1
-                stmt_end = body.find(";", m.start())
-                stmt = body[stmt_start:stmt_end if stmt_end != -1
-                            else len(body)]
-                if re.search(r"%|==|!=|keccak256|sha256", stmt):
-                    add(Severity.MEDIUM, "web3-timestamp-dependence",
-                        f"block.timestamp dependence in {fn.name}()",
-                        "block.timestamp is validator-influenceable "
-                        "within a window; using it in equality/modulo/"
-                        "hash decisions (lotteries, winner or payout "
-                        "selection) lets a validator bias outcomes. "
-                        "Plain deadline comparisons are not flagged.",
-                        base + m.start(), function=fn.name)
+            # selfdestruct
+            for m in re.finditer(r"\b(selfdestruct|suicide)\s*\(",
+                                 body):
+                add(Severity.MEDIUM if guarded else Severity.CRITICAL,
+                    "web3-selfdestruct",
+                    f"selfdestruct in {fn.name}()"
+                    + (" (access-controlled)" if guarded
+                       else " without recognised access control"),
+                    "selfdestruct destroys the contract and "
+                    "force-sends its balance; reachable without "
+                    "access control it is a permanent kill switch "
+                    "for anyone. It also breaks proxies/invariants "
+                    "that assume the code exists.",
+                    base + m.start(), function=fn.name)
+                break
+            # weak randomness
+            weak = None
+            for pat in (r"\bblockhash\s*\(", r"\bblock\.prevrandao\b",
+                        r"\bblock\.difficulty\b",
+                        r"\b(?:keccak256|sha256|sha3)\s*\([^;]*"
+                        r"\b(?:block\.timestamp|block\.number|"
+                        r"msg\.sender|blockhash)\b"):
+                weak = re.search(pat, body)
+                if weak:
                     break
-
-        # --- integer overflow: pre-0.8 / unchecked --------------------
-        if pre08:
-            arith = _ARITH_RE.search(body)
-            if arith and ".add(" not in body and ".sub(" not in body:
-                add(Severity.MEDIUM, "web3-integer-overflow",
-                    f"Unchecked arithmetic under pre-0.8 pragma in "
-                    f"{fn.name}()",
-                    "The pragma allows Solidity <0.8, where integer "
-                    "arithmetic wraps silently, and no SafeMath-style "
-                    ".add/.sub was recognised in this function. "
-                    "Upgrade the pragma or use SafeMath.",
-                    base + arith.start(), function=fn.name)
-        for m in re.finditer(r"\bunchecked\s*\{", body):
-            end = _match_brace(body, body.find("{", m.start()))
-            block = body[m.start():end]
-            arith = _ARITH_RE.search(block)
-            if arith:
-                add(Severity.MEDIUM, "web3-integer-overflow",
-                    f"Arithmetic inside unchecked block in {fn.name}()",
-                    "Arithmetic inside an unchecked { } block wraps "
-                    "silently even on Solidity >=0.8; confirm the "
-                    "operands are provably bounded before relying on "
-                    "it.",
-                    base + m.start() + arith.start(),
-                    function=fn.name)
-            break
+            if weak:
+                add(Severity.HIGH, "web3-weak-randomness",
+                    f"Weak on-chain randomness in {fn.name}()",
+                    f"{fn.name}() derives a value from blockhash/"
+                    "prevrandao/timestamp/block number/msg.sender. "
+                    "Validators and callers can predict or "
+                    "influence these; use a verifiable randomness "
+                    "source (e.g. VRF) or commit-reveal for "
+                    "anything of value.",
+                    base + weak.start(), function=fn.name)
+            elif True:
+                for m in re.finditer(r"\bblock\.timestamp\b|\bnow\b",
+                                     body):
+                    stmt_start = max(body.rfind(";", 0, m.start()),
+                                     body.rfind("{", 0, m.start())) + 1
+                    stmt_end = body.find(";", m.start())
+                    stmt = body[stmt_start:stmt_end if stmt_end != -1
+                                else len(body)]
+                    if re.search(r"%|==|!=|keccak256|sha256", stmt):
+                        # Deadline/freshness comparisons are fine;
+                        # equality/modulo/hash outcome use is not.
+                        if re.search(r"<=\s*\w*[Dd]eadline|"
+                                     r"deadline\s*>=|"
+                                     r"updatedAt", stmt):
+                            continue
+                        add(Severity.MEDIUM,
+                            "web3-timestamp-dependence",
+                            f"block.timestamp dependence in "
+                            f"{fn.name}()",
+                            "block.timestamp is validator-"
+                            "influenceable within a window; using it "
+                            "in equality/modulo/hash decisions "
+                            "(lotteries, winner or payout selection) "
+                            "lets a validator bias outcomes. Plain "
+                            "deadline comparisons are not flagged.",
+                            base + m.start(), function=fn.name)
+                        break
+            # integer overflow: pre-0.8 / unchecked
+            if pre08:
+                arith = _ARITH_RE.search(body)
+                if arith and ".add(" not in body and \
+                        ".sub(" not in body:
+                    add(Severity.MEDIUM, "web3-integer-overflow",
+                        f"Unchecked arithmetic under pre-0.8 pragma "
+                        f"in {fn.name}()",
+                        "The pragma allows Solidity <0.8, where "
+                        "integer arithmetic wraps silently, and no "
+                        "SafeMath-style .add/.sub was recognised in "
+                        "this function. Upgrade the pragma or use "
+                        "SafeMath.",
+                        base + arith.start(), function=fn.name)
+            for m in re.finditer(r"\bunchecked\s*\{", body):
+                end = _match_brace(body, body.find("{", m.start()))
+                block = body[m.start():end]
+                arith = _ARITH_RE.search(block)
+                if arith:
+                    add(Severity.MEDIUM, "web3-integer-overflow",
+                        f"Arithmetic inside unchecked block in "
+                        f"{fn.name}()",
+                        "Arithmetic inside an unchecked { } block "
+                        "wraps silently even on Solidity >=0.8; "
+                        "confirm the operands are provably bounded "
+                        "before relying on it.",
+                        base + m.start() + arith.start(),
+                        function=fn.name)
+                break
     return findings
 
 
@@ -1204,7 +2373,8 @@ class Web3Result:
             scanner_name="web3",
             description="Blockchain/Web3 analysis of provided "
                         "smart-contract source, wallet/key handling "
-                        "and node RPC config (observed tier, offline, "
+                        "and node RPC config (observed tier; local "
+                        "simulation models tier simulated; offline, "
                         "no chain interaction)",
             findings=list(self.findings),
             metadata={"summary": self.summary,
@@ -1269,7 +2439,256 @@ def _gitignore_findings(docs: List[_Doc]) -> List[Finding]:
     return findings
 
 
-def _analyze_docs(docs: List[_Doc], errors: List[str]) -> Web3Result:
+# --------------------------------------------------------------------------
+# Structured provided models: governance / multisig / storage versions /
+# explicit local simulation fixtures.  All offline, all bounded.
+# --------------------------------------------------------------------------
+
+def _structured_num(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        m = re.match(r"\s*(-?\d+(?:\.\d+)?)", value)
+        if m:
+            return float(m.group(1))
+    return None
+
+
+def _governance_model_findings(model: Dict[str, Any], source: str
+                               ) -> List[Finding]:
+    findings: List[Finding] = []
+    timelock_keys = ("timelock_delay_seconds", "timelock_delay",
+                     "timelockDelay", "min_delay", "minDelay",
+                     "delay_seconds", "execution_delay")
+    for key in timelock_keys:
+        if key in model:
+            value = _structured_num(model.get(key))
+            if value is not None and value <= 0:
+                findings.append(_finding(
+                    Severity.HIGH, "contract",
+                    "web3-governance-no-timelock",
+                    "Governance timelock delay is zero",
+                    f"Provided governance model sets {key}={value:g}, "
+                    "so proposals execute immediately with no "
+                    "review/exit window. Route execution through a "
+                    "timelock with a meaningful minimum delay.",
+                    evidence=f"{key} = {value:g}", source=source,
+                    line_no=1, structured=True))
+            break
+    if model.get("timelock_enabled") is False or \
+            model.get("execute_immediately") is True:
+        findings.append(_finding(
+            Severity.HIGH, "contract", "web3-governance-no-timelock",
+            "Governance execution has no timelock",
+            "Provided governance model disables the timelock / "
+            "executes immediately, leaving no review/exit window "
+            "between a passed proposal and execution.",
+            evidence="timelock disabled / immediate execution",
+            source=source, line_no=1, structured=True))
+    quorum_keys = ("quorum_percent", "quorum_bps", "quorum_numerator",
+                   "quorumNumerator", "quorum_threshold", "quorum")
+    for key in quorum_keys:
+        if key in model:
+            value = _structured_num(model.get(key))
+            if value is not None and value <= 0:
+                findings.append(_finding(
+                    Severity.HIGH, "contract",
+                    "web3-governance-quorum",
+                    "Governance quorum is zero",
+                    f"Provided governance model sets {key}={value:g}, "
+                    "so proposals can pass with no meaningful "
+                    "participation. Set a quorum fraction of total "
+                    "supply with snapshot voting power.",
+                    evidence=f"{key} = {value:g}", source=source,
+                    line_no=1, structured=True))
+            break
+    return findings
+
+
+def _multisig_model_findings(model: Dict[str, Any], source: str
+                             ) -> List[Finding]:
+    findings: List[Finding] = []
+    owners_raw = model.get("owners") or model.get("signers") or []
+    owners = [str(o).strip() for o in owners_raw
+              if isinstance(o, (str, int))][:200] \
+        if isinstance(owners_raw, (list, tuple)) else []
+    threshold = _structured_num(
+        model.get("threshold", model.get("required",
+                                       model.get("confirmations_required"))))
+    lowered = [o.lower() for o in owners if o]
+    duplicates = sorted({o for o in lowered if lowered.count(o) > 1})
+    admin = str(model.get("proxy_admin") or model.get("admin")
+                or "").strip().lower()
+    overlap_admin = bool(admin and admin in lowered)
+    if duplicates or overlap_admin:
+        detail = ("duplicate owners: " + ", ".join(duplicates[:5])
+                  if duplicates else
+                  "proxy admin is also a multisig owner")
+        findings.append(_finding(
+            Severity.HIGH, "contract", "web3-multisig-owner-overlap",
+            "Multisig owner overlap",
+            "Provided multisig model has overlapping control ("
+            + detail + "). The same party counted twice, or "
+            "holding both admin and owner roles, can meet the "
+            "threshold / bypass separation alone.",
+            evidence=detail, source=source, line_no=1,
+            structured=True))
+    if threshold is not None and owners:
+        if threshold <= 0 or (threshold <= 1 and len(set(lowered)) > 1) \
+                or threshold > len(set(lowered)):
+            findings.append(_finding(
+                Severity.HIGH, "contract", "web3-multisig-threshold",
+                "Multisig threshold is ineffective or unreachable",
+                f"Provided multisig model has threshold="
+                f"{threshold:g} with {len(set(lowered))} unique "
+                "owner(s): a single key can execute, or the "
+                "threshold can never be met. Set 2 <= threshold "
+                "<= owner count.",
+                evidence=f"threshold={threshold:g} owners="
+                         f"{len(set(lowered))}",
+                source=source, line_no=1, structured=True))
+    return findings
+
+
+_SIM_KEYS = ("simulation", "fork_simulation", "contract_model", "sim")
+
+
+def _structured_findings(data: Any) -> Tuple[List[Finding], List[str],
+                                              List[Dict[str, Any]]]:
+    findings: List[Finding] = []
+    errors: List[str] = []
+    sim_summaries: List[Dict[str, Any]] = []
+    seen_models: set = set()
+    budget = [5000]
+
+    def run_sim(model: Any, label: str) -> None:
+        if id(model) in seen_models:
+            return
+        seen_models.add(id(model))
+        result: SimResult = simulate_contract_model(model)
+        findings.extend(result.findings)
+        errors.extend(result.errors)
+        sim_summaries.append({
+            "source": label, "scenario": result.scenario,
+            "verdict": result.verdict, "confirmed": result.confirmed,
+            "attacker_gain": result.attacker_gain,
+            "entitled": result.entitled,
+            "trace_steps": len(result.trace),
+        })
+
+    def walk(node: Any, path: str, depth: int) -> None:
+        if budget[0] <= 0 or depth > 8:
+            return
+        budget[0] -= 1
+        if isinstance(node, dict):
+            # A bare simulation model at the root / nested.
+            if isinstance(node.get("contract"), dict) and (
+                    "scenario" in node or "attacker" in node) and \
+                    isinstance(node["contract"].get("functions"), dict):
+                run_sim(node, path or "provided")
+                return
+            for key, value in list(node.items())[:200]:
+                name = str(key)
+                low = name.lower()
+                child = f"{path}.{name}" if path else name
+                if low in _SIM_KEYS and isinstance(value, dict):
+                    run_sim(value, child)
+                    continue
+                if low in ("governance", "gov", "dao") and \
+                        isinstance(value, dict):
+                    findings.extend(
+                        _governance_model_findings(value, child))
+                    walk(value, child, depth + 1)
+                    continue
+                if low in ("multisig", "multi_sig", "multi-sig") and \
+                        isinstance(value, dict):
+                    findings.extend(
+                        _multisig_model_findings(value, child))
+                    continue
+                if low in ("storage_layout", "storage", "versions",
+                           "layout_versions") and \
+                        isinstance(value, dict):
+                    old = next((value[k] for k in
+                                ("v1", "old", "before", "previous",
+                                 "from") if k in value), None)
+                    new = next((value[k] for k in
+                                ("v2", "new", "after", "next", "to")
+                                if k in value), None)
+                    if old is not None and new is not None:
+                        findings.extend(analyze_storage_layout(
+                            old, new, source=child))
+                    continue
+                walk(value, child, depth + 1)
+            # Inline governance/multisig-shaped dicts.
+            if any(k in node for k in
+                   ("timelock_delay_seconds", "quorum_percent",
+                    "quorum_bps", "timelockDelay")) and \
+                    id(node) not in seen_models:
+                seen_models.add(id(node))
+                findings.extend(_governance_model_findings(
+                    node, path or "governance"))
+            if isinstance(node.get("owners"), (list, tuple)) and \
+                    "threshold" in node and \
+                    id(node) not in seen_models:
+                seen_models.add(id(node))
+                findings.extend(_multisig_model_findings(
+                    node, path or "multisig"))
+        elif isinstance(node, (list, tuple)):
+            for idx, item in enumerate(list(node)[:200]):
+                walk(item, f"{path}[{idx}]", depth + 1)
+
+    walk(data, "", 0)
+    return findings, errors, sim_summaries
+
+
+def _cross_doc_storage_findings(docs: List[_Doc]) -> List[Finding]:
+    """Version-pair layout comparison across provided documents."""
+    candidates = []  # (doc_idx, source, contract, stem, version)
+    for idx, doc in enumerate(docs):
+        if doc.hint != "contract" and not re.search(
+                r"pragma\s+solidity|\bcontract\s+\w+", doc.text):
+            continue
+        unit = parse_solidity(doc.text)
+        source_version = None
+        m = re.search(r"(?i)(?:^|[^a-z0-9])v(\d+)(?:[^a-z0-9]|$)",
+                      doc.source)
+        if m:
+            source_version = int(m.group(1))
+        elif re.search(r"(?i)\bold\b|\bbefore\b", doc.source):
+            source_version = 1
+        elif re.search(r"(?i)\bnew\b|\bafter\b", doc.source):
+            source_version = 2
+        for contract in unit.contracts:
+            stem, version = _version_stem(contract.name)
+            if version is None:
+                version = source_version
+            if version is not None:
+                candidates.append((idx, doc.source, contract, stem,
+                                   version))
+    findings: List[Finding] = []
+    done = set()
+    for i, (idx_a, src_a, con_a, stem_a, ver_a) in enumerate(candidates):
+        for idx_b, src_b, con_b, stem_b, ver_b in candidates[i + 1:]:
+            if idx_a == idx_b or stem_a != stem_b or ver_a == ver_b:
+                continue
+            old = (src_a, con_a) if ver_a < ver_b else (src_b, con_b)
+            new = (src_b, con_b) if ver_a < ver_b else (src_a, con_a)
+            key = (old[0], old[1].name, new[0], new[1].name)
+            if key in done:
+                continue
+            done.add(key)
+            findings.extend(analyze_storage_layout(
+                list(old[1].state_vars), list(new[1].state_vars),
+                source=new[0]))
+    return findings
+
+
+def _analyze_docs(docs: List[_Doc], errors: List[str],
+                  extra_findings: Optional[List[Finding]] = None,
+                  sim_summaries: Optional[List[Dict[str, Any]]] = None
+                  ) -> Web3Result:
     findings: List[Finding] = []
     for doc in docs:
         doc.text = doc.text[:MAX_TEXT_CHARS]
@@ -1278,6 +2697,8 @@ def _analyze_docs(docs: List[_Doc], errors: List[str]) -> Web3Result:
         findings += _known_test_mnemonic_findings(doc)
         findings += _rpc_findings(doc)
     findings += _gitignore_findings(docs)
+    findings += _cross_doc_storage_findings(docs)
+    findings += list(extra_findings or [])
     unique = _dedupe(findings)
     unique.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9),
                                str(f.metadata.get("area")),
@@ -1299,7 +2720,14 @@ def _analyze_docs(docs: List[_Doc], errors: List[str]) -> Web3Result:
                                  for f in unique}),
         "sources": list(sources),
         "tier": TIER,
+        "tiers": dict(Counter(f.tier for f in unique)),
+        "checks_catalog": list(CHECK_IDS),
+        "checks_total": len(CHECK_IDS),
+        "by_check_id": dict(Counter(
+            str(f.metadata.get("check_id")) for f in unique)),
     }
+    if sim_summaries:
+        summary["simulation"] = list(sim_summaries)
     return Web3Result(findings=unique, summary=summary,
                       errors=errors, sources=sources)
 
@@ -1314,11 +2742,21 @@ def analyze_web3(data: Any) -> Web3Result:
     record dict); file-like records ``{"path": ..., "content": ...}``
     and filename-keyed dicts (``{"Vault.sol": ..., ".env": ...}``)
     are also understood.  Detectors key off content as well as hints.
+
+    Structured local models are also recognised: ``governance`` /
+    ``multisig`` config dicts, ``storage_layout`` / ``versions``
+    version pairs (source or layout entries), and an explicit
+    ``simulation`` / ``contract_model`` fixture for the local
+    EVM-lite simulator (tier ``simulated``; fork/RPC fields are
+    refused, nothing is contacted).  Plain source analysis never
+    produces simulated findings.
     """
+    extra, sim_errors, sim_summaries = _structured_findings(data)
     docs, errors = _to_docs(data, "provided")
-    if not docs and not errors:
+    errors = errors + sim_errors
+    if not docs and not errors and not extra:
         errors.append("no web3 documents in provided data")
-    return _analyze_docs(docs, errors)
+    return _analyze_docs(docs, errors, extra, sim_summaries)
 
 
 _SKIP_DIRS = {".git", "node_modules", "dist", "build", ".next",

@@ -530,6 +530,8 @@ def recorded_urlopen(req: Any, *, opener: Any = None, timeout: Any = None,
     import urllib.error
     import urllib.request
 
+    from .http_budget import acquire_budget
+    acquire_budget(source or current_source() or "urllib")
     url = str(getattr(req, "full_url", "") or req or "")
     method = "GET"
     req_headers: Dict[str, Any] = {}
@@ -592,6 +594,9 @@ def aiohttp_trace_configs() -> list:
         return []
 
     async def _start(session, ctx, params):  # noqa: ANN001
+        # Hard budget: raise before the request is sent when spent.
+        from .http_budget import acquire_budget
+        acquire_budget(current_source() or "aiohttp")
         ctx.wr_started = time.perf_counter()
         ctx.wr_hash = hashlib.sha256()
         ctx.wr_snippet = bytearray()

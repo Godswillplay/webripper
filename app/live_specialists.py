@@ -193,6 +193,8 @@ def _default_transport(method: str, url: str, headers: Dict[str, str],
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), _NoRedirect())
     req = urllib.request.Request(url, method=method, headers=headers)
+    from .http_budget import acquire_budget
+    acquire_budget("live_specialists")
     try:
         with opener.open(req, timeout=timeout) as resp:
             return LiveResponse(

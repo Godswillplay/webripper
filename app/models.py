@@ -367,6 +367,10 @@ class RipperSettings:
     hypothesis_request_budget: int = 0        # 0 = unlimited planned requests
     hypothesis_time_budget_seconds: float = 0.0  # 0 = unlimited planner time
     enable_llm_hypothesis_proposer: bool = False  # model may propose, never judge
+    budget_discovery_requests: int = 0  # hard discovery sub-cap (0 = global cap only)
+    chain_executor: bool = False     # stateful creds->login->authz chain (dry-run default)
+    chain_execute: bool = False      # actually execute chain steps (needs authorized+allowlist)
+    steering_file: str = ""          # MCP/operator steering directives JSON (tighten-only)
     specialist_orchestration_enabled: bool = True  # lane dispatch from hypotheses
     specialist_lane_budgets: str = ""  # e.g. "auth=100,api=50" planned requests
     graph_db_path: str = ""       # SQLite asset/exploration graph (empty = in-memory)
@@ -580,6 +584,10 @@ class RipperSettings:
             "hypothesis_request_budget": self.hypothesis_request_budget,
             "hypothesis_time_budget_seconds": self.hypothesis_time_budget_seconds,
             "enable_llm_hypothesis_proposer": self.enable_llm_hypothesis_proposer,
+            "budget_discovery_requests": self.budget_discovery_requests,
+            "chain_executor": self.chain_executor,
+            "chain_execute": self.chain_execute,
+            "steering_file": self.steering_file,
             "specialist_orchestration_enabled": self.specialist_orchestration_enabled,
             "specialist_lane_budgets": self.specialist_lane_budgets,
             "graph_db_path": self.graph_db_path,
@@ -1103,6 +1111,8 @@ class ReconReport:
     task_leases: dict = field(default_factory=dict)   # leased objective queue
     universal: dict = field(default_factory=dict)     # mode/redteam lanes + audit log
     specialist_coverage: dict = field(default_factory=dict)  # per-lane ran/skipped/no-input (registry)
+    http_budget: dict = field(default_factory=dict)  # measured hard HTTP budget usage/denials
+    chain_execution: dict = field(default_factory=dict)  # stateful chain verdict/steps (no secrets)
     mode: str = "scanner"
 
     @property
@@ -1223,6 +1233,8 @@ class ReconReport:
             "specialist_orchestration": self.specialist_orchestration,
             "asset_graph": self.asset_graph,
             "task_leases": self.task_leases,
+            "http_budget": self.http_budget,
+            "chain_execution": self.chain_execution,
             "universal": self.universal,
             "mode": self.mode,
         }

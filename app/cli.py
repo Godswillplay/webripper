@@ -399,6 +399,9 @@ _MODE_ALLOWED_ATTRS = {
                       "output", "json_output", "out_dir", "delay", "timeout",
                       "proxy", "user_agent", "cookie", "custom_cookies",
                       "token", "header", "include_external",
+                      "identity_a_cookie", "identity_b_cookie",
+                      "identity_a_token", "identity_b_token",
+                      "identity_a_tenant_marker",
                       "allow_state_changing", "quiet", "verbose"},
     "list_skills": {"list_skills", "skills_dir"},
     "watch": {"watch", "target", "url", "target_flag", "watch_config",
@@ -825,6 +828,21 @@ def _validate_root_opts(opts: Any) -> List[str]:
     return errors
 
 
+def _cleanup_dry_run_warning(live_cleanup: bool,
+                             live_execute: bool) -> str:
+    """Loud warning for --cleanup without --live-execute.
+
+    Cleanup is dry-run by default (correct, but a UX trap: the file
+    remained and operators thought rollback happened).
+    """
+    if live_cleanup and not live_execute:
+        return ("WARNING: --cleanup is DRY-RUN without --live-execute: "
+                "nothing will be rolled back, no files removed. "
+                "Add --live-execute to actually apply the cleanup "
+                "registry inverses.")
+    return ""
+
+
 def _print_cli_errors(errors: List[str]) -> int:
     for error in errors:
         print(_red(f"Error: {_redact_message(error)}"), file=sys.stderr)
@@ -936,6 +954,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-zap", dest="no_zap", action="store_true", help="Disable OWASP ZAP passive proxy inspection")
     p.add_argument("--tool-timeout", dest="tool_timeout", type=_int_range(1, 86400, "--tool-timeout"), default=120, help="Timeout for external tools in seconds (default: 120)")
     p.add_argument("--enable-ai", dest="enable_ai", action="store_true", help="Enable local AI executive summary generation")
+    p.add_argument("--ai-proposer", dest="enable_llm_hypothesis_proposer", action="store_true", help="Enable Ollama-backed hypothesis proposer behind the sanitiser (propose-only, never judges truth; uses --ai-endpoint/--ai-model)")
     p.add_argument("--ai-model", dest="ai_model", default="dolphin3-cyber:8b", help="Local AI model name")
     p.add_argument("--ai-endpoint", dest="ai_endpoint", default="http://127.0.0.1:11434", help="Local AI endpoint URL")
     p.add_argument("--cookie", help="Cookie header value for authenticated scans")
@@ -952,8 +971,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-access", dest="scan_access", action="store_false", help="Disable forwarding-header trust and SSRF canary checks")
     p.add_argument("--business-logic", dest="scan_business_logic", action="store_true", help="Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in)")
     p.add_argument("--hypothesis-max", dest="hypothesis_max", type=_int_range(1, 100000, "--hypothesis-max"), default=250, help="Cap on tracked planner hypotheses (default: 250)")
-    p.add_argument("--budget-requests", dest="hypothesis_request_budget", type=_int_range(0, 10000000, "--budget-requests"), default=0, help="Planner request budget; active checks wrap up when spent (0 = unlimited)")
-    p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=_float_range(0.0, 86400.0, "--budget-seconds"), default=0.0, help="Planner time budget in seconds; active checks wrap up when spent (0 = unlimited)")
+    p.add_argument("--budget-requests", dest="hypothesis_request_budget", type=_int_range(0, 10000000, "--budget-requests"), default=0, help="Hard HTTP request cap enforced in the HTTP layer incl. discovery (0 = unlimited); external tools/browser capture disabled while set")
+    p.add_argument("--budget-discovery-requests", dest="budget_discovery_requests", type=_int_range(0, 10000000, "--budget-discovery-requests"), default=0, help="Hard discovery sub-cap within --budget-requests (0 = global cap only)")
+    p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=_float_range(0.0, 86400.0, "--budget-seconds"), default=0.0, help="Hard HTTP time cap in seconds enforced in the HTTP layer (0 = unlimited)")
+    p.add_argument("--chain-executor", dest="chain_executor", action="store_true", help="Enable stateful leaked-creds -> login -> authenticated re-crawl -> authz chain executor (dry-run plan only unless --chain-execute)")
+    p.add_argument("--chain-execute", dest="chain_execute", action="store_true", help="Execute chain steps; requires --authorized and --live-allowlist/--scope-hosts plus state-changing approval")
+    p.add_argument("--steering-file", dest="steering_file", default="", help="Steering directives JSON (MCP steer_scan; tighten-only budgets/approvals/skip/prioritise)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
     p.add_argument("--no-specialists", dest="no_specialists", action="store_true", help="Disable specialist lane dispatch")
     p.add_argument("--lane-budgets", dest="specialist_lane_budgets", default="", help="Per-lane planned-request budgets, e.g. auth=100,api=50")
@@ -999,7 +1022,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--evasion-target", dest="evasion_target_url", default="", help="Operator's own fixture URL for evasion testing")
     p.add_argument("--live-redteam", dest="live_redteam", action="store_true", help="Enable live-execution red-team core (requires --redteam --authorized --live-allowlist; dry-run unless --live-execute)")
     p.add_argument("--live-execute", dest="live_execute", action="store_true", help="Actually execute live actions (default: dry-run plan only)")
-    p.add_argument("--cleanup", dest="live_cleanup", action="store_true", help="Roll back registered live actions from the cleanup registry")
+    p.add_argument("--cleanup", dest="live_cleanup", action="store_true", help="Roll back registered live actions from the cleanup registry (DRY-RUN unless --live-execute: nothing is rolled back)")
     p.add_argument("--live-allowlist", dest="live_allowlist", default="", help="Comma-separated live target allowlist: hosts, *.domains, IPs, CIDRs, filesystem roots")
     p.add_argument("--live-root", dest="live_root", default="", help="Allowlisted filesystem root for live persistence/credential lanes")
     p.add_argument("--live-actions", dest="live_actions", default="", help="Comma list: session,privesc,credentials,persistence,lateral,c2,evasion")
@@ -1391,6 +1414,11 @@ def _build_retest_parser() -> argparse.ArgumentParser:
     rp.add_argument("--header", action="append", help="Custom request header (Format: 'Key: Value')")
     rp.add_argument("--include-external", dest="include_external", action="store_true", help="Allow cross-origin target or finding URLs")
     rp.add_argument("--allow-state-changing", dest="allow_state_changing", action="store_true", help="Explicitly opt in to retesting state-changing business-logic findings")
+    rp.add_argument("--identity-a-cookie", default="", help="Identity A cookie for dual-identity BOLA retest replay")
+    rp.add_argument("--identity-b-cookie", default="", help="Identity B cookie for dual-identity BOLA retest replay")
+    rp.add_argument("--identity-a-token", default="", help="Identity A bearer token for dual-identity retest replay")
+    rp.add_argument("--identity-b-token", default="", help="Identity B bearer token for dual-identity retest replay")
+    rp.add_argument("--identity-a-tenant-marker", dest="identity_a_tenant_marker", default="", help="Tenant marker for Identity A in retest replay")
     rp.add_argument("-q", "--quiet", action="store_true", help="Minimal output")
     rp.add_argument("-v", "--verbose", action="store_true", help="Verbose progress logging")
     return rp
@@ -1443,6 +1471,11 @@ def _execute_retest(report_path: str, opts: Any) -> int:
         custom_cookies=getattr(opts, "custom_cookies", "") or "",
         auth_token=getattr(opts, "token", "") or "",
         custom_headers=_parse_headers(getattr(opts, "header", None)),
+        identity_a_cookie=getattr(opts, "identity_a_cookie", "") or getattr(opts, "cookie", "") or "",
+        identity_b_cookie=getattr(opts, "identity_b_cookie", "") or "",
+        identity_a_token=getattr(opts, "identity_a_token", "") or getattr(opts, "token", "") or "",
+        identity_b_token=getattr(opts, "identity_b_token", "") or "",
+        identity_a_tenant_marker=getattr(opts, "identity_a_tenant_marker", "") or "",
     )
     if getattr(opts, "user_agent", ""):
         settings_kwargs["user_agent"] = opts.user_agent
@@ -3709,6 +3742,11 @@ def _scan_target(
         tool_timeout=max(1, getattr(opts, "tool_timeout", 120)),
         wordlist_path=getattr(opts, "wordlist", "") or "",
         enable_ai=bool(getattr(opts, "enable_ai", False)),
+        enable_llm_hypothesis_proposer=bool(getattr(opts, "enable_llm_hypothesis_proposer", False)),
+        budget_discovery_requests=max(0, int(getattr(opts, "budget_discovery_requests", 0) or 0)),
+        chain_executor=bool(getattr(opts, "chain_executor", False)),
+        chain_execute=bool(getattr(opts, "chain_execute", False)),
+        steering_file=getattr(opts, "steering_file", "") or "",
         ai_model=getattr(opts, "ai_model", "dolphin3-cyber:8b") or "dolphin3-cyber:8b",
         ai_endpoint=getattr(opts, "ai_endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",
         scan_scenarios=not opts.no_scenarios,
@@ -3871,6 +3909,11 @@ def _scan_target(
         settings_kwargs["user_agent"] = opts.user_agent
     settings = RipperSettings(**settings_kwargs)
 
+    _cleanup_warn = _cleanup_dry_run_warning(
+        bool(getattr(opts, "live_cleanup", False)),
+        bool(getattr(opts, "live_execute", False)))
+    if _cleanup_warn:
+        print(_yellow(_cleanup_warn), file=sys.stderr)
     if not opts.quiet:
         print(f"\n{_cyan('Target:')} {display_url}")
         print(f"{_cyan('Profile:')} {opts.profile}")
@@ -4232,6 +4275,9 @@ def _scan_target(
             data["specialist_orchestration"] = getattr(report, "specialist_orchestration", {}) or {}
             data["asset_graph"] = getattr(report, "asset_graph", {}) or {}
             data["task_leases"] = getattr(report, "task_leases", {}) or {}
+            data["ai_summary"] = getattr(report, "ai_summary", "") or ""
+            data["http_budget"] = getattr(report, "http_budget", {}) or {}
+            data["chain_execution"] = getattr(report, "chain_execution", {}) or {}
             with open(out_json, "w", encoding="utf-8") as f:
                 f.write(_dumps_strict(data, indent=2))
             if not opts.quiet:

@@ -151,6 +151,56 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": True,
                     "description": "Client-side JS/source-map discovery"
+                },
+                "budget_requests": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Hard HTTP request cap enforced in the HTTP layer incl. discovery (0 = unlimited); external tools/browser capture disabled while set"
+                },
+                "budget_discovery_requests": {
+                    "type": "integer",
+                    "default": 0,
+                    "description": "Hard discovery sub-cap within budget_requests (0 = global cap only)"
+                },
+                "budget_seconds": {
+                    "type": "number",
+                    "default": 0,
+                    "description": "Hard HTTP time cap in seconds (0 = unlimited)"
+                },
+                "ai_proposer": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable Ollama-backed hypothesis proposer behind the sanitiser (propose-only, never judges truth)"
+                },
+                "ai_endpoint": {
+                    "type": "string",
+                    "default": "http://127.0.0.1:11434",
+                    "description": "Local AI endpoint URL for summary/proposer"
+                },
+                "ai_model": {
+                    "type": "string",
+                    "default": "dolphin3-cyber:8b",
+                    "description": "Local AI model name"
+                },
+                "chain_executor": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable stateful leaked-creds -> login -> authz chain executor (dry-run unless chain_execute)"
+                },
+                "chain_execute": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Execute chain steps; requires authorized and live_allowlist"
+                },
+                "live_allowlist": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Allowlist for chain execution (hosts/CIDRs), e.g. '127.0.0.1'"
+                },
+                "steering_file": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Steering directives JSON written by steer_scan (tighten-only)"
                 }
             }
         }
@@ -288,6 +338,88 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {}
+        }
+    },
+    {
+        "name": "get_planner_state",
+        "description": "Read hypothesis planner state (summary, budget, top pending/confirmed hypotheses) from a scan report JSON so an external agent can steer the intent loop.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "report_path": {"type": "string", "description": "Path to scan report JSON (CLI --json or recon report)"},
+                "limit": {"type": "integer", "default": 20, "description": "Max hypotheses to list"}
+            },
+            "required": ["report_path"]
+        }
+    },
+    {
+        "name": "get_task_leases",
+        "description": "Read leased objective queue state from a scan report JSON or a lease SQLite DB.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "report_path": {"type": "string", "description": "Path to scan report JSON"},
+                "lease_db_path": {"type": "string", "description": "Path to lease SQLite DB (--lease-db)"}
+            }
+        }
+    },
+    {
+        "name": "steer_task_lease",
+        "description": "Steer one leased objective: claim, heartbeat, complete, fail or cancel it in the lease DB.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lease_db_path": {"type": "string", "description": "Path to lease SQLite DB"},
+                "item_id": {"type": "string", "description": "Leased objective id"},
+                "action": {"type": "string", "enum": ["claim", "heartbeat", "complete", "fail", "cancel"], "description": "Lease action"},
+                "owner": {"type": "string", "default": "mcp-agent", "description": "Lease owner identity"},
+                "reason": {"type": "string", "default": "", "description": "Cancel/fail reason"}
+            },
+            "required": ["lease_db_path", "item_id", "action"]
+        }
+    },
+    {
+        "name": "retest_findings",
+        "description": "Retest VERIFIED/LIKELY findings from a report JSON, replaying original proof methods incl. BOLA/IDOR and header-trust differentials. Requires authorized=true; never reports fixed without replaying the original proof.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "report_path": {"type": "string", "description": "Path to previous report JSON"},
+                "authorized": {"type": "boolean", "default": False, "description": "Explicit authorization confirmation"},
+                "allow_state_changing": {"type": "boolean", "default": False, "description": "Opt in to state-changing retests"},
+                "identity_a_cookie": {"type": "string", "default": "", "description": "Identity A cookie for dual-identity replay"},
+                "identity_b_cookie": {"type": "string", "default": "", "description": "Identity B cookie for dual-identity replay"},
+                "identity_a_token": {"type": "string", "default": "", "description": "Identity A bearer token"},
+                "identity_b_token": {"type": "string", "default": "", "description": "Identity B bearer token"}
+            },
+            "required": ["report_path"]
+        }
+    },
+    {
+        "name": "get_approval_gates",
+        "description": "Read approval-gate policy and recorded decisions from a scan report JSON.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "report_path": {"type": "string", "description": "Path to scan report JSON"}
+            },
+            "required": ["report_path"]
+        }
+    },
+    {
+        "name": "steer_scan",
+        "description": "Write tighten-only steering directives (budget, skip scanners, approval policy, prioritize families) consumed by the next scan via --steering-file / steering_file. Steering can never widen scope, grant authorization, or relax approvals.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "steering_file": {"type": "string", "description": "Path to steering directives JSON to write/merge"},
+                "budget_requests": {"type": "integer", "description": "Hard request cap for next scan (tighten-only)"},
+                "budget_seconds": {"type": "number", "description": "Hard time cap seconds (tighten-only)"},
+                "skip_scanners": {"type": "string", "description": "Comma-separated scanners to skip"},
+                "approval_policy": {"type": "string", "description": "Per-class policy e.g. 'state-changing=deny' (tighten-only)"},
+                "prioritize_families": {"type": "string", "description": "Comma-separated hypothesis families to prioritise"}
+            },
+            "required": ["steering_file"]
         }
     },
     {
@@ -431,6 +563,16 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             approval_policy=str(args.get("approval_policy") or ""),
             approval_decider="mcp",
             scan_client_discovery=bool(args.get("scan_client_discovery", True)),
+            hypothesis_request_budget=max(0, int(args.get("budget_requests") or 0)),
+            budget_discovery_requests=max(0, int(args.get("budget_discovery_requests") or 0)),
+            hypothesis_time_budget_seconds=max(0.0, float(args.get("budget_seconds") or 0.0)),
+            enable_llm_hypothesis_proposer=bool(args.get("ai_proposer", False)),
+            ai_endpoint=str(args.get("ai_endpoint") or "http://127.0.0.1:11434"),
+            ai_model=str(args.get("ai_model") or "dolphin3-cyber:8b"),
+            chain_executor=bool(args.get("chain_executor", False)),
+            chain_execute=bool(args.get("chain_execute", False)),
+            live_allowlist=str(args.get("live_allowlist") or ""),
+            steering_file=str(args.get("steering_file") or ""),
             scan_scenarios=True,
             use_external_tools=False,
         )
@@ -631,6 +773,8 @@ def _handle_run_canary(args: Dict[str, Any]) -> str:
     status = 0
     body = ""
     resp_headers: Dict[str, str] = {}
+    from ..http_budget import acquire_budget
+    acquire_budget("mcp_canary")
     try:
         if expect_3xx:
             opener = urllib.request.build_opener(
@@ -839,6 +983,166 @@ def _handle_get_feedback_stats(args: Dict[str, Any]) -> str:
     stats = get_feedback_stats()
     return json.dumps(stats, indent=2, default=str)
 
+def _load_report_json(args: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
+    path = str(args.get("report_path") or "").strip()
+    if not path:
+        return None, "Error: 'report_path' is required."
+    if "\x00" in path:
+        return None, "Error: Invalid file path."
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file() or resolved.suffix.lower() != ".json":
+        return None, "Error: report_path must be an existing .json file."
+    try:
+        with open(resolved, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception as exc:
+        return None, f"Error reading report JSON: {exc}"
+    if not isinstance(data, dict):
+        return None, "Error: report JSON must be an object."
+    return data, ""
+
+
+def _handle_get_planner_state(args: Dict[str, Any]) -> str:
+    data, err = _load_report_json(args)
+    if err:
+        return err
+    ledger = data.get("hypothesis_ledger") or {}
+    if not ledger:
+        return "No hypothesis_ledger in report (planner disabled or old report)."
+    try:
+        limit = max(1, min(200, int(args.get("limit", 20) or 20)))
+    except (ValueError, TypeError) as exc:
+        raise _InvalidParamsError(f"Invalid 'limit' parameter: {exc}") from exc
+    hyps = ledger.get("hypotheses") or []
+    lines = ["=== Hypothesis Planner State ===",
+             json.dumps(ledger.get("summary") or {}, indent=2, default=str),
+             f"--- Hypotheses (top {min(limit, len(hyps))} of {len(hyps)}) ---"]
+    for hyp in hyps[:limit]:
+        if isinstance(hyp, dict):
+            lines.append(
+                f"{hyp.get('id', '')} [{hyp.get('state', '')}] "
+                f"{hyp.get('check_family', '')} {hyp.get('endpoint', '')} "
+                f"priority={hyp.get('priority', '')} "
+                f"source={hyp.get('source', '')} "
+                f"{hyp.get('outcome_reason', '')}".rstrip())
+    if data.get("http_budget"):
+        lines += ["--- Hard HTTP budget (measured) ---",
+                  json.dumps(data["http_budget"], indent=2, default=str)]
+    if data.get("chain_execution"):
+        lines += ["--- Chain execution ---",
+                  json.dumps(data["chain_execution"], indent=2,
+                             default=str)[:2000]]
+    return "\n".join(lines)
+
+
+def _handle_get_task_leases(args: Dict[str, Any]) -> str:
+    lease_db = str(args.get("lease_db_path") or "").strip()
+    if lease_db:
+        from ..task_leases import TaskLeaseStore
+        store = TaskLeaseStore(lease_db)
+        try:
+            return json.dumps(store.to_dict(), indent=2, default=str)
+        finally:
+            store.close()
+    data, err = _load_report_json(args)
+    if err:
+        return err
+    leases = data.get("task_leases") or {}
+    if not leases:
+        return "No task_leases in report (leases disabled or old report)."
+    return json.dumps(leases, indent=2, default=str)
+
+
+def _handle_steer_task_lease(args: Dict[str, Any]) -> str:
+    lease_db = str(args.get("lease_db_path") or "").strip()
+    item_id = str(args.get("item_id") or "").strip()
+    action = str(args.get("action") or "").strip().lower()
+    owner = str(args.get("owner") or "mcp-agent")
+    if not lease_db or not item_id or action not in (
+            "claim", "heartbeat", "complete", "fail", "cancel"):
+        return ("Error: lease_db_path, item_id and action "
+                "(claim/heartbeat/complete/fail/cancel) are required.")
+    from ..task_leases import TaskLeaseStore
+    store = TaskLeaseStore(lease_db)
+    try:
+        if action == "claim":
+            item = store.claim_item(item_id, owner)
+            if item is None:
+                return f"Lease {item_id}: claim refused (terminal, missing, or held by another owner)."
+            return f"Lease {item_id}: claimed by {owner} (state={item.state}, attempts={item.attempts})."
+        if action == "heartbeat":
+            ok = store.heartbeat(item_id, owner)
+            return f"Lease {item_id}: heartbeat {'extended' if ok else 'refused'}."
+        if action == "complete":
+            ok = store.complete(item_id, owner,
+                                result={"via": "mcp steer_task_lease"})
+            return f"Lease {item_id}: {'completed' if ok else 'complete refused (not owner or expired)'}."
+        if action == "fail":
+            ok = store.fail(item_id, owner,
+                            error=str(args.get("reason") or "mcp steer"))
+            return f"Lease {item_id}: {'failed/requeued' if ok else 'fail refused'}."
+        ok = store.cancel(item_id,
+                          reason=str(args.get("reason") or "mcp steer"))
+        return f"Lease {item_id}: {'cancelled' if ok else 'cancel refused (missing)'}."
+    finally:
+        store.close()
+
+
+def _handle_retest_findings(args: Dict[str, Any]) -> str:
+    if not bool(args.get("authorized", False)):
+        return ("Refused: retest sends active probes to the target; "
+                "pass 'authorized': true if it is in your scope.")
+    data, err = _load_report_json(args)
+    if err:
+        return err
+    from ..models import RipperSettings
+    from ..retest import retest_report
+    target = str(data.get("target") or data.get("url") or "")
+    settings = RipperSettings(
+        url=target, authorized=True, timeout=10,
+        identity_a_cookie=str(args.get("identity_a_cookie") or ""),
+        identity_b_cookie=str(args.get("identity_b_cookie") or ""),
+        identity_a_token=str(args.get("identity_a_token") or ""),
+        identity_b_token=str(args.get("identity_b_token") or ""))
+    result = retest_report(
+        str(Path(str(args.get("report_path"))).expanduser().resolve()),
+        settings=settings,
+        allow_state_changing=bool(args.get("allow_state_changing", False)))
+    lines = ["=== Retest Results ===",
+             json.dumps(result.get("summary") or {}, indent=2, default=str)]
+    for entry in result.get("results") or []:
+        lines.append(f"[{entry.get('status')}] {entry.get('title')} "
+                     f"({entry.get('reason')})")
+    return "\n".join(lines)
+
+
+def _handle_get_approval_gates(args: Dict[str, Any]) -> str:
+    data, err = _load_report_json(args)
+    if err:
+        return err
+    gates = data.get("approval_gates") or {}
+    if not gates:
+        return "No approval_gates in report."
+    return json.dumps(gates, indent=2, default=str)
+
+
+def _handle_steer_scan(args: Dict[str, Any]) -> str:
+    steering_file = str(args.get("steering_file") or "").strip()
+    if not steering_file or "\x00" in steering_file:
+        return "Error: 'steering_file' is required."
+    from ..steering import write_steering
+    directives = {k: args.get(k) for k in (
+        "budget_requests", "budget_seconds", "skip_scanners",
+        "approval_policy", "prioritize_families")
+        if args.get(k) is not None}
+    try:
+        current = write_steering(steering_file, directives)
+    except (ValueError, TypeError) as exc:
+        return f"Refused: invalid steering directive: {exc}"
+    return ("Steering directives written (tighten-only; consumed by "
+            "next scan via --steering-file):\n"
+            + json.dumps(current, indent=2, default=str))
+
 
 # ---------------------------------------------------------------------------
 # JSON-RPC 2.0 Dispatcher
@@ -1004,6 +1308,18 @@ def process_request(request: Any) -> Optional[Union[Dict[str, Any], List[Dict[st
                 content_text = _handle_dismiss_finding(args)
             elif tool_name == "list_specialist_lanes":
                 content_text = _handle_list_specialist_lanes(args)
+            elif tool_name == "get_planner_state":
+                content_text = _handle_get_planner_state(args)
+            elif tool_name == "get_task_leases":
+                content_text = _handle_get_task_leases(args)
+            elif tool_name == "steer_task_lease":
+                content_text = _handle_steer_task_lease(args)
+            elif tool_name == "retest_findings":
+                content_text = _handle_retest_findings(args)
+            elif tool_name == "get_approval_gates":
+                content_text = _handle_get_approval_gates(args)
+            elif tool_name == "steer_scan":
+                content_text = _handle_steer_scan(args)
             elif tool_name == "get_feedback_stats":
                 content_text = _handle_get_feedback_stats(args)
             else:

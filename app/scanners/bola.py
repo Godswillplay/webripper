@@ -1135,6 +1135,8 @@ class BOLAScanner(BaseScanner):
 
             opener = urllib.request.build_opener(*handlers)
             req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method.upper())
+            from ..http_budget import acquire_budget
+            acquire_budget("bola", settings=self._settings)
 
             with opener.open(req, timeout=timeout_sec) as resp:
                 status_code = resp.status
@@ -1158,12 +1160,13 @@ class BOLAScanner(BaseScanner):
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         body_hash = hashlib.sha256(body.encode("utf-8", errors="ignore")).hexdigest()
-        record_exchange(
-            method=method, url=url, status=status_code,
-            request_body=body_bytes, response_body=body,
-            request_headers=req_headers, response_headers=resp_headers,
-            elapsed_ms=elapsed_ms, error=error_msg,
-        )
+        if "budget exhausted" not in error_msg:
+            record_exchange(
+                method=method, url=url, status=status_code,
+                request_body=body_bytes, response_body=body,
+                request_headers=req_headers, response_headers=resp_headers,
+                elapsed_ms=elapsed_ms, error=error_msg,
+            )
 
         return ReplayResponse(
             status=status_code,

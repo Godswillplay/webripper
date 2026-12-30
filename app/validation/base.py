@@ -267,6 +267,8 @@ class BaseValidator:
 
             opener = urllib.request.build_opener(*handlers)
             req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+            from ..http_budget import acquire_budget
+            acquire_budget("validator", settings=self.settings)
 
             with opener.open(req, timeout=timeout_sec) as resp:
                 status_code = resp.status
@@ -291,12 +293,13 @@ class BaseValidator:
             error_msg = str(e)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        record_exchange(
-            method=method, url=url, status=status_code,
-            request_body=body_bytes, response_body=body,
-            request_headers=req_headers, response_headers=raw_headers,
-            elapsed_ms=elapsed_ms, error=error_msg,
-        )
+        if "budget exhausted" not in error_msg:
+            record_exchange(
+                method=method, url=url, status=status_code,
+                request_body=body_bytes, response_body=body,
+                request_headers=req_headers, response_headers=raw_headers,
+                elapsed_ms=elapsed_ms, error=error_msg,
+            )
 
         if status_code:
             try:

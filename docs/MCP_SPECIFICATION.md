@@ -75,7 +75,7 @@ WebRipper Recon 5.0 implements a production-grade, zero-dependency **Model Conte
 
 ## 3. Tool Specifications & Schemas
 
-WebRipper Recon 5.0 exposes **10 MCP tools** in `app/mcp/server.py`.
+WebRipper Recon 5.0 exposes **16 MCP tools** in `app/mcp/server.py`.
 
 ### 3.1 `webripper_scan`
 Executes a reconnaissance and vulnerability audit against an authorized target URL. Active modules (`vulns`, `bola`, `mcptarget`, `graphql`, `llmapp`) and `standard`/`aggressive` profiles require `"authorized": true`.
@@ -440,6 +440,18 @@ Enumerates specialist lanes (provided-data registry, dispatch lanes, gated unive
     }
   }
   ```
+
+
+### Agent steering tools (planner / leases / retest / approvals)
+
+* **`get_planner_state`**: Read hypothesis planner state, measured hard HTTP budget and chain execution from a report JSON (`report_path`, `limit`).
+* **`get_task_leases`**: Read leased objective queue state from a report (`report_path`) or live lease DB (`lease_db_path`).
+* **`steer_task_lease`**: Claim/heartbeat/complete/fail/cancel a lease (`lease_db_path`, `item_id`, `action`, `owner`, `reason`).
+* **`retest_findings`**: Replay original proof methods from a report (`report_path`; requires `authorized: true`; `allow_state_changing`, `identity_a_cookie`, `identity_b_cookie`, `identity_a_token`, `identity_b_token` for dual-identity BOLA). Never reports `fixed` without replaying the original proof method — otherwise `inconclusive`.
+* **`get_approval_gates`**: Read approval-gate decisions from a report (`report_path`).
+* **`steer_scan`**: Write tighten-only steering directives (`steering_file`, `budget_requests`, `budget_seconds`, `skip_scanners`, `approval_policy`, `prioritize_families`) consumed by the next scan via `--steering-file`. Steering can only shrink budgets, tighten approvals, skip scanners or prioritise families — it cannot widen scope, grant authorization, or enable execution.
+* `webripper_scan` also accepts `budget_requests`, `budget_discovery_requests`, `budget_seconds` (hard HTTP caps), `ai_proposer`/`ai_endpoint`/`ai_model` (Ollama proposer behind the sanitiser), `chain_executor`/`chain_execute`/`live_allowlist` (stateful chain, dry-run unless execute + authorized + allowlist), and `steering_file`.
+* Steering property reference: report_path, limit, lease_db_path, item_id, action, owner, reason, authorized, allow_state_changing, identity_a_cookie, identity_b_cookie, identity_a_token, identity_b_token, steering_file, budget_requests, budget_discovery_requests, budget_seconds, skip_scanners, approval_policy, prioritize_families, ai_proposer, ai_endpoint, ai_model, chain_executor, chain_execute, live_allowlist.
 
 ---
 

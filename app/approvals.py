@@ -81,6 +81,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "live_c2_queue_task": "state-changing",
     "live_evasion": "state-changing",
     "live_cleanup": "state-changing",
+    "chain_executor": "state-changing",
 }
 
 _ALIASES = {"business": "business_logic", "logic": "business_logic",

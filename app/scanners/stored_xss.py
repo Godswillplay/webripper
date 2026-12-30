@@ -16,6 +16,8 @@ from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
+from ..localhost_resolver import lab_connector
+
 from ..models import (
     Finding,
     ProgressEvent,
@@ -248,7 +250,7 @@ class StoredXSSRescanner(BaseScanner):
         pages: List[str],
     ) -> None:
         timeout = aiohttp.ClientTimeout(total=min(max(float(getattr(self._settings, "timeout", 10) or 10), 1.0), 30.0))
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         headers = self._build_headers()
         proxy = self._get_proxy()
         delay = float(getattr(self._settings, "delay", 0.0) or 0.0)

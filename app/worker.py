@@ -1876,7 +1876,9 @@ class RipperWorker(threading.Thread):
                 pass
 
         # Cold auth-flow bootstrap: disposable accounts + session proofs.
-        # State-changing, so it needs --authorized plus an auth-consuming
+        # State-changing, so it needs --authorized -- or the seeded+auth
+        # shape (operator-supplied distinct identity pair, which is
+        # already an active-testing opt-in) -- plus an auth-consuming
         # lane opt-in (or explicit --auth-flow); runs right after
         # discovery so downstream lanes inherit the identities.
         _auth_lane = bool(
@@ -1888,8 +1890,14 @@ class RipperWorker(threading.Thread):
             or active_set & {"auth_flow", "bola", "api_security", "api",
                              "business_logic", "business", "auth_session"}
         )
-        if getattr(cfg, "scan_auth_flow", True) and \
-                getattr(cfg, "authorized", False) and _auth_lane:
+        if "auth_flow" in active_set:
+            cfg.auth_flow_explicit = True
+        _identity_pair = bool(
+            getattr(cfg, "identity_a_token", "")
+            and getattr(cfg, "identity_b_token", "")
+            and cfg.identity_a_token != cfg.identity_b_token)
+        if getattr(cfg, "scan_auth_flow", True) and _auth_lane and \
+                (getattr(cfg, "authorized", False) or _identity_pair):
             try:
                 from .scanners.auth_flow import AuthFlowScanner
                 scanners.append(AuthFlowScanner(rip_report, cfg, self._on_progress))

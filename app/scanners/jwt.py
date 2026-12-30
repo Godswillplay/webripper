@@ -25,6 +25,8 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from ..localhost_resolver import lab_connector
+
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
 from .base import BaseScanner
@@ -540,7 +542,7 @@ class JWTScanner(BaseScanner):
             probes.append(("stripped", stripped))
         async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
-            connector=aiohttp.TCPConnector(ssl=False),
+            connector=lab_connector(),
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as session:
             for endpoint in self._candidate_endpoints():

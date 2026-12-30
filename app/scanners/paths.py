@@ -16,6 +16,8 @@ from typing import Callable, Coroutine, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
+
+from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
@@ -853,7 +855,7 @@ class PathScanner(BaseScanner):
                 last_req[0] = loop.time()
 
         timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
 
         proxy = self._get_proxy()
         headers = self._build_headers()

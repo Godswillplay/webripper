@@ -17,6 +17,8 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
+
+from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
@@ -284,7 +286,7 @@ class CORSScanner(BaseScanner):
         timeout_val = float(getattr(self._settings, "timeout", 30) or 30)
         timeout = aiohttp.ClientTimeout(total=timeout_val)
         delay = self._effective_delay()
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         headers = self._build_headers()
         proxy = self._get_proxy()
 

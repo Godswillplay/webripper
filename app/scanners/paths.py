@@ -859,6 +859,7 @@ class PathScanner(BaseScanner):
         headers = self._build_headers()
 
         async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,

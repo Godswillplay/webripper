@@ -168,6 +168,7 @@ class GraphQLScanner(BaseScanner):
         self._log(f"Probing {len(candidate_urls)} candidate GraphQL endpoints")
 
         async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,

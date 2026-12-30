@@ -245,6 +245,7 @@ class WAFScanner(BaseScanner):
             headers = self._build_headers()
             proxy = self._get_proxy()
             async with aiohttp.ClientSession(
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,
                 headers=headers,

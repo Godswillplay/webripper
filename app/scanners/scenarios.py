@@ -182,6 +182,11 @@ class ScenarioScanner(BaseScanner):
                             "None": Severity.INFO,
                         }
                         sev = severity_map.get(cvss_score.label, Severity.HIGH)
+                        # 401/403 = auth challenge: exposure only, not
+                        # unauthenticated access (see canaries validator).
+                        auth_challenge = status_code in (401, 403)
+                        if auth_challenge and sev in (Severity.CRITICAL, Severity.HIGH):
+                            sev = Severity.MEDIUM
 
                         evidence_snippet = body[:250].strip() or f"Status code: {status_code}"
 
@@ -193,7 +198,7 @@ class ScenarioScanner(BaseScanner):
 
                         self._add_finding(Finding(
                             severity=sev,
-                            confidence="LIKELY",
+                            confidence="POSSIBLE" if auth_challenge else "LIKELY",
                             category=sc.category,
                             title=f"Scenario: {sc.title}",
                             description=(
@@ -220,6 +225,8 @@ class ScenarioScanner(BaseScanner):
                                 "probe_body": sc.probe_body,
                                 "match_regex": effective_regex,
                                 "negative_regex": sc.negative_regex,
+                                "probe_status": status_code,
+                                "auth_challenge_status": status_code if auth_challenge else None,
                             },
                         ))
 

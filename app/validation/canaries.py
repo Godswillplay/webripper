@@ -22,7 +22,7 @@ import urllib.parse
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
-from ..models import Finding
+from ..models import Finding, Severity
 from .base import BaseValidator, HTTPResponse
 
 
@@ -149,6 +149,23 @@ class CanaryValidator(BaseValidator):
         if neg_pattern and neg_pattern.search(probe_corpus):
             finding.confidence = "POSSIBLE"
             finding.metadata["validation_note"] = "Canary probe matched negative_regex exclusion pattern."
+            return finding
+
+
+        # Auth challenge (401/403) proves a protected surface is exposed,
+        # not unauthenticated/default access. Never VERIFY or keep a
+        # critical/high severity on the challenge alone (held-out target:
+        # Tomcat manager 401 reported CRITICAL VERIFIED).
+        if probe.status in (401, 403):
+            finding.confidence = "POSSIBLE"
+            if finding.severity in (Severity.CRITICAL, Severity.HIGH):
+                finding.severity = Severity.MEDIUM
+            finding.metadata["auth_challenge_status"] = probe.status
+            finding.metadata["validation_note"] = (
+                f"Probe returned HTTP {probe.status} auth challenge: "
+                "exposure of a protected surface only; unauthenticated "
+                "or default-credential access was not demonstrated."
+            )
             return finding
 
         probe_match = pattern.search(probe_corpus)

@@ -425,7 +425,12 @@ class WebRipper:
             )
             self._merge_auth_headers(headers)
 
+            # unsafe=True: aiohttp's default jar drops cookies for IP hosts,
+            # so IP-hosted targets redirect-loop on their session cookie
+            # (e.g. ;jsessionid= login) and look unreachable. Same at every
+            # scanner session site; DummyCookieJar sites stay isolated.
             async with aiohttp.ClientSession(
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,
                 connector=connector,
@@ -777,6 +782,7 @@ class WebRipper:
             timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
             connector = aiohttp.TCPConnector(ssl=False)
             async with aiohttp.ClientSession(
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,
                 connector=connector,

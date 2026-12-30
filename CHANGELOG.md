@@ -14,9 +14,13 @@ All notable changes to WebRipper are recorded here. The version below is
   XXE refusal, Nmap text/greppable, Masscan JSON, iptables/Cisco ACL),
   rule shadowing (bypass vs fail-closed), NAT/device/SNMP/VPN/peering
   posture, cross-lane chain (network reachability -> internal service).
-  23 specialist lanes, check catalog 1,244 IDs, GT 468/468 planted,
-  0 clean FP, 0/32 trap FP. Provided data only; never VERIFIED from
-  provided data.
+  Plus live DNS/SMTP/CT checks for email_security + osint_defense,
+  live TLS protocol/cipher/PQC/batch-GCD probing for crypto_tls, and
+  privacy pre-consent differential / consent-flow analysis — live
+  checks behind existing rails (allowlist, authorized, dry-run
+  default, kill switch, audit). Merged on Wave 3: 23 specialist
+  lanes, check catalog 1,294 IDs, GT 482/482 planted, 0 clean FP,
+  0 trap FP. Never VERIFIED from provided data.
 
 - Specialist Wave 2: cloud CIEM effective-permission + privesc graph
   (28 checks, simulated policy-math tier), container image/SBOM +

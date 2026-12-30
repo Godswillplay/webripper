@@ -460,6 +460,8 @@ class AgentToolbox:
 
             req = Request(url, data=payload, headers=req_headers, method=method.upper())
 
+            from ..http_budget import acquire_budget
+            acquire_budget("ai_tools")
             try:
                 with opener.open(req, timeout=15) as resp:
                     status = resp.status

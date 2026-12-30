@@ -51,6 +51,8 @@ FAMILIES: Dict[str, Tuple[str, float, int]] = {
     "secrets": ("secrets", 82.0, 1),
     "command-injection": ("vulns", 92.0, 6),
     "deserialization": ("vulns", 90.0, 6),
+    "credential-reuse": ("chain_executor", 94.0, 8),
+    "authenticated-authz": ("bola", 93.0, 8),
 }
 
 # Keywords that let a finding confirm a hypothesis of each family.
@@ -74,6 +76,8 @@ _FAMILY_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "secrets": ("secret", "api key", "token", "credential", "password"),
     "command-injection": ("command", "shell", "exec", "rce"),
     "deserialization": ("deserial", "pickle", "unserialize", "objectinput"),
+    "credential-reuse": ("credential", "leaked", "exposed .env", "chain"),
+    "authenticated-authz": ("chain", "authenticated", "idor", "bola"),
 }
 
 _ID_PARAMS = frozenset({
@@ -538,6 +542,42 @@ def generate_hypotheses(recon: Any, rip_report: Any = None,
                         surf, family,
                         [f"related finding: {getattr(finding, 'title', '')[:80]}"],
                         boost=6, delay=delay))
+    # Follow-on intents: a confirmed credential leak spawns a
+    # credential-reuse intent, and any confirmed authz finding spawns
+    # an authenticated-authz intent for the captured-session chain.
+    # (Previously a .env finding never spawned "try login".)
+    for result in getattr(recon, "scan_results", []) or []:
+        for finding in getattr(result, "findings", []) or []:
+            conf = str(getattr(finding, "confidence", "") or "").upper()
+            if conf not in ("VERIFIED", "LIKELY"):
+                continue
+            cat = str(getattr(finding, "category", "") or "").lower()
+            title = str(getattr(finding, "title", "") or "").lower()
+            url = str(getattr(finding, "url", "") or "")
+            if not url.startswith(("http://", "https://")):
+                continue
+            surf = _Surface(url=url, origin="follow-on")
+            if cat in ("secrets", "paths", "exposed_files") or \
+                    ".env" in url.lower() or "secret" in title or \
+                    "credential" in title or "exposed" in title:
+                hyp = _make(surf, "credential-reuse",
+                            [f"follow-on from {cat} finding: "
+                             f"{str(getattr(finding, 'title', ''))[:80]}"],
+                            boost=8, delay=delay)
+                hyp.source = "follow-on"
+                hyps.append(hyp)
+                hyp2 = _make(surf, "authenticated-authz",
+                             ["follow-on: captured session authz checks"],
+                             boost=6, delay=delay)
+                hyp2.source = "follow-on"
+                hyps.append(hyp2)
+            if cat in ("bola", "bfla", "access"):
+                hyp = _make(surf, "authenticated-authz",
+                            [f"follow-on from {cat} finding"],
+                            boost=6, delay=delay)
+                hyp.source = "follow-on"
+                hyps.append(hyp)
+
     hyps.sort(key=lambda h: (-h.priority, h.endpoint, h.check_family, h.param))
     return hyps
 
@@ -609,7 +649,22 @@ class IntentPlanner:
         self.enabled = bool(getattr(settings, "hypothesis_planner_enabled", True))
         self.proposer_enabled = bool(
             getattr(settings, "enable_llm_hypothesis_proposer", False))
-        self.proposer = proposer if proposer is not None else NullProposer()
+        if proposer is not None:
+            self.proposer = proposer
+        elif self.proposer_enabled:
+            try:
+                from .ai.proposer import OllamaHypothesisProposer
+                self.proposer = OllamaHypothesisProposer(
+                    endpoint=getattr(settings, "ai_endpoint",
+                                     "http://127.0.0.1:11434")
+                    or "http://127.0.0.1:11434",
+                    model=getattr(settings, "ai_model", "dolphin3-cyber:8b")
+                    or "dolphin3-cyber:8b",
+                    timeout=float(getattr(settings, "timeout", 30) or 30))
+            except Exception:
+                self.proposer = NullProposer()
+        else:
+            self.proposer = NullProposer()
         self.started_at = time.monotonic()
         self.ledger = HypothesisLedger(max_hypotheses=self.max_hypotheses)
         self._refresh_budget_record()

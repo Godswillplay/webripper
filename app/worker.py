@@ -170,6 +170,29 @@ class RipperWorker(threading.Thread):
         self._loop = loop
         self._zap_ran_in_session = False
 
+        # Steering directives (tighten-only) + hard HTTP budget.
+        self._steering_applied = {}
+        try:
+            from .steering import apply_steering, load_steering
+            directives = load_steering(
+                getattr(self.settings, "steering_file", "") or "")
+            if directives:
+                self._steering_applied = apply_steering(
+                    self.settings, directives)
+        except Exception:
+            self._steering_applied = {}
+        from .http_budget import budget_from_settings, _active_budget
+        self._http_budget = budget_from_settings(self.settings)
+        self.settings._http_budget = self._http_budget
+        self._budget_token = _active_budget.set(self._http_budget)
+        if self._http_budget.enabled:
+            # Uncountable request sources are disabled, not exempted:
+            # external-tool subprocesses, ZAP proxying and browser
+            # capture would silently break the hard cap.
+            self.settings.use_external_tools = False
+            self.settings.enable_zap = False
+            self.settings.dynamic_capture = False
+
         try:
             start_time = datetime.now().isoformat()
 
@@ -660,6 +683,45 @@ class RipperWorker(threading.Thread):
                 self._emit_cancelled()
                 return
 
+            # Phase 2.9: Stateful chain executor (opt-in, dry-run
+            # default): leaked creds -> login -> authenticated
+            # re-crawl -> authz intents, state carried between steps.
+            if getattr(self.settings, "chain_executor", False):
+                try:
+                    from .chain_executor import (chain_scan_result,
+                                                 run_chain_executor)
+                    with ledger_context(
+                            getattr(self, "_traffic_ledger", None),
+                            "chain_executor"):
+                        chain_result = run_chain_executor(
+                            recon, self.settings,
+                            approval_gate=self._approval_gate)
+                    recon.scan_results.append(
+                        chain_scan_result(chain_result))
+                    recon.chain_execution = {
+                        k: v for k, v in chain_result.items()
+                        if k != "findings"}
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=(
+                            "Chain executor verdict: "
+                            f"{chain_result.get('verdict')} "
+                            f"({chain_result.get('requests_sent', 0)} "
+                            "requests)"),
+                        phase="Chain Executor"))
+                    planner = getattr(self, "_planner", None)
+                    if planner is not None and planner.enabled:
+                        planner.ingest(recon, recon.rip_report,
+                                       effective_url)
+                        planner.resolve(
+                            recon, getattr(self, "_traffic_ledger", None))
+                        recon.hypothesis_ledger = planner.ledger.to_dict()
+                except Exception as exc:
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=f"Chain executor notice: {exc}",
+                        phase="Chain Executor"))
+
             # Phase 3: Detect and run external tools
             if self.settings.use_external_tools and self.settings.profile != "quick":
                 self._run_external_tools(recon)
@@ -827,6 +889,11 @@ class RipperWorker(threading.Thread):
             self.error.emit(f"{e}\n\n{tb}")
 
         finally:
+            try:
+                from .http_budget import _active_budget
+                _active_budget.reset(self._budget_token)
+            except Exception:
+                pass
             with self._lock:
                 self._ripper = None
             for store_attr in ("_graph_store", "_lease_store"):
@@ -910,6 +977,15 @@ class RipperWorker(threading.Thread):
                 recon.hypothesis_ledger = planner.ledger.to_dict()
             except Exception as exc:
                 _notice("hypothesis ledger", exc)
+        try:
+            budget = getattr(self, "_http_budget", None)
+            if budget is not None:
+                recon.http_budget = budget.to_dict()
+                if getattr(self, "_steering_applied", None):
+                    recon.http_budget["steering_applied"] = \
+                        self._steering_applied
+        except Exception as exc:
+            _notice("http budget", exc)
         try:
             recon.coverage_ledger = matrix.to_dict()
         except Exception as exc:
@@ -2099,6 +2175,15 @@ class RipperWorker(threading.Thread):
                     event_type=EventType.LOG,
                     message=f"Hypothesis planner notice: {exc}",
                 ))
+        # Steering: prioritise families (boost) -- tighten-only, the
+        # planner still prices everything against the hard budget.
+        _prio = (getattr(self, "_steering_applied", {}) or {}).get(
+            "prioritize_families") or []
+        if _prio and planner.enabled:
+            for _hyp in planner.ledger.hypotheses:
+                if _hyp.check_family in _prio and _hyp.state == "pending":
+                    _hyp.priority = min(100.0, _hyp.priority + 15.0)
+            recon.hypothesis_ledger = planner.ledger.to_dict()
         orchestrator = getattr(self, "_orchestrator", None)
         if orchestrator is not None and orchestrator.enabled \
                 and planner.enabled:
@@ -2209,6 +2294,18 @@ class RipperWorker(threading.Thread):
                 except Exception:
                     lane_contexts = []
             scanner._lane_contexts = lane_contexts
+
+            _skip = (getattr(self, "_steering_applied", {}) or {}).get(
+                "skip_scanners") or []
+            if scanner_name_low in _skip:
+                self._on_progress(ProgressEvent(
+                    event_type=EventType.LOG,
+                    message=f"Steering directive: skipping {scanner.name}",
+                    phase="Steering"))
+                if planner.enabled:
+                    planner.skip_scanner(scanner_name_low,
+                                         "steering directive")
+                continue
 
             # Approval gate: deny blocks the whole action class
             if getattr(self, "_approval_gate", None) is not None and \

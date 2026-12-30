@@ -11,6 +11,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional
 
 from ..models import EventType, Finding, ProgressEvent, ReconReport, RipperSettings
+from .authz import AuthzValidator
 from .base import BaseValidator
 from .canaries import CanaryValidator
 from .cors import CORSValidator
@@ -51,6 +52,7 @@ class ValidationEngine:
             OpenRedirectValidator(self.settings),
             ExposedFilesValidator(self.settings),
             SecretsValidator(self.settings),
+            AuthzValidator(self.settings),
             self._canary_validator,
         ]
 

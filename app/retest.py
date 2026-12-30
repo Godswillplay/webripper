@@ -402,7 +402,30 @@ def _classify_validator_outcome(
     note_lower = note.lower()
     if any(marker in note_lower for marker in _INCONCLUSIVE_NOTE_MARKERS):
         return "inconclusive", "validator_inconclusive", fresh_evidence
+    if "inconclusive" in note_lower:
+        return "inconclusive", "validator_inconclusive", fresh_evidence
 
+    # Never call a finding fixed when the original proof method was
+    # not the method just replayed (the header-trust false-fixed).
+    orig_meta = original.metadata if isinstance(
+        getattr(original, "metadata", None), dict) else {}
+    orig_proof = orig_meta.get("proof") if isinstance(
+        orig_meta.get("proof"), dict) else {}
+    orig_validator = str(orig_proof.get("validator") or "").lower()
+    if orig_validator:
+        def _family(name: str) -> str:
+            for fam in ("xss", "sqli", "ssti", "crlf", "cors", "redirect",
+                        "exposed", "secret", "canary", "bola", "access",
+                        "header", "chain"):
+                if fam in name:
+                    return fam
+            return name
+        if _family(orig_validator) != _family(validator_name.lower()):
+            fresh_evidence["original_validator"] = orig_validator
+            fresh_evidence["original_proof_replayed"] = False
+            return ("inconclusive",
+                    "original_proof_method_not_replayed", fresh_evidence)
+    fresh_evidence["original_proof_replayed"] = True
     return "fixed", "check_did_not_reproduce", fresh_evidence
 
 
@@ -499,6 +522,11 @@ def retest_report(
                 f"requested target '{requested_target}' (use --include-external to override)."
             )
 
+    from .http_budget import _active_budget, budget_from_settings
+    _budget = budget_from_settings(cfg)
+    cfg._http_budget = _budget
+    _budget_token = _active_budget.set(_budget) if _budget.enabled else None
+
     effective_target = requested_target or report_target
     if not cfg.url and effective_target:
         cfg.url = effective_target
@@ -579,6 +607,22 @@ def retest_report(
             _emit(EventType.LOG, f"[SKIP] {finding.title} (out of scope: {finding_url})")
             continue
 
+        # BOLA/IDOR + access/header-trust: replay the original
+        # differential proof method (needs the original proof intact).
+        from .validation.authz import authz_kind, replay_authz_finding
+        if authz_kind(finding):
+            status, reason, fresh_ev = replay_authz_finding(finding, cfg)
+            total_requests += int(fresh_ev.get("requests_sent", 0) or 0)
+            results.append({
+                **base_entry,
+                "status": status,
+                "reason": reason,
+                "skipped": False,
+                "fresh_evidence": fresh_ev,
+            })
+            _emit(EventType.LOG, f"[{status.upper()}] {finding.title} ({reason})")
+            continue
+
         cloned = copy.deepcopy(finding)
         # Clear any stale proof / validation markers from the previous run
         cloned.metadata.pop("proof", None)
@@ -655,7 +699,11 @@ def retest_report(
         "inconclusive": sum(1 for r in results if r["status"] == "inconclusive"),
     }
 
+    if _budget_token is not None:
+        from .http_budget import _active_budget as _ab
+        _ab.reset(_budget_token)
     return {
+        "http_budget": _budget.to_dict(),
         "source_report": os.path.abspath(report_path),
         "target": effective_target,
         "timestamp": datetime.now(timezone.utc).isoformat(),

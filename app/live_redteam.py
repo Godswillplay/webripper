@@ -75,6 +75,8 @@ def _redact_text(text: str, limit: int = 2000) -> str:
 
 
 def _direct_open(req: Any, timeout: float = 5.0) -> Any:
+    from .http_budget import acquire_budget
+    acquire_budget("live_redteam")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     return opener.open(req, timeout=timeout)
 

@@ -36,7 +36,7 @@ Designed for DevSecOps engineers, security researchers, and autonomous AI coding
 * **Pure CLI & Agent-Native Architecture**: Completely headless with zero desktop GUI dependencies. Run interactively with the terminal wizard (`--wizard`) or non-interactively in CI/CD pipelines and AI agent tool loops.
 * **Semantic Exit Codes**: Deterministic status codes (`0` Clean, `1` Error, `2` High/Critical Finding, `3` Target Unreachable, `4` Rate Limited, `5` WAF Blocked, `6` Candidate Queue Incomplete) for automated build gating (§8).
 * **Local Scenario Intelligence (the `scenarios` scanner)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,380 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
-* **Native Model Context Protocol (MCP) Server**: Embedded stdio JSON-RPC 2.0 server (`python -m app.mcp`) providing 10 agent tools (`webripper_scan`, `list_specialist_lanes`, `lookup_vulnerability_intelligence`, `run_canary_probe`, `get_attack_chains`, `list_scans`, `webripper_watch_poll`, `webripper_diff_scans`, `dismiss_finding`, `get_feedback_stats`).
+* **Native Model Context Protocol (MCP) Server**: Embedded stdio JSON-RPC 2.0 server (`python -m app.mcp`) providing 16 agent tools (`webripper_scan`, `list_specialist_lanes`, `lookup_vulnerability_intelligence`, `run_canary_probe`, `get_attack_chains`, `list_scans`, `webripper_watch_poll`, `webripper_diff_scans`, `dismiss_finding`, `get_feedback_stats`, `get_planner_state`, `get_task_leases`, `steer_task_lease`, `retest_findings`, `get_approval_gates`, `steer_scan`).
 * **Real-Time NDJSON Streaming & Diffing**: Stream live structured audit events via `--json-stream` and automatically calculate security regressions against baselines using `--diff`.
 * **23 Correlated Attack Chains**: Correlates isolated findings into composite attack paths (e.g., Next.js Server Actions + Source Maps, Spring Boot Actuators + Cloud IMDS SSRF, Subdomain Takeover + OAuth Callback Whitelist).
 * **Stealth Playwright Crawler**: Anti-fingerprinted browser crawling with Shadow DOM penetration, network traffic recording (Fetch/XHR/WebSocket), and adaptive auto-throttling.
@@ -514,7 +514,8 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--mcp-target` | — | Enable MCP target auditor |
 | `--no-client-discovery` | `on` | Disable client-side JS/source-map discovery |
 | `--no-dedup` | — | Disable SimHash clustering deduplication |
-| `--enable-ai` | — | Enable local AI executive summary generation |
+| `--enable-ai` | — | Enable local AI executive summary generation (included in CLI `--json` as `ai_summary`) |
+| `--ai-proposer` | — | Ollama-backed hypothesis proposer behind the sanitiser (propose-only; uses `--ai-endpoint`/`--ai-model`) |
 | `--ai-model` | `dolphin3-cyber:8b` | Local AI model name |
 | `--ai-endpoint` | `http://127.0.0.1:11434` | Local AI endpoint URL |
 
@@ -523,8 +524,12 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--hypothesis-max` | `250` | Cap on tracked planner hypotheses (default: 250) |
-| `--budget-requests` | — | Planner request budget; active checks wrap up when spent (0 = unlimited) |
-| `--budget-seconds` | — | Planner time budget in seconds; active checks wrap up when spent (0 = unlimited) |
+| `--budget-requests` | — | Hard HTTP request cap enforced in the HTTP layer incl. discovery (0 = unlimited); external tools/browser capture disabled while set |
+| `--budget-discovery-requests` | — | Hard discovery sub-cap within `--budget-requests` (0 = global cap only) |
+| `--budget-seconds` | — | Hard HTTP time cap in seconds enforced in the HTTP layer (0 = unlimited) |
+| `--chain-executor` | — | Stateful leaked-creds -> login -> authenticated re-crawl -> authz chain executor (dry-run plan unless `--chain-execute`) |
+| `--chain-execute` | — | Execute chain steps; requires `--authorized` + `--live-allowlist`/`--scope-hosts` + state-changing approval |
+| `--steering-file` | — | Steering directives JSON (MCP `steer_scan`; tighten-only) |
 | `--no-planner` | — | Disable the deterministic hypothesis planner |
 | `--no-specialists` | — | Disable specialist lane dispatch |
 | `--lane-budgets` | — | Per-lane planned-request budgets, e.g. auth=100,api=50 |
@@ -553,7 +558,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--evasion-target` | — | Operator's own fixture URL for evasion testing |
 | `--live-redteam` | — | Enable live-execution red-team core (requires --redteam --authorized --live-allowlist; dry-run unless --live-execute) |
 | `--live-execute` | — | Actually execute live actions (default: dry-run plan only) |
-| `--cleanup` | — | Roll back registered live actions from the cleanup registry |
+| `--cleanup` | — | Roll back registered live actions from the cleanup registry (DRY-RUN unless `--live-execute`: nothing is rolled back, loud warning printed) |
 | `--live-allowlist` | — | Comma-separated live target allowlist: hosts, *.domains, IPs, CIDRs, filesystem roots |
 | `--live-root` | — | Allowlisted filesystem root for live persistence/credential lanes |
 | `--live-actions` | — | Comma list: session,privesc,credentials,persistence,lateral,c2,evasion |
@@ -775,7 +780,24 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 * **`webripper_diff_scans`**: Computes an attack-surface diff between two historical scans, surfacing new, resolved, or mutated findings.
 * **`dismiss_finding`**: Locally dismisses a finding or rule ID as a known false positive to suppress or downrank it in future audits.
 * **`get_feedback_stats`**: Retrieves statistical telemetry on active local false-positive suppression rules.
+### Agent steering tools (planner / leases / retest / approvals)
+
+* **`get_planner_state`**: Read hypothesis planner state, measured hard HTTP budget and chain execution from a report JSON (`report_path`, `limit`).
+* **`get_task_leases`**: Read leased objective queue state from a report (`report_path`) or live lease DB (`lease_db_path`).
+* **`steer_task_lease`**: Claim/heartbeat/complete/fail/cancel a lease (`lease_db_path`, `item_id`, `action`, `owner`, `reason`).
+* **`retest_findings`**: Replay original proof methods from a report (`report_path`; requires `authorized: true`; `allow_state_changing`, `identity_a_cookie`, `identity_b_cookie`, `identity_a_token`, `identity_b_token` for dual-identity BOLA). Never reports `fixed` without replaying the original proof method — otherwise `inconclusive`.
+* **`get_approval_gates`**: Read approval-gate decisions from a report (`report_path`).
+* **`steer_scan`**: Write tighten-only steering directives (`steering_file`, `budget_requests`, `budget_seconds`, `skip_scanners`, `approval_policy`, `prioritize_families`) consumed by the next scan via `--steering-file`. Steering can only shrink budgets, tighten approvals, skip scanners or prioritise families — it cannot widen scope, grant authorization, or enable execution.
+* `webripper_scan` also accepts `budget_requests`, `budget_discovery_requests`, `budget_seconds` (hard HTTP caps), `ai_proposer`/`ai_endpoint`/`ai_model` (Ollama proposer behind the sanitiser), `chain_executor`/`chain_execute`/`live_allowlist` (stateful chain, dry-run unless execute + authorized + allowlist), and `steering_file`.
+* Steering property reference: report_path, limit, lease_db_path, item_id, action, owner, reason, authorized, allow_state_changing, identity_a_cookie, identity_b_cookie, identity_a_token, identity_b_token, steering_file, budget_requests, budget_discovery_requests, budget_seconds, skip_scanners, approval_policy, prioritize_families, ai_proposer, ai_endpoint, ai_model, chain_executor, chain_execute, live_allowlist.
 * **`list_specialist_lanes`**: Enumerates specialist lanes (provided-data registry, dispatch lanes, gated universal/live lanes) and how each is reached; artifact-path/live-target inputs stay CLI-only.
+
+### Stateful chain executor, hard budgets, retest discipline
+
+* **Chain executor** (`--chain-executor`, dry-run default; `--chain-execute` + `--authorized` + `--live-allowlist`/`--scope-hosts` + state-changing approval + kill switch + audit to run): captures credentials from exposed-file/secrets findings (e.g. `.env`), discovers login forms/JSON login, carries the session/token in memory only, re-crawls authenticated surface, and executes adjacent-ID/admin authz intents. Verdict is `verified` only on executed proof (login + session + authz proof); secrets/session values never appear in report or audit (key names, statuses, hashes only). Confirmed secrets/access findings spawn `credential-reuse` and `authenticated-authz` follow-on hypotheses. Limits: no MFA/CAPTCHA/WebAuthn/complex OAuth-SAML, no sandbox/container isolation, WinRM remains a transport stub.
+* **Hard HTTP budgets** (`--budget-requests`, `--budget-discovery-requests`, `--budget-seconds`): enforced in the HTTP layer before sending, including discovery/crawl; measured usage/denials land in `http_budget` (also in CLI `--json` with `ai_summary` and `chain_execution`). External tools, ZAP and browser capture are disabled while a hard cap is set because subprocess traffic cannot be counted; DNS/port scans are not HTTP and are outside the cap.
+* **Retest** (`retest` subcommand / MCP `retest_findings`): BOLA/IDOR (adjacent-ID and dual-identity, `--identity-a-cookie`/`--identity-b-cookie`/tokens), header-trust and path-normalization findings replay their original proof method. A finding is never `fixed` unless that method was replayed — otherwise `inconclusive`.
+* **AI proposer** (`--ai-proposer`): Ollama proposals pass the existing sanitiser (pending only, priority capped, off-scope/bogus dropped); the model proposes, deterministic validators decide truth.
 
 ---
 

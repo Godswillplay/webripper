@@ -14,7 +14,12 @@ surface differently from hand-written pages:
 * source maps carry the original sources (routes/API calls that
   minification renamed away);
 * templates hint at well-known surface with relative references
-  (``ftp/legal.md``, bare ``security.txt``).
+  (``ftp/legal.md``, bare ``security.txt``);
+* minified locals are single letters reused by every method/class
+  (``let r=this.host+`/walletExploitAddress``` in one service, a
+  constructor param ``r`` in the next): a bare short name is a
+  value being interpolated, never a bundle-wide constant, except
+  as the whole URL argument right after its own assignment.
 
 This module extracts that surface without executing JS.  Everything
 is count/size bounded so a multi-MB minified bundle stays cheap.
@@ -46,8 +51,7 @@ _ASSET_EXTS = (
 _IGNORED_PREFIXES = (
     "/node_modules/", "/__webpack", "/_next/static/", "/static/js/",
     "/static/css/", "/static/img/", "/static/images/", "/static/fonts/",
-    "/images/", "/img/", "/fonts/", "/css/", "/assets/img/",
-    "/assets/images/", "/assets/fonts/",
+    "/images/", "/img/", "/fonts/", "/css/", "/assets/",
 )
 _RELATIVE_API_HEADS = frozenset({
     "rest", "api", "graphql", "auth", "oauth", "oauth2", "rpc",
@@ -64,7 +68,7 @@ _REDIRECT_TO = re.compile(r"""\bredirectTo\s*:\s*['"`]([^'"`]{1,200})['"`]""")
 _CHILDREN = re.compile(r"\bchildren\s*:\s*\[")
 _ASSIGN = re.compile(
     r"(?:^|[;{,\n])\s*"
-    r"(?:(?:const|let|var|private|public|protected|readonly|static|declare)\s+)*"
+    r"((?:(?:const|let|var|private|public|protected|readonly|static|declare)\s+)*)"
     r"((?:this|self)\.[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*)"
     r"(?:\s*:\s*[A-Za-z_$][\w$<>\[\]| ]{0,40})?"
     r"\s*=(?![=>])\s*")
@@ -272,52 +276,113 @@ def _rhs_end(text: str, start: int, limit: int = 500) -> int:
 
 
 def _looks_like_path(path: str) -> bool:
-    if not path or not path.startswith("/") or path.startswith("//"):
+    if not path or not path.startswith("/") or "//" in path:
         return False
     if len(path) < 3 or len(path) > 300:
         return False
-    if any(ch in path for ch in (" ", "\t", "\n", "<", ">", "\\", '"', "'")):
-        return False
     only = path.split("?", 1)[0].split("#", 1)[0]
+    # Vendor bundles carry regex/base64 alphabets ("/UO~O$^/VO$",
+    # "/g,`") that start with a slash but are not paths.
+    if not re.fullmatch(r"/[A-Za-z0-9_\-./{}%~+@:=&]*", only):
+        return False
     low = only.lower()
     if low.startswith(_IGNORED_PREFIXES) or low.endswith(_ASSET_EXTS):
         return False
     if re.fullmatch(r"/\d{4}/\d{1,2}(?:/\d{1,2})?", only):
         return False  # date string, not a route
-    first = only.lstrip("/").split("/", 1)[0]
-    return len(first) >= 2
+    segments = [s for s in only.split("/") if s]
+    if not segments:
+        return False
+    first = segments[0]
+    # "/20", "/403" (route tables keep those), "/{id}": a first
+    # segment with no letter is a fragment, not surface.
+    if len(first) < 2 or not re.search(r"[A-Za-z]", first) \
+            or first.startswith("{") \
+            or (first.startswith(".") and first != ".well-known"):
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
 # Constant propagation: this.host = this.hostServer + "/api/Widgets"
 # ---------------------------------------------------------------------------
 
-# (position, key, value) -- value "" marks an origin/base variable.
-_Assignment = Tuple[int, str, str]
+# (position, key, value, kind) -- value "" marks an origin/base
+# variable; kind is "prop" (this.host, name survives minification)
+# or "var" (plain variable).  The kinds never cross-resolve: a
+# ``this.value = r`` constructor param must not inherit a path
+# constant that some other method stored in a local ``r``.
+_Assignment = Tuple[int, str, str, str]
+
+# A minified local used as the whole URL argument resolves only
+# against an assignment this close before it (its own method).
+_LOCAL_WHOLE_MAX_DIST = 1000
 
 
-def _lookup(assignments: List[_Assignment], key: str,
-            pos: int) -> Optional[str]:
+def _is_minified_name(key: str) -> bool:
+    return len(key) <= 2
+
+
+def _placeholder(key: str) -> str:
+    # ``{t}`` says nothing; minified names normalize to ``{id}``.
+    return "{id}" if _is_minified_name(key) else "{" + key + "}"
+
+
+def _lookup(assignments: List[_Assignment], key: str, pos: int,
+            kind: Optional[str] = None,
+            max_dist: Optional[int] = None) -> Optional[str]:
     """Nearest preceding assignment of key (classes reuse this.host)."""
     best: Optional[str] = None
     best_pos = -1
-    for apos, akey, value in assignments:
-        if akey == key and apos <= pos and apos > best_pos:
+    for apos, akey, value, akind in assignments:
+        if akey == key and apos <= pos and apos > best_pos \
+                and (kind is None or akind in (kind, "both")):
             best, best_pos = value, apos
-    if best is None:  # fall back to the only/first assignment overall
-        for apos, akey, value in assignments:
-            if akey == key:
-                return value
-    return best
+    if best is not None:
+        if max_dist is not None and pos - best_pos > max_dist:
+            return None
+        return best
+    if max_dist is not None:
+        return None
+    # Fall back to the only/first assignment overall.
+    for apos, akey, value, akind in assignments:
+        if akey == key and (kind is None or akind in (kind, "both")):
+            return value
+    return None
+
+
+def _ident_value(expr: str, pos: int,
+                 assignments: List[_Assignment]) -> Optional[str]:
+    """Constant value of an identifier expression, or None.
+
+    Dotted names are properties (``this.host``, ``env.hostServer``)
+    and resolve against property assignments.  Bare descriptive
+    names resolve against plain variables.  Bare minified names
+    (``t``, ``r``, ``id``) never resolve here: in a minified bundle
+    they are per-method locals/params, so the nearest preceding
+    ``let t = <path>`` in an unrelated method is poison, not a
+    constant.  The one exception is a minified local used as the
+    whole URL argument, handled by the caller.
+    """
+    key = expr.split(".")[-1].strip()
+    if "." in expr:
+        return _lookup(assignments, key, pos, kind="prop")
+    if _is_minified_name(key):
+        return None
+    return _lookup(assignments, key, pos, kind="var")
 
 
 def _resolve_expr(expr: str, pos: int,
-                  assignments: List[_Assignment]) -> str:
+                  assignments: List[_Assignment], *,
+                  allow_local_whole: bool = False) -> str:
     """Resolve a URL expression to a path, or "" if not recognizable.
 
     Literals/templates/concatenation join; known variables substitute
     their constant value; unknown leading variables are origin bases
-    and drop out; other unknowns become ``{name}`` placeholders.
+    and drop out; other unknowns become ``{name}`` placeholders
+    (``{id}`` for minified names).  ``allow_local_whole`` is for
+    call sites only: ``http.post(r, body)`` where ``r`` was assigned
+    a URL in the same method a few tokens earlier.
     """
     expr = (expr or "").strip()
     if not expr or len(expr) > 600:
@@ -337,13 +402,13 @@ def _resolve_expr(expr: str, pos: int,
                 inner_expr = m.group(1).strip()
                 if _IDENT.match(inner_expr):
                     key = inner_expr.split(".")[-1].strip()
-                    value = _lookup(assignments, key, pos)
+                    value = _ident_value(inner_expr, pos, assignments)
                     if value is not None:
                         return value
                     if m.start() == 0 and not any(out):
                         leading_keys.append(key)
                         return ""  # leading origin/base variable
-                    return "{" + key + "}"
+                    return _placeholder(key)
                 return "{id}"
 
             resolved = re.sub(r"\$\{([^{}]+)\}", _sub, inner)
@@ -354,7 +419,12 @@ def _resolve_expr(expr: str, pos: int,
             out.append(resolved)
         elif _IDENT.match(part):
             key = part.split(".")[-1].strip()
-            value = _lookup(assignments, key, pos)
+            value = _ident_value(part, pos, assignments)
+            if value is None and allow_local_whole \
+                    and len(parts) == 1 and "." not in part \
+                    and _is_minified_name(key):
+                value = _lookup(assignments, key, pos, kind="var",
+                                max_dist=_LOCAL_WHOLE_MAX_DIST)
             if value is not None:
                 out.append(value)
             elif idx == 0 and len(parts) > 1:
@@ -363,13 +433,14 @@ def _resolve_expr(expr: str, pos: int,
             elif idx == 0 and len(parts) == 1:
                 return ""  # bare unknown variable: not a URL we know
             else:
-                out.append("{" + key + "}")
+                out.append(_placeholder(key))
         else:
             m = re.match(
                 r"(?:encodeURIComponent|String)\s*\(\s*(.+?)\s*\)$",
                 part, re.DOTALL)
             if m and _IDENT.match(m.group(1).strip()):
-                out.append("{" + m.group(1).strip().split(".")[-1] + "}")
+                out.append(_placeholder(
+                    m.group(1).strip().split(".")[-1]))
             else:
                 return ""
     url = "".join(out)
@@ -399,9 +470,12 @@ def _resolve_expr(expr: str, pos: int,
             return ""
     if any(ch in url for ch in (" ", "<", ">", "\\", '"', "'")):
         return ""
-    # whoami${queryParam}: a query-string variable glued to the path
-    # segment is not part of the path.
-    url = re.sub(r"(?<=[A-Za-z0-9])\{(?:query\w*|params?)\}", "", url)
+    # whoami${queryParam} / whoami+queryVar: a query-string variable
+    # glued to the last path segment is not part of the path.  A
+    # placeholder glued before a file extension (order_{id}.pdf)
+    # stays: it is part of the filename.
+    url = re.sub(r"(?<=[A-Za-z0-9])\{[A-Za-z_$][\w$]*\}(?=$|[/?#])",
+                 "", url)
     return url[:300]
 
 
@@ -410,7 +484,7 @@ def _collect_assignments(text: str) -> List[_Assignment]:
     for m in _ASSIGN.finditer(text):
         if len(assignments) >= 4000:
             break
-        name = m.group(1)
+        decl, name = m.group(1), m.group(2)
         key = name.split(".")[-1]
         rhs_start = m.end()
         rhs = text[rhs_start:_rhs_end(text, rhs_start)].strip()
@@ -420,12 +494,27 @@ def _collect_assignments(text: str) -> List[_Assignment]:
         # unless the call is a plain wrapper around a literal.
         if rhs.startswith(("{", "[", "function", "class")) or "=>" in rhs:
             continue
+        # this.host -> prop; let/const/var -> var; a bare descriptive
+        # name is an Angular class field in minified bundles
+        # (``host=this.hostServer+`/api/X```, no ``this.`` on the
+        # declaration) and resolves as both.
+        if "." in name:
+            kind = "prop"
+        elif re.search(r"\b(?:let|const|var)\b", decl):
+            kind = "var"
+        elif decl.strip():
+            kind = "prop"  # TS field modifiers (private/readonly/...)
+        elif _is_minified_name(key):
+            kind = "var"
+        else:
+            kind = "both"
         value = _resolve_expr(rhs, m.start(), assignments)
         if value and _looks_like_path(value.split("?")[0]):
-            assignments.append((m.start(), key, value.split("?")[0]))
+            assignments.append(
+                (m.start(), key, value.split("?")[0], kind))
         elif _BASE_NAME.search(key) and _IDENT.match(rhs):
             # this.hostServer = environment.hostServer -> origin base.
-            assignments.append((m.start(), key, ""))
+            assignments.append((m.start(), key, "", kind))
     return assignments
 
 
@@ -639,8 +728,19 @@ def well_known_candidates(text: str,
             candidates.append(path)
 
     literals = _string_contents(text[:MAX_TEXT_BYTES]) if text else []
+    if text:
+        # Hints also live in template literals
+        # (`${host}/ftp/order_${id}.pdf`): interpolations become
+        # {id} so the directory hint survives, the filename does not.
+        for m in _TEMPLATE_LITERAL.finditer(text[:MAX_TEXT_BYTES]):
+            inner = re.sub(r"\$\{[^{}]*\}", "{id}", m.group(0)[1:-1])
+            literals.append(inner)
+            if len(literals) >= 30000:
+                break
     for literal in literals + list(extra_paths or []):
-        val = literal.strip()
+        # Leading interpolation is the origin/base: {id}/ftp/... and
+        # /{id}/ftp/... both hint at /ftp/.
+        val = re.sub(r"^/?\{id\}(?=/)", "", literal.strip())
         if not val or len(val) > 200 or " " in val:
             continue
         if val.startswith("/.well-known/") or val.startswith(".well-known/"):
@@ -688,7 +788,8 @@ def analyze_bundle(text: str, *, source: str = "") -> BundleSurface:
         args = _split_top(inner, ",")
         if not args:
             continue
-        url = _resolve_expr(args[0], m.start(), assignments)
+        url = _resolve_expr(args[0], m.start(), assignments,
+                            allow_local_whole=True)
         if not url:
             continue
         verb = (m.group("verb") or m.group("plain_verb") or "").upper()
@@ -724,7 +825,7 @@ def analyze_bundle(text: str, *, source: str = "") -> BundleSurface:
 
     paths: Set[str] = set()
     # Constant API bases are surface even when no call uses them bare.
-    for _pos, _key, value in assignments:
+    for _pos, _key, value, _kind in assignments:
         if value and _looks_like_path(value) \
                 and not (value.endswith("/") and value.count("/") == 2):
             paths.add(value)
@@ -768,10 +869,13 @@ def analyze_bundle(text: str, *, source: str = "") -> BundleSurface:
         if base.split("?")[0].count("/") < 2 and not suffix:
             continue  # single-segment fragment of a host+path concat
         key = ident.split(".")[-1]
-        value = _lookup(assignments, key, m.start())
+        value = _ident_value(ident, m.start(), assignments)
         if value is not None and not value:
             continue  # base var: literal already counted on its own
-        candidate = base + (value if value else "{" + key + "}") + suffix
+        if value is None and not suffix and not base.endswith("/"):
+            continue  # "/whoami"+queryVar: glued var is not a segment
+        candidate = base + (value if value
+                            else _placeholder(key)) + suffix
         if _looks_like_path(candidate.split("?")[0]):
             paths.add(candidate.split("?")[0])
     template_paths: List[str] = []
@@ -781,6 +885,12 @@ def analyze_bundle(text: str, *, source: str = "") -> BundleSurface:
             continue
         path = resolved.split("?")[0]
         template_paths.append(path)
+        # Same fragment rule as string literals: host+`/version`
+        # is an operand, not an endpoint on its own.
+        before = content[max(0, m.start() - 8):m.start()].rstrip()
+        after = content[m.end():m.end() + 8].lstrip()
+        if before.endswith("+") or after.startswith("+"):
+            continue
         if _looks_like_path(path):
             paths.add(path)
         if len(paths) >= MAX_ITEMS:

@@ -51,11 +51,14 @@ def test_all_specialist_modules_covered():
     assert set(MODULES) == EXPECTED_MODULES
     assert {c.module for c in PLANTED} == EXPECTED_MODULES
     assert {c.module for c in CLEAN} == EXPECTED_MODULES
-    # every module plants a meaningful number of distinct issues
+    # every module plants a meaningful number of distinct issues;
+    # Wave 6 ratchet: thinnest lanes lifted to >=21, floor is 14
+    floors = {"wireless": 22, "web3": 21, "physical": 26,
+              "iot_ot": 23, "network_ad": 24}
     for module in EXPECTED_MODULES:
         planted = sum(len(c.expected) for c in PLANTED
                       if c.module == module)
-        assert planted >= 4, module
+        assert planted >= floors.get(module, 14), module
 
 
 @pytest.mark.parametrize("module", sorted(EXPECTED_MODULES))
@@ -76,8 +79,15 @@ def test_module_clean_control_false_positives(scores, module):
 def test_groundtruth_totals(scores):
     planted = sum(s.planted for s in scores.values())
     found = sum(s.found for s in scores.values())
-    assert planted >= 408  # Wave 3 measured total
+    assert planted >= 685  # Wave 6 measured total
     assert found == planted, format_report(scores)
+    # Wave 6 trap ratchet: 83 traps, zero trap false positives, and
+    # the previously trap-less lanes now carry >=3 traps each
+    assert sum(s.traps for s in scores.values()) >= 83
+    assert sum(s.trap_findings for s in scores.values()) == 0
+    for module in ("wireless", "physical", "iot_ot", "network_ad",
+                   "web3"):
+        assert scores[module].traps >= 3, module
     report = format_report(scores)
     assert "TOTAL" in report and "100%" in report
 

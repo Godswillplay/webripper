@@ -24,6 +24,12 @@ All notable changes to WebRipper are recorded here. The version below is
   rogue-AP timeline). 31 new checks; catalog 1,462 IDs, GT 632/632
   planted, 0 clean FP, 0 trap FP. Observed tier only; never VERIFIED
   from provided data.
+- Specialist Wave 6 GT ratchet: thinnest lanes deepened (wireless
+  5->22, web3 9->21, physical 10->26, iot_ot 11->23, network_ad
+  12->24 planted; +17 traps, +5 clean controls). GT 685/685 planted,
+  0 clean FP, 0 trap FP (83 traps). Physical detector now recognises
+  underscore key=value forms (`mifare_classic=true`,
+  `osdp_secure_channel=false`, `uid_only_auth=true`).
 
 - Specialist Wave 5: forensics EVTX/binary-artifact parsers + Sigma
   engine subset + cross-source correlation; new `detection_soc`

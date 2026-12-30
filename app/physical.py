@@ -307,7 +307,7 @@ def _access_control_lines(lines: List[Line]) -> List[Finding]:
     findings: List[Finding] = []
     doc = "\n".join(t for _, _, t in lines).lower()
     osdp_lines = [(s, n, t) for s, n, t in lines
-                  if re.search(r"(?i)\bosdp\b", t) and not re.search(
+                  if re.search(r"(?i)\bosdp(?=[\s_:=.,-]|$)", t) and not re.search(
                       r"(?i)osdp\s*(?:[:=]|is)?\s*"
                       r"(?:disabled|off|not used|prohibited)", t)]
     secure_channel_off = re.search(
@@ -366,7 +366,11 @@ def _access_control_lines(lines: List[Line]) -> List[Finding]:
                 "Unencrypted 125 kHz prox credential",
                 "125 kHz prox credentials carry a static, unencrypted ID "
                 "that can be read and cloned at distance.")
-        if re.search(r"(?i)mifare\s+classic", line) and not _negated(line):
+        if re.search(r"(?i)mifare[\s_-]+classic", line) \
+                and not _negated(line) \
+                and not re.search(
+                    r"(?i)mifare[\s_-]+classic\s*[:=]\s*(?:false|no|off)\b",
+                    line):
             add(Severity.HIGH, "physical-mifare-classic",
                 "MIFARE Classic credential",
                 "MIFARE Classic's Crypto1 is broken and cards are "
@@ -380,9 +384,12 @@ def _access_control_lines(lines: List[Line]) -> List[Finding]:
                 "The config indicates default (non-diversified) credential "
                 "keys, so anyone with the well-known keys can read/clone "
                 "badges.")
-        if re.search(r"(?i)\b(?:uid|csn)[- ]only\b|auth\w*\s*(?:[:=]|is)\s*"
+        if re.search(r"(?i)\b(?:uid|csn)[-_ ]only(?=[\s_:=.,-]|$)|auth\w*\s*(?:[:=]|is)\s*"
                      r"(?:uid|csn)\b|serial[- ]number[- ]only", line) \
-                and not _negated(line):
+                and not _negated(line) \
+                and not re.search(
+                    r"(?i)(?:uid|csn)[-_ ]only\w*\s*[:=]\s*"
+                    r"(?:false|no|off)\b", line):
             add(Severity.HIGH, "physical-uid-only-auth",
                 "UID/CSN-only badge authentication",
                 "Accepting the card UID/CSN alone means any card or "

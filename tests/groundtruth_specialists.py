@@ -3377,6 +3377,571 @@ TRAPS.extend([
 
 MODULES = [c.module for c in PLANTED]
 
+# ------------------------------------------------------- Wave 6 GT ratchet
+# Thinnest lanes at base a7e6d9c (616 planted / 27 lanes): wireless 5,
+# web3 9, physical 10, iot_ot 11, network_ad 12 -- the last four also
+# had zero traps.  Each gets a second planted bundle (exact check_ids,
+# expectations written from the planted issues), an extra hardened
+# clean control in a different input shape, and >=3 traps.  Fixtures
+# are mutated variants (different values/spellings/shapes), not copies
+# of the lane-test fixtures, so a miss is a real measured gap.
+
+def _exp(cid, sev=""):
+    return ExpectedIssue(cid, check_ids=(cid,), min_severity=sev,
+                         tier_ceiling="observed")
+
+
+_W6_WIRELESS_BAD = {
+    "configs": {
+        "hostapd.conf": (
+            "interface=wlan1\nssid=BranchNet\nchannel=6\nhw_mode=g\n"
+            "wpa=2\nwpa_key_mgmt=WPA-PSK\nwpa_pairwise=TKIP CCMP\n"
+            "wpa_passphrase=letmein123\nieee80211w=0\n"),
+        "hostapd-transition.conf": (
+            "ssid=MixedMode\nchannel=36\nwpa=2\n"
+            "wpa_key_mgmt=WPA-PSK SAE\nrsn_pairwise=CCMP\n"
+            "wpa_passphrase=correct-horse-battery-staple-42!\n"
+            "ieee80211w=1\n"),
+        "hostapd-eap.conf": (
+            "ssid=CorpEAP\nchannel=36\nwpa=2\nwpa_key_mgmt=WPA-EAP\n"
+            "rsn_pairwise=CCMP\nieee80211w=2\n"
+            "auth_server_addr=10.0.0.9\n"
+            "auth_server_shared_secret=" + "testing" + "123\n"),
+        "wpa_supplicant.conf": (
+            'network={\n    ssid="CorpEAP"\n    key_mgmt=WPA-EAP\n'
+            '    eap=PEAP\n    identity="bob@example.invalid"\n'
+            '    phase2="auth=MSCHAPV2"\n    ieee80211w=2\n}\n'),
+    },
+    "bluetooth_devices": [
+        {"name": "HC-05", "address": "00:11:22:33:44:66", "type": "BLE",
+         "discoverable": True, "connectable": True,
+         "pairing": "just_works", "io_capability": "NoInputNoOutput",
+         "services": [
+             {"uuid": "6e400001-b5a3-f393-e0a9-e50e24dcca9e",
+              "name": "Nordic UART",
+              "characteristics": [
+                  {"uuid": "6e400002-b5a3-f393-e0a9-e50e24dcca9e",
+                   "properties": ["write", "write-without-response"],
+                   "auth_required": False}]},
+             {"uuid": "fe59", "name": "DFU"}]}],
+    "zigbee": {"trust_center_link_key": "5a6967426565416c6c69616e63653039",
+               "permit_join": True, "insecure_rejoin": True},
+    "zwave": {"security": "S0",
+              "network_key": "00000000000000000000000000000000"},
+    "lorawan": {"activation": "ABP", "app_key": "00" * 16,
+                "frame_counter_reset_allowed": True},
+    "thread": {"network_key": "00" * 16, "commissioning_credential": "123456"},
+    "matter": {"setup_pin": "20202021"},
+    "rfid": {"card_type": "MIFARE Classic 1K", "uid_only_auth": True,
+             "ndef_writable": True, "ndef_locked": False},
+}
+_W6_WIRELESS_CLEAN = {
+    "access_points": [
+        {"ssid": "CorpNet-5G", "bssid": "AA:BB:CC:DD:EE:10", "channel": 44,
+         "encryption": "WPA3-SAE", "cipher": "CCMP", "pmf": "required",
+         "wps": False, "signal_dbm": -58}],
+    "bluetooth_devices": [
+        {"name": "CorpSensor-9", "address": "4A:11:22:33:44:99",
+         "type": "BLE", "address_type": "resolvable_private",
+         "discoverable": False, "connectable": True,
+         "pairing": "numeric_comparison", "secure_connections": True,
+         "services": [{"uuid": "180f", "name": "Battery Service",
+                       "characteristics": [
+                           {"uuid": "2a19", "properties": ["read"],
+                            "auth_required": True,
+                            "encryption_required": True}]}]}],
+    "zigbee": {"trust_center_link_key": "9f" * 16, "permit_join": False,
+               "insecure_rejoin": False, "install_codes_required": True,
+               "network_key_rotation": True},
+    "zwave": {"security": "S2_AUTHENTICATED", "network_key": "a1" * 16},
+    "lorawan": {"activation": "OTAA", "app_key": "b2" * 16,
+                "nwk_key": "c3" * 16, "lorawan_version": "1.1"},
+    "thread": {"network_key": "a1" * 16,
+               "commissioning_credential": "correct-horse-42!",
+               "border_router_commissioning": False},
+    "matter": {"setup_pin": "73920415"},
+    "rfid": {"card_type": "MIFARE DESFire EV3", "uid_only_auth": False,
+             "osdp_secure_channel": True, "ndef_writable": False},
+}
+
+_W6_PHYSICAL_BAD = {
+    "access_control": (
+        "reader Dock-2 credential = HID Prox 125kHz unencrypted\n"
+        "reader Lab-3 credential = MIFARE Classic 1K, default keys FFFFFFFFFFFF\n"
+        "reader Lab-4 auth = UID only (CSN)\n"
+        "reader Dock-3 protocol = OSDP, secure channel disabled\n"
+        "door forced alarm = disabled\ntamper alarm = off\n"
+        "offline mode = grant access when controller offline\n"),
+    "usb": ("USB HID devices = allowed (unrestricted)\n"
+            "thunderbolt_security_level = none\n"
+            "kernel DMA protection = off\n"),
+    "bios": ("tpm = disabled\ncsm = enabled\nlegacy boot = enabled\n"),
+    "endpoint": ("auto-login = enabled\nguest account = enabled\n"
+                 "blank passwords allowed = yes\n"),
+}
+_W6_PHYSICAL_CLEAN = {
+    "access_control": (
+        "reader Lobby-1 protocol = OSDP v2, secure channel enabled, AES-128\n"
+        "reader Lobby-1 credential = DESFire EV3, diversified keys\n"
+        "wiegand = disabled\n125kHz prox = not used\n"
+        "MIFARE Classic = prohibited\nanti-passback = enabled (hard)\n"
+        "door forced alarm = enabled\ndoor held alarm = enabled\n"
+        "tamper alarm = enabled\n"
+        "offline mode = deny access when controller offline\n"
+        "authentication = card + PIN\n"),
+    "usb": ("usb mass storage = blocked\n"
+            "usb hid = allowlist only (approved keyboards)\n"
+            "autorun = disabled\nautoplay = disabled\n"
+            "thunderbolt_security_level = user\n"
+            "kernel DMA protection = on\n"
+            "device allowlist = enabled, approved VID:PID list enforced\n"),
+    "bios": ("bios_admin_password=set\nsecure_boot = enabled\n"
+             "secure boot mode = standard, factory keys\n"
+             "boot_order = Internal HDD only\nboot from usb = disabled\n"
+             "pxe boot = disabled\ntpm = enabled, TPM 2.0 ready\n"
+             "csm = disabled\nlegacy boot = disabled\n"
+             "firmware_version = 2.1.0\nbaseline_firmware_version = 2.1.0\n"
+             "chassis intrusion detection = enabled\n"),
+    "disk_encryption": (
+        "Volume C:\n  Protection Status:    Protection On\n"
+        "  Encryption Method:    XTS-AES 256\n"
+        "  Percentage Encrypted: 100%\n"
+        "recovery key escrow = escrowed to directory\n"
+        "bitlocker protector = TPM + PIN\nauto-unlock = disabled\n"
+        "FileVault: On\n"),
+    "endpoint": ("screen_lock_timeout_seconds = 300\n"
+                 "screen lock requires password = yes\n"
+                 "auto-login = disabled\nguest account = disabled\n"
+                 "blank passwords allowed = no\n"),
+}
+
+_W6_IOT_BAD = {
+    "firmware": [
+        {"path": "/etc/dropbear/dropbear_rsa_host_key",
+         "mode": "-rw-r--r--"},
+        {"path": "/usr/sbin/gdbserver", "mode": "-rwxr-xr-x",
+         "owner": "root"}],
+    "configs": {
+        "mosquitto.conf": (
+            "listener 1883 0.0.0.0\nallow_anonymous true\n"
+            "connection bridge1\naddress broker.example.invalid:1883\n"
+            "remote_username bridgeuser\n"
+            "remote_password " + "Bridge" + "SecretValue9\n"
+            "topic # both 0\n"),
+        "bacnet.conf": ("bacnet_enable=1\nbacnet_port=47808\n"
+                        "bbmd_enable=true\n"
+                        "foreign_device_registration=true\n"
+                        "bacnet_sc=false\n"),
+        "s7.conf": ("s7_protection_level=none\nput_get_enable=true\n"
+                    "plc_web_server=true\n"),
+    },
+    "modbus": {
+        "config": {"protocol": "modbus-tcp", "port": 502,
+                   "bind": "0.0.0.0", "authentication": "none",
+                   "tls": False, "function_codes": [3, 6, 16],
+                   "network": {"segmentation": "none",
+                               "internet_facing": True}},
+        "registers": [
+            {"address": 40003, "name": "emergency_stop",
+             "access": "write", "safety_critical": True}]},
+    "ot": {"protocol": "dnp3", "port": 20000,
+           "secure_authentication": False,
+           "controls": ["direct_operate"]},
+    "upnp": ("<?xml version=\"1.0\"?>\n<root><device>\n"
+             "<deviceType>urn:schemas-upnp-org:device:"
+             "InternetGatewayDevice:1</deviceType>\n"
+             "<serviceList><service>\n"
+             "<serviceType>urn:schemas-upnp-org:service:"
+             "WANIPConnection:1</serviceType>\n"
+             "<controlURL>/upnp/control/WANIPConn1</controlURL>\n"
+             "</service></serviceList></device></root>\n"),
+    "passwd": ("root:x:0:0:root:/root:/bin/sh\n"
+               "emptyuser::1002:1002::/home/empty:/bin/sh\n"),
+}
+_W6_IOT_CLEAN = {
+    "firmware": [
+        {"path": "/bin/busybox", "mode": "-rwxr-xr-x", "owner": "root"},
+        {"path": "/etc/ssl/certs/ca.pem", "mode": "-rw-r--r--"},
+        {"path": "/usr/lib/libssl.so.3", "mode": "-rwxr-xr-x"}],
+    "configs": {
+        "device.conf": ("https_enable=1\ntelnet_enable=0\nftp_enable=false\n"
+                        "snmp_version=v3\nsnmp_security_level=authPriv\n"
+                        "firmware_verify_signature=true\n"
+                        "update_url=https://updates.example.invalid/fw.bin\n"),
+        "mosquitto.conf": ("listener 8883\nallow_anonymous false\n"
+                           "password_file /etc/mosquitto/passwd\n"
+                           "acl_file /etc/mosquitto/acl\n"
+                           "cafile /etc/mosquitto/ca.crt\n"
+                           "certfile /etc/mosquitto/server.crt\n"
+                           "keyfile /etc/mosquitto/server.key\n"
+                           "require_certificate true\n")},
+    "modbus": {
+        "config": {"protocol": "modbus-tcp", "port": 802,
+                   "bind": "10.20.0.5",
+                   "authentication": "tls-client-cert", "tls": True,
+                   "function_codes": [3, 4],
+                   "network": {"segmentation": "ot-vlan",
+                               "internet_facing": False}},
+        "registers": [{"address": 40001, "name": "temperature",
+                       "access": "read"}]},
+    "mqtt_topics": ["home/temperature"],
+    "passwd": ("root:x:0:0:root:/root:/bin/sh\n"
+               "operator:x:1003:1003:op:/home/operator:/bin/sh\n"),
+}
+
+_W6_WEB3_BAD = {
+    "Game.sol": """pragma solidity ^0.8.20;
+contract Game {
+    address public owner;
+    address[] public players;
+    mapping(address => uint256) public balances;
+    uint256 public total;
+    function mint(address to, uint256 amt) external {
+        balances[to] += amt;
+        total += amt;
+    }
+    function initialize(address newOwner) external { owner = newOwner; }
+    function upgradeTo(address impl) external { owner = impl; }
+    function pickWinner() external view returns (address) {
+        uint256 r = uint256(keccak256(abi.encodePacked(
+            block.timestamp, blockhash(block.number - 1), msg.sender)));
+        return players[r % players.length];
+    }
+    function timed() external view returns (bool) {
+        return block.timestamp % 2 == 0;
+    }
+}
+""",
+    "Old.sol": """pragma solidity ^0.7.6;
+contract Token {
+    mapping(address => uint256) public balances;
+    uint256 public total;
+    function add(uint256 amt) external {
+        balances[msg.sender] += amt;
+        total = total + amt;
+    }
+}
+""",
+    "deploy.js": (
+        'const mnemonic = "' + " ".join(
+            ["legal", "winner", "thank", "year", "wave", "sausage",
+             "worth", "useful", "legal", "winner", "thank", "yellow"])
+        + '";\nlocalStorage.setItem("mnemonic", mnemonic);\n'),
+    "geth.sh": (
+        'geth --http --http.addr 0.0.0.0 --http.port 8545 '
+        '--http.api eth,net,web3,personal,debug '
+        '--http.corsdomain "*" --allow-insecure-unlock\n'),
+    ".env": "PRIVATE_KEY=0x" + "cd" * 32 + "\n",
+    ".gitignore": "node_modules/\ndist/\n",
+}
+_W6_WEB3_CLEAN = {
+    "Vault.sol": _WEB3_CLEAN["Vault.sol"],
+    "deploy.js": ('const privateKey = process.env.PRIVATE_KEY;\n'
+                  'const signer = await provider.getSigner();\n'),
+    "geth.sh": ('geth --http --http.addr 127.0.0.1 --http.port 8545 '
+                '--http.api eth,net,web3 '
+                '--http.corsdomain "https://app.example.invalid" '
+                '--authrpc.addr 127.0.0.1 '
+                '--authrpc.jwtsecret /run/secrets/jwt.hex\n'),
+    ".env": "RPC_URL=https://rpc.example.invalid\n",
+    ".gitignore": ".env\nnode_modules/\n",
+}
+
+
+def _w6_network_ad_planted():
+    from tests.test_wave1_api_graph import PLANTED_AD
+    return _netad(PLANTED_AD)
+
+
+def _w6_network_ad_clean():
+    return _netad({
+        "hosts": [{"host": "dc01.corp.example",
+                   "smb": {"dialects": ["SMB 3.1.1"],
+                           "signing_required": True,
+                           "encryption_required": True,
+                           "null_session": False, "guest_enabled": False,
+                           "shares": [{"name": "IT", "permissions": [
+                               {"principal": "CORP\\IT-Admins",
+                                "access": "FullControl"}]}]},
+                   "ldap": {"signing_required": True,
+                            "channel_binding": "always",
+                            "anonymous_bind": False,
+                            "simple_bind_cleartext": False}}],
+        "kerberos": {"encryption_types": ["AES128", "AES256"],
+                     "krbtgt_password_age_days": 30,
+                     "accounts": [{"name": "gmsa-sql$", "gmsa": True,
+                                   "spn": ["MSSQLSvc/db.corp.example:1433"],
+                                   "encryption_types": ["AES256"],
+                                   "dont_require_preauth": False}]},
+        "adcs": {
+            "templates": [{"name": "UserAuth", "schema_version": 2,
+                           "enrollee_supplies_subject": False,
+                           "ekus": ["1.3.6.1.5.5.7.3.2"],
+                           "manager_approval": True,
+                           "enrollment_permissions": [
+                               {"principal": "Domain Users",
+                                "rights": ["Enroll"]}]}],
+            "cas": [{"name": "CORP-CA",
+                     "web_enrollment": {
+                         "enabled": True,
+                         "url": "https://ca01.corp.example/certsrv",
+                         "extended_protection": True},
+                     "rpc_enrollment_encryption_required": True,
+                     "manage_ca": ["CORP\\PKI-Admins"],
+                     "manage_certificates": ["CORP\\PKI-Admins"]}],
+            "certificate_mapping": {
+                "strong_certificate_binding_enforcement": 2}},
+    })
+
+
+PLANTED.extend([
+    PlantedCase("wireless", "wave6-config+bt+mesh+rfid",
+                _wireless(_W6_WIRELESS_BAD), tuple(_exp(cid, sev)
+                for cid, sev in (
+                    ("wifi-weak-psk", "HIGH"), ("wifi-tkip", "MEDIUM"),
+                    ("wifi-wpa3-transition-downgrade", "MEDIUM"),
+                    ("wifi-eap-no-ca-validation", "HIGH"),
+                    ("wifi-weak-radius-secret", "HIGH"),
+                    ("bt-gatt-write-no-auth", "HIGH"),
+                    ("bt-uart-service", "MEDIUM"),
+                    ("bt-dfu-service", "HIGH"),
+                    ("bt-just-works-pairing", "MEDIUM"),
+                    ("zigbee-default-trust-center-link-key", "HIGH"),
+                    ("zigbee-permit-join-enabled", "MEDIUM"),
+                    ("zwave-legacy-s0", "MEDIUM"),
+                    ("lorawan-abp-static-session-keys", "MEDIUM"),
+                    ("thread-default-network-key", "HIGH"),
+                    ("matter-default-setup-pin", "HIGH"),
+                    ("rfid-uid-only-auth", "HIGH"),
+                    ("nfc-ndef-writable-unlocked", "MEDIUM"),
+                ))),
+    PlantedCase("physical", "wave6-access+usb+bios+endpoint",
+                _physical(_W6_PHYSICAL_BAD), tuple(_exp(cid, sev)
+                for cid, sev in (
+                    ("physical-prox-125khz", "HIGH"),
+                    ("physical-mifare-classic", "HIGH"),
+                    ("physical-uid-only-auth", "HIGH"),
+                    ("physical-osdp-no-secure-channel", "HIGH"),
+                    ("physical-door-forced-alarm-disabled", "MEDIUM"),
+                    ("physical-tamper-alarm-disabled", "MEDIUM"),
+                    ("physical-offline-grant-access", "HIGH"),
+                    ("physical-usb-hid-allowed", "MEDIUM"),
+                    ("physical-thunderbolt-dma-none", "HIGH"),
+                    ("physical-tpm-disabled", "MEDIUM"),
+                    ("physical-legacy-boot-csm", "MEDIUM"),
+                    ("physical-auto-login-enabled", "HIGH"),
+                    ("physical-guest-account-enabled", "MEDIUM"),
+                ))),
+    # Underscore key=value export forms (the shape _PHYSICAL_CLEAN
+    # itself uses for osdp_secure_channel=true): the false/true forms
+    # must flag exactly like the prose forms above.
+    PlantedCase("physical", "wave6-underscore-kv-forms",
+                _physical("mifare_classic=true\n"
+                          "osdp_secure_channel=false\n"
+                          "uid_only_auth=true\n"),
+                tuple(_exp(cid, "HIGH") for cid in (
+                    "physical-mifare-classic",
+                    "physical-osdp-no-secure-channel",
+                    "physical-uid-only-auth"))),
+    PlantedCase("iot_ot", "wave6-mqtt+modbus+ot+upnp",
+                _iot(_W6_IOT_BAD), tuple(_exp(cid, sev)
+                for cid, sev in (
+                    ("firmware-private-key-file", "HIGH"),
+                    ("firmware-debug-tool", "MEDIUM"),
+                    ("mqtt-anonymous-auth", "HIGH"),
+                    ("mqtt-plaintext-credentials", "HIGH"),
+                    ("bacnet-bbmd-foreign-device", "HIGH"),
+                    ("s7-put-get-enabled", "HIGH"),
+                    ("modbus-safety-register-writable", "HIGH"),
+                    ("modbus-unauthenticated", "HIGH"),
+                    ("ot-internet-exposed", "HIGH"),
+                    ("dnp3-no-secure-auth", "HIGH"),
+                    ("upnp-wanipconnection", "HIGH"),
+                    ("passwd-empty-password", "HIGH"),
+                ))),
+    PlantedCase("web3", "wave6-contract+wallet+rpc",
+                _web3(_W6_WEB3_BAD), tuple(_exp(cid, sev)
+                for cid, sev in (
+                    ("web3-access-control-gap", "HIGH"),
+                    ("web3-unprotected-initialize", "HIGH"),
+                    ("web3-unprotected-upgrade", "HIGH"),
+                    ("web3-weak-randomness", "HIGH"),
+                    ("web3-timestamp-dependence", "MEDIUM"),
+                    ("web3-integer-overflow", "MEDIUM"),
+                    ("web3-hardcoded-mnemonic", "HIGH"),
+                    ("web3-insecure-key-storage", "HIGH"),
+                    ("web3-rpc-open", "HIGH"),
+                    ("web3-rpc-personal-api", "HIGH"),
+                    ("web3-rpc-cors-wildcard", "HIGH"),
+                    ("web3-env-not-gitignored", "HIGH"),
+                ))),
+    PlantedCase("network_ad", "wave6-adcs+attack-path",
+                _w6_network_ad_planted(), tuple(
+                    ExpectedIssue(cid, check_ids=(cid,),
+                                  tier_ceiling=("simulated" if cid in (
+                                      "network_ad.attack_path",
+                                      "network_ad.dcsync_holder",
+                                      "network_ad.shadow_credential_writer")
+                                      else "observed"))
+                    for cid in (
+                        "network_ad.adcs_esc1", "network_ad.adcs_esc2",
+                        "network_ad.adcs_esc3", "network_ad.adcs_esc4",
+                        "network_ad.adcs_esc6", "network_ad.adcs_esc7",
+                        "network_ad.adcs_esc8", "network_ad.adcs_esc9",
+                        "network_ad.adcs_esc11", "network_ad.adcs_esc13",
+                        "network_ad.attack_path",
+                        "network_ad.dcsync_holder",
+                    ))),
+])
+
+CLEAN.extend([
+    CleanCase("wireless", "wave6-mesh+bt-hardened",
+              _wireless(_W6_WIRELESS_CLEAN)),
+    CleanCase("physical", "wave6-bundle-hardened",
+              _physical(_W6_PHYSICAL_CLEAN)),
+    CleanCase("iot_ot", "wave6-bundle-hardened", _iot(_W6_IOT_CLEAN)),
+    CleanCase("web3", "wave6-bundle-hardened", _web3(_W6_WEB3_CLEAN)),
+    CleanCase("network_ad", "wave6-adcs+gmsa-hardened",
+              _w6_network_ad_clean()),
+])
+
+TRAPS.extend([
+    # wireless: looks exposed, is hardened / not configured
+    TrapCase("wireless", "wpa3-hidden-ssid-pmf-required", _wireless({
+        "access_points": [
+            {"ssid": "", "bssid": "AA:BB:CC:DD:EE:20", "channel": 44,
+             "encryption": "WPA3-SAE", "cipher": "CCMP",
+             "pmf": "required", "wps": False, "hidden": True,
+             "signal_dbm": -60}]}),
+        note="hidden SSID is INFO at most; SAE+PMF-required is hardened"),
+    TrapCase("wireless", "wps-state-not-configured", _wireless(
+        "ssid=CorpNet\nchannel=36\nwpa=2\nwpa_key_mgmt=SAE\n"
+        "rsn_pairwise=CCMP\n"
+        "sae_password=correct-horse-battery-staple-42!\n"
+        "ieee80211w=2\nwps_state=1\n"),
+        note="wps_state=1 means not configured, not WPS-enabled"),
+    TrapCase("wireless", "bt-write-characteristic-auth-required",
+             _wireless({"bluetooth_devices": [
+                 {"name": "CorpSensor-9", "address": "00:11:22:33:44:99",
+                  "type": "BLE", "pairing": "numeric_comparison",
+                  "secure_connections": True,
+                  "services": [{"uuid": "180f", "characteristics": [
+                      {"uuid": "2a19", "properties": ["write"],
+                       "auth_required": True,
+                       "encryption_required": True}]}]}]}),
+             note="writable GATT characteristic, but auth+encryption required"),
+    TrapCase("wireless", "zigbee-permit-join-closed-default-key-absent",
+             _wireless({"zigbee": {"permit_join": False,
+                                   "insecure_rejoin": False,
+                                   "install_codes_required": True,
+                                   "network_key_rotation": True}}),
+             note="no key material in export is not a default-key finding"),
+    # physical: weak tech named only to say it is prohibited/disabled
+    TrapCase("physical", "weak-credential-tech-prohibited", _physical(
+        "wiegand = disabled\n125kHz prox = not used\n"
+        "MIFARE Classic = prohibited\n"
+        "reader Lobby-1 protocol = OSDP v2, secure channel enabled\n"
+        "authentication = card + PIN\nanti-passback = enabled\n"),
+        note="prohibited/disabled mentions are policy, not deployment"),
+    TrapCase("physical", "underscore-kv-forms-off", _physical(
+        "mifare_classic=false\nosdp_secure_channel=true\n"
+        "uid_only_auth=false\n"),
+        note="underscore kv forms in their safe state must stay silent"),
+    TrapCase("physical", "bitlocker-tpm-pin-full-xts256", _physical(
+        "[disk_encryption]\nVolume C:\n"
+        "  Protection Status:    Protection On\n"
+        "  Encryption Method:    XTS-AES 256\n"
+        "  Percentage Encrypted: 100%\n"
+        "bitlocker protector = TPM + PIN\nauto-unlock = disabled\n"
+        "recovery key escrow = escrowed to directory\n"),
+        note="TPM+PIN full-volume XTS-256 is the hardened shape"),
+    TrapCase("physical", "usb-hid-allowlist-mass-blocked", _physical(
+        "usb mass storage = blocked\n"
+        "usb hid = allowlist only (approved keyboards)\n"
+        "autorun = disabled\nthunderbolt_security_level = user\n"
+        "kernel DMA protection = on\n"),
+        note="HID present but allowlisted; mass storage blocked"),
+    # iot_ot: dangerous names in comments / hardened protocol shapes
+    TrapCase("iot_ot", "commented-telnetd-https-only", _iot(
+        {"configs": {"rcS": (
+            "#!/bin/sh\n# /usr/sbin/telnetd disabled in hardened build\n"
+            "dropbear -R\nhttps_enable=1\ntelnet_enable=0\n"
+            "firmware_verify_signature=true\n"
+            "update_url=https://updates.example.invalid/fw.bin\n")}}),
+        note="commented-out telnetd must not count as enabled"),
+    TrapCase("iot_ot", "mqtt-tls-anonymous-off-acl-present", _iot(
+        {"configs": {"mosquitto.conf": (
+            "listener 8883\nallow_anonymous false\n"
+            "password_file /etc/mosquitto/passwd\n"
+            "acl_file /etc/mosquitto/acl\n"
+            "cafile /etc/mosquitto/ca.crt\n"
+            "certfile /etc/mosquitto/server.crt\n"
+            "keyfile /etc/mosquitto/server.key\n"
+            "require_certificate true\n")}}),
+        note="8883 TLS listener with auth+ACL is hardened"),
+    TrapCase("iot_ot", "modbus-readonly-registers-tls", _iot(
+        {"modbus": {
+            "config": {"protocol": "modbus-tcp", "port": 802,
+                       "bind": "10.20.0.5",
+                       "authentication": "tls-client-cert", "tls": True,
+                       "function_codes": [3, 4],
+                       "network": {"segmentation": "ot-vlan",
+                                   "internet_facing": False}},
+            "registers": [
+                {"address": 40001, "name": "temperature",
+                 "access": "read"},
+                {"address": 40003, "name": "emergency_stop",
+                 "access": "read", "safety_critical": True}]}}),
+        note="safety register present but read-only over TLS"),
+    # network_ad: expected DC/gMSA/guarded-template shapes
+    TrapCase("network_ad", "gmsa-spn-aes-only", _netad(
+        {"kerberos": {"accounts": [
+            {"name": "gmsa-sql$", "gmsa": True,
+             "spn": ["MSSQLSvc/db.corp.example:1433"],
+             "encryption_types": ["AES256"],
+             "dont_require_preauth": False}]}}),
+        note="gMSA SPN with managed password is not kerberoastable"),
+    TrapCase("network_ad", "dc-unconstrained-delegation-expected",
+             _netad({"kerberos": {"accounts": [
+                 {"name": "dc01$", "type": "computer",
+                  "is_domain_controller": True,
+                  "unconstrained_delegation": True}]}}),
+             note="unconstrained delegation on a DC itself is expected"),
+    TrapCase("network_ad", "adcs-supplies-subject-manager-approval",
+             _netad({"adcs": {"templates": [
+                 {"name": "Guarded", "schema_version": 2,
+                  "enrollee_supplies_subject": True,
+                  "ekus": ["1.3.6.1.5.5.7.3.2"],
+                  "manager_approval": True, "authorized_signatures": 1,
+                  "enrollment_permissions": [
+                      {"principal": "Domain Users",
+                       "rights": ["Enroll"]}]}]}}),
+             note="ESC1 shape neutralised by approval + signatures"),
+    # web3: placeholder / env-sourced key material, localhost RPC
+    TrapCase("web3", "placeholder-and-env-sourced-key", _web3(
+        {"deploy.js": (
+            'const privateKey = process.env.PRIVATE_KEY;\n'
+            'const placeholder = "0x' + "0" * 64 + '";\n'
+            'const example = "your-private-key-here";\n')}),
+        note="env-sourced key + zero placeholder is not hardcoded material"),
+    TrapCase("web3", "rpc-localhost-eth-only", _web3(
+        {"geth.sh": (
+            'geth --http --http.addr 127.0.0.1 --http.port 8545 '
+            '--http.api eth,net,web3 '
+            '--http.corsdomain "https://app.example.invalid"\n')}),
+        note="loopback RPC with eth/net/web3 only is hardened"),
+    TrapCase("web3", "checked-send-and-transfer", _web3(
+        {"Pay.sol": (
+            "pragma solidity ^0.8.20;\ncontract Pay {\n"
+            "  address public owner;\n"
+            "  modifier onlyOwner() { require(msg.sender == owner); _; }\n"
+            "  function pay(address to) external onlyOwner {\n"
+            "    bool sent = payable(to).send(1 ether);\n"
+            "    require(sent, \"failed\");\n  }\n}\n")}),
+        note="send() return checked with require"),
+])
+
+
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""

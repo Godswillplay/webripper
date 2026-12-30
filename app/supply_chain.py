@@ -39,6 +39,23 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from .models import Severity
+from .supply_reachability import (  # noqa: F401  (re-exported lane API)
+    CHECK_DEFS,
+    CHECK_IDS,
+    ImportGraph,
+    RegistryLiveConfig,
+    Wave3Finding,
+    check_lockfile_poisoning,
+    check_metadata,
+    check_registry_snapshot,
+    check_vendored,
+    ingest_sbom,
+    metadata_index,
+    norm_name as _wave3_norm_name,
+    normalize_metadata,
+    run_registry_live,
+    triage_reachability,
+)
 
 # ---------------------------------------------------------------------------
 # Constants & redaction
@@ -426,6 +443,17 @@ class SupplyChainResult:
     sbom_spdx: Dict[str, Any] = field(default_factory=dict)
     registries: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+    # Wave 3: reachability triage records, registry-live rails metadata,
+    # and SBOM/VEX ingest summary (all provided-data, offline by default).
+    reachability: List[Dict[str, Any]] = field(default_factory=list)
+    registry_live: Dict[str, Any] = field(
+        default_factory=lambda: {"enabled": False, "dry_run": True,
+                                 "executed": False, "planned_requests": [],
+                                 "requests_made": 0, "denied": [],
+                                 "errors": [], "checks": []})
+    sbom_ingest: Dict[str, Any] = field(
+        default_factory=lambda: {"documents": 0, "components": 0,
+                                 "vex_statements": 0})
 
     def summary(self) -> Dict[str, Any]:
         by_sev: Dict[str, int] = {}
@@ -446,6 +474,20 @@ class SupplyChainResult:
             "issues_by_kind": dict(sorted(by_kind.items())),
             "vulnerable_dependencies": sum(1 for i in self.issues if i.kind == "vulnerable-dependency"),
             "registries": sorted(set(self.registries)),
+            "checks_catalog": list(CHECK_IDS),
+            "checks_total": len(CHECK_IDS),
+            "reachability": {
+                status: sum(1 for r in self.reachability
+                            if r.get("status") == status)
+                for status in ("reachable", "unreachable", "unknown")},
+            "registry_live": {
+                "enabled": bool(self.registry_live.get("enabled")),
+                "dry_run": bool(self.registry_live.get("dry_run", True)),
+                "requests_made": int(
+                    self.registry_live.get("requests_made") or 0),
+                "denied": list(self.registry_live.get("denied") or []),
+            },
+            "sbom_ingest": dict(self.sbom_ingest),
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -459,6 +501,9 @@ class SupplyChainResult:
             "sbom_spdx": self.sbom_spdx,
             "registries": sorted(set(self.registries)),
             "errors": list(self.errors),
+            "reachability": [dict(r) for r in self.reachability],
+            "registry_live": dict(self.registry_live),
+            "sbom_ingest": dict(self.sbom_ingest),
             "summary": self.summary(),
         }
 
@@ -3030,6 +3075,86 @@ def generate_spdx_sbom(
 
 
 # ---------------------------------------------------------------------------
+# Wave 3 wiring: reachability / provenance / snapshot / SBOM / registry-live
+# ---------------------------------------------------------------------------
+
+_SOURCE_EXTS_W3 = (".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs",
+                   ".cjs", ".go", ".java")
+_SEVERITY_ORDER = [Severity.INFO, Severity.LOW, Severity.MEDIUM,
+                   Severity.HIGH, Severity.CRITICAL]
+
+
+def _shift_severity(sev: Severity, steps: int,
+                    floor: Severity = Severity.INFO) -> Severity:
+    idx = _SEVERITY_ORDER.index(sev) + steps
+    idx = max(_SEVERITY_ORDER.index(floor),
+              min(idx, len(_SEVERITY_ORDER) - 1))
+    return _SEVERITY_ORDER[idx]
+
+
+def _wave3_issue(f: Wave3Finding) -> SupplyChainIssue:
+    meta = {"check_id": f.kind, "lane": "supply_chain", "tier": f.tier}
+    meta.update(f.metadata or {})
+    return SupplyChainIssue(
+        kind=f.kind, title=f.title, description=f.description,
+        severity=Severity(f.severity), confidence=f.confidence,
+        cwe=f.cwe, owasp="A08:2021 Software and Data Integrity Failures",
+        file_path=f.file_path, package=f.package, version=f.version,
+        ecosystem=f.ecosystem, evidence=f.evidence,
+        remediation=f.remediation, source="wave3:provided-data",
+        metadata=meta)
+
+
+def _advisory_functions(advisory_feed) -> Dict[Tuple[str, str, str], List[str]]:
+    """(eco, norm package, vuln id) -> vulnerable function names."""
+    out: Dict[Tuple[str, str, str], List[str]] = {}
+    for adv in advisory_feed or []:
+        if not isinstance(adv, dict):
+            continue
+        funcs = []
+        for key in ("vulnerable_functions", "functions", "symbols",
+                    "vulnerable_symbols"):
+            val = adv.get(key)
+            if isinstance(val, (list, tuple)):
+                funcs.extend(str(v) for v in val if str(v or ""))
+            elif isinstance(val, str) and val:
+                funcs.append(val)
+        if not funcs:
+            continue
+        vuln_id = str(adv.get("id") or adv.get("cve_id") or "")
+        targets = []
+        if isinstance(adv.get("affected"), list):
+            for aff in adv["affected"]:
+                if isinstance(aff, dict) and isinstance(
+                        aff.get("package"), dict):
+                    targets.append((str(aff["package"].get(
+                        "ecosystem") or "").lower(),
+                        str(aff["package"].get("name") or "")))
+        else:
+            targets.append((str(adv.get("ecosystem") or "").lower(),
+                            str(adv.get("package") or "")))
+        for eco, pkg in targets:
+            eco = {"go": "golang", "crates.io": "cargo",
+                   "rubygems": "gem"}.get(eco, eco)
+            out[(eco, _wave3_norm_name(eco, pkg), vuln_id)] = funcs
+            out.setdefault((eco, _wave3_norm_name(eco, pkg), ""), funcs)
+    return out
+
+
+def _is_sbom_file(rel_path: str, content: str) -> bool:
+    base = rel_path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not base.endswith(".json"):
+        return False
+    if any(tok in base for tok in ("sbom", "vex", ".cdx.", ".spdx.",
+                                   "cyclonedx")):
+        return True
+    head = content[:4096]
+    return ('"bomFormat"' in head or '"spdxVersion"' in head
+            or "openvex" in head)
+
+
+
+# ---------------------------------------------------------------------------
 # High-level orchestration
 # ---------------------------------------------------------------------------
 
@@ -3041,10 +3166,27 @@ def analyse_supply_chain_files(
     advisory_feed: Optional[Sequence[Dict[str, Any]]] = None,
     intel_db_path: Optional[str] = None,
     use_intel_db: bool = True,
+    source_files: Optional[Dict[str, str]] = None,
+    package_metadata: Any = None,
+    registry_snapshot: Any = None,
+    baseline_dependencies: Any = None,
+    sbom_documents: Optional[Sequence[Any]] = None,
+    registry_live: Any = None,
 ) -> SupplyChainResult:
-    """Analyze an in-memory mapping of `{relative_path: text_content}`."""
-    if len(files) > _MAX_FILES:
-        files = dict(sorted(files.items())[:_MAX_FILES])
+    """Analyze an in-memory mapping of `{relative_path: text_content}`.
+
+    Wave 3 provided-data inputs (all offline): ``source_files`` (source
+    tree for reachability; auto-collected from ``files`` when omitted),
+    ``package_metadata`` (registry/provenance records),
+    ``registry_snapshot`` (offline public-registry snapshot for
+    typosquat/confusion), ``baseline_dependencies`` (previous lockfile
+    state for poisoning drift), ``sbom_documents`` (CycloneDX/SPDX/VEX
+    dicts or JSON text; auto-detected in ``files``), and
+    ``registry_live`` (``RegistryLiveConfig``/dict; disabled and
+    dry-run by default, fail-closed without allowlist+authorized).
+    """
+    if len(files) > _MAX_FILES * 2:
+        files = dict(sorted(files.items())[:_MAX_FILES * 2])
     result = SupplyChainResult(source_dir=source_label, files_scanned=len(files))
     npmrc_infos: List[Dict[str, Any]] = []
     declared_npm: Dict[str, Tuple[str, str, bool, bool]] = {}
@@ -3132,6 +3274,67 @@ def analyse_supply_chain_files(
                 direct=True, dev=is_dev, optional=is_opt, pinned=bool(re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?", spec)),
             ))
 
+    # --- Wave 3: source tree + SBOM/VEX ingest (before vuln matching) ---
+    collected_source: Dict[str, str] = {}
+    auto_sbom: List[Any] = []
+    for rel_path, content in sorted(files.items()):
+        canon = _canonical_filename(rel_path)
+        if canon in _KNOWN_FILES:
+            continue
+        lower = rel_path.replace("\\", "/").lower()
+        if lower.endswith(_SOURCE_EXTS_W3) or lower.rsplit("/", 1)[-1] == "go.mod":
+            collected_source[rel_path] = content[:512_000]
+        elif _is_sbom_file(rel_path, content):
+            auto_sbom.append(content)
+    if source_files:
+        for rel_path, content in list(source_files.items())[:2000]:
+            collected_source[str(rel_path)] = str(content or "")[:512_000]
+    sbom_docs = list(sbom_documents or []) + auto_sbom
+    ingest = ingest_sbom(sbom_docs) if sbom_docs else None
+    wave3_findings: List[Wave3Finding] = []
+    dep_edges: Dict[Tuple[str, str], Set[Tuple[str, str]]] = {}
+    if ingest is not None:
+        result.errors.extend(ingest.errors)
+        wave3_findings.extend(ingest.findings)
+        dep_edges = {k: set(v) for k, v in ingest.edges.items()}
+        existing = {(d.ecosystem.lower(),
+                     _wave3_norm_name(d.ecosystem, d.name), d.version): d
+                    for d in result.dependencies}
+        for comp in ingest.components:
+            key = (comp["ecosystem"],
+                   _wave3_norm_name(comp["ecosystem"], comp["name"]),
+                   comp.get("version") or "")
+            if key in existing:
+                dep = existing[key]
+                if not dep.hashes and comp.get("hashes"):
+                    dep.hashes = list(comp["hashes"])
+                if not dep.group and comp.get("group"):
+                    dep.group = comp["group"]
+                continue
+            dep = Dependency(
+                name=comp["name"], version=comp.get("version") or "",
+                ecosystem=comp["ecosystem"],
+                source_file=comp.get("source_file") or "sbom",
+                group=comp.get("group") or "",
+                purl=comp.get("purl") or "",
+                hashes=list(comp.get("hashes") or []),
+                extra={"sbom_ingest": True})
+            result.dependencies.append(dep)
+            existing[key] = dep
+        result.sbom_ingest = {
+            "documents": ingest.documents,
+            "components": len(ingest.components),
+            "vex_statements": len(ingest.vex),
+        }
+    # Dependency graph edges from lockfile dependency lists too.
+    for dep in result.dependencies:
+        for child in dep.dependencies or []:
+            dep_edges.setdefault(
+                (dep.ecosystem.lower(),
+                 _wave3_norm_name(dep.ecosystem, dep.name)), set()).add(
+                (dep.ecosystem.lower(),
+                 _wave3_norm_name(dep.ecosystem, child)))
+
     _check_npm_dependency_confusion(result.issues, npmrc_infos, result.dependencies, declared_npm, registries)
     _check_manifest_lockfile_drift(result.issues, declared_npm, locked_npm, npm_manifest_file)
     if registry_catalog:
@@ -3144,6 +3347,166 @@ def analyse_supply_chain_files(
         use_intel_db=use_intel_db,
     )
     result.issues.extend(vuln_issues)
+
+    # --- Wave 3: VEX, reachability, provenance, snapshot, live rails ---
+    metadata_records = normalize_metadata(package_metadata) \
+        if package_metadata else []
+    metadata_by_key = metadata_index(metadata_records)
+    deps_by_key: Dict[Tuple[str, str], List[Dependency]] = {}
+    for dep in result.dependencies:
+        deps_by_key.setdefault(
+            (dep.ecosystem.lower(),
+             _wave3_norm_name(dep.ecosystem, dep.name)), []).append(dep)
+
+    if ingest is not None:
+        known_vulns = {(i.vuln_id, i.ecosystem.lower(),
+                        _wave3_norm_name(i.ecosystem, i.package))
+                       for i in vuln_issues}
+        for declared in ingest.declared_vulns:
+            dkey = (declared["vuln_id"], declared["ecosystem"],
+                    _wave3_norm_name(declared["ecosystem"],
+                                     declared["package"]))
+            if dkey not in known_vulns and declared["package"]:
+                wave3_findings.append(Wave3Finding(
+                    kind="supply_chain.sbom_vulnerable_component",
+                    title="SBOM/VEX declares a vulnerable component",
+                    description=f"SBOM declares {declared['vuln_id']} "
+                                f"affecting {declared['package']}.",
+                    severity="MEDIUM", cwe="CWE-1104",
+                    file_path=declared.get("source_file") or "sbom",
+                    package=declared["package"],
+                    ecosystem=declared["ecosystem"],
+                    evidence=declared["vuln_id"], tier="simulated",
+                    remediation="Upgrade the affected component or "
+                                "record a justified VEX statement."))
+        for stmt in ingest.vex:
+            status = str(stmt.get("status") or "").lower()
+            justified = bool(stmt.get("justification")
+                             or stmt.get("impact_statement"))
+            matched = [i for i in vuln_issues
+                       if (not stmt.get("vuln_id")
+                           or i.vuln_id == stmt["vuln_id"]
+                           or stmt["vuln_id"] in (i.aliases or []))
+                       and _wave3_norm_name(i.ecosystem, i.package)
+                       == _wave3_norm_name(stmt.get("ecosystem")
+                                           or i.ecosystem,
+                                           stmt.get("package") or "")]
+            if status in ("not_affected", "false_positive"):
+                if not justified:
+                    wave3_findings.append(Wave3Finding(
+                        kind="supply_chain.vex_not_affected_unjustified",
+                        title="VEX not_affected without justification",
+                        description=f"VEX claims {stmt.get('package')} "
+                                    f"is not affected by "
+                                    f"{stmt.get('vuln_id') or 'a vuln'} "
+                                    "without justification/impact "
+                                    "statement; not applied.",
+                        severity="MEDIUM", cwe="CWE-1104",
+                        file_path=stmt.get("source_file") or "vex",
+                        package=str(stmt.get("package") or ""),
+                        ecosystem=str(stmt.get("ecosystem") or ""),
+                        evidence=str(stmt.get("vuln_id") or ""),
+                        tier="simulated",
+                        remediation="Add a justification/impact "
+                                    "statement or treat as applicable."))
+                else:
+                    for issue in matched:
+                        issue.severity = _shift_severity(
+                            issue.severity, -1, floor=Severity.LOW)
+                        issue.metadata["vex"] = {
+                            "status": "not_affected",
+                            "justification": stmt.get("justification"),
+                            "impact_statement":
+                                stmt.get("impact_statement")}
+            elif status == "affected":
+                for issue in matched:
+                    issue.metadata["vex"] = {"status": "affected"}
+
+    vuln_dicts = []
+    func_map = _advisory_functions(advisory_feed)
+    for issue in vuln_issues:
+        eco = issue.ecosystem.lower()
+        norm = _wave3_norm_name(eco, issue.package)
+        funcs = func_map.get((eco, norm, issue.vuln_id)) \
+            or func_map.get((eco, norm, "")) or []
+        rec_meta = metadata_by_key.get((eco, norm)) or {}
+        if not funcs and rec_meta.get("vulnerable_functions"):
+            funcs = [str(f) for f in rec_meta["vulnerable_functions"]]
+        vuln_dicts.append({"ecosystem": eco, "package": issue.package,
+                           "version": issue.version,
+                           "vuln_id": issue.vuln_id, "functions": funcs})
+
+    if collected_source and vuln_issues:
+        graph = ImportGraph(collected_source)
+        records = triage_reachability(graph, vuln_dicts,
+                                      result.dependencies,
+                                      metadata_by_key, dep_edges)
+        result.reachability = records
+        for issue, rec in zip(vuln_issues, records):
+            issue.metadata["reachability"] = rec
+            chain = " -> ".join(rec.get("chain") or [])
+            if rec["status"] == "reachable":
+                issue.severity = _shift_severity(issue.severity, 1)
+                issue.confidence = "LIKELY"
+                kind = "supply_chain.vuln_reachable"
+                sev = issue.severity.value
+            elif rec["status"] == "unreachable":
+                issue.severity = _shift_severity(
+                    issue.severity, -2, floor=Severity.LOW)
+                kind = "supply_chain.vuln_unreachable_downgraded"
+                sev = "LOW"
+            else:
+                kind = "supply_chain.vuln_reachability_unknown"
+                sev = "INFO"
+            wave3_findings.append(Wave3Finding(
+                kind=kind,
+                title=f"{issue.vuln_id or 'Vulnerability'} in "
+                      f"{issue.package}: {rec['status']}",
+                description=f"Reachability triage for "
+                            f"{issue.package}@{issue.version}: "
+                            f"{rec['reason']}. The vulnerability "
+                            "finding is retained"
+                            + (" and escalated." if rec["status"]
+                               == "reachable" else
+                               " and downgraded." if rec["status"]
+                               == "unreachable" else " unchanged."),
+                severity=sev, confidence="POSSIBLE", cwe="CWE-1104",
+                file_path=issue.file_path, package=issue.package,
+                version=issue.version, ecosystem=issue.ecosystem,
+                evidence=chain[:400] or rec["reason"],
+                remediation="Upgrade the dependency; prioritise "
+                            "reachable findings.",
+                tier="simulated",
+                metadata={"reachability": rec,
+                          "vuln_id": issue.vuln_id}))
+
+    if metadata_records:
+        wave3_findings.extend(check_metadata(metadata_records,
+                                             deps_by_key))
+    if baseline_dependencies or metadata_records:
+        wave3_findings.extend(check_lockfile_poisoning(
+            result.dependencies, baseline_dependencies, metadata_by_key))
+    if registry_snapshot:
+        wave3_findings.extend(check_registry_snapshot(
+            result.dependencies, registry_snapshot, metadata_by_key))
+    if collected_source:
+        wave3_findings.extend(check_vendored(
+            collected_source, vuln_dicts, result.dependencies,
+            metadata_by_key))
+    if registry_live is not None:
+        live_findings, live_meta = run_registry_live(
+            result.dependencies, metadata_by_key, registry_live)
+        wave3_findings.extend(live_findings)
+        result.registry_live = live_meta
+
+    seen_wave3: Set[Tuple[str, str, str, str, str]] = set()
+    for finding in wave3_findings:
+        sig = (finding.kind, finding.package, finding.version,
+               finding.file_path, finding.evidence)
+        if sig in seen_wave3:
+            continue
+        seen_wave3.add(sig)
+        result.issues.append(_wave3_issue(finding))
     result.registries = sorted(registries)
 
     result.sbom_cyclonedx = generate_cyclonedx_sbom(
@@ -3167,8 +3530,15 @@ def analyse_supply_chain(
     advisory_feed: Optional[Sequence[Dict[str, Any]]] = None,
     intel_db_path: Optional[str] = None,
     use_intel_db: bool = True,
+    source_files: Optional[Dict[str, str]] = None,
+    package_metadata: Any = None,
+    registry_snapshot: Any = None,
+    baseline_dependencies: Any = None,
+    sbom_documents: Optional[Sequence[Any]] = None,
+    registry_live: Any = None,
 ) -> SupplyChainResult:
-    """Scan a local directory of manifests/lockfiles/package configs offline."""
+    """Scan a local directory offline (manifests/lockfiles plus, for
+    Wave 3 reachability/SBOM ingest, bounded source and SBOM files)."""
     root = Path(source_dir or "").expanduser()
     if not root.exists():
         res = SupplyChainResult(source_dir=str(root))
@@ -3182,18 +3552,29 @@ def analyse_supply_chain(
     else:
         candidates = []
         base = root
+        source_count = 0
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            # vendor/third_party stay walkable (bounded) so vendored
+            # copies are visible; other heavy dirs remain skipped.
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_DIRS or d in ("vendor", "third_party"))
             for fn in sorted(filenames):
+                lower = fn.lower()
                 if _canonical_filename(fn) in _KNOWN_FILES:
-                    candidates.append(Path(dirpath) / fn)
-                    if len(candidates) >= _MAX_FILES:
-                        break
-            if len(candidates) >= _MAX_FILES:
+                    if len(candidates) < _MAX_FILES:
+                        candidates.append(Path(dirpath) / fn)
+                elif lower.endswith(_SOURCE_EXTS_W3) or lower == "go.mod" \
+                        or any(tok in lower for tok in
+                               ("sbom", "vex", ".cdx.", ".spdx.")):
+                    if source_count < _MAX_FILES:
+                        candidates.append(Path(dirpath) / fn)
+                        source_count += 1
+            if len(candidates) >= _MAX_FILES * 2:
                 dirnames[:] = []
                 break
 
-    for path in candidates[:_MAX_FILES]:
+    for path in candidates[:_MAX_FILES * 2]:
         try:
             if path.stat().st_size > _MAX_FILE_BYTES:
                 continue
@@ -3213,6 +3594,12 @@ def analyse_supply_chain(
         source_label=str(root),
         registry_catalog=registry_catalog,
         advisory_feed=advisory_feed,
+        source_files=source_files,
+        package_metadata=package_metadata,
+        registry_snapshot=registry_snapshot,
+        baseline_dependencies=baseline_dependencies,
+        sbom_documents=sbom_documents,
+        registry_live=registry_live,
         intel_db_path=intel_db_path,
         use_intel_db=use_intel_db,
     )

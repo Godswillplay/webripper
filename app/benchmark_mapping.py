@@ -70,11 +70,23 @@ _PREFIX_FRAMEWORKS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+_MAX_ID_CHARS = 512
+
+
+def _bounded_text(value: Any) -> str:
+    """Coerce to a bounded string; wrong types / huge inputs stay cheap
+    (the keyword rules below run ~60 regexes over this text)."""
+    if not isinstance(value, str):
+        return ""
+    return value[:_MAX_ID_CHARS]
+
+
 def benchmark_for(check_id: str, lane: str) -> str:
+    check_id = _bounded_text(check_id)
     for prefix, framework in _PREFIX_FRAMEWORKS:
         if check_id.startswith(prefix):
             return framework
-    return "; ".join(LANE_FRAMEWORKS.get(lane, ("CWE",)))
+    return "; ".join(LANE_FRAMEWORKS.get(_bounded_text(lane), ("CWE",)))
 
 
 # Ordered keyword rules: first match wins.  Patterns match the
@@ -154,13 +166,13 @@ _ATTACK_RULES: List[Tuple[str, str]] = [
 
 
 def _normalise(check_id: str, title: str) -> str:
-    text = f"{check_id} {title}".lower()
+    text = f"{_bounded_text(check_id)} {_bounded_text(title)}".lower()
     return re.sub(r"[-._/]+", " ", text)
 
 
 def cwe_for(check_id: str, lane: str, title: str, seed_cwe: str = "") -> str:
-    if seed_cwe:
-        return seed_cwe
+    if seed_cwe and isinstance(seed_cwe, str):
+        return seed_cwe[:32]
     text = _normalise(check_id, title)
     for pattern, cwe in _CWE_RULES:
         if re.search(pattern, text):

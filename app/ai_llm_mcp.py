@@ -51,6 +51,7 @@ MAX_FINDINGS = 1000
 MAX_PER_CHECK = 100
 MAX_WALK_DIRS = 5000
 MAX_NODES = 50_000
+MAX_DEPTH = 64
 EVIDENCE_CHARS = 400
 
 CATEGORY = "ai_llm_mcp"
@@ -308,7 +309,10 @@ def _as_bool(value: Any) -> Optional[bool]:
 def _is_placeholder(value: Any) -> bool:
     if value is None:
         return True
-    return bool(_PLACEHOLDER_RE.match(str(value).strip()))
+    try:
+        return bool(_PLACEHOLDER_RE.match(str(value).strip()))
+    except (ValueError, RecursionError):
+        return False
 
 
 def _is_loopback(url: str) -> bool:
@@ -507,9 +511,9 @@ def _check_text_for_injection(text: str, collector: _Collector, source: str,
 
 
 def _analyze_dict(obj: Dict[str, Any], collector: _Collector, source: str,
-                  state: Dict[str, int]) -> None:
+                  state: Dict[str, int], _depth: int = 0) -> None:
     state["nodes"] += 1
-    if state["nodes"] > MAX_NODES:
+    if state["nodes"] > MAX_NODES or _depth > MAX_DEPTH:
         collector.truncated = True
         return
 
@@ -528,7 +532,16 @@ def _analyze_dict(obj: Dict[str, Any], collector: _Collector, source: str,
                 _check_mcp_server_entry(str(sname), scfg, collector, source)
 
     # 3. Reuse LLMAppScanner._inspect_rag_payload for RAG secret/metadata/system_prompt
-    rag_info = LLMAppScanner._inspect_rag_payload(obj)
+    if _depth == 0:
+        try:
+            rag_info = LLMAppScanner._inspect_rag_payload(obj)
+        except RecursionError:
+            collector.truncated = True
+            rag_info = {"secrets": [], "internal_metadata": [],
+                        "internal_paths": [], "system_prompt_fields": []}
+    else:
+        rag_info = {"secrets": [], "internal_metadata": [],
+                    "internal_paths": [], "system_prompt_fields": []}
     if rag_info["secrets"]:
         types = sorted({s["type"] for s in rag_info["secrets"]})
         previews = [f"{s['type']}@{s['path']}:{s['preview']}" for s in rag_info["secrets"][:5]]
@@ -643,7 +656,7 @@ def _analyze_dict(obj: Dict[str, Any], collector: _Collector, source: str,
         if k in ("tools", "mcpServers", "mcp_servers", "messages"):
             continue
         if isinstance(v, dict):
-            _analyze_dict(v, collector, source, state)
+            _analyze_dict(v, collector, source, state, _depth + 1)
 
 
 def _walk_paths(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -696,7 +709,7 @@ def analyze_ai_llm_mcp(data: Any, *, source: str = "") -> ScanResult:
         if source.lower().endswith(".json") or data.lstrip().startswith(("{", "[")):
             try:
                 parsed = json.loads(data)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 errors.append(f"{source or 'input'}: invalid JSON ({exc})")
                 parsed = None
         if isinstance(parsed, dict):

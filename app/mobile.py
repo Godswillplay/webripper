@@ -177,14 +177,23 @@ _RE_FIREBASE_DB_URL = re.compile(
 _MOBILE_CODE_INDICATORS: List[Tuple[str, re.Pattern[str], Severity, str, str]] = [
     (
         "trust-all-hostname",
-        re.compile(r"\b(?:ALLOW_ALL_HOSTNAME_VERIFIER|AllowAllHostnameVerifier)\b"),
+        re.compile(
+            r"\b(?:ALLOW_ALL_HOSTNAME_VERIFIER|AllowAllHostnameVerifier)\b"
+            r"|\bHostnameVerifier\b[^=\n]*=\s*\([^)]*\)\s*->\s*true\b"
+            r"|\bboolean\s+verify\s*\([^)]*\)\s*(?:throws[^{]*)?"
+            r"\{\s*return\s+true\s*;\s*\}"),
         Severity.HIGH,
         "TLS hostname verification disabled (ALLOW_ALL_HOSTNAME_VERIFIER)",
         "CWE-297",
     ),
     (
         "trust-all-manager",
-        re.compile(r"\b(?:TrustAllManager|TrustAllCerts|TrustAllX509TrustManager|NullHostnameVerifier|UnsafeSSLContext)\b"),
+        re.compile(
+            r"\b(?:TrustAllManager|TrustAllCerts|TrustAllX509TrustManager|"
+            r"NullHostnameVerifier|UnsafeSSLContext)\b"
+            # Empty trust-manager callbacks accept every certificate.
+            r"|\bcheck(?:Server|Client)Trusted\s*\([^)]*\)\s*"
+            r"(?:throws[^{]*)?\{\s*\}"),
         Severity.HIGH,
         "Permissive TLS trust manager indicator",
         "CWE-295",
@@ -759,6 +768,25 @@ def _attr(elem: ET.Element, name: str) -> Optional[str]:
     return elem.attrib.get(f"{_ANDROID_ATTR}{name}") or elem.attrib.get(name)
 
 
+def _is_verified_applink_component(elem: ET.Element) -> bool:
+    """Exported activity whose only intent surface is verified https
+    App Links (autoVerify) -- exported by design, domain-verified."""
+    filters = elem.findall("intent-filter")
+    if not filters:
+        return False
+    saw_verified = False
+    for ifilter in filters:
+        auto_verify = _bool_attr(_attr(ifilter, "autoVerify")) is True
+        for data_el in ifilter.findall("data"):
+            scheme = (_attr(data_el, "scheme") or "").strip().lower()
+            host = (_attr(data_el, "host") or "").strip()
+            if scheme != "https" or not host or host.startswith("*.") \
+                    or not auto_verify:
+                return False
+            saw_verified = True
+    return saw_verified
+
+
 def _is_launcher_component(elem: ET.Element) -> bool:
     for ifilter in elem.findall("intent-filter"):
         actions = {_attr(a, "name") for a in ifilter.findall("action")}
@@ -978,7 +1006,8 @@ def _analyze_android_manifest(root: ET.Element, rel_path: str, res: MobileAnalys
                     "permission": perm or "",
                 }
                 res.exported_components.append(rec)
-                if not has_perm and not _is_launcher_component(comp):
+                if not has_perm and not _is_launcher_component(comp) \
+                        and not _is_verified_applink_component(comp):
                     sev = Severity.HIGH if comp_type in ("provider", "service", "receiver") else Severity.MEDIUM
                     reason = "explicitly exported" if exp_attr is True else "implicitly exported (intent-filter on targetSdk < 31)"
                     res.add_finding(

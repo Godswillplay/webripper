@@ -46,7 +46,7 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("cloud", "D3", 15, 4, ("graph", "live"),
        "CIEM effective-permission/path analysis plus authorized live "
        "anonymous-exposure checks; GT still thin for the lane's size."),
-    _d("mobile", "D2.5", 14, 4, ("live",),
+    _d("mobile", "D2.5", 57, 7, ("live",),
        "APK/IPA + DEX/bundle/SDK inventory and live app-link checks; "
        "no bytecode taint or dynamic lane."),
     _d("supply_chain", "D3", 15, 1, ("graph", "intel"),
@@ -74,7 +74,7 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "Wi-Fi/BLE/Zigbee/Z-Wave survey and config analysis plus "
        "pcap/pcapng correlation (deauth, evil-twin, PMF, probe "
        "leakage), passive only by design; no live capture."),
-    _d("osint_defense", "D2.5", 14, 1, ("live",),
+    _d("osint_defense", "D2.5", 58, 4, ("live",),
        "Phishing-kit/lookalike/email-auth analysis plus authorized "
        "live DNS/CT checks; defensive only, nothing generated."),
     _d("physical", "D2.5", 54, 7, ("correlation",),
@@ -92,7 +92,7 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("database", "D2.5", 22, 4, ("graph",),
        "Multi-engine posture plus privilege-graph paths/choke points, "
        "RLS/masking/audit/TDE gaps; never connects to a database."),
-    _d("email_security", "D2.5", 14, 4, ("live",),
+    _d("email_security", "D2.5", 57, 7, ("live",),
        "Mail/chat config, header forensics and BEC heuristics plus "
        "authorized live DNS/SMTP banner checks; never sends mail."),
     _d("identity_sso", "D2.5", 45, 3, (),
@@ -113,9 +113,9 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("iac", "D2.5", 16, 1, (),
        "Terraform/CFN/ARM/Pulumi/Ansible analysis; smallest catalog "
        "of the newer lanes, no plan/state graph depth yet."),
-    _d("sast_whitebox", "D3", 14, 1, ("taint",),
+    _d("sast_whitebox", "D3", 45, 4, ("taint",),
        "Multi-language AST/taint source-to-sink analysis with "
-       "sanitizer awareness; POSSIBLE ceiling, thin GT."),
+       "sanitizer awareness; POSSIBLE ceiling."),
     _d("network_infra", "D3", 32, 4, ("sim", "graph"),
        "Reachability simulation (ordered ACL evaluation), multi-hop "
        "pivot/choke-point graph and segmentation checks on exports."),

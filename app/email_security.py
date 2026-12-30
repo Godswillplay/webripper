@@ -214,13 +214,15 @@ _ON = r"(?:enabled|on|true|yes|allowed|required|1)"
 
 
 def _key_off(line: str, key_pattern: str) -> bool:
+    # (?:...) so alternations in key_pattern bind to the value suffix;
+    # without it "a|b = false" matched the bare key "a".
     return bool(re.search(
-        rf"(?i){key_pattern}\s*(?:[:=]|is|was)?\s*{_OFF}\b", line))
+        rf"(?i)(?:{key_pattern})\s*(?:[:=]|is|was)?\s*{_OFF}\b", line))
 
 
 def _key_on(line: str, key_pattern: str) -> bool:
     return bool(re.search(
-        rf"(?i){key_pattern}\s*(?:[:=]|is|was)?\s*{_ON}\b", line))
+        rf"(?i)(?:{key_pattern})\s*(?:[:=]|is|was)?\s*{_ON}\b", line))
 
 
 def _value_after(line: str) -> str:
@@ -420,7 +422,11 @@ def analyze_mail_server_config(data: Any, *, source: str = "provided"
             "). Offer AUTH only after STARTTLS (smtpd_tls_auth_only=yes, "
             "disable_plaintext_auth=yes).",
             evidence="; ".join(reasons), reasons=reasons)
-    if cleartext_ports:
+    structured_cleartext = any(
+        _key_on(line, r"(?:imap|pop3)[_ -]?cleartext|"
+                      r"cleartext[_ -]?(?:imap|pop3|mailbox)")
+        for _, _, line in lines)
+    if cleartext_ports or structured_cleartext:
         add(Severity.MEDIUM, "mail-cleartext-mailbox-protocol",
             "Cleartext IMAP/POP3 with plaintext auth in provided config",
             "Mailbox access on 143/110 without TLS exposes credentials "
@@ -446,8 +452,8 @@ def analyze_mail_server_config(data: Any, *, source: str = "provided"
             evidence="enabled: " + ", ".join(which), commands=which)
 
     # --- banner version disclosure
-    if re.search(r"(?i)smtpd_banner\s*[:=][^\n]*(\$mail_version|\d+\.\d+)",
-                 doc):
+    if re.search(r"(?i)(?:smtpd_banner|banner)\s*[:=][^\n]*"
+                 r"(\$mail_version|\d+\.\d+)", doc):
         add(Severity.LOW, "mail-banner-version-disclosure",
             "SMTP banner discloses server version in provided config",
             "Version banners help attackers match known vulnerabilities; "
@@ -1187,8 +1193,12 @@ def analyze_chat_config(data: Any, *, source: str = "provided"
             "links as public. Links redacted here.",
             evidence=f"invite-links={invite_count}", count=invite_count,
             confidence="POSSIBLE", heuristic=True)
-    if re.search(r"(?i)@everyone[^\n]{0,40}(?:true|enabled|allowed|yes)",
-                 doc):
+    everyone_on = bool(re.search(
+        r"(?i)@everyone[^\n]{0,40}(?:true|enabled|allowed|yes)", doc)) or \
+        any(_key_on(line, r"(?:allow[_ -]?)?everyone[_ -]?mention|"
+                          r"mention[_ -]?everyone")
+            for _, _, line in lines)
+    if everyone_on:
         add(Severity.LOW, "chat-everyone-mention",
             "@everyone mention allowed in provided chat config",
             "Unrestricted @everyone mentions enable spam/phishing "
@@ -1226,9 +1236,14 @@ def analyze_chat_config(data: Any, *, source: str = "provided"
     for entry in _iter_dicts(data, [MAX_FLATTEN_NODES]):
         text = str(entry.get("text") or entry.get("message") or
                    entry.get("content") or "")
-        if text and re.search(
-                r"(?i)\b(password|passwd|api[_-]?key|secret)\s*[:=]\s*\S+",
-                text):
+        m = re.search(
+            r"(?i)\b(password|passwd|api[_-]?key|secret)\s*"
+            r"(?:[:=]|\bis\b)\s*(\S+)", text) if text else None
+        # "password is required/expired/..." is policy prose, not a value.
+        if m and m.group(2).strip(".,;!?'\"").lower() not in (
+                "required", "expired", "reset", "policy", "protected",
+                "enabled", "disabled", "changed", "unknown", "redacted",
+                "set", "not", "the", "a", "an"):
             secret_messages += 1
     if secret_messages:
         add(Severity.MEDIUM, "chat-sensitive-data-in-messages",

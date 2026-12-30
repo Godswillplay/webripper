@@ -54,7 +54,10 @@ def test_all_specialist_modules_covered():
     # every module plants a meaningful number of distinct issues;
     # Wave 6 ratchet: thinnest lanes lifted to >=21, floor is 14
     floors = {"wireless": 27, "web3": 21, "physical": 54,
-              "iot_ot": 34, "network_ad": 24, "voip_uc": 34}
+              "iot_ot": 34, "network_ad": 24, "voip_uc": 34,
+              # Wave 7 GT lift: thinnest lanes 14 -> >=45 each
+              "mobile": 57, "osint_defense": 58,
+              "email_security": 57, "sast_whitebox": 45}
     for module in EXPECTED_MODULES:
         planted = sum(len(c.expected) for c in PLANTED
                       if c.module == module)
@@ -79,14 +82,14 @@ def test_module_clean_control_false_positives(scores, module):
 def test_groundtruth_totals(scores):
     planted = sum(s.planted for s in scores.values())
     found = sum(s.found for s in scores.values())
-    assert planted >= 763  # Wave 6 merged measured total
+    assert planted >= 924  # Wave 7 GT-lift measured total
     assert found == planted, format_report(scores)
-    # Wave 6 merged trap ratchet: 91 traps, zero trap false positives, and
-    # the previously trap-less lanes now carry >=3 traps each
-    assert sum(s.traps for s in scores.values()) >= 91
+    # Wave 7 trap ratchet: 103 traps, zero trap false positives
+    assert sum(s.traps for s in scores.values()) >= 103
     assert sum(s.trap_findings for s in scores.values()) == 0
     for module in ("wireless", "physical", "iot_ot", "network_ad",
-                   "web3"):
+                   "web3", "mobile", "osint_defense", "email_security",
+                   "sast_whitebox"):
         assert scores[module].traps >= 3, module
     report = format_report(scores)
     assert "TOTAL" in report and "100%" in report

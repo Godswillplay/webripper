@@ -375,17 +375,24 @@ _SINKS: Tuple[_Sink, ...] = (
     _sink("sql", r"\.\s*raw\s*\(", langs="py"),
     _sink("sql", r"\btext\s*\(", langs="py"),
     # NoSQL (operator keys or model/collection receivers; see _is_nosql)
-    _sink("nosql", r"\.\s*(?:find_one|findOne|findOneAndUpdate|update_one|"
-                   r"updateOne|updateMany|delete_one|deleteOne|deleteMany|"
-                   r"aggregate|countDocuments|replaceOne)\s*\("),
+    _sink("nosql", r"(?:\.|->)\s*(?:find_one|findOne|findOneAndUpdate|"
+                   r"update_one|updateOne|updateMany|delete_one|deleteOne|"
+                   r"deleteMany|aggregate|countDocuments|replaceOne)\s*\("),
     _sink("nosql", r"\b[A-Z]\w*\s*\.\s*find\s*\(", langs="js ts"),
+    # Java/PHP Mongo collection find(): the $-operator gate below keeps
+    # plain equality filters (literal keys, tainted value) clean.
+    _sink("nosql", r"\b\w*(?:[Mm]ongo|[Cc]ollection|[Cc]oll)\w*\s*"
+                   r"(?:\.|->)\s*find\s*\(", langs="java php"),
     # LDAP / XPath
     # search_s(base, scope, filter) / ldap_search(link, base, filter)
     _sink("ldap", r"\b(?:search_s|search_ext_s|search_ext|ldap_search|"
                   r"ldap_list|ldap_read)\s*\(", arg=2),
     _sink("ldap", r"\b(?:ctx|context|dirContext|ldapTemplate|ldap)\s*\.\s*"
                   r"search\s*\(", langs="java", arg=1),
-    _sink("xpath", r"\.\s*xpath\s*\("),
+    # ldapjs: client.search(base, {filter: "(uid=" + input + ")"}, cb)
+    _sink("ldap", r"\b\w*[Ll]dap\w*\s*\.\s*search\s*\(",
+          langs="js ts", arg=1),
+    _sink("xpath", r"(?:\.|->)\s*xpath\s*\("),
     _sink("xpath", r"\bxpath\w*\s*\.\s*(?:evaluate|compile)\s*\(",
           langs="java"),
     _sink("xpath", r"->\s*(?:query|evaluate)\s*\(", langs="php"),
@@ -425,6 +432,11 @@ _SINKS: Tuple[_Sink, ...] = (
     _sink("code", r"\bnew\s+Function\s*\(", langs="js ts"),
     _sink("code", r"\bvm\s*\.\s*runIn\w+\s*\(", langs="js ts"),
     _sink("code", r"\bcreate_function\s*\(", langs="php"),
+    # ScriptEngine/GroovyShell/MVEL/SpEL evaluation of request text.
+    _sink("code", r"\b(?:\w*[Ee]ngine|\w*[Ss]hell|mvel|ognl|"
+                  r"spel\w*|parser)\s*\.\s*"
+                  r"(?:eval|evaluate|parseExpression)\s*\(",
+          langs="java"),
     _sink("code", r"\b__import__\s*\(|\bimport_module\s*\(", langs="py"),
     # Path / file inclusion
     _sink("path", r"(?<![\w.])open\s*\(", langs="py"),
@@ -462,7 +474,7 @@ _SINKS: Tuple[_Sink, ...] = (
           langs="go", arg=1),
     _sink("ssrf", r"\brestTemplate\s*\.\s*(?:getForObject|postForObject|"
                   r"exchange|getForEntity)\s*\(", langs="java"),
-    _sink("ssrf", r"\bnew\s+URL\s*\(", langs="java"),
+    _sink("ssrf", r"\bnew\s+(?:[\w.]+\.)?URL\s*\(", langs="java"),
     _sink("ssrf", r"\bcurl_setopt\s*\([^,]+,\s*CURLOPT_URL\s*,",
           langs="php", arg=2),
     # Deserialization / XXE
@@ -484,6 +496,8 @@ _SINKS: Tuple[_Sink, ...] = (
     _sink("xxe", r"->\s*loadXML\s*\(", langs="php"),
     _sink("xxe", r"\bdocumentBuilder\s*\.\s*parse\s*\(", langs="java"),
     _sink("xxe", r"\bsaxParser\s*\.\s*parse\s*\(", langs="java"),
+    _sink("xxe", r"\b\w*[Ll]ibxml\w*\s*\.\s*parseXml\w*\s*\("
+                 r"|(?<![\w.])parseXml\w*\s*\(", langs="js ts"),
     # Template injection
     _sink("template", r"\brender_template_string\s*\(", langs="py"),
     _sink("template", r"\bTemplate\s*\(", langs="py"),
@@ -491,6 +505,16 @@ _SINKS: Tuple[_Sink, ...] = (
     _sink("template", r"\b(?:nunjucks|ejs|pug|handlebars|Handlebars)\s*\.\s*"
                       r"(?:renderString|render|compile)\s*\(", langs="js ts"),
     _sink("template", r"->\s*createTemplate\s*\(", langs="php"),
+    # Go text/html template: template.New(name).Parse(requestText)
+    _sink("template", r"(?:template\s*\.\s*New\s*\([^)]*\)|"
+                      r"\btmpl\w*|\btemplate\w*)\s*\.\s*Parse\s*\(",
+          langs="go"),
+    # Java Velocity evaluate(ctx, writer, logTag, requestText) and
+    # FreeMarker new Template(name, requestTextReader, cfg).
+    _sink("template", r"\bvelocity\s*\.\s*evaluate\s*\(",
+          langs="java", arg=3),
+    _sink("template", r"\bnew\s+(?:[\w.]+\.)?Template\s*\(",
+          langs="java", arg=1),
     # Redirect / header
     _sink("redirect", r"(?<![\w.])redirect\s*\(", langs="py"),
     _sink("redirect", r"\bres\s*\.\s*redirect\s*\(", langs="js ts"),
@@ -513,6 +537,10 @@ _XXE_SAFE_RE = re.compile(
     r"libxml_disable_entity_loader|setFeature\s*\([^)]*disallow")
 _YAML_SAFE_RE = re.compile(r"SafeLoader|safe_load")
 _SHELL_TRUE_RE = re.compile(r"shell\s*[:=]\s*(?:True|true)\b")
+# Mongo operator keys only -- a PHP $variable is not an operator.
+_NOSQL_OPERATOR_RE = re.compile(
+    r"\$(?:where|gt|gte|lt|lte|ne|in|nin|or|and|not|nor|regex|exists|"
+    r"expr|text|elemMatch|size|all|type|mod)\b")
 _SHELL_INTERP_RE = re.compile(
     r"[\"'](?:/bin/)?(?:sh|bash|zsh|cmd(?:\.exe)?|powershell)[\"']")
 
@@ -1497,7 +1525,8 @@ class _GenericRunner:
             arg_expr = kw.group(1)
         if family == "nosql":
             stripped = arg_expr.strip()
-            if "$" not in arg_expr and not re.fullmatch(
+            if not _NOSQL_OPERATOR_RE.search(arg_expr) \
+                    and not re.fullmatch(
                     r"\$?\w+(?:\s*\.\s*\w+)*", stripped) \
                     and not _SOURCE_RE.search(arg_expr):
                 return  # plain equality filter with literal keys
@@ -1901,7 +1930,8 @@ class _PyRunner:
             arg_node = call.args[sink.arg]
             if family == "nosql":
                 arg_text = _unparse(arg_node)
-                if "$" not in arg_text and not isinstance(
+                if not _NOSQL_OPERATOR_RE.search(arg_text) \
+                        and not isinstance(
                         arg_node, (ast.Name, ast.Attribute, ast.Subscript,
                                    ast.Call)):
                     continue

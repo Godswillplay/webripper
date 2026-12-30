@@ -1111,6 +1111,11 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     f"DMARC pct is not a number for {dom}",
                     "Invalid pct values are ignored or permerror.",
                     dom, evidence)
+            if pct > 100:
+                add(Severity.LOW, "dmarc-invalid-pct",
+                    f"DMARC pct out of range for {dom}",
+                    "pct above 100 is invalid; receivers ignore it or "
+                    "permerror.", dom, evidence)
             if 0 <= pct < 100:
                 add(Severity.LOW, "dmarc-pct-partial",
                     f"DMARC pct={pct} partial enforcement for {dom}",

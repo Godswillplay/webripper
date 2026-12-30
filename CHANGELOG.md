@@ -6,6 +6,20 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Specialist Wave 7 GT lift (lane 1): mobile 14->57, osint_defense
+  14->58, email_security 14->57, sast_whitebox 14->45 planted
+  ground-truth issues (924/924 total, 103 traps, 0 clean/trap FP;
+  catalog unchanged at 1,524). Additive detector fixes from the
+  new bundles: SAST JS LDAP/XXE, Go/Java template, Java
+  code/NoSQL/dotted-URL SSRF, PHP XPath/NoSQL arrow receivers and
+  a NoSQL operator gate that no longer trips on PHP variables;
+  mobile empty trust-manager callbacks, always-true hostname
+  verifier, verified-App-Link exported activity no longer flagged;
+  OSINT DMARC pct>100; email structured banner/cleartext-mailbox/
+  everyone-mention fields, "password is <value>" chat messages,
+  and _key_on/_key_off alternation binding. Observed tier only;
+  never VERIFIED from provided data; secrets redacted.
+
 - Specialist Wave 6 (merged): 28 specialist lanes, check catalog
   1,524 IDs, specialist ground truth 763/763 planted found
   (760 distinct planted check IDs; 3 deliberate underscore-form

@@ -16,7 +16,7 @@ WAVE1 = ["identity_sso", "host_endpoint", "cicd_pipeline", "api_security"]
 def test_registry_has_19_lanes_including_wave1():
     from app.specialist_registry import SPECIALIST_MODULES, get_specialist
 
-    assert len(SPECIALIST_MODULES) == 24  # Wave 5: +detection_soc
+    assert len(SPECIALIST_MODULES) == 25  # Wave5 lanes
     for lane in WAVE1:
         assert get_specialist(lane) is not None
 

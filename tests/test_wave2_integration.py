@@ -16,7 +16,7 @@ WAVE2 = ["saas_posture", "iac"]
 def test_registry_has_22_lanes_including_wave2():
     from app.specialist_registry import SPECIALIST_MODULES, get_specialist
 
-    assert len(SPECIALIST_MODULES) == 24  # Wave 5: +detection_soc
+    assert len(SPECIALIST_MODULES) == 25  # Wave5 lanes
     for lane in WAVE2:
         assert get_specialist(lane) is not None
     cloud = get_specialist("cloud")

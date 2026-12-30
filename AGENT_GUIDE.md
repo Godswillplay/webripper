@@ -396,6 +396,7 @@ python -m app.main --saas-posture tenant-export.json --json report.json
 python -m app.main --iac ./infra --json report.json
 python -m app.main --network-infra net-export.json --json report.json
 python -m app.main --detection-soc soc-export.json --json report.json
+python -m app.main --binary-malware sample.bin --binary-malware rules.yar --json report.json
 python -m app.main --cloud-ciem iam-export.json --json report.json
 python -m app.main --container-image image-config.json --json report.json
 python -m app.main --api-security-paths openapi.json --json report.json

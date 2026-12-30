@@ -32,6 +32,7 @@ EXPECTED_MODULES = {
     "sast_whitebox",  # Wave 3 (22nd lane)
     "network_infra",  # Wave 4
     "detection_soc",  # Wave 5
+    "binary_malware",  # Wave 5
 }
 # Per-module clean-control false-positive budget (measured).
 FP_BUDGET = {m: 0 for m in EXPECTED_MODULES}

@@ -22,6 +22,7 @@ EXPECTED_IDS = [
     "sast_whitebox",  # Wave 3
     "network_infra",  # Wave 4
     "detection_soc",  # Wave 5
+    "binary_malware",  # Wave 5
 ]
 
 

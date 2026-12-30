@@ -359,6 +359,19 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         aliases=("detection-soc", "soc", "siem", "sigma", "detection"),
         universal_keys=("detection_soc", "soc"),
     ),
+    SpecialistModule(
+        id="binary_malware",
+        title="Binary & malware static triage",
+        module="app.binary_malware", entry_point="BinaryMalwareScanner",
+        input_kind="PE/ELF/Mach-O binary, script, directory, or custom "
+                   ".yar/.yara rule file (static only; never executes)",
+        cli_flags=("--binary-malware", "--binary-triage"),
+        settings_fields=("binary_malware_paths",),
+        report_field="binary_malware", scanner_names=("binary_malware",),
+        aliases=("binary-malware", "binary-triage", "malware", "binary",
+                 "yara"),
+        universal_keys=("binary_malware", "binary_triage"),
+    ),
 )
 
 _BY_ID: Dict[str, SpecialistModule] = {m.id: m for m in SPECIALIST_MODULES}

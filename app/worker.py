@@ -1920,6 +1920,14 @@ class RipperWorker(threading.Thread):
                 scanners.append(DetectionSocScanner(rip_report, cfg))
             except ImportError:
                 pass
+        if (getattr(cfg, "binary_malware_paths", None) or
+                active_set & {"binary_malware", "binary-malware",
+                              "binary-triage", "malware", "binary", "yara"}):
+            try:
+                from .binary_malware import BinaryMalwareScanner
+                scanners.append(BinaryMalwareScanner(rip_report, cfg))
+            except ImportError:
+                pass
         if getattr(cfg, "cloud_ciem_paths", None):
             try:
                 from .cloud_ciem import CloudCiemScanner

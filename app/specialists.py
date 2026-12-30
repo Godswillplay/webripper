@@ -102,6 +102,7 @@ def _default_lanes() -> List[SpecialistLane]:
                        "crypto_tls", "network_ad", "network_infra",
                        "detection_soc",
                        "supply_chain",
+                       "binary_malware", "supply_chain",
                        "database", "forensics", "iot_ot", "wireless",
                        "physical", "web3", "host_endpoint",
                        "cicd_pipeline",

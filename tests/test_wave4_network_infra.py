@@ -582,7 +582,7 @@ def test_network_infra_parity_registry_cli_catalog_mcp_universal(tmp_path):
 
     mod = get_specialist("network_infra")
     assert mod is not None
-    assert len(SPECIALIST_MODULES) == 24
+    assert len(SPECIALIST_MODULES) == 25  # Wave5 lanes
 
     parser_flags = {
         opt for action in build_parser()._actions

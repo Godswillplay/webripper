@@ -5447,6 +5447,54 @@ TRAPS.extend([
 
 
 
+
+# --------------------------------- Wave 10 multi-resource counterfactual
+# Container+child+catalog graph inferred from routes (no spec):
+# container/child leaks must fire proof-gated; patched twin (public
+# catalog trap readable) stays silent; soft-404 shell and broken
+# pre-state abstain with zero findings.
+def _cf_multi_run(mode):
+    def run():
+        from app.counterfactual_auto import run_counterfactual_auto
+        from tests.test_wave10_counterfactual_multi import (
+            ShopAPI, recon, settings)
+        result = run_counterfactual_auto(
+            recon(), settings(), transport=ShopAPI(mode))
+        return result["findings"]
+    return run
+
+
+PLANTED.extend([
+    PlantedCase("counterfactual", "multi-container-leak",
+                _cf_multi_run("vuln"),
+                (ExpectedIssue(
+                    "counterfactual.multi_resource_container_leak",
+                    check_ids=(
+                        "counterfactual.multi_resource_container_leak",),
+                    min_severity="HIGH", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "multi-child-leak",
+                _cf_multi_run("child-vuln"),
+                (ExpectedIssue(
+                    "counterfactual.multi_resource_child_leak",
+                    check_ids=(
+                        "counterfactual.multi_resource_child_leak",),
+                    min_severity="HIGH", tier_ceiling="proof-gated"),)),
+])
+CLEAN.extend([
+    CleanCase("counterfactual", "multi-patched-public-trap",
+              _cf_multi_run("patched")),
+])
+TRAPS.extend([
+    TrapCase("counterfactual", "multi-soft404-shell",
+             _cf_multi_run("soft404"),
+             note="generic 200 container shell is not a leak or clean"),
+    TrapCase("counterfactual", "multi-broken-prestate",
+             _cf_multi_run("prestate"),
+             note="unverifiable manufactured pre-state abstains"),
+])
+
+
+
 MODULES = [c.module for c in PLANTED]
 
 

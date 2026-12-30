@@ -122,6 +122,14 @@ class CheckCatalog:
                  "Deleted disposable canary object still readable "
                  "(auto-discovered lifecycle replay, pre/post-state)",
                  "HIGH", "proof-gated", "counterfactual-lifecycle"),
+                ("counterfactual.multi_resource_container_leak",
+                 "Session-owned container readable by unauthorized "
+                 "identity (multi-resource counterfactual proof)",
+                 "HIGH", "proof-gated", "counterfactual-multi-container"),
+                ("counterfactual.multi_resource_child_leak",
+                 "Foreign-key child object readable by unauthorized "
+                 "identity (multi-resource counterfactual proof)",
+                 "HIGH", "proof-gated", "counterfactual-multi-child"),
                 ("counterfactual.collection_canary_leak",
                  "Private canary object present in unauthorized "
                  "collection listing (auto-discovered invariant)",

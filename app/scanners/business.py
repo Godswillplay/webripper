@@ -413,7 +413,10 @@ class BusinessLogicScanner(BaseScanner):
             method = entry["method"] if entry["method"] in ("GET", "POST", "PUT", "PATCH") else "GET"
             if method == "GET" and any(h in path for h in _CHECKOUT_HINTS):
                 method = "POST"
-            add(method, url, params, "form" if method != "GET" else "query",
+            entry_ctype = str(entry.get("content_type", "") or "").lower()
+            add(method, url, params,
+                entry_ctype if method != "GET" and entry_ctype in ("json", "form")
+                else ("form" if method != "GET" else "query"),
                 allowed_methods=allowed, source="discovered")
         return out
 

@@ -41,6 +41,21 @@ def _decode_jwt_part(part: str) -> dict:
         return {}
 
 
+# CSRF-token cookies that client-side JS must read by design: Django's
+# csrftoken (CSRF_COOKIE_HTTPONLY=False default, the documented
+# double-submit pattern), Angular/Laravel XSRF-TOKEN, and kin. Flagging
+# their missing HttpOnly is a framework-ignorant false positive; Secure
+# and SameSite observations for the same cookie still stand.
+JS_READABLE_CSRF_COOKIES = frozenset({
+    "csrftoken", "csrf_token", "csrf-token", "xsrf-token", "xsrf_token",
+    "_csrf", "csrf", "x-csrf-token",
+})
+
+
+def is_js_readable_csrf_cookie(name: str) -> bool:
+    return (name or "").strip().lower() in JS_READABLE_CSRF_COOKIES
+
+
 class CookieScanner(BaseScanner):
     """Analyzes cookies for security flags, scope, JWT issues, and sensitive data."""
 
@@ -143,7 +158,7 @@ class CookieScanner(BaseScanner):
                 },
             ), seen_titles)
 
-        if not has_httponly:
+        if not has_httponly and not is_js_readable_csrf_cookie(name):
             self._emit_unique(Finding(
                 severity=Severity.HIGH, category="cookies",
                 title=f"Cookie '{name}' missing HttpOnly flag",

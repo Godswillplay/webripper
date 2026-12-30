@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from .base import BaseScanner
+from .cookies import is_js_readable_csrf_cookie
 from ..models import Finding, ScanResult, Severity
 
 
@@ -578,7 +579,8 @@ class HeaderScanner(BaseScanner):
                         "time_to_exploit": "~5 minutes",
                     },
                 ), seen, dedup_key=("Cookie missing Secure flag", parts[0].split("=", 1)[0].strip()))
-            if not has_httponly:
+            cookie_name = parts[0].split("=", 1)[0].strip()
+            if not has_httponly and not is_js_readable_csrf_cookie(cookie_name):
                 self._emit_unique(Finding(
                     severity=Severity.HIGH,
                     category="headers",

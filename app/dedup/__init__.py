@@ -18,6 +18,7 @@ from .cluster import (
     collapse_systemic_findings,
     collapse_systemic_scan_results,
     deduplicate_header_cookie_findings,
+    deduplicate_bfla_exposure_duplicates,
     deduplicate_scan_results,
 )
 from .submission import (
@@ -35,6 +36,7 @@ __all__ = [
     "collapse_systemic_findings",
     "collapse_systemic_scan_results",
     "deduplicate_header_cookie_findings",
+    "deduplicate_bfla_exposure_duplicates",
     "deduplicate_scan_results",
     "DuplicateRiskScorer",
     "score_finding_submission_risk",

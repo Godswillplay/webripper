@@ -52,6 +52,8 @@ _SQLI_ERROR_PAYLOADS = [
     ("1 OR 1=1", "Numeric OR injection"),
     ("1' AND '1'='2", "Boolean AND false"),
     ("' UNION SELECT NULL--", "UNION injection"),
+    ("' UNION SELECT NULL,NULL--", "UNION injection (2 columns)"),
+    ("' UNION SELECT NULL,NULL,NULL--", "UNION injection (3 columns)"),
     ("1; SELECT 1--", "Stacked query probe"),
 ]
 
@@ -71,7 +73,13 @@ _SQLI_ERROR_PATTERNS = re.compile(
     r"|SQLSTATE\[\d{2}[A-Z0-9]{3}\]"
     r"|SQL Server.*\bError|unclosed quotation mark"
     r"|quoted string not properly terminated"
-    r"|com\.mysql\.jdbc|org\.postgresql\.util\.PSQLException)",
+    r"|com\.mysql\.jdbc|org\.postgresql\.util\.PSQLException"
+    # UNION column-count oracle: the error a LIKE/search UNION probe
+    # actually elicits when the column count is wrong.
+    r"|same number of (?:result )?columns|different number of columns"
+    r"|all SELECTs to have the same number|each UNION query must have"
+    r"|combined using a UNION[^.]*same number of expressions|ORA-01789"
+    r"|number of result columns|SELECT statements have a different number)",
     re.IGNORECASE,
 )
 
@@ -448,7 +456,14 @@ class VulnScanner(BaseScanner):
                     source_tag = "endpoints_scanner" if f.category == "endpoints" else "paths_scanner"
                     raw_method = str(meta.get("method", "GET") or "GET").upper()
                     req_method = "POST" if raw_method == "POST" else "GET"
-                    req_ctype = "form" if req_method == "POST" else "query"
+                    # Discovered body encoding (OpenAPI requestBody / JS
+                    # JSON.stringify) decides replay format: a JSON login
+                    # probed as form data never reaches the handler.
+                    meta_ctype = str(meta.get("content_type", "") or "").lower()
+                    if req_method == "POST" and meta_ctype in ("json", "form"):
+                        req_ctype = meta_ctype
+                    else:
+                        req_ctype = "form" if req_method == "POST" else "query"
 
                     if parsed.query:
                         params = parse_qs(parsed.query, keep_blank_values=True)
@@ -862,7 +877,113 @@ class VulnScanner(BaseScanner):
             except Exception:
                 return
 
-            # Test error-based SQLi
+            # Negative control (lazy): an escaped-quote / benign value must
+            # NOT produce the SQL error. If it does, the "error" is ambient
+            # (error page template, WAF text) and error-based hits are noise.
+            control_has_error: Optional[bool] = None
+
+            async def _control_has_sql_error() -> bool:
+                nonlocal control_has_error
+                if control_has_error is None:
+                    control_has_error = False
+                    for control_val in (f"{orig_val}''", "wrcontrol123"):
+                        try:
+                            _, _, c_body, _ = await self._dispatch_target_probe(
+                                session, target, control_val, proxy,
+                                allow_redirects=True,
+                            )
+                        except (aiohttp.ClientError, asyncio.TimeoutError):
+                            continue
+                        if _SQLI_ERROR_PATTERNS.search(c_body):
+                            control_has_error = True
+                            break
+                return control_has_error
+
+            def _sqli_finding(payload: str, desc_name: str, evidence: str,
+                              url: str, extra_meta: Dict[str, Any]) -> Finding:
+                meta: Dict[str, Any] = {
+                    "vuln_type": f"SQL Injection ({desc_name})",
+                    "parameter": target["param"],
+                    "payload": payload,
+                    "original": target.get("original", ""),
+                    "method": target.get("method", "GET"),
+                    "content_type": target.get("content_type", "query"),
+                    "all_params": dict(target.get("all_params") or {}),
+                    "exploit": f"Inject SQL payloads into '{target['param']}' parameter. "
+                               f"Error-based: extract data via error messages. "
+                               f"UNION-based: SELECT data from other tables. "
+                               f"Example: ' UNION SELECT username,password FROM users--",
+                    "impact": "Full database access — read/write/delete all data, potential RCE via xp_cmdshell or INTO OUTFILE",
+                    "cwe": "CWE-89",
+                    "owasp": "A03:2021 Injection",
+                    "time_to_exploit": "~5 minutes with sqlmap",
+                }
+                meta.update(extra_meta)
+                return Finding(
+                    severity=Severity.CRITICAL,
+                    category="vulns",
+                    title=f"SQLi: {target['param']} @ {urlparse(target['base_url']).path}",
+                    description=f"SQL injection candidate via {desc_name} detection. "
+                                f"Parameter '{target['param']}' passes unsanitized input to SQL query.",
+                    evidence=evidence,
+                    url=url[:2000],
+                    confidence="LIKELY",
+                    remediation="Use parameterized queries (prepared statements) for ALL database interactions. "
+                                "Never concatenate user input into SQL strings. Use an ORM.",
+                    metadata=meta,
+                )
+
+            # Auth-bypass differential (JSON/form login shape): baseline is
+            # a denial, a comment-terminated OR probe succeeds, and the
+            # false-condition control stays denied. Candidate only --
+            # the validator replays the same differential for VERIFIED.
+            denial_markers = ("invalid credentials", "invalid username",
+                              "login failed", "authentication failed",
+                              "unauthorized", "access denied")
+            baseline_denied = (
+                baseline_status in (401, 403)
+                or any(mk in baseline_body.lower() for mk in denial_markers)
+            )
+            if baseline_denied:
+                for true_payload, false_payload in (
+                        ("' OR 1=1--", "' OR 1=2--"),
+                        ("' OR '1'='1'--", "' OR '1'='2'--")):
+                    try:
+                        t_status, _, t_body, t_url = \
+                            await self._dispatch_target_probe(
+                                session, target, true_payload, proxy,
+                                allow_redirects=True)
+                        if t_status not in (200, 201) or any(
+                                mk in t_body.lower() for mk in denial_markers):
+                            continue
+                        if not re.search(
+                                r'"(?:token|access_token|session|auth)"\s*:'
+                                r'|logged.?in|welcome|dashboard',
+                                t_body, re.IGNORECASE):
+                            continue
+                        f_status, _, f_body, _ = \
+                            await self._dispatch_target_probe(
+                                session, target, false_payload, proxy,
+                                allow_redirects=True)
+                        if f_status in (200, 201) and not any(
+                                mk in f_body.lower() for mk in denial_markers):
+                            continue  # control also succeeds: not SQLi proof
+                        self._add_finding(_sqli_finding(
+                            true_payload,
+                            "auth-bypass differential",
+                            f"Baseline: HTTP {baseline_status} (denied)\n"
+                            f"Payload: {true_payload} -> HTTP {t_status} "
+                            f"(auth success marker)\n"
+                            f"Control: {false_payload} -> HTTP {f_status} (denied)",
+                            t_url,
+                            {"payload_true": true_payload,
+                             "payload_false": false_payload},
+                        ))
+                        return
+                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                        continue
+
+            # Test error-based SQLi (incl. UNION column-count oracle)
             for payload, desc_name in _SQLI_ERROR_PAYLOADS:
                 try:
                     _, _, body, url = await self._dispatch_target_probe(
@@ -871,34 +992,14 @@ class VulnScanner(BaseScanner):
 
                     match = _SQLI_ERROR_PATTERNS.search(body)
                     if match and not _SQLI_ERROR_PATTERNS.search(baseline_body):
-                        self._add_finding(Finding(
-                            severity=Severity.CRITICAL,
-                            category="vulns",
-                            title=f"SQLi: {target['param']} @ {urlparse(target['base_url']).path}",
-                            description=f"SQL injection candidate via error-based detection. "
-                                        f"Parameter '{target['param']}' passes unsanitized input to SQL query. "
-                                        f"Database error message exposed: {match.group(0)[:100]}",
-                            evidence=f"Payload: {payload}\nSQL Error: {match.group(0)[:200]}\nURL: {url[:200]}",
-                            url=url[:2000],
-                            confidence="LIKELY",
-                            remediation="Use parameterized queries (prepared statements) for ALL database interactions. "
-                                        "Never concatenate user input into SQL strings. Use an ORM.",
-                            metadata={
-                                "vuln_type": f"SQL Injection (error-based: {desc_name})",
-                                "parameter": target["param"],
-                                "payload": payload,
-                                "original": target.get("original", ""),
-                                "method": target.get("method", "GET"),
-                                "sql_error": match.group(0)[:200],
-                                "exploit": f"Inject SQL payloads into '{target['param']}' parameter. "
-                                           f"Error-based: extract data via error messages. "
-                                           f"UNION-based: SELECT data from other tables. "
-                                           f"Example: ' UNION SELECT username,password FROM users--",
-                                "impact": "Full database access — read/write/delete all data, potential RCE via xp_cmdshell or INTO OUTFILE",
-                                "cwe": "CWE-89",
-                                "owasp": "A03:2021 Injection",
-                                "time_to_exploit": "~5 minutes with sqlmap",
-                            },
+                        if await _control_has_sql_error():
+                            break  # ambient error text; not an oracle
+                        self._add_finding(_sqli_finding(
+                            payload,
+                            f"error-based: {desc_name}",
+                            f"Payload: {payload}\nSQL Error: {match.group(0)[:200]}\nURL: {url[:200]}",
+                            url,
+                            {"sql_error": match.group(0)[:200]},
                         ))
                         return  # One SQLi per param is enough
 
@@ -968,6 +1069,8 @@ class VulnScanner(BaseScanner):
                                 "payload_false": false_payload,
                                 "original": target.get("original", ""),
                                 "method": target.get("method", "GET"),
+                                "content_type": target.get("content_type", "query"),
+                                "all_params": dict(target.get("all_params") or {}),
                                 "baseline_size": baseline_len,
                                 "true_size": true_len,
                                 "false_size": false_len,

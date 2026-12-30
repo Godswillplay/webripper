@@ -3,8 +3,11 @@
 Everything here analyses artifacts the operator already has -- Entra ID /
 Okta / Google Workspace / Keycloak / Auth0 config exports (JSON or
 YAML-ish dicts/text), SAML metadata XML text, OIDC discovery documents
-and SCIM provisioning config.  Nothing is fetched, probed or contacted:
-no IdP endpoint is touched and no credential is tried.
+and SCIM provisioning config.  The offline analysis fetches nothing;
+the optional live discovery mode at the end of this module performs
+bounded read-only GETs of OIDC/OAuth/SAML metadata documents behind
+the shared live-specialist rails (allowlist, authorized + approval,
+dry-run default, kill switch, audit; no credentials ever sent).
 
 Findings are tiered ``observed`` and never ``VERIFIED`` from provided
 data alone.  Direct configuration facts (a setting explicitly off, a
@@ -1324,14 +1327,461 @@ class IdentitySsoScanner:
         start = time.time()
         paths = list(getattr(self._settings, "identity_sso_paths", [])
                      or [])
-        if not paths:
+        live_targets = [str(t) for t in
+                        (getattr(self._settings,
+                                 "live_identity_sso_targets", []) or [])
+                        if str(t or "").strip()]
+        if not paths and not live_targets:
             result = ScanResult(scanner_name="identity_sso",
                                 description=self.description,
                                 metadata={"enabled": False})
             result.scan_time = time.time() - start
             return result
-        analysis = analyze_identity_sso_paths(paths)
-        scan = analysis.to_scan_result()
+        if paths:
+            scan = analyze_identity_sso_paths(paths).to_scan_result()
+        else:
+            scan = ScanResult(scanner_name="identity_sso",
+                              description=self.description,
+                              metadata={"summary": {"findings": 0},
+                                        "sources": [], "errors": []})
+        live_meta: Dict[str, Any] = {}
+        if live_targets:
+            from .live_specialists import (LiveCheckContext,
+                                           live_denied_metadata)
+            live_ctx = LiveCheckContext.from_settings(self._settings)
+            try:
+                live_result = analyze_identity_sso_live(
+                    live_targets, ctx=live_ctx)
+                scan.findings.extend(live_result.findings)
+                live_meta = live_result.metadata.get("live") or {}
+            except Exception as exc:  # rails denial recorded, not a crash
+                live_meta = live_denied_metadata(
+                    "identity_sso", "live_identity_sso", live_targets,
+                    exc, live_ctx)
         scan.scan_time = time.time() - start
         scan.metadata["enabled"] = True
+        scan.metadata["live"] = live_meta
+        summary = dict(scan.metadata.get("summary") or {})
+        summary["findings"] = len(scan.findings)
+        scan.metadata["summary"] = summary
         return scan
+
+
+# ---------------------------------------------------------------------------
+# Authorized live discovery (bounded, approval-gated; see live_specialists)
+#
+# Read-only GETs of the metadata documents an IdP publishes for relying
+# parties: OIDC discovery, OAuth authorization-server metadata, SAML
+# metadata (two conventional locations), plus the JWKS document the
+# discovery doc names.  No credential, token or client secret is ever
+# sent or requested; response bodies are never stored -- findings
+# record markers and counts only, and key/certificate material is
+# measured (modulus size, presence), never copied.
+# ---------------------------------------------------------------------------
+
+LIVE_IDENTITY_PATHS = (
+    "/.well-known/openid-configuration",
+    "/.well-known/oauth-authorization-server",
+    "/saml/metadata",
+    "/federationmetadata/2007-06/federationmetadata.xml",
+)
+_OIDC_ENDPOINT_FIELDS = (
+    "issuer", "authorization_endpoint", "token_endpoint",
+    "userinfo_endpoint", "jwks_uri", "revocation_endpoint",
+    "introspection_endpoint", "end_session_endpoint",
+    "registration_endpoint", "pushed_authorization_request_endpoint",
+)
+
+
+def _live_is_loopback(host: str) -> bool:
+    host = (host or "").lower()
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+
+def _live_base(target: str) -> str:
+    base = target.rstrip("/")
+    for suffix in ("/.well-known/openid-configuration",
+                   "/.well-known/oauth-authorization-server"):
+        if base.lower().endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
+def _live_host(url: str) -> str:
+    from urllib.parse import urlparse
+    return (urlparse(str(url or "")).hostname or "").lower()
+
+
+def _live_cleartext(url: str) -> bool:
+    from urllib.parse import urlparse
+    parsed = urlparse(str(url or ""))
+    return parsed.scheme.lower() == "http" and not _live_is_loopback(
+        parsed.hostname or "")
+
+
+def _oidc_live_findings(checker, target: str, url: str,
+                        doc: Dict[str, Any]) -> List[Finding]:
+    out: List[Finding] = []
+    add = lambda *a, **k: out.append(checker.finding(*a, **k))  # noqa: E731
+    issuer = str(doc.get("issuer") or "")
+    if issuer and _live_host(issuer) != _live_host(target):
+        add(Severity.MEDIUM, "identity_sso.live.oidc_issuer_mismatch",
+            f"OIDC issuer host differs from discovery target: {url}",
+            "The discovery document names an issuer on a different host "
+            "than the one queried; relying parties that pin the issuer "
+            "will reject tokens, and unpinned ones may accept tokens "
+            "from an unexpected authority.",
+            url=url, category=CATEGORY,
+            evidence=f"issuer_host={_live_host(issuer)} "
+                     f"target_host={_live_host(target)}",
+            remediation="Publish discovery from the issuer host itself "
+                        "and pin the exact issuer in relying parties.")
+    cleartext = [f for f in _OIDC_ENDPOINT_FIELDS
+                 if _live_cleartext(str(doc.get(f) or ""))]
+    if cleartext:
+        add(Severity.HIGH, "identity_sso.live.oidc_cleartext_endpoints",
+            f"OIDC discovery advertises cleartext endpoints: {url}",
+            "One or more advertised endpoints use plain HTTP on a "
+            "non-loopback host; codes/tokens sent there are exposed "
+            "in transit.",
+            url=url, category=CATEGORY,
+            evidence=f"cleartext_fields={','.join(cleartext)}",
+            remediation="Serve every advertised endpoint over HTTPS "
+                        "and republish discovery.")
+    response_types = [str(v).lower() for v in
+                      doc.get("response_types_supported") or []]
+    implicit = [rt for rt in response_types
+                if {"token", "id_token"} & set(rt.split())]
+    if implicit:
+        add(Severity.MEDIUM, "identity_sso.live.oidc_implicit_flow",
+            f"OIDC implicit/hybrid flow advertised: {url}",
+            "Discovery advertises response types that return tokens "
+            "from the authorization endpoint (URL fragment exposure).",
+            url=url, category=CATEGORY,
+            evidence=f"implicit_response_types={len(implicit)}",
+            remediation="Disable implicit/hybrid flows; use "
+                        "authorization code with PKCE (S256).")
+    grants = [str(v).lower() for v in
+              doc.get("grant_types_supported") or []]
+    if "password" in grants:
+        add(Severity.MEDIUM, "identity_sso.live.oidc_password_grant",
+            f"OAuth password (ROPC) grant advertised: {url}",
+            "The resource-owner password credentials grant trains "
+            "users to hand passwords to clients and bypasses MFA/"
+            "conditional-access flows.",
+            url=url, category=CATEGORY,
+            evidence="grant_types_supported includes password",
+            remediation="Disable the password grant; use authorization "
+                        "code with PKCE.")
+    pkce = [str(v) for v in
+            doc.get("code_challenge_methods_supported") or []]
+    if not pkce:
+        add(Severity.MEDIUM, "identity_sso.live.oidc_pkce_not_advertised",
+            f"OIDC discovery does not advertise PKCE: {url}",
+            "No code_challenge_methods_supported in discovery; PKCE "
+            "may be unsupported or unenforced for public clients.",
+            url=url, category=CATEGORY, confidence="POSSIBLE",
+            evidence="code_challenge_methods_supported absent/empty",
+            remediation="Support and require PKCE S256 for "
+                        "authorization-code clients.")
+    elif "S256" not in pkce:
+        add(Severity.LOW, "identity_sso.live.oidc_pkce_plain_only",
+            f"OIDC PKCE plain method only: {url}",
+            "Discovery advertises PKCE without S256; the plain method "
+            "exposes the verifier equivalent in the request.",
+            url=url, category=CATEGORY,
+            evidence=f"code_challenge_methods={','.join(pkce[:4])}",
+            remediation="Advertise and require S256 code challenges.")
+    algs = [str(v) for v in
+            doc.get("id_token_signing_alg_values_supported") or []]
+    weak = [a for a in algs if a.lower() == "none"
+            or a.upper().startswith("HS")]
+    if weak:
+        add(Severity.HIGH if any(a.lower() == "none" for a in weak)
+            else Severity.MEDIUM,
+            "identity_sso.live.oidc_weak_id_token_alg",
+            f"Weak ID-token signing algorithm advertised: {url}",
+            "Discovery advertises 'none' and/or HMAC ID-token "
+            "signing; HMAC lets every client holding the shared "
+            "secret forge ID tokens.",
+            url=url, category=CATEGORY,
+            evidence=f"weak_algs={','.join(weak[:4])}",
+            remediation="Sign ID tokens with RS256/ES256 or stronger; "
+                        "never accept alg=none.")
+    auth_methods = [str(v).lower() for v in
+                    doc.get("token_endpoint_auth_methods_supported") or []]
+    if "none" in auth_methods:
+        add(Severity.LOW, "identity_sso.live.oidc_token_auth_none",
+            f"Token endpoint allows unauthenticated clients: {url}",
+            "token_endpoint_auth_methods_supported includes 'none'; "
+            "public clients must then rely entirely on PKCE and "
+            "redirect-URI pinning.",
+            url=url, category=CATEGORY, confidence="POSSIBLE",
+            evidence="token_endpoint_auth_methods includes none",
+            remediation="Require client authentication where clients "
+                        "can hold credentials; enforce PKCE otherwise.")
+    return out
+
+
+def _jwks_live_findings(checker, url: str, doc: Any) -> List[Finding]:
+    out: List[Finding] = []
+    keys = doc.get("keys") if isinstance(doc, dict) else None
+    if not isinstance(keys, list) or not keys:
+        out.append(checker.finding(
+            Severity.MEDIUM, "identity_sso.live.jwks_unreachable",
+            f"JWKS document empty or malformed: {url}",
+            "The advertised jwks_uri returned no usable keys; token "
+            "signature validation cannot succeed (or is being "
+            "skipped) for relying parties.",
+            url=url, category=CATEGORY,
+            evidence="keys absent/empty",
+            remediation="Publish a valid JWKS with current signing "
+                        "keys at the advertised URI."))
+        return out
+    import base64 as _b64
+    weak = 0
+    missing_kid = 0
+    for key in keys[:64]:
+        if not isinstance(key, dict):
+            continue
+        if not key.get("kid"):
+            missing_kid += 1
+        if str(key.get("alg") or "").lower() == "none":
+            weak += 1
+            continue
+        if str(key.get("kty") or "").upper() == "RSA" and key.get("n"):
+            try:
+                raw = _b64.urlsafe_b64decode(
+                    str(key["n"]) + "=" * (-len(str(key["n"])) % 4))
+                if int.from_bytes(raw, "big").bit_length() < 2048:
+                    weak += 1
+            except Exception:
+                continue
+        if str(key.get("crv") or "") in ("P-192", "secp192r1"):
+            weak += 1
+    if weak:
+        out.append(checker.finding(
+            Severity.HIGH, "identity_sso.live.jwks_weak_key",
+            f"JWKS publishes weak signing key(s): {url}",
+            "One or more published keys are undersized (RSA < 2048 "
+            "bits / P-192) or use alg=none; signatures are forgeable "
+            "with feasible effort.",
+            url=url, category=CATEGORY,
+            evidence=f"keys={len(keys)} weak_keys={weak}",
+            remediation="Rotate to RSA >= 2048 (prefer 3072) or "
+                        "P-256+ signing keys and republish JWKS."))
+    if missing_kid:
+        out.append(checker.finding(
+            Severity.LOW, "identity_sso.live.jwks_missing_kid",
+            f"JWKS keys without kid: {url}",
+            "Keys without a key id make rotation and key selection "
+            "ambiguous for relying parties.",
+            url=url, category=CATEGORY,
+            evidence=f"keys={len(keys)} missing_kid={missing_kid}",
+            remediation="Publish a stable kid per key."))
+    return out
+
+
+def _saml_live_findings(checker, url: str, text: str) -> List[Finding]:
+    out: List[Finding] = []
+    add = lambda *a, **k: out.append(checker.finding(*a, **k))  # noqa: E731
+    signing = re.search(
+        r"(?is)KeyDescriptor[^>]*use=[\"']signing[\"'].*?"
+        r"<(?:\w+:)?X509Certificate>\s*[^<\s]", text)
+    any_cert = re.search(
+        r"(?is)<(?:\w+:)?X509Certificate>\s*[^<\s]", text)
+    if not signing and not any_cert:
+        add(Severity.MEDIUM, "identity_sso.live.saml_no_signing_cert",
+            f"SAML metadata carries no signing certificate: {url}",
+            "Published metadata has no X509 signing certificate, so "
+            "service providers cannot validate assertion signatures "
+            "from metadata.",
+            url=url, category=CATEGORY,
+            evidence="no X509Certificate in metadata",
+            remediation="Publish metadata with the IdP signing "
+                        "KeyDescriptor/X509 certificate.")
+    sso_locations = re.findall(
+        r"(?is)SingleSignOnService[^>]*Location=[\"']([^\"']+)[\"']", text)
+    if any(_live_cleartext(loc) for loc in sso_locations):
+        add(Severity.HIGH, "identity_sso.live.saml_cleartext_sso",
+            f"SAML SSO endpoint is cleartext HTTP: {url}",
+            "A SingleSignOnService location uses plain HTTP on a "
+            "non-loopback host; assertions traverse it in cleartext.",
+            url=url, category=CATEGORY,
+            evidence=f"sso_endpoints={len(sso_locations)} "
+                     "cleartext>=1",
+            remediation="Serve SSO endpoints over HTTPS and "
+                        "republish metadata.")
+    valid_until = re.search(r"validUntil=[\"']([^\"']+)[\"']", text)
+    if valid_until:
+        expiry = _parse_date(valid_until.group(1))
+        if expiry is not None and expiry < datetime.now(timezone.utc):
+            add(Severity.HIGH, "identity_sso.live.saml_metadata_expired",
+                f"SAML metadata past validUntil: {url}",
+                "Published metadata has expired; strict SPs reject "
+                "it and lenient ones may accept stale keys/endpoints.",
+                url=url, category=CATEGORY,
+                evidence=f"validUntil={valid_until.group(1)[:32]}",
+                remediation="Republish metadata with a current "
+                            "validUntil and rolled keys if needed.")
+    if re.search(r"(?i)(?:rsa-sha1|dsa-sha1|hmac-sha1|md5)", text):
+        add(Severity.MEDIUM, "identity_sso.live.saml_weak_signature_alg",
+            f"Weak SAML signature algorithm in metadata: {url}",
+            "Metadata references a SHA-1/MD5 signature algorithm.",
+            url=url, category=CATEGORY,
+            evidence="weak SignatureMethod marker present",
+            remediation="Use RSA-SHA256 or stronger for SAML "
+                        "signatures and metadata.")
+    if "nameid-format:persistent" in text:
+        add(Severity.LOW, "identity_sso.live.saml_persistent_nameid",
+            f"SAML persistent NameID format advertised: {url}",
+            "Persistent NameIDs let services correlate the same user "
+            "across SPs.",
+            url=url, category=CATEGORY,
+            evidence="persistent NameIDFormat present",
+            remediation="Prefer transient NameID format.")
+    if re.search(r"WantAuthnRequestsSigned=[\"']false[\"']", text,
+                 re.IGNORECASE):
+        add(Severity.LOW,
+            "identity_sso.live.saml_authn_requests_unsigned",
+            f"SAML AuthnRequests not required signed: {url}",
+            "Metadata says WantAuthnRequestsSigned=false; the IdP "
+            "cannot authenticate the SP from the request.",
+            url=url, category=CATEGORY,
+            evidence="WantAuthnRequestsSigned=false",
+            remediation="Require signed AuthnRequests.")
+    return out
+
+
+def analyze_identity_sso_live(targets, ctx=None,
+                              transport=None) -> ScanResult:
+    """Live OIDC/SAML metadata discovery for operator-named IdP bases.
+
+    Bounded read-only GETs of the conventional metadata locations
+    (plus the advertised JWKS, re-validated against the allowlist
+    before fetching).  Raises on rails denial (dry-run included);
+    scanners record that as ``denied``.
+    """
+    from .live_specialists import LiveCheckContext, LiveChecker
+    ctx = ctx or LiveCheckContext()
+    checker = LiveChecker("identity_sso", "live_identity_sso", ctx,
+                          transport)
+    planned: List[str] = []
+    for raw in targets or []:
+        base = _live_base(str(raw or "").strip().rstrip("/"))
+        planned.extend(base + path for path in LIVE_IDENTITY_PATHS)
+    checker.prepare(list(targets or []), planned)
+    started = time.time()
+    findings: List[Finding] = []
+    seen = set()
+
+    def emit(new: List[Finding], target: str) -> None:
+        for f in new:
+            key = (f.metadata.get("check_id"), target)
+            if key not in seen:
+                seen.add(key)
+                findings.append(f)
+
+    for target in checker.targets:
+        base = _live_base(target)
+        if _live_cleartext(target) and not ctx.dry_run:
+            emit([checker.finding(
+                Severity.MEDIUM, "identity_sso.live.cleartext_target",
+                f"IdP discovery target is cleartext HTTP: {target}",
+                "Discovery metadata fetched over HTTP can be "
+                "substituted in transit, redirecting relying parties "
+                "to attacker endpoints/keys.",
+                url=target, category=CATEGORY,
+                evidence="scheme=http non-loopback",
+                remediation="Publish and fetch discovery over HTTPS.")],
+                target)
+        docs: List[Tuple[str, Dict[str, Any]]] = []
+        invalid_200 = False
+        saml_seen = False
+        for path in LIVE_IDENTITY_PATHS:
+            url = base + path
+            resp = checker.get(url)
+            if resp is None or resp.status != 200:
+                continue
+            text = resp.text
+            if path.endswith((".xml", "/metadata")) or \
+                    "EntityDescriptor" in text[:4096]:
+                if "EntityDescriptor" in text:
+                    saml_seen = True
+                    emit(_saml_live_findings(checker, url, text), target)
+                continue
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                doc = None
+            if isinstance(doc, dict) and (
+                    doc.get("issuer") or doc.get("token_endpoint")
+                    or doc.get("authorization_endpoint")):
+                docs.append((url, doc))
+            else:
+                invalid_200 = True
+        if docs:
+            url, doc = docs[0]
+            emit(_oidc_live_findings(checker, target, url, doc), target)
+            jwks_uri = str(doc.get("jwks_uri") or "")
+            if jwks_uri and not ctx.dry_run:
+                from urllib.parse import urljoin as _urljoin
+                jwks_uri = _urljoin(url, jwks_uri)
+                checker.planned.append(f"GET {jwks_uri} (discovered)")
+                try:
+                    resp = checker.get(jwks_uri)
+                except ValueError as exc:
+                    checker.errors.append(
+                        f"jwks_uri refused: {exc}")
+                    resp = None
+                if resp is not None:
+                    if resp.status != 200:
+                        emit([checker.finding(
+                            Severity.MEDIUM,
+                            "identity_sso.live.jwks_unreachable",
+                            f"Advertised JWKS not fetchable: {jwks_uri}",
+                            "The jwks_uri from discovery did not return "
+                            "200; relying parties cannot validate token "
+                            "signatures.",
+                            url=jwks_uri, category=CATEGORY,
+                            evidence=f"status={resp.status}",
+                            remediation="Publish JWKS at the advertised "
+                                        "URI.")], target)
+                    else:
+                        try:
+                            jwks_doc = json.loads(resp.text)
+                        except ValueError:
+                            jwks_doc = None
+                        emit(_jwks_live_findings(checker, jwks_uri,
+                                                 jwks_doc), target)
+        elif invalid_200 and not ctx.dry_run:
+            emit([checker.finding(
+                Severity.MEDIUM, "identity_sso.live.oidc_discovery_invalid",
+                f"OIDC discovery returns 200 but no discovery document: "
+                f"{base}",
+                "The well-known discovery URL answers 200 with "
+                "non-discovery content (SPA fallback / soft-404), "
+                "masking a missing or misrouted IdP configuration.",
+                url=base + LIVE_IDENTITY_PATHS[0], category=CATEGORY,
+                evidence="status=200 invalid discovery document",
+                remediation="Serve a valid discovery document or "
+                            "return 404 for unknown well-known paths.")],
+                target)
+        elif not saml_seen and not ctx.dry_run:
+            emit([checker.finding(
+                Severity.INFO, "identity_sso.live.discovery_missing",
+                f"No OIDC/SAML discovery metadata found: {base}",
+                "None of the conventional metadata locations "
+                "answered; the target may not be an IdP, or metadata "
+                "lives at a non-conventional URL.",
+                url=base, category=CATEGORY, confidence="POSSIBLE",
+                evidence="no metadata document at conventional paths",
+                remediation="Confirm the issuer/base URL; publish "
+                            "discovery at the well-known location.")],
+                target)
+    return ScanResult(
+        scanner_name="identity_sso",
+        description="Authorized live identity/SSO metadata discovery "
+                    "(OIDC/OAuth/SAML/JWKS, read-only GET, observed)",
+        scan_time=time.time() - started, findings=findings,
+        metadata={"tier": "observed", "live": checker.metadata()})

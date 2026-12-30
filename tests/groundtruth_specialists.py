@@ -3943,6 +3943,203 @@ TRAPS.extend([
 
 
 
+# Wave 7 live discovery GT: identity_sso + api_security (fake transports).
+def _wave7_transport(routes):
+    def _transport(method, url, headers, timeout, max_bytes):
+        from urllib.parse import urlparse as _up
+        from app.live_specialists import LiveResponse
+        status, hdrs, body = routes.get(
+            _up(url).path, (404, {}, b"not found"))
+        if isinstance(body, str):
+            body = body.encode()
+        return LiveResponse(status=status, headers=hdrs,
+                            body=body[:max_bytes], url=url)
+    return _transport
+
+
+def _wave7_ctx():
+    from app.live_specialists import LiveCheckContext
+    return LiveCheckContext(
+        authorized=True,
+        allowlist="idp.gt.example,api.gt.example,127.0.0.1",
+        execute=True)
+
+
+def _wave7_identity(routes, target="https://idp.gt.example"):
+    def _run():
+        from app.identity_sso import analyze_identity_sso_live
+        return list(analyze_identity_sso_live(
+            [target], ctx=_wave7_ctx(),
+            transport=_wave7_transport(routes)).findings)
+    return _run
+
+
+def _wave7_api(routes, target="https://api.gt.example"):
+    def _run():
+        from app.api_security_lane import analyze_api_security_live
+        return list(analyze_api_security_live(
+            [target], ctx=_wave7_ctx(),
+            transport=_wave7_transport(routes)).findings)
+    return _run
+
+
+def _wave7_cases():
+    import base64 as _b64
+    import json as _json
+    bad_oidc = {
+        "issuer": "https://other.gt.example",
+        "authorization_endpoint": "http://idp.gt.example/authorize",
+        "token_endpoint": "http://idp.gt.example/token",
+        "jwks_uri": "https://idp.gt.example/jwks.json",
+        "response_types_supported": ["code", "id_token"],
+        "grant_types_supported": ["authorization_code", "password"],
+        "code_challenge_methods_supported": ["plain"],
+        "id_token_signing_alg_values_supported": ["none"],
+        "token_endpoint_auth_methods_supported": ["none"],
+    }
+    good_oidc = {
+        "issuer": "https://idp.gt.example",
+        "authorization_endpoint": "https://idp.gt.example/authorize",
+        "token_endpoint": "https://idp.gt.example/token",
+        "jwks_uri": "https://idp.gt.example/jwks.json",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256"],
+        "id_token_signing_alg_values_supported": ["RS256"],
+        "token_endpoint_auth_methods_supported": ["private_key_jwt"],
+    }
+    weak_jwks = {"keys": [{"kty": "RSA", "kid": "k1", "e": "AQAB", "n":
+                _b64.urlsafe_b64encode(
+                    b"\x80" + b"\x11" * 127).rstrip(b"=").decode()}]}
+    good_jwks = {"keys": [{"kty": "RSA", "kid": "k1", "e": "AQAB", "n":
+                _b64.urlsafe_b64encode(
+                    b"\x80" + b"\x11" * 255).rstrip(b"=").decode()}]}
+    bad_saml = (
+        '<EntityDescriptor entityID="https://idp.gt.example" '
+        'validUntil="2020-01-01T00:00:00Z"><IDPSSODescriptor '
+        'WantAuthnRequestsSigned="false">'
+        '<NameIDFormat>urn:oasis:names:tc:SAML:2.0:nameid-format:'
+        'persistent</NameIDFormat>'
+        '<SingleSignOnService Location="http://idp.gt.example/sso"/>'
+        '<SignatureMethod Algorithm="http://www.w3.org/2000/09/'
+        'xmldsig#rsa-sha1"/></IDPSSODescriptor></EntityDescriptor>')
+    good_saml = (
+        '<EntityDescriptor entityID="https://idp.gt.example" '
+        'validUntil="2099-01-01T00:00:00Z"><IDPSSODescriptor '
+        'WantAuthnRequestsSigned="true">'
+        '<KeyDescriptor use="signing"><KeyInfo><X509Data>'
+        '<X509Certificate>FAKE</X509Certificate></X509Data></KeyInfo>'
+        '</KeyDescriptor>'
+        '<NameIDFormat>urn:oasis:names:tc:SAML:2.0:nameid-format:'
+        'transient</NameIDFormat>'
+        '<SingleSignOnService Location="https://idp.gt.example/sso"/>'
+        '</IDPSSODescriptor></EntityDescriptor>')
+    bad_schema = {
+        "openapi": "3.0.0", "info": {"title": "x", "version": "1"},
+        "servers": [{"url": "http://api.gt.example"}],
+        "paths": {"/admin/users": {
+            "get": {"responses": {"200": {}}},
+            "delete": {"deprecated": True,
+                       "responses": {"200": {}}}}}}
+    identity_bad = {
+        "/.well-known/openid-configuration":
+            (200, {"Content-Type": "application/json"},
+             _json.dumps(bad_oidc)),
+        "/jwks.json": (200, {"Content-Type": "application/json"},
+                       _json.dumps(weak_jwks)),
+        "/saml/metadata": (200, {"Content-Type": "application/xml"},
+                           bad_saml),
+    }
+    identity_good = {
+        "/.well-known/openid-configuration":
+            (200, {"Content-Type": "application/json"},
+             _json.dumps(good_oidc)),
+        "/jwks.json": (200, {"Content-Type": "application/json"},
+                       _json.dumps(good_jwks)),
+        "/saml/metadata": (200, {"Content-Type": "application/xml"},
+                           good_saml),
+    }
+    api_bad = {
+        "/openapi.json": (200, {"Content-Type": "application/json",
+                                "Access-Control-Allow-Origin": "*",
+                                "Access-Control-Allow-Credentials": "true"},
+                          _json.dumps(bad_schema)),
+        "/swagger-ui.html": (200, {"Content-Type": "text/html"},
+                             "<html>SwaggerUIBundle</html>"),
+        "/graphql": (200, {"Content-Type": "application/json"},
+                     '{"data": {"__typename": "Query"}}'),
+        "/api/v1/": (200, {"Content-Type": "application/json"}, "{}"),
+        "/api/v2/": (200, {"Content-Type": "application/json"}, "{}"),
+        "/api/internal/": (200, {"Content-Type": "application/json"},
+                           "{}"),
+        "/api/admin/": (401, {"WWW-Authenticate": "Basic"}, ""),
+    }
+    from app.api_security_lane import LIVE_API_PATHS
+    api_clean = {p: (401, {"WWW-Authenticate": "Bearer"}, "")
+                 for p in LIVE_API_PATHS}
+    api_trap = {p: (200, {"Content-Type": "text/html"},
+                    "<html>spa</html>") for p in LIVE_API_PATHS}
+    planted = [
+        PlantedCase("identity_sso", "wave7-live-oidc-saml-discovery",
+                    _wave7_identity(identity_bad), tuple(
+                        ExpectedIssue(cid, check_ids=(cid,),
+                                      tier_ceiling="observed")
+                        for cid in (
+                            "identity_sso.live.oidc_implicit_flow",
+                            "identity_sso.live.oidc_pkce_plain_only",
+                            "identity_sso.live.oidc_cleartext_endpoints",
+                            "identity_sso.live.oidc_issuer_mismatch",
+                            "identity_sso.live.oidc_weak_id_token_alg",
+                            "identity_sso.live.oidc_password_grant",
+                            "identity_sso.live.jwks_weak_key",
+                            "identity_sso.live.saml_no_signing_cert",
+                            "identity_sso.live.saml_cleartext_sso",
+                            "identity_sso.live.saml_metadata_expired"))),
+        PlantedCase("api_security", "wave7-live-schema-shadow-discovery",
+                    _wave7_api(api_bad), tuple(
+                        ExpectedIssue(cid, check_ids=(cid,),
+                                      tier_ceiling="observed")
+                        for cid in (
+                            "api_security.live.schema_anonymous",
+                            "api_security.live.schema_no_security",
+                            "api_security.live.schema_cleartext_server",
+                            "api_security.live.schema_sensitive_operations",
+                            "api_security.live.schema_deprecated_operations",
+                            "api_security.live.docs_ui_anonymous",
+                            "api_security.live.graphql_anonymous",
+                            "api_security.live.shadow_api_anonymous",
+                            "api_security.live.legacy_version_live",
+                            "api_security.live.version_root_anonymous",
+                            "api_security.live.cors_wildcard_credentials",
+                            "api_security.live.basic_auth_challenge"))),
+    ]
+    clean = [
+        CleanCase("identity_sso", "wave7-live-hardened-idp",
+                  _wave7_identity(identity_good)),
+        CleanCase("api_security", "wave7-live-bearer-gated-api",
+                  _wave7_api(api_clean)),
+    ]
+    traps = [
+        TrapCase("identity_sso", "wave7-live-saml-only-idp",
+                 _wave7_identity({
+                     "/saml/metadata":
+                         (200, {"Content-Type": "application/xml"},
+                          good_saml)}),
+                 note="SAML-only IdP: OIDC 404 is not a finding"),
+        TrapCase("api_security", "wave7-live-spa-soft404",
+                 _wave7_api(api_trap),
+                 note="SPA 200 HTML on every discovery path is clean"),
+    ]
+    return planted, clean, traps
+
+
+_W7_PLANTED, _W7_CLEAN, _W7_TRAPS = _wave7_cases()
+PLANTED.extend(_W7_PLANTED)
+CLEAN.extend(_W7_CLEAN)
+TRAPS.extend(_W7_TRAPS)
+MODULES = [c.module for c in PLANTED]
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

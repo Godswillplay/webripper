@@ -561,7 +561,11 @@ def _validate_root_opts(opts: Any) -> List[str]:
                          ("live_container_targets",
                           "--live-container-target"),
                          ("live_crypto_tls_targets",
-                          "--live-crypto-tls-target")):
+                          "--live-crypto-tls-target"),
+                         ("live_identity_sso_targets",
+                          "--live-identity-sso-target"),
+                         ("live_api_security_targets",
+                          "--live-api-security-target")):
         _clean = []
         for _raw in getattr(opts, _attr, []) or []:
             try:
@@ -623,6 +627,7 @@ def _validate_root_opts(opts: Any) -> List[str]:
             "live_container_targets", "live_email_targets",
             "live_smtp_targets", "live_osint_targets", "live_ct_endpoint",
             "live_container_targets", "live_crypto_tls_targets",
+            "live_identity_sso_targets", "live_api_security_targets",
             "noise_profile", "ua_rotation",
             "approval_policy", "approval_decider", "import_files",
             "scan_client_discovery", "quiet", "headless",
@@ -1019,6 +1024,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--live-osint-target", dest="live_osint_targets", action="append", default=[], metavar="DOMAIN", help="Authorized live domain for OSINT-defense DNS/CT checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute)")
     p.add_argument("--live-ct-endpoint", dest="live_ct_endpoint", default="", metavar="URL", help="Allowlisted CT JSON endpoint base URL for --live-osint-target (no query string; domain appended as path segment)")
     p.add_argument("--live-crypto-tls-target", dest="live_crypto_tls_targets", action="append", default=[], metavar="URL", help="Authorized live TLS endpoint URL for protocol/cipher/PQC/batch-GCD probing (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only TLS handshake)")
+    p.add_argument("--live-identity-sso-target", dest="live_identity_sso_targets", action="append", default=[], metavar="URL", help="Authorized live IdP issuer/base URL for OIDC/SAML metadata discovery (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent)")
+    p.add_argument("--live-api-security-target", dest="live_api_security_targets", action="append", default=[], metavar="URL", help="Authorized live API base URL for schema/shadow discovery (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent)")
     p.add_argument("--noise", dest="noise_profile", choices=["quiet", "normal", "loud"], default="normal", help="Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay")
     p.add_argument("--ua-rotation", dest="ua_rotation", action="store_true", help="Rotate User-Agent between requests (default: off, stable identity)")
     p.add_argument("--approval-policy", dest="approval_policy", default="", help="Approval policy per action class, e.g. 'active-probe=ask,state-changing=deny' (classes: passive, active-probe, state-changing; policies: auto, ask, deny)")
@@ -2417,7 +2424,8 @@ def _specialist_only_lanes(opts) -> List[str]:
                 getattr(opts, "supply_chain_dir", "") or "").strip():
             continue
         if module.id == "api_security" and not (
-                getattr(opts, "api_security_paths", None)):
+                getattr(opts, "api_security_paths", None)
+                or getattr(opts, "live_api_security_targets", None)):
             continue
         if module.id == "osint_defense" and not (
                 getattr(opts, "osint_defense_paths", None)
@@ -2497,6 +2505,10 @@ def _specialist_settings(opts) -> RipperSettings:
         live_ct_endpoint=getattr(opts, "live_ct_endpoint", "") or "",
         live_crypto_tls_targets=list(
             getattr(opts, "live_crypto_tls_targets", []) or []),
+        live_identity_sso_targets=list(
+            getattr(opts, "live_identity_sso_targets", []) or []),
+        live_api_security_targets=list(
+            getattr(opts, "live_api_security_targets", []) or []),
         approval_policy=getattr(opts, "approval_policy", "") or "",
         approval_decider=getattr(opts, "approval_decider", "operator")
         or "operator",
@@ -2934,6 +2946,8 @@ def _execute_whitebox_only(opts) -> int:
         live_osint_targets=list(getattr(opts, "live_osint_targets", []) or []),
         live_ct_endpoint=getattr(opts, "live_ct_endpoint", "") or "",
         live_crypto_tls_targets=list(getattr(opts, "live_crypto_tls_targets", []) or []),
+        live_identity_sso_targets=list(getattr(opts, "live_identity_sso_targets", []) or []),
+        live_api_security_targets=list(getattr(opts, "live_api_security_targets", []) or []),
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",
@@ -3826,6 +3840,8 @@ def _scan_target(
         live_osint_targets=list(getattr(opts, "live_osint_targets", []) or []),
         live_ct_endpoint=getattr(opts, "live_ct_endpoint", "") or "",
         live_crypto_tls_targets=list(getattr(opts, "live_crypto_tls_targets", []) or []),
+        live_identity_sso_targets=list(getattr(opts, "live_identity_sso_targets", []) or []),
+        live_api_security_targets=list(getattr(opts, "live_api_security_targets", []) or []),
         noise_profile=getattr(opts, "noise_profile", "normal") or "normal",
         ua_rotation=bool(getattr(opts, "ua_rotation", False)),
         approval_policy=getattr(opts, "approval_policy", "") or "",

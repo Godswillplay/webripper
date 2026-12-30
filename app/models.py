@@ -356,6 +356,8 @@ class RipperSettings:
     live_osint_targets: List[str] = field(default_factory=list)
     live_ct_endpoint: str = ""
     live_crypto_tls_targets: List[str] = field(default_factory=list)
+    live_identity_sso_targets: List[str] = field(default_factory=list)
+    live_api_security_targets: List[str] = field(default_factory=list)
     live_c2_token: str = ""       # never serialized in to_dict
     enable_dedup: bool = True     # SimHash clustering and submission quality guard
     feedback_profile: str = ""    # Local feedback profile name (suppression & downranking)
@@ -565,6 +567,10 @@ class RipperSettings:
             "live_ct_endpoint": _redact_urlish(self.live_ct_endpoint),
             "live_crypto_tls_targets": [_redact_urlish(u)
                                         for u in self.live_crypto_tls_targets],
+            "live_identity_sso_targets": [_redact_urlish(u)
+                                          for u in self.live_identity_sso_targets],
+            "live_api_security_targets": [_redact_urlish(u)
+                                          for u in self.live_api_security_targets],
             "enable_dedup": self.enable_dedup,
             "feedback_profile": self.feedback_profile,
             "hypothesis_planner_enabled": self.hypothesis_planner_enabled,

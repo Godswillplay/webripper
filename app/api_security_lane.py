@@ -6,7 +6,12 @@ zombie), an auth matrix (role x endpoint, expected vs observed), API
 key lifecycle, webhook signature, rate-limit, GraphQL/gRPC/WebSocket,
 CORS, error-handling, pagination and upload configuration.
 
-Nothing here connects to an API.  Findings are tier ``observed`` (seen
+The offline analysis connects to nothing; the optional live
+discovery mode at the end of this module performs bounded read-only
+GETs of conventional schema/shadow locations behind the shared
+live-specialist rails (allowlist, authorized + approval, dry-run
+default, kill switch, audit; no credentials ever sent, no schema
+operation invoked).  Findings are tier ``observed`` (seen
 in provided contract/config), except auth-matrix differentials which
 are tier ``simulated`` (modelled from the supplied matrix).  Provided
 data never earns VERIFIED.  Sample-response exposure reuses
@@ -1185,14 +1190,365 @@ class ApiSecurityLaneScanner:
         paths = [str(p) for p in
                  (getattr(self._settings, "api_security_paths", [])
                   or [])]
-        if not paths:
+        live_targets = [str(t) for t in
+                        (getattr(self._settings,
+                                 "live_api_security_targets", []) or [])
+                        if str(t or "").strip()]
+        if not paths and not live_targets:
             return ScanResult(scanner_name="api_security",
                               description=self.description,
                               scan_time=time.time() - started,
                               metadata={"enabled": False})
-        analysis = analyze_api_security_paths(paths)
-        result = analysis.to_scan_result(scanner_name="api_security")
+        if paths:
+            result = analyze_api_security_paths(paths).to_scan_result(
+                scanner_name="api_security")
+        else:
+            result = ScanResult(scanner_name="api_security",
+                                description=self.description,
+                                metadata={"summary": {"findings": 0},
+                                          "sources": [], "errors": [],
+                                          "tier": "observed"})
         result.description = self.description
+        live_meta: Dict[str, Any] = {}
+        if live_targets:
+            from .live_specialists import (LiveCheckContext,
+                                           live_denied_metadata)
+            live_ctx = LiveCheckContext.from_settings(self._settings)
+            try:
+                live_result = analyze_api_security_live(
+                    live_targets, ctx=live_ctx)
+                result.findings.extend(live_result.findings)
+                live_meta = live_result.metadata.get("live") or {}
+            except Exception as exc:  # rails denial recorded, not a crash
+                live_meta = live_denied_metadata(
+                    "api_security", "live_api_security", live_targets,
+                    exc, live_ctx)
         result.scan_time = time.time() - started
         result.metadata["enabled"] = True
+        result.metadata["live"] = live_meta
+        summary = dict(result.metadata.get("summary") or {})
+        summary["findings"] = len(result.findings)
+        result.metadata["summary"] = summary
         return result
+
+
+# ---------------------------------------------------------------------------
+# Authorized live discovery (bounded, approval-gated; see live_specialists)
+#
+# Read-only GETs of conventional API discovery locations on an
+# operator-named base URL: schema documents, docs UIs, GraphQL roots
+# and version/shadow roots.  No credentials are sent, no operation
+# from a discovered schema is invoked, and no introspection query is
+# posted (GET only).  Bodies are never stored: findings record
+# status/markers/counts, never schema path names or payload content.
+# SPA soft-404s (200 HTML everywhere) and Bearer 401s are clean.
+# ---------------------------------------------------------------------------
+
+LIVE_API_PATHS = (
+    "/openapi.json", "/swagger.json", "/v3/api-docs",
+    "/api/openapi.json", "/swagger-ui.html", "/api/docs",
+    "/graphql", "/api/graphql",
+    "/api/v0/", "/api/v1/", "/api/v2/",
+    "/api/internal/", "/api/admin/", "/api/debug/",
+)
+_SCHEMA_PATHS = ("/openapi.json", "/swagger.json", "/v3/api-docs",
+                 "/api/openapi.json")
+_DOCS_MARKERS = ("swagger-ui", "swaggeruibundle", "redoc", "graphiql",
+                 "graphql-playground", "altair")
+_SHADOW_PATHS = ("/api/v0/", "/api/internal/", "/api/admin/",
+                 "/api/debug/")
+_VERSION_PATHS = ("/api/v1/", "/api/v2/")
+
+
+def _api_loopback(host: str) -> bool:
+    host = (host or "").lower()
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+
+def _api_cleartext(url: str) -> bool:
+    from urllib.parse import urlparse
+    parsed = urlparse(str(url or ""))
+    return parsed.scheme.lower() == "http" and not _api_loopback(
+        parsed.hostname or "")
+
+
+def _api_is_json(resp) -> bool:
+    ctype = resp.header("Content-Type").lower()
+    text = resp.text.lstrip()
+    return "json" in ctype or text[:1] in ("{", "[")
+
+
+def _parse_schema(text: str) -> Optional[Dict[str, Any]]:
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        doc = None
+    if isinstance(doc, dict) and (
+            doc.get("openapi") or doc.get("swagger")) and \
+            isinstance(doc.get("paths"), dict):
+        return doc
+    # Minimal YAML shape: openapi:/swagger: + paths: (counts only).
+    if re.search(r"(?m)^(openapi|swagger)\s*:", text) and \
+            re.search(r"(?m)^paths\s*:", text):
+        ops = len(re.findall(
+            r"(?m)^\s+(get|post|put|patch|delete|head|options)\s*:",
+            text))
+        return {"_yaml": True, "_operations": ops, "paths": {}}
+    return None
+
+
+def _schema_live_findings(checker, target: str, url: str,
+                          doc: Dict[str, Any],
+                          schema_count: int) -> List[Finding]:
+    out: List[Finding] = []
+    add = lambda *a, **k: out.append(checker.finding(*a, **k))  # noqa: E731
+    paths = doc.get("paths") or {}
+    operations = 0
+    unsecured = 0
+    sensitive = 0
+    deprecated = 0
+    global_security = bool(doc.get("security"))
+    for path, item in list(paths.items())[:2000]:
+        if not isinstance(item, dict):
+            continue
+        path_sensitive = bool(_SENSITIVE_PATH.search(str(path)))
+        for method, op in item.items():
+            if str(method).lower() not in _METHODS or \
+                    not isinstance(op, dict):
+                continue
+            operations += 1
+            if path_sensitive:
+                sensitive += 1
+            if op.get("deprecated"):
+                deprecated += 1
+            if not global_security and not op.get("security"):
+                unsecured += 1
+    if doc.get("_yaml"):
+        operations = int(doc.get("_operations") or 0)
+    add(Severity.MEDIUM, "api_security.live.schema_anonymous",
+        f"API schema anonymously readable: {url}",
+        "An unauthenticated GET returned the full API schema, "
+        "handing attackers the operation inventory (including any "
+        "undocumented/shadow operations it lists).",
+        url=url, category="api_security",
+        evidence=f"status=200 schema_documents={schema_count} "
+                 f"operations={operations}",
+        remediation="Require authentication for schema/docs in "
+                    "production, or publish a redacted public schema.")
+    if operations and unsecured:
+        add(Severity.MEDIUM, "api_security.live.schema_no_security",
+            f"Schema operations declare no security: {url}",
+            "Operations carry no security requirement (and no global "
+            "default); if the schema mirrors enforcement, they are "
+            "reachable anonymously.",
+            url=url, category="api_security", confidence="POSSIBLE",
+            evidence=f"operations={operations} "
+                     f"without_security={unsecured}",
+            remediation="Declare and enforce authentication on every "
+                        "operation (global security default).")
+    servers = [str(s.get("url") or "") for s in _dicts(doc.get("servers"))]
+    host = str(doc.get("host") or "")
+    schemes = [str(s).lower() for s in _as_list(doc.get("schemes"))]
+    if any(_api_cleartext(s) for s in servers) or \
+            ("http" in schemes and host and not _api_loopback(
+                host.split(":")[0])):
+        add(Severity.MEDIUM, "api_security.live.schema_cleartext_server",
+            f"Schema advertises cleartext HTTP server: {url}",
+            "Clients generated from this schema will send requests "
+            "(and credentials) over plain HTTP.",
+            url=url, category="api_security",
+            evidence=f"servers={len(servers)} cleartext>=1",
+            remediation="Advertise HTTPS servers only.")
+    if sensitive:
+        add(Severity.MEDIUM,
+            "api_security.live.schema_sensitive_operations",
+            f"Schema exposes sensitive operations anonymously: {url}",
+            "The anonymously readable schema lists admin/internal/"
+            "account-style operations (count only; names withheld).",
+            url=url, category="api_security",
+            evidence=f"sensitive_operations={sensitive} "
+                     f"operations={operations}",
+            remediation="Gate the schema and split internal "
+                        "operations into a separate, authenticated "
+                        "schema.")
+    if deprecated:
+        add(Severity.LOW,
+            "api_security.live.schema_deprecated_operations",
+            f"Deprecated operations still in live schema: {url}",
+            "Deprecated operations remain published; zombie "
+            "operations often miss current auth/validation fixes.",
+            url=url, category="api_security",
+            evidence=f"deprecated_operations={deprecated}",
+            remediation="Remove deprecated operations or prove they "
+                        "enforce current controls.")
+    return out
+
+
+def analyze_api_security_live(targets, ctx=None,
+                              transport=None) -> ScanResult:
+    """Live schema/shadow discovery for operator-named API bases.
+
+    Bounded read-only GETs of conventional discovery locations.
+    Raises on rails denial (dry-run included); scanners record that
+    as ``denied``.
+    """
+    from .live_specialists import LiveCheckContext, LiveChecker
+    ctx = ctx or LiveCheckContext()
+    checker = LiveChecker("api_security", "live_api_security", ctx,
+                          transport)
+    planned: List[str] = []
+    for raw in targets or []:
+        base = str(raw or "").strip().rstrip("/")
+        planned.extend(base + path for path in LIVE_API_PATHS)
+    checker.prepare(list(targets or []), planned)
+    started = time.time()
+    findings: List[Finding] = []
+    seen = set()
+
+    def emit(new: List[Finding], target: str) -> None:
+        for f in new:
+            key = (f.metadata.get("check_id"), target)
+            if key not in seen:
+                seen.add(key)
+                findings.append(f)
+
+    for target in checker.targets:
+        base = target.rstrip("/")
+        schemas: List[Tuple[str, Dict[str, Any]]] = []
+        shadow_live: List[str] = []
+        versions_live: List[str] = []
+        for path in LIVE_API_PATHS:
+            url = base + path
+            resp = checker.get(url)
+            if resp is None:
+                continue
+            text = resp.text
+            low = text.lower()
+            # Header-level checks apply to every response.
+            if resp.header("Access-Control-Allow-Origin").strip() == "*" \
+                    and resp.header(
+                        "Access-Control-Allow-Credentials").strip().lower() \
+                    == "true":
+                emit([checker.finding(
+                    Severity.HIGH,
+                    "api_security.live.cors_wildcard_credentials",
+                    f"CORS wildcard origin with credentials: {url}",
+                    "Access-Control-Allow-Origin: * combined with "
+                    "Allow-Credentials: true exposes authenticated "
+                    "responses cross-origin.",
+                    url=url, category="api_security",
+                    evidence="acao=* acac=true",
+                    remediation="Reflect only allowlisted origins when "
+                                "credentials are allowed.")], target)
+            if resp.status == 401 and resp.header(
+                    "WWW-Authenticate").strip().lower().startswith("basic"):
+                emit([checker.finding(
+                    Severity.MEDIUM,
+                    "api_security.live.basic_auth_challenge",
+                    f"HTTP Basic authentication challenge: {url}",
+                    "Basic auth sends reusable passwords on every "
+                    "request and has no MFA/session controls.",
+                    url=url, category="api_security",
+                    evidence="status=401 www-authenticate=Basic",
+                    remediation="Use token-based auth (OAuth/OIDC) "
+                                "instead of Basic.")], target)
+            if resp.status != 200:
+                continue
+            if path in _SCHEMA_PATHS:
+                doc = _parse_schema(text)
+                if doc is not None:
+                    schemas.append((url, doc))
+                continue
+            if path in ("/swagger-ui.html", "/api/docs"):
+                if any(m in low for m in _DOCS_MARKERS):
+                    emit([checker.finding(
+                        Severity.MEDIUM,
+                        "api_security.live.docs_ui_anonymous",
+                        f"API docs UI anonymously reachable: {url}",
+                        "Interactive docs (Swagger UI/Redoc/GraphiQL) "
+                        "are reachable without authentication, "
+                        "including try-it-out request execution.",
+                        url=url, category="api_security",
+                        evidence="status=200 docs-ui marker present",
+                        remediation="Require authentication for docs "
+                                    "UIs in production.")], target)
+                continue
+            if path in ("/graphql", "/api/graphql"):
+                if any(m in low for m in ("graphiql",
+                                          "graphql-playground")):
+                    emit([checker.finding(
+                        Severity.MEDIUM,
+                        "api_security.live.docs_ui_anonymous",
+                        f"GraphQL playground anonymously reachable: {url}",
+                        "A GraphQL IDE is reachable without "
+                        "authentication.",
+                        url=url, category="api_security",
+                        evidence="status=200 playground marker present",
+                        remediation="Disable playgrounds/IDEs in "
+                                    "production.")], target)
+                elif _api_is_json(resp) and (
+                        '"data"' in text or '"errors"' in text):
+                    emit([checker.finding(
+                        Severity.LOW,
+                        "api_security.live.graphql_anonymous",
+                        f"GraphQL endpoint answers anonymously: {url}",
+                        "An unauthenticated GET reached a GraphQL "
+                        "endpoint (no query was sent); verify "
+                        "introspection and field-level authz are "
+                        "enforced.",
+                        url=url, category="api_security",
+                        evidence="status=200 graphql json response",
+                        remediation="Require auth and disable "
+                                    "introspection in production.")],
+                        target)
+                continue
+            # Version / shadow roots: JSON 200 only (HTML = SPA trap).
+            if not _api_is_json(resp) or "<html" in low[:512]:
+                continue
+            if path in _SHADOW_PATHS:
+                shadow_live.append(path)
+            elif path in _VERSION_PATHS:
+                versions_live.append(path)
+        if schemas:
+            url, doc = schemas[0]
+            emit(_schema_live_findings(checker, target, url, doc,
+                                       len(schemas)), target)
+        if shadow_live:
+            emit([checker.finding(
+                Severity.HIGH, "api_security.live.shadow_api_anonymous",
+                f"Shadow/internal API root anonymously readable: {base}",
+                "Internal/admin/debug or v0 API roots answer "
+                "unauthenticated GETs with JSON; shadow surfaces "
+                "typically bypass current auth/rate-limit controls.",
+                url=base + shadow_live[0], category="api_security",
+                evidence=f"shadow_roots_live={len(shadow_live)}",
+                remediation="Remove or authenticate internal/shadow "
+                            "API roots; inventory them in the schema "
+                            "governance process.")], target)
+        if versions_live:
+            emit([checker.finding(
+                Severity.LOW, "api_security.live.version_root_anonymous",
+                f"Versioned API root anonymously readable: {base}",
+                "Version roots answer unauthenticated GETs; confirm "
+                "only intended discovery data is exposed.",
+                url=base + versions_live[0], category="api_security",
+                evidence=f"version_roots_live={len(versions_live)}",
+                remediation="Require auth or return minimal discovery "
+                            "data.")], target)
+            if "/api/v1/" in versions_live and "/api/v2/" in versions_live:
+                emit([checker.finding(
+                    Severity.MEDIUM,
+                    "api_security.live.legacy_version_live",
+                    f"Legacy API version still live beside current: {base}",
+                    "Both v1 and v2 roots answer; zombie versions "
+                    "often miss current security fixes.",
+                    url=base + "/api/v1/", category="api_security",
+                    evidence="v1 and v2 roots both live",
+                    remediation="Sunset legacy versions or prove "
+                                "parity of security controls.")], target)
+    return ScanResult(
+        scanner_name="api_security",
+        description="Authorized live API schema/shadow discovery "
+                    "(read-only GET, observed tier)",
+        scan_time=time.time() - started, findings=findings,
+        metadata={"tier": "observed", "live": checker.metadata()})

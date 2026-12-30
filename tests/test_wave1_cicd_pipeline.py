@@ -634,7 +634,11 @@ def test_malformed_yaml_no_crash_and_redaction():
     blob = json.dumps(result.to_scan_result().to_dict())
     assert SECRET not in blob
     assert analyze_cicd_pipeline(None).errors
-    assert analyze_cicd_pipeline("").findings == []
+    # Zero input is a no-input finding, never clean (dogfood).
+    empty = analyze_cicd_pipeline("")
+    assert [f.metadata["check_id"] for f in empty.findings] == [
+        "cicd_pipeline.no_pipeline_found"]
+    assert empty.summary["status"] == "no-input"
     assert analyze_cicd_pipeline(12345).errors
 
 
@@ -694,7 +698,8 @@ def test_dogfood_repo_github_if_present():
     """Run over WebRipper's own .github if present; record, don't fix.
 
     Findings are recorded in the summary, not asserted zero unless the
-    directory is absent (then the walk must simply complete empty).
+    directory is absent (then zero files must report no-input, never
+    clean -- dogfood false-clean grade A).
     """
     from app.cicd_pipeline import analyze_cicd_pipeline_paths
 
@@ -704,7 +709,9 @@ def test_dogfood_repo_github_if_present():
     assert result is not None
     if not github_dir.is_dir():
         assert result.summary["files"] == 0
-        assert result.findings == []
+        assert result.summary["status"] == "no-input"
+        assert [f.metadata["check_id"] for f in result.findings] == [
+            "cicd_pipeline.no_pipeline_found"]
     else:
         # completes and records whatever it finds; no zero assertion
         assert result.summary["files"] >= 1

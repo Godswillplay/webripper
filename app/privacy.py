@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .fixture_scope import is_fixture_dir_name, is_fixture_path
 from .forensics import redact_text as _forensics_redact
 from .models import Finding, ScanResult, Severity
 from .privacy_consent import (
@@ -492,6 +493,9 @@ def _pii_lines(lines: List[Line]) -> List[Finding]:
                 masked=mask_email(value))
         # Cards before phones/IDs so digit runs are claimed once.
         card_spans = []
+        if re.match(r"^\s*_?[A-Z][A-Z0-9_]*\s*[:=]\s*\d[\d_]*"
+                    r"\s*,?\s*(?:#.*)?$", line):
+            continue
         for m in _CARD_CANDIDATE_RE.finditer(line):
             digits = re.sub(r"\D", "", m.group(0))
             brand = _card_brand(digits)
@@ -1109,9 +1113,14 @@ def _cookie_lines(lines: List[Line]) -> List[Finding]:
                 "The provided configuration ignores GPC/DNT signals; "
                 "GPC is a legally recognised opt-out signal in "
                 "several US state laws.")
-        if re.search(r"(?i)fingerprint(?:js|ing)?|canvas[_ ]?fingerprint|"
-                     r"audio[_ ]?fingerprint|device[_ ]?fingerprint|"
-                     r"font[_ ]?enumeration", line) and \
+        # Bare "fingerprint" is not browser fingerprinting (takeover
+        # fingerprints, hash fingerprints, cert fingerprints...):
+        # require a browser/device tracking context.
+        if re.search(r"(?i)fingerprintjs|browser[_ ]?fingerprint|"
+                     r"device[_ ]?fingerprint|canvas[_ ]?fingerprint|"
+                     r"audio[_ ]?fingerprint|font[_ ]?enumeration|"
+                     r"fingerprinting\s+(?:enabled|active|script|"
+                     r"library|sdk|tracking)", line) and \
                 not re.search(r"(?i)anti[- ]?fingerprint|"
                               r"fingerprint[_ ]?protection|"
                               r"fingerprinting\s*[:=]\s*(?:disabled|off)",
@@ -2863,7 +2872,111 @@ def analyze_privacy(data: Any) -> PrivacyResult:
                           consent_flow_summary=cf_summary)
 
 
-def analyze_privacy_paths(paths: Sequence[str]) -> PrivacyResult:
+# --------------------------------------------------------------------------
+# Path-mode input hygiene (dogfood 2026-12-31).
+#
+# Pointing the lane at a source tree used to walk .git/ pack files,
+# __pycache__ bytecode and binaries, and match the lane's own
+# detector strings (privacy.py / catalog titles / fingerprint data)
+# as if they were user data: 472 findings, ~all self-reference.
+# Directory walks now skip VCS/cache/binary content and
+# test/fixture/benchmark trees (opt-in via include_test_fixtures),
+# and detector-definition lines in source/catalog files are
+# suppressed as self-reference.  Explicitly named files are still
+# analysed (except binary content, which is never personal data in
+# readable form), and real PII values on a line defeat the
+# self-reference guard.
+# --------------------------------------------------------------------------
+
+_SKIP_DIRS = {".git", ".hg", ".svn", "__pycache__", "node_modules",
+              "vendor", "venv", ".venv", ".tox", ".mypy_cache",
+              ".pytest_cache", "dist", "build", "target", ".next",
+              ".nuxt", "coverage"}
+_BINARY_EXTS = {
+    ".pyc", ".pyo", ".so", ".dll", ".dylib", ".exe", ".bin", ".pack",
+    ".idx", ".db", ".sqlite", ".sqlite3", ".png", ".jpg", ".jpeg",
+    ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tar", ".xz",
+    ".7z", ".rar", ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4",
+    ".wav", ".class", ".jar", ".o", ".a", ".obj", ".lib", ".ico",
+}
+_CODE_EXTS = {".py", ".pyw", ".js", ".jsx", ".ts", ".tsx", ".go",
+              ".java", ".php", ".rb", ".rs", ".c", ".h", ".cpp",
+              ".json", ".yaml", ".yml", ".toml"}
+_DETECTOR_ASSIGN_RE = re.compile(
+    r"^\s*_?[A-Za-z][\w.]*?(?:_RE|_PATTERN|_REGEX|_MARKERS|_KEYWORDS|"
+    r"_TITLES|_CATALOG|_CHECKS|_SIGNATURES|_FINGERPRINTS|_REMEDIATION|"
+    r"_AREAS|_AREAS_PRESENT)\b\s*[:=]")
+_DETECTOR_PHRASE_RE = re.compile(
+    r"(?i)fingerprint|personal[- ]data|privacy|tracker|consent|"
+    r"retention|dsar|data[- ]subject|opt[- ]?out|do not sell|gdpr|"
+    r"ccpa|\bpii\b|in provided data|bulk personal")
+_QUOTED_LITERAL_LINE_RE = re.compile(
+    r"""^\s*(?:[rubfRUBF]{0,2}["'][^"']*["']\s*[,)\]}:]?\s*)+$""")
+_CATALOG_ROW_RE = re.compile(
+    r"""^\s*\(\s*["'][a-z][\w.\-]*["']\s*,\s*["'][a-z_]+["']\s*,""")
+_NUMERIC_CONSTANT_RE = re.compile(
+    r"^\s*_?[A-Z][A-Z0-9_]*\s*[:=]\s*\d[\d_]*\s*,?\s*(?:#.*)?$")
+_PII_VALUE_RE = re.compile(
+    r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}|"
+    r"\b(?:\d[ \-]?){12,18}\d\b")
+
+
+def _is_binary_name(name: str) -> bool:
+    return os.path.splitext(str(name).lower())[1] in _BINARY_EXTS
+
+
+def _self_reference_lines(source: str,
+                          raw_lines: List[str]) -> set:
+    """Line numbers (1-based) that are detector definitions, not data."""
+    ext = os.path.splitext(str(source).lower())[1]
+    if ext not in _CODE_EXTS:
+        return set()
+    suppressed = set()
+    block_depth = 0
+    for idx, line in enumerate(raw_lines, start=1):
+        if _PII_VALUE_RE.search(line) and not _NUMERIC_CONSTANT_RE.match(
+                line):
+            # A real-looking value on the line defeats the guard,
+            # unless the line is a bare numeric code constant.
+            if "@" in line:
+                block_depth = 0
+                continue
+        if block_depth > 0:
+            suppressed.add(idx)
+            block_depth += (line.count("(") + line.count("[")
+                            + line.count("{") - line.count(")")
+                            - line.count("]") - line.count("}"))
+            if block_depth <= 0:
+                block_depth = 0
+            continue
+        is_detector = bool(
+            _DETECTOR_ASSIGN_RE.match(line)
+            or "re.compile(" in line
+            or _CATALOG_ROW_RE.match(line)
+            or _NUMERIC_CONSTANT_RE.match(line)
+            or (_QUOTED_LITERAL_LINE_RE.match(line)
+                and _DETECTOR_PHRASE_RE.search(line))
+            # Quoted regex pattern in code: a detector definition,
+            # not observed behaviour.
+            or re.search(r"[rubfRUBF]?[\"'][^\"']*(?:\\b|\\s|"
+                         r"\(\?i\)|[^|]\|[^|])[^\"']*[\"']", line)
+            # Catalog-entry call (SDK/check inventory rows).
+            or re.match(r"^\s*_\w+\(\s*[\"']", line)
+            or re.search(r"\b(?:tracker|collects|coordinates|"
+                         r"aliases|prefixes)\s*=", line))
+        if is_detector:
+            suppressed.add(idx)
+            depth = (line.count("(") + line.count("[")
+                     + line.count("{") - line.count(")")
+                     - line.count("]") - line.count("}"))
+            if depth > 0 and _DETECTOR_ASSIGN_RE.match(line):
+                block_depth = depth
+    return suppressed
+
+
+def analyze_privacy_paths(paths: Sequence[str],
+                          include_test_fixtures: bool = False
+                          ) -> PrivacyResult:
     """Analyse provided files/directories (datasets, pages, policies).
 
     Bounded: at most MAX_FILES files, MAX_FILE_BYTES each.  Unreadable
@@ -2873,53 +2986,125 @@ def analyze_privacy_paths(paths: Sequence[str]) -> PrivacyResult:
     (e.g. ``pre_consent.har.json``, ``post_reject.har.json``,
     ``gpc.json``) trigger pre-consent differential and consent-flow
     analysis.
+
+    Directory walks skip VCS/cache dirs (``.git``, ``__pycache__``),
+    binary/bytecode files, dotfiles and -- by default --
+    test/fixture/benchmark trees (``include_test_fixtures=True``
+    scans those tagged ``fixture``); detector-definition lines in
+    source/catalog files are suppressed as self-reference.  Finding
+    ``file_path`` carries the path relative to the walked root.
     """
-    files: List[str] = []
+    # (full path, display path relative to its root / as given)
+    files: List[Tuple[str, str]] = []
     errors: List[str] = []
+    excluded_fixture_dirs: List[str] = []
+    skipped_binary = 0
     for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
-                dirs.sort()
+                if not include_test_fixtures:
+                    for d in dirs:
+                        if is_fixture_dir_name(d):
+                            excluded_fixture_dirs.append(
+                                os.path.relpath(os.path.join(root, d),
+                                                path))
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d not in _SKIP_DIRS
+                    and not d.startswith(".")
+                    and (include_test_fixtures
+                         or not is_fixture_dir_name(d)))
                 for name in sorted(names):
                     if len(files) >= MAX_FILES:
                         break
-                    files.append(os.path.join(root, name))
+                    if name.startswith("."):
+                        continue
+                    full = os.path.join(root, name)
+                    if _is_binary_name(name):
+                        skipped_binary += 1
+                        continue
+                    files.append((full, os.path.relpath(full, path)))
                 if len(files) >= MAX_FILES:
                     dirs[:] = []
                     break
         elif os.path.isfile(path):
-            if len(files) < MAX_FILES:
-                files.append(path)
+            if _is_binary_name(path):
+                skipped_binary += 1
+                errors.append(
+                    f"{path}: binary/bytecode file skipped")
+            elif len(files) < MAX_FILES:
+                files.append((path, path))
         else:
             errors.append(f"{path}: not found")
     lines: List[Line] = []
     sources: List[str] = []
     json_docs: List[Tuple[str, str]] = []
-    for path in files[:MAX_FILES]:
-        name = os.path.basename(path)
+    self_reference_suppressed = 0
+    truncated = False
+    for path, display in files[:MAX_FILES]:
         try:
             if os.path.getsize(path) > MAX_FILE_BYTES:
-                errors.append(f"{name}: skipped, exceeds size cap")
+                errors.append(f"{display}: skipped, exceeds size cap")
                 continue
-            with open(path, encoding="utf-8", errors="ignore") as fh:
-                text = fh.read()
+            with open(path, "rb") as fh:
+                raw_bytes = fh.read(MAX_FILE_BYTES + 1)
         except OSError as exc:
-            errors.append(f"{name}: {exc.strerror or exc}")
+            errors.append(f"{display}: {exc.strerror or exc}")
             continue
-        sources.append(name)
+        if b"\x00" in raw_bytes[:8192]:
+            skipped_binary += 1
+            continue
+        text = raw_bytes.decode("utf-8", errors="ignore")
+        sources.append(display)
         if text.lstrip()[:1] == "{":
-            json_docs.append((name, text))
-        file_lines, _ = _to_lines(text, name)
+            json_docs.append((display, text))
+        file_lines, _ = _to_lines(text, display)
+        suppressed = _self_reference_lines(
+            display, text.splitlines())
+        if suppressed:
+            kept = [ln for ln in file_lines if ln[1] not in suppressed]
+            self_reference_suppressed += len(file_lines) - len(kept)
+            file_lines = kept
         lines.extend(file_lines)
         if len(lines) > MAX_LINES:
             lines = lines[:MAX_LINES]
+            truncated = True
             break
     cf_findings, cf_summary = analyze_consent_flow_from_files(json_docs)
     result = _analyze_lines(lines, sources, errors,
                             extra_findings=cf_findings,
                             consent_flow_summary=cf_summary)
-    result.summary["files"] = len(files[:MAX_FILES])
+    for finding in result.findings:
+        if is_fixture_path(finding.file_path):
+            finding.metadata["fixture"] = True
+            finding.metadata["scope"] = "test-fixture"
+    headline = [f for f in result.findings
+                if not f.metadata.get("fixture")]
+    result.summary["files"] = len(sources)
+    result.summary["include_test_fixtures"] = bool(
+        include_test_fixtures)
+    result.summary["excluded_test_fixture_dirs"] = sorted(
+        set(excluded_fixture_dirs))
+    result.summary["skipped_binary_files"] = skipped_binary
+    result.summary["self_reference_lines_suppressed"] = (
+        self_reference_suppressed)
+    result.summary["headline_findings"] = len(headline)
+    result.summary["headline_by_severity"] = dict(Counter(
+        f.severity.value for f in headline))
+    result.summary["fixture_findings"] = (
+        len(result.findings) - len(headline))
+    result.summary["truncated"] = truncated
+    code_files = sum(1 for src in sources
+                     if os.path.splitext(src.lower())[1]
+                     in _CODE_EXTS)
+    if sources and code_files / len(sources) > 0.5:
+        result.summary["input_warning"] = (
+            "input looks like a source tree, not a dataset/page/"
+            "policy export; documentation and detector-string "
+            "mentions may self-reference -- point --privacy at "
+            "datasets, saved pages, cookie/consent exports or "
+            "policy text for a headline result")
     return result
 
 
@@ -2954,7 +3139,10 @@ class PrivacyScanner:
                                 metadata={"enabled": False})
             result.scan_time = time.time() - start
             return result
-        analysis = analyze_privacy_paths(paths)
+        analysis = analyze_privacy_paths(
+            paths,
+            include_test_fixtures=bool(getattr(
+                self._settings, "include_test_fixtures", False)))
         scan = analysis.to_scan_result()
         scan.scan_time = time.time() - start
         scan.metadata["enabled"] = True

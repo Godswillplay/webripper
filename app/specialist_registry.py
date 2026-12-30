@@ -528,9 +528,19 @@ def build_specialist_coverage(report: Any = None,
     results = list(_value(report, "scan_results") or []) if report else []
     findings_by_name: Dict[str, int] = {}
     check_ids_by_name: Dict[str, set] = {}
+    no_input_names: set = set()
     for sr in results:
         name = str(_value(sr, "scanner_name") or "").strip().lower()
         if name:
+            # A lane that ran over zero recognised input (e.g. cicd
+            # with no pipeline files) reports status="no-input" in
+            # its summary; it must not count as ran/clean.
+            meta = _value(sr, "metadata")
+            summary = meta.get("summary") if isinstance(meta, dict) \
+                else None
+            if isinstance(summary, dict) and summary.get(
+                    "status") == "no-input":
+                no_input_names.add(name)
             findings = _value(sr, "findings") or []
             findings_by_name[name] = findings_by_name.get(name, 0) + len(
                 findings)
@@ -575,7 +585,12 @@ def build_specialist_coverage(report: Any = None,
         embedded = [n for n in m.embedded_in if n in findings_by_name]
         section = _value(report, m.report_field) if report else None
         provided = input_provided(m, settings)
-        if ran_names or embedded or _truthy_input(section):
+        if any(n in no_input_names for n in m.scanner_names) \
+                and not embedded:
+            status = "no-input"
+            reason = ("input provided but no recognised input files "
+                      "were analysed (zero-input result, not clean)")
+        elif ran_names or embedded or _truthy_input(section):
             status = "ran"
             if ran_names:
                 reason = f"scan result: {', '.join(ran_names)}"

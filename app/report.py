@@ -973,12 +973,25 @@ def _build_executive_summary(report: ReconReport,
             f"{downgraded} finding(s) claimed VERIFIED without valid "
             f"proof and were downgraded to POSSIBLE; they are scored "
             f"and counted as POSSIBLE.")
+    template_truncated = False
+    for sr in getattr(report, "scan_results", []) or []:
+        meta = _as_dict(getattr(sr, "metadata", None))
+        if meta.get("budget_exhausted"):
+            template_truncated = True
+            caveats.append(
+                "Template budget exhausted: executed "
+                f"{_safe_int(meta.get('executed_templates', 0))} of "
+                f"{_safe_int(meta.get('selected_templates', 0))} "
+                "selected templates; template coverage is a "
+                "truncated prefix, not full coverage -- raise "
+                "--template-budget.")
+            break
     anomaly_count = len(getattr(report, "all_anomalies", []) or [])
     if anomaly_count:
         caveats.append(
             f"{anomaly_count} operational anomaly(ies) recorded "
             f"separately; anomalies are never counted as findings.")
-    coverage_complete = not (unreachable or
+    coverage_complete = not (unreachable or template_truncated or
                              (candidate and
                               not candidate.get("complete", True)) or
                              _safe_int(cov_summary.get("skipped", 0)))

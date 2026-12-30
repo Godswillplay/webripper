@@ -128,6 +128,8 @@ class SupplyChainScanner(BaseScanner):
                 source_files=source_files,
                 package_metadata=package_metadata,
                 use_intel_db=True,
+                include_test_fixtures=bool(getattr(
+                    self._settings, "include_test_fixtures", False)),
             )
             source_url_base = ""
         else:
@@ -163,6 +165,8 @@ class SupplyChainScanner(BaseScanner):
                 source_files=source_files,
                 package_metadata=package_metadata,
                 use_intel_db=True,
+                include_test_fixtures=bool(getattr(
+                    self._settings, "include_test_fixtures", False)),
             )
             source_url_base = self._settings.url or ""
             self._url_by_key = url_by_key
@@ -229,4 +233,8 @@ class SupplyChainScanner(BaseScanner):
             reachability=payload.get("reachability", []),
             registry_live=payload.get("registry_live", {}),
             sbom_ingest=payload.get("sbom_ingest", {}),
+            include_test_fixtures=payload.get(
+                "include_test_fixtures", False),
+            excluded_test_fixture_files=payload.get(
+                "excluded_test_fixture_files", []),
         )

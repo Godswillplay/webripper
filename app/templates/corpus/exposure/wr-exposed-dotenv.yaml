@@ -4,7 +4,7 @@ info:
   name: Environment file readable over HTTP
   author: webripper
   severity: critical
-  description: A dotenv file answers over HTTP, which usually means application secrets are downloadable by anyone.
+  description: A dotenv file answers over HTTP, which usually means application secrets are downloadable by anyone. Any one strong secret key is enough; real .env files rarely carry every key.
   tags:
     - exposure
     - config
@@ -24,11 +24,18 @@ http:
           - 200
       - type: word
         part: body
-        condition: and
+        condition: or
         words:
-          - 'APP_KEY'
-          - 'DB_PASSWORD'
-          - 'DATABASE_URL'
+          - 'DB_PASSWORD='
+          - 'DATABASE_URL='
+          - 'APP_KEY='
+          - 'AWS_SECRET_ACCESS_KEY='
+          - 'AWS_ACCESS_KEY_ID='
+          - 'SECRET_KEY='
+          - 'JWT_SECRET='
+          - 'API_KEY='
+          - 'PRIVATE_KEY='
+          - 'DB_USERNAME='
         case-insensitive: true
     negative-control:
       method: GET

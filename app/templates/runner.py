@@ -477,7 +477,7 @@ class TemplateRunner:
         if max_requests is not None:
             self.max_requests = max(0, int(max_requests))
         else:
-            self.max_requests = max(0, int(getattr(self.settings, "template_budget", 100)))
+            self.max_requests = max(0, int(getattr(self.settings, "template_budget", 500)))
 
         raw_delay = delay if delay is not None else getattr(self.settings, "delay", 0.0)
         try:
@@ -789,6 +789,12 @@ class TemplateRunner:
             })
             return report
 
+        if self.max_requests < len(templates):
+            report.warnings.append(
+                f"template budget ({self.max_requests} requests) is "
+                f"below the selected template count "
+                f"({len(templates)}); the run may truncate before "
+                "every template executes -- raise --template-budget")
         base_vars = build_target_variables(target)
         self._response_cache = {}
         self._calibrations = {}
@@ -941,6 +947,16 @@ class TemplateRunner:
             "clustering_enabled": self.clustering,
             "calibration_enabled": self.calibration,
         }
+        if report.budget_exhausted:
+            # Loud truncation: never silently execute a prefix of
+            # the corpus (dogfood: default budget ran 103/154).
+            report.warnings.append(
+                f"template budget exhausted: executed "
+                f"{report.executed_templates} of {len(templates)} "
+                f"selected templates ({report.requests_sent}/"
+                f"{report.budget_limit} requests); results are a "
+                "truncated prefix, not full coverage -- raise "
+                "--template-budget")
         return report
 
     def _build_finding(
@@ -1141,7 +1157,7 @@ class TemplateScanner(BaseScanner):
 
         runner = TemplateRunner(
             settings=self._settings,
-            max_requests=int(getattr(self._settings, "template_budget", 100)),
+            max_requests=int(getattr(self._settings, "template_budget", 500)),
             progress_callback=self._callback,
         )
         run_report = runner.run(selected, target_url=self._get_target_url())
@@ -1166,6 +1182,9 @@ class TemplateScanner(BaseScanner):
             requests_sent=run_report.requests_sent,
             budget_limit=run_report.budget_limit,
             budget_exhausted=run_report.budget_exhausted,
+            warnings=list(run_report.warnings),
+            templates_not_executed=max(
+                0, len(selected) - run_report.executed_templates),
             scope_refusals=run_report.scope_refusals,
             clusters=run_report.clusters,
             cluster_stats=run_report.cluster_stats,

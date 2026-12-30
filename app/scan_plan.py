@@ -247,7 +247,7 @@ def _estimate_scanner_requests(
         return 25 if prof == "aggressive" else (12 if prof == "standard" else 4)
 
     if name == "templates":
-        budget = int(getattr(settings, "template_budget", 100) or 0)
+        budget = int(getattr(settings, "template_budget", 500) or 0)
         return min(budget, 20) if getattr(settings, "template_dir", "") else 0
 
     if name == "graphql":

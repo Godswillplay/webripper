@@ -95,16 +95,16 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("email_security", "D2.5", 57, 7, ("live",),
        "Mail/chat config, header forensics and BEC heuristics plus "
        "authorized live DNS/SMTP banner checks; never sends mail."),
-    _d("identity_sso", "D2.5", 45, 3, (),
+    _d("identity_sso", "D2.5", 55, 4, (),
        "IdP/SAML/OIDC/SCIM/MFA/consent posture with the third-largest "
        "GT corpus; no identity graph or live IdP checks."),
     _d("host_endpoint", "D2.5", 47, 3, (),
        "Host hardening/EDR posture with the second-largest GT corpus; "
        "export-based, no live host collection."),
-    _d("cicd_pipeline", "D2.5", 38, 2, (),
+    _d("cicd_pipeline", "D2.5", 39, 2, (),
        "Workflow/pipeline integrity checks (pwn-request, script "
        "injection, OIDC scope, runner exposure); provided data only."),
-    _d("api_security", "D3", 38, 1, ("differential", "graph"),
+    _d("api_security", "D3", 50, 2, ("differential", "graph"),
        "Schema + auth-matrix differential analysis and lifecycle/"
        "shadow-endpoint checks; live probing stays in the web lane."),
     _d("saas_posture", "D2.5", 35, 1, (),
@@ -113,7 +113,7 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("iac", "D2.5", 16, 1, (),
        "Terraform/CFN/ARM/Pulumi/Ansible analysis; smallest catalog "
        "of the newer lanes, no plan/state graph depth yet."),
-    _d("sast_whitebox", "D3", 45, 4, ("taint",),
+    _d("sast_whitebox", "D3", 47, 5, ("taint",),
        "Multi-language AST/taint source-to-sink analysis with "
        "sanitizer awareness; POSSIBLE ceiling."),
     _d("network_infra", "D3", 32, 4, ("sim", "graph"),

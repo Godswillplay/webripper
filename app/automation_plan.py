@@ -648,7 +648,7 @@ def plan_to_settings(
         max_files=b.max_files if b.max_files is not None else 1000,
         max_pages_per_pattern=b.max_pages_per_pattern if b.max_pages_per_pattern is not None else 0,
         suppress_duplicate_content=bool(b.suppress_duplicates) if b.suppress_duplicates is not None else False,
-        template_budget=b.template_budget if b.template_budget is not None else 100,
+        template_budget=b.template_budget if b.template_budget is not None else 500,
         workers=b.workers if b.workers is not None else 3,
         delay=b.delay if b.delay is not None else 0.0,
         timeout=b.timeout if b.timeout is not None else 30,

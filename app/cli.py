@@ -888,7 +888,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--template-tags", dest="template_tags", default="", help="Comma-separated template tags to select")
     p.add_argument("--template-severity", dest="template_severity", default="", help="Comma-separated template severities to select (e.g. high,critical)")
     p.add_argument("--template-kev-only", dest="template_kev_only", action="store_true", help="Run only templates whose CVE IDs appear in local CISA KEV intel")
-    p.add_argument("--template-budget", dest="template_budget", type=_int_range(0, 1000000, "--template-budget"), default=100, help="Maximum HTTP requests for template checks (default: 100)")
+    p.add_argument("--template-budget", dest="template_budget", type=_int_range(0, 1000000, "--template-budget"), default=500, help="Maximum HTTP requests for template checks (default: 500, covers the 154-template corpus; a smaller budget truncates loudly in the report)")
     p.add_argument("--no-template-clustering", dest="template_clustering", action="store_false", default=True, help="Disable deduplication of identical safe template requests")
     p.add_argument("--no-template-calibration", dest="template_calibration", action="store_false", default=True, help="Disable random-path host calibration for template soft-404 suppression")
     p.add_argument("--source-dir", "--whitebox-source-dir", dest="whitebox_source_dir", default="", help="Opt-in local source tree for white-box route/guard/sink candidates (target optional)")
@@ -922,6 +922,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--voip-uc", "--voip", dest="voip_uc_paths", action="append", default=[], metavar="PATH", help="Opt-in provided VoIP/UC config or export file/directory for offline analysis (SIP/RTP/SRTP, registrar/proxy, SBC, PBX dialplan, voicemail, phone provisioning, Teams/Zoom/Webex policy; repeatable; target optional; never connects, registers or calls)")
     p.add_argument("--cloud-ciem", dest="cloud_ciem_paths", action="append", default=[], metavar="PATH", help="Opt-in provided cloud IAM export file or directory for offline CIEM effective-permission and privilege-escalation graph analysis (repeatable; target optional)")
     p.add_argument("--container-image", dest="container_image_paths", action="append", default=[], metavar="PATH", help="Opt-in provided container image config/OCI layout/layer listing or K8s RBAC export file or directory for offline image/SBOM and RBAC path-graph analysis (repeatable; target optional)")
+    p.add_argument("--include-test-fixtures", dest="include_test_fixtures", action="store_true", help="Also scan tests/fixtures/benchmarks trees in the SAST, privacy and supply-chain lanes (findings tagged fixture and counted separately; excluded from the headline by default)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -2466,6 +2467,8 @@ def _specialist_settings(opts) -> RipperSettings:
         iac_paths=list(getattr(opts, "iac_paths", []) or []),
         sast_whitebox_paths=list(
             getattr(opts, "sast_whitebox_paths", []) or []),
+        include_test_fixtures=bool(
+            getattr(opts, "include_test_fixtures", False)),
         network_infra_paths=list(getattr(opts, "network_infra_paths", []) or []),
         detection_soc_paths=list(getattr(opts, "detection_soc_paths", []) or []),
         binary_malware_paths=list(getattr(opts, "binary_malware_paths", []) or []),
@@ -2758,6 +2761,8 @@ def _execute_supply_chain_only(opts) -> int:
         supply_chain_advisory_feed=getattr(opts, "supply_chain_advisory_feed", "") or "",
         supply_chain_source_dir=getattr(opts, "supply_chain_source_dir", "") or "",
         supply_chain_metadata=getattr(opts, "supply_chain_metadata", "") or "",
+        include_test_fixtures=bool(
+            getattr(opts, "include_test_fixtures", False)),
     )
     result = SupplyChainScanner(RipReport(url=""), settings).scan()
     report = ReconReport(
@@ -2778,6 +2783,9 @@ def _execute_supply_chain_only(opts) -> int:
         "reachability": meta.get("reachability", []),
         "registry_live": meta.get("registry_live", {}),
         "sbom_ingest": meta.get("sbom_ingest", {}),
+        "include_test_fixtures": meta.get("include_test_fixtures", False),
+        "excluded_test_fixture_files": meta.get(
+            "excluded_test_fixture_files", []),
         "errors": meta.get("errors", []),
         "summary": meta.get("summary", {}),
     }
@@ -3324,8 +3332,13 @@ def _execute_privacy_only(opts) -> int:
         output_dir=getattr(opts, "out_dir", "") or "",
         profile=getattr(opts, "profile", "standard") or "standard",
         privacy_paths=paths,
+        include_test_fixtures=bool(
+            getattr(opts, "include_test_fixtures", False)),
     )
-    analysis = analyze_privacy_paths(paths)
+    analysis = analyze_privacy_paths(
+        paths,
+        include_test_fixtures=bool(
+            getattr(opts, "include_test_fixtures", False)))
     result = analysis.to_scan_result()
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
     report = ReconReport(
@@ -3753,7 +3766,7 @@ def _scan_target(
         template_tags=getattr(opts, "template_tags", "") or "",
         template_severity=getattr(opts, "template_severity", "") or "",
         template_kev_only=bool(getattr(opts, "template_kev_only", False)),
-        template_budget=max(0, int(getattr(opts, "template_budget", 100))),
+        template_budget=max(0, int(getattr(opts, "template_budget", 500))),
         template_clustering=bool(getattr(opts, "template_clustering", True)),
         template_calibration=bool(getattr(opts, "template_calibration", True)),
         whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
@@ -3780,6 +3793,8 @@ def _scan_target(
         iac_paths=list(getattr(opts, "iac_paths", []) or []),
         sast_whitebox_paths=list(
             getattr(opts, "sast_whitebox_paths", []) or []),
+        include_test_fixtures=bool(
+            getattr(opts, "include_test_fixtures", False)),
         network_infra_paths=list(getattr(opts, "network_infra_paths", []) or []),
         detection_soc_paths=list(getattr(opts, "detection_soc_paths", []) or []),
         binary_malware_paths=list(getattr(opts, "binary_malware_paths", []) or []),

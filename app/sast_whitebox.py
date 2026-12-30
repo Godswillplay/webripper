@@ -37,6 +37,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .fixture_scope import is_fixture_dir_name, is_fixture_path
 from .models import Finding, ScanResult, Severity
 
 MAX_FILES = 500
@@ -142,6 +143,19 @@ _CATALOG = (
      "MEDIUM", "CWE-113",
      "Allowlist header values and strip CR/LF; never reflect request "
      "data into headers unvalidated."),
+    ("shell_string", "sast.shell_true_string_command",
+     "Shell execution of a built string command (shell=True / os.system)",
+     "MEDIUM", "CWE-78",
+     "Execute a fixed binary with an argument list and no shell; "
+     "never build a shell string from filesystem-derived or other "
+     "untrusted values (paths, installer args, archive names)."),
+    ("tls_verify", "sast.tls_verification_disabled",
+     "TLS certificate verification disabled",
+     "MEDIUM", "CWE-295",
+     "Verify certificates with the default trust store; pin a CA "
+     "bundle for private PKI instead of disabling verification. "
+     "Intentional target-probing code belongs in a scanner/probe "
+     "module or carries a '# sast-exempt: tls' comment."),
     ("secret", "sast.hardcoded_secret_handoff",
      "Hardcoded secret in source (hand-off to secrets lane)",
      "INFO", "CWE-798",
@@ -549,7 +563,7 @@ _SHELL_INTERP_RE = re.compile(
 # Documents and functions
 # --------------------------------------------------------------------------
 _EXT_LANG = {
-    ".py": "py", ".js": "js", ".jsx": "js", ".mjs": "js", ".cjs": "js",
+    ".py": "py", ".pyw": "py", ".js": "js", ".jsx": "js", ".mjs": "js", ".cjs": "js",
     ".ts": "ts", ".tsx": "ts", ".go": "go", ".java": "java",
     ".php": "php", ".kt": "java", ".cs": "java",
 }
@@ -2261,7 +2275,254 @@ def _secret_findings(engine: _Engine, doc: _Doc) -> None:
                                            "secret assignment")]}))
 
 
-def _run_engine(docs: List[_Doc], errors: List[str]) -> SastResult:
+# --------------------------------------------------------------------------
+# Sink-only checks (no taint source required).
+#
+# Dogfood FN class: filesystem/untrusted-derived values reaching a
+# shell string, and silent TLS-verification downgrades, have no
+# "request data" source, so taint alone cannot see them.  These are
+# pattern checks at MEDIUM/POSSIBLE: a built string command (variable,
+# f-string, concatenation, %-format, .format) executed via
+# shell=True / os.system / os.popen, and TLS verification switched off
+# (_create_unverified_context, verify=False, CERT_NONE,
+# check_hostname=False, rejectUnauthorized:false, InsecureSkipVerify).
+# Traps that stay silent: list-form exec, constant literal commands,
+# shlex.quote()-escaped interpolation, and scanner/probe-context TLS
+# probing (path under scanners//validation//probes/ or a
+# scanner/probe module name, or a '# sast-exempt: tls' comment) --
+# a security scanner must be able to talk to broken-TLS targets.
+# --------------------------------------------------------------------------
+
+_SHELL_FUNCS = {"run", "Popen", "call", "check_output", "check_call",
+                "getoutput", "getstatusoutput"}
+_SCANNER_CONTEXT_DIRS = {"scanners", "scanner", "validation", "probes",
+                         "probe", "probing"}
+_TLS_EXEMPT_RE = re.compile(r"#\s*sast-exempt:\s*tls\b", re.I)
+_SHELL_EXEMPT_RE = re.compile(r"#\s*sast-exempt:\s*shell\b", re.I)
+
+
+_PROBE_CONTEXT_RE = re.compile(
+    r"(?i)probe|scanner|verify_ssl|target[- ]probing|"
+    r"security assessment")
+
+
+def _scanner_context(doc: _Doc, line: int = 0) -> bool:
+    segments = [seg.lower() for seg in
+                doc.name.replace("\\", "/").split("/") if seg]
+    if any(seg in _SCANNER_CONTEXT_DIRS for seg in segments[:-1]):
+        return True
+    base = segments[-1] if segments else ""
+    if "scanner" in base or "probe" in base:
+        return True
+    if re.search(r"class\s+\w*Scanner\b", doc.text):
+        return True
+    if line:
+        window = "\n".join(doc.lines[max(0, line - 7):line + 6])
+        if _PROBE_CONTEXT_RE.search(window):
+            return True
+    return False
+
+
+def _sink_finding(engine: _Engine, family: str, doc: _Doc, line: int,
+                  detail: str, description: str,
+                  dedupe_near: bool = False) -> None:
+    if len(engine.findings) >= MAX_FINDINGS:
+        engine.truncated = True
+        return
+    _fam, cid, title, severity, cwe, remediation = _BY_FAMILY[family]
+    key = (cid, doc.name, int(line))
+    if key in engine._seen:
+        return
+    if dedupe_near and family == "tls_verify" and any(
+            f.metadata.get("check_id") == cid
+            and f.file_path == doc.name
+            and abs(f.line_number - int(line)) <= 3
+            for f in engine.findings):
+        return          # check_hostname + CERT_NONE pair = one finding
+    engine._seen.add(key)
+    evidence = doc.lines[line - 1].strip() \
+        if 1 <= line <= len(doc.lines) else ""
+    engine.findings.append(Finding(
+        severity=Severity[severity], category=CATEGORY, title=title,
+        description=description,
+        evidence=redact_text(evidence),
+        file_path=doc.name, line_number=int(line),
+        remediation=remediation, confidence="POSSIBLE", tier=TIER,
+        metadata={"check_id": cid, "lane": LANE, "mode_lane": LANE,
+                  "cwe": cwe, "language": doc.lang,
+                  "static_only": True, "sink_only": True,
+                  "requires_dynamic_confirmation": True,
+                  "source": {"file": doc.name, "line": int(line),
+                             "description": "built string / config "
+                                            "(no request taint needed)"},
+                  "sink": {"file": doc.name, "line": int(line),
+                           "detail": redact_text(detail, 200)},
+                  "taint_path": [_step("sink", doc.name, int(line),
+                                       detail)]}))
+
+
+def _is_built_string(node: Any) -> bool:
+    """True for a command expression built from non-constant parts."""
+    if isinstance(node, ast.JoinedStr):          # f-string
+        return any(isinstance(v, ast.FormattedValue) for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Mod)):
+        return not (isinstance(node.left, ast.Constant)
+                    and isinstance(node.right, ast.Constant))
+    if isinstance(node, ast.Call):               # "...".format(...)
+        func = node.func
+        return isinstance(func, ast.Attribute) and func.attr == "format"
+    if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):
+        return True                              # variable-held command
+    return False
+
+
+def _contains_call(node: Any, attr: str) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            func = sub.func
+            if isinstance(func, ast.Attribute) and func.attr == attr:
+                return True
+            if isinstance(func, ast.Name) and func.id == attr:
+                return True
+    return False
+
+
+def _sink_only_py(engine: _Engine, doc: _Doc,
+                  tree: ast.Module) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            dotted = _dotted(func)
+            last = _last_segment(dotted)
+            line = int(getattr(node, "lineno", 0) or 0)
+            line_text = doc.lines[line - 1] if 1 <= line <= len(
+                doc.lines) else ""
+            # --- shell string command ---
+            shell_kw = any(
+                kw.arg == "shell" and isinstance(kw.value, ast.Constant)
+                and kw.value.value is True for kw in node.keywords)
+            is_os_shell = dotted in ("os.system", "os.popen") or (
+                last in ("system", "popen")
+                and dotted.split(".")[0] == "os")
+            if node.args and (is_os_shell
+                              or (shell_kw and last in _SHELL_FUNCS)):
+                cmd = node.args[0]
+                if not isinstance(cmd, (ast.List, ast.Tuple)) \
+                        and _is_built_string(cmd) \
+                        and not _contains_call(cmd, "quote") \
+                        and not _SHELL_EXEMPT_RE.search(line_text):
+                    _sink_finding(
+                        engine, "shell_string", doc, line,
+                        f"{dotted or last}(<built string>"
+                        + (", shell=True)" if shell_kw else ")"),
+                        "A shell command built from variable/format "
+                        "parts is executed through a shell. Values "
+                        "derived from the filesystem or other "
+                        "untrusted input (paths, installer arguments, "
+                        "archive member names) become shell injection "
+                        "here even though no request data is involved. "
+                        "Static analysis only (POSSIBLE ceiling).")
+            # --- TLS verification off ---
+            if _scanner_context(doc, line) \
+                    or _TLS_EXEMPT_RE.search(line_text):
+                continue
+            if last == "_create_unverified_context":
+                _sink_finding(
+                    engine, "tls_verify", doc, line,
+                    "ssl._create_unverified_context()",
+                    "An unverified TLS context is created: "
+                    "certificates are not validated, so any "
+                    "on-path attacker can impersonate the server. "
+                    "Silent retry-without-verification after an "
+                    "SSLError is the same downgrade. Static "
+                    "analysis only (POSSIBLE ceiling).")
+                continue
+            for kw in node.keywords:
+                if kw.arg == "verify" and isinstance(
+                        kw.value, ast.Constant) \
+                        and kw.value.value is False:
+                    _sink_finding(
+                        engine, "tls_verify", doc, line,
+                        f"{dotted or last}(..., verify=False)",
+                        "TLS certificate verification is disabled "
+                        "(verify=False): any on-path attacker can "
+                        "impersonate the server. Static analysis "
+                        "only (POSSIBLE ceiling).")
+                elif kw.arg in ("verify", "verify_mode") \
+                        and _last_segment(_dotted(kw.value)) \
+                        == "CERT_NONE":
+                    _sink_finding(
+                        engine, "tls_verify", doc, line,
+                        f"{dotted or last}(..., CERT_NONE)",
+                        "TLS certificate verification is disabled "
+                        "(CERT_NONE): any on-path attacker can "
+                        "impersonate the server. Static analysis "
+                        "only (POSSIBLE ceiling).")
+        elif isinstance(node, ast.Assign):
+            line = int(getattr(node, "lineno", 0) or 0)
+            if _scanner_context(doc, line):
+                continue
+            line_text = doc.lines[line - 1] if 1 <= line <= len(
+                doc.lines) else ""
+            if _TLS_EXEMPT_RE.search(line_text):
+                continue
+            for target in node.targets:
+                if not isinstance(target, ast.Attribute):
+                    continue
+                if target.attr == "verify_mode" and _last_segment(
+                        _dotted(node.value)) == "CERT_NONE":
+                    _sink_finding(
+                        engine, "tls_verify", doc, line,
+                        "verify_mode = ssl.CERT_NONE",
+                        "TLS certificate verification is disabled "
+                        "(verify_mode=CERT_NONE) outside a "
+                        "scanner/probe context. Static analysis "
+                        "only (POSSIBLE ceiling).", dedupe_near=True)
+                elif target.attr == "check_hostname" and isinstance(
+                        node.value, ast.Constant) \
+                        and node.value.value is False:
+                    _sink_finding(
+                        engine, "tls_verify", doc, line,
+                        "check_hostname = False",
+                        "TLS hostname verification is disabled "
+                        "(check_hostname=False) outside a "
+                        "scanner/probe context. Static analysis "
+                        "only (POSSIBLE ceiling).", dedupe_near=True)
+
+
+_TLS_LEXICAL_RE = re.compile(
+    r"rejectUnauthorized\s*:\s*false|InsecureSkipVerify\s*:\s*true")
+_SHELL_LEXICAL_RE = re.compile(
+    r"\bexec(?:Sync)?\s*\(\s*(?:`[^`]*\$\{|[^'\")]*\+)")
+
+
+def _sink_only_lexical(engine: _Engine, doc: _Doc) -> None:
+    """JS/Go (and unparseable Python) sink-only patterns."""
+    scanner_ctx = _scanner_context(doc)
+    for line_no, line in enumerate(doc.lines, start=1):
+        if _SHELL_LEXICAL_RE.search(line) \
+                and not _SHELL_EXEMPT_RE.search(line):
+            _sink_finding(
+                engine, "shell_string", doc, line_no,
+                "exec(<built string>)",
+                "A shell command built from interpolated/concatenated "
+                "parts is executed through a shell; filesystem- or "
+                "otherwise untrusted-derived values become shell "
+                "injection. Static analysis only (POSSIBLE ceiling).")
+        if not scanner_ctx and _TLS_LEXICAL_RE.search(line) \
+                and not _TLS_EXEMPT_RE.search(line):
+            _sink_finding(
+                engine, "tls_verify", doc, line_no,
+                "TLS verification disabled in client options",
+                "TLS certificate verification is disabled in the "
+                "client configuration outside a scanner/probe "
+                "context. Static analysis only (POSSIBLE ceiling).")
+
+
+def _run_engine(docs: List[_Doc], errors: List[str],
+                include_test_fixtures: bool = False,
+                excluded_fixture_dirs: Sequence[str] = ()) -> SastResult:
     engine = _Engine(docs)
     engine._suppress = False
     py_trees: Dict[str, ast.Module] = {}
@@ -2316,11 +2577,33 @@ def _run_engine(docs: List[_Doc], errors: List[str]) -> SastResult:
         for func in funcs_by_doc[doc.name]:
             runner.run(func, symbolic=False)
         _secret_findings(engine, doc)
+        if doc.name in py_trees:
+            _sink_only_py(engine, doc, py_trees[doc.name])
+        else:
+            _sink_only_lexical(engine, doc)
+    # Sink-only shell findings yield to a taint command finding on
+    # the same line (the taint path is the stronger evidence).
+    taint_command = {(f.file_path, f.line_number)
+                     for f in engine.findings
+                     if f.metadata.get("check_id")
+                     == "sast.command_injection_taint"}
+    deduped = [f for f in engine.findings
+               if not (f.metadata.get("check_id")
+                       == "sast.shell_true_string_command"
+                       and (f.file_path, f.line_number)
+                       in taint_command)]
+    for finding in deduped:
+        if is_fixture_path(finding.file_path):
+            finding.metadata["fixture"] = True
+            finding.metadata["scope"] = "test-fixture"
     findings = sorted(
-        engine.findings,
+        deduped,
         key=lambda f: (_SEV_ORDER.get(f.severity, 9),
                        str(f.metadata.get("check_id")), f.file_path,
                        f.line_number))[:MAX_FINDINGS]
+    fixture_findings = [f for f in findings
+                        if f.metadata.get("fixture")]
+    headline = [f for f in findings if not f.metadata.get("fixture")]
     summary = {
         "files": len(docs),
         "lines": sum(len(d.lines) for d in docs),
@@ -2335,6 +2618,12 @@ def _run_engine(docs: List[_Doc], errors: List[str]) -> SastResult:
         "tier": TIER,
         "truncated": engine.truncated,
         "secrets_handoff": _SECRETS_HANDOFF,
+        "include_test_fixtures": bool(include_test_fixtures),
+        "excluded_test_fixture_dirs": list(excluded_fixture_dirs),
+        "headline_findings": len(headline),
+        "headline_by_severity": dict(Counter(
+            f.severity.value for f in headline)),
+        "fixture_findings": len(fixture_findings),
     }
     return SastResult(findings=findings, summary=summary, errors=errors,
                       sources=[d.name for d in docs])
@@ -2394,7 +2683,7 @@ def _docs_from_data(data: Any, source: str = "") -> Tuple[List[_Doc],
             text = value.decode("utf-8", errors="ignore") \
                 if isinstance(value, bytes) else value
             if "\n" not in text and os.path.exists(text):
-                sub_docs, sub_errors = _docs_from_paths([text])
+                sub_docs, sub_errors, _excl = _docs_from_paths([text])
                 docs.extend(sub_docs[:MAX_FILES - len(docs)])
                 errors.extend(sub_errors)
                 return
@@ -2406,18 +2695,30 @@ def _docs_from_data(data: Any, source: str = "") -> Tuple[List[_Doc],
     return docs, errors
 
 
-def _docs_from_paths(paths: Sequence[str]) -> Tuple[List[_Doc], List[str]]:
+def _docs_from_paths(paths: Sequence[str],
+                     include_test_fixtures: bool = False
+                     ) -> Tuple[List[_Doc], List[str], List[str]]:
     docs: List[_Doc] = []
     errors: List[str] = []
+    excluded_fixture_dirs: List[str] = []
     total = 0
     for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         candidates: List[Tuple[str, str]] = []
         if os.path.isdir(path):
             for root, dirs, names in os.walk(path):
-                dirs[:] = sorted(d for d in dirs
-                                 if d not in _SKIP_DIRS
-                                 and not d.startswith("."))
+                if not include_test_fixtures:
+                    for d in dirs:
+                        if is_fixture_dir_name(d):
+                            excluded_fixture_dirs.append(
+                                os.path.relpath(os.path.join(root, d),
+                                                path))
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d not in _SKIP_DIRS
+                    and not d.startswith(".")
+                    and (include_test_fixtures
+                         or not is_fixture_dir_name(d)))
                 for name in sorted(names):
                     full = os.path.join(root, name)
                     if os.path.splitext(name.lower())[1] in _EXT_LANG:
@@ -2452,11 +2753,12 @@ def _docs_from_paths(paths: Sequence[str]) -> Tuple[List[_Doc], List[str]]:
             name = display if os.path.isdir(path) else full
             docs.append(_Doc(name=name, text=text,
                              lang=_detect_lang(name, text)))
-    return docs, errors
+    return docs, errors, sorted(set(excluded_fixture_dirs))
 
 
 def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
-                 source: str = "") -> SastResult:
+                 source: str = "",
+                 include_test_fixtures: bool = False) -> SastResult:
     """Analyse provided source data and/or local paths.
 
     ``data`` may be source text, a ``{filename: content}`` dict, a list
@@ -2466,8 +2768,10 @@ def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
     """
     docs: List[_Doc] = []
     errors: List[str] = []
+    excluded: List[str] = []
     if paths:
-        path_docs, path_errors = _docs_from_paths(paths)
+        path_docs, path_errors, excluded = _docs_from_paths(
+            paths, include_test_fixtures=include_test_fixtures)
         docs += path_docs
         errors += path_errors
     if data is not None:
@@ -2476,13 +2780,26 @@ def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
         errors += data_errors
     if not docs and not errors:
         errors.append("no source documents in provided data")
-    return _run_engine(docs[:MAX_FILES], errors)
+    return _run_engine(docs[:MAX_FILES], errors,
+                       include_test_fixtures=include_test_fixtures,
+                       excluded_fixture_dirs=excluded)
 
 
-def analyze_sast_paths(paths: Sequence[str]) -> SastResult:
-    """Analyse local source files/directories (bounded walk)."""
-    docs, errors = _docs_from_paths(paths)
-    return _run_engine(docs, errors)
+def analyze_sast_paths(paths: Sequence[str],
+                       include_test_fixtures: bool = False
+                       ) -> SastResult:
+    """Analyse local source files/directories (bounded walk).
+
+    Test/fixture/benchmark trees under a walked directory are
+    excluded by default (planted detector fixtures are not headline
+    findings); pass ``include_test_fixtures=True`` to scan them
+    tagged, or point at the tree itself.
+    """
+    docs, errors, excluded = _docs_from_paths(
+        paths, include_test_fixtures=include_test_fixtures)
+    return _run_engine(docs, errors,
+                       include_test_fixtures=include_test_fixtures,
+                       excluded_fixture_dirs=excluded)
 
 
 class SastWhiteboxScanner:
@@ -2519,7 +2836,10 @@ class SastWhiteboxScanner:
                                 metadata={"enabled": False})
             result.scan_time = time.time() - start
             return result
-        analysis = analyze_sast_paths(paths)
+        analysis = analyze_sast_paths(
+            paths,
+            include_test_fixtures=bool(getattr(
+                self._settings, "include_test_fixtures", False)))
         scan = analysis.to_scan_result()
         scan.scan_time = time.time() - start
         scan.metadata["enabled"] = True

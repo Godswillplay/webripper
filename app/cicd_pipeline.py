@@ -60,6 +60,7 @@ TRUSTED_ACTION_OWNERS = {
 }
 
 CHECK_IDS = (
+    "cicd_pipeline.no_pipeline_found",
     "cicd_pipeline.pwn_request",
     "cicd_pipeline.script_injection",
     "cicd_pipeline.unpinned_action_tag",
@@ -882,6 +883,7 @@ def _finalize(findings: List[Finding], sources: List[str],
     unique = unique[:MAX_FINDINGS]
     summary = {
         "files": files,
+        "status": "ran" if files else "no-input",
         "sources": list(sources),
         "findings": len(unique),
         "by_severity": dict(Counter(f.severity.value for f in unique)),
@@ -923,6 +925,30 @@ def _yaml_errors(raw_text: str, source: str) -> List[str]:
     return []
 
 
+
+def _no_pipeline_finding(source: str) -> Finding:
+    """Zero recognised pipeline files is a finding, never clean.
+
+    Dogfood: a repo with no CI at all reported files=0, grade A,
+    indistinguishable from "CI audited and clean".  Absence of a
+    pipeline means no test/security gate on push; a partial export
+    can also explain it, hence POSSIBLE.
+    """
+    return _finding(
+        Severity.MEDIUM, "generic", "no_pipeline_found",
+        "No CI/CD pipeline definition found in provided input",
+        "No recognised pipeline definition (GitHub Actions workflow, "
+        ".gitlab-ci.yml, Jenkinsfile, azure-pipelines.yml, CODEOWNERS, "
+        "branch-protection or OIDC-trust export) was present in the "
+        "provided input, so nothing was audited: this is a no-input "
+        "result, not a clean one. If the project truly has no CI, "
+        "there is no test/security gate on push; if it does, provide "
+        "the pipeline definitions.",
+        evidence="files=0 (no recognised pipeline definitions)",
+        confidence="POSSIBLE", tier="observed", source=source,
+        line_no=0)
+
+
 def analyze_cicd_pipeline(data: Any, source: str = ""
                           ) -> CicdPipelineAnalysis:
     """Analyse one provided pipeline definition / export.
@@ -933,10 +959,13 @@ def analyze_cicd_pipeline(data: Any, source: str = ""
     """
     src = source or "provided"
     if isinstance(data, str) and not data.strip():
-        return _finalize([], [src], [], files=0)
+        return _finalize([_no_pipeline_finding(src)], [src], [],
+                         files=0)
     lines, errors, raw_text = _to_lines(data, src)
     errors = errors + _yaml_errors(raw_text, src)
     findings = _analyze_document(lines, src, raw_text) if lines else []
+    if not lines:
+        findings = [_no_pipeline_finding(src)]
     return _finalize(findings, [src], errors, files=1 if lines else 0)
 
 
@@ -1029,6 +1058,10 @@ def analyze_cicd_pipeline_paths(paths: Sequence[str]
         result = analyze_cicd_pipeline(text, source=path)
         findings.extend(result.findings)
         errors.extend(result.errors)
+    if analysed == 0:
+        findings.append(_no_pipeline_finding(
+            ", ".join(str(p) for p in list(paths or [])[:3])
+            or "provided"))
     return _finalize(findings, sources, errors, files=analysed)
 
 

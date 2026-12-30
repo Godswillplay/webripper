@@ -5041,6 +5041,65 @@ _W7_PLANTED, _W7_CLEAN, _W7_TRAPS = _wave7_cases()
 PLANTED.extend(_W7_PLANTED)
 CLEAN.extend(_W7_CLEAN)
 TRAPS.extend(_W7_TRAPS)
+# ------------------------------------------------- Wave 7 dogfood GT
+# Sink-only SAST checks + cicd zero-input (2026-12-31 dogfood FNs).
+def _dogfood_sast():
+    from app.sast_whitebox import analyze_sast
+    return lambda: _findings(analyze_sast({"cli.py": (
+        "import subprocess, ssl, requests\n"
+        "def install(dr):\n"
+        "    cmd = f'\"{dr.file_path}\" {dr.silent_args}'\n"
+        "    subprocess.run(cmd, shell=True)\n"
+        "def fetch(url):\n"
+        "    try:\n"
+        "        return requests.get(url)\n"
+        "    except requests.exceptions.SSLError:\n"
+        "        ctx = ssl._create_unverified_context()\n"
+        "        return requests.get(url, verify=False)\n")}))
+
+
+def _dogfood_cicd_empty():
+    import tempfile
+
+    def run():
+        from app.cicd_pipeline import analyze_cicd_pipeline_paths
+        with tempfile.TemporaryDirectory() as tmp:
+            return _findings(analyze_cicd_pipeline_paths([tmp]))
+    return run
+
+
+def _dogfood_sast_trap():
+    from app.sast_whitebox import analyze_sast
+    return lambda: _findings(analyze_sast({
+        "app/scanners/tls_probe.py": (
+            "import ssl\n"
+            "ctx = ssl.create_default_context()\n"
+            "ctx.check_hostname = False\n"
+            "ctx.verify_mode = ssl.CERT_NONE\n"),
+        "app.py": (
+            "import subprocess, shlex, os\n"
+            "def run(name):\n"
+            "    subprocess.run(['ping', name])\n"
+            "    subprocess.run('ls -la', shell=True)\n"
+            "    os.system('echo ' + shlex.quote(name))\n")}))
+
+
+PLANTED.extend([
+    PlantedCase("sast_whitebox", "dogfood-sink-only-shell-tls",
+                _dogfood_sast(),
+                (_exp("sast.shell_true_string_command", "MEDIUM"),
+                 _exp("sast.tls_verification_disabled", "MEDIUM"))),
+    PlantedCase("cicd_pipeline", "dogfood-no-pipeline-found",
+                _dogfood_cicd_empty(),
+                (_exp("cicd_pipeline.no_pipeline_found", "MEDIUM"),)),
+])
+TRAPS.extend([
+    TrapCase("sast_whitebox", "dogfood-scanner-tls-and-safe-exec",
+             _dogfood_sast_trap(),
+             note="scanner-context CERT_NONE exempt; list-form, "
+                  "literal and shlex.quote exec are safe"),
+])
+
 MODULES = [c.module for c in PLANTED]
 
 

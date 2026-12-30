@@ -1609,4 +1609,8 @@ SEED_CHECKS = (
     ('api_security.live.legacy_version_live', 'api_security', 'Legacy API version still live beside current', 'MEDIUM', 'CWE-1059', 'Sunset legacy versions or prove security-control parity.'),
     ('api_security.live.cors_wildcard_credentials', 'api_security', 'CORS wildcard origin with credentials', 'HIGH', 'CWE-942', 'Reflect only allowlisted origins when credentials are allowed.'),
     ('api_security.live.basic_auth_challenge', 'api_security', 'HTTP Basic authentication challenge', 'MEDIUM', 'CWE-522', 'Use token-based auth instead of Basic.'),
+    # Wave 7 dogfood: SAST sink-only checks + cicd zero-input.
+    ('sast.shell_true_string_command', 'sast_whitebox', 'Shell execution of a built string command (shell=True / os.system)', 'MEDIUM', 'CWE-78', 'Execute a fixed binary with an argument list and no shell; never build a shell string from filesystem-derived or other untrusted values.'),
+    ('sast.tls_verification_disabled', 'sast_whitebox', 'TLS certificate verification disabled', 'MEDIUM', 'CWE-295', 'Verify certificates with the default trust store; pin a CA bundle for private PKI instead of disabling verification. Scanner/probe-context probing is exempt.'),
+    ('cicd_pipeline.no_pipeline_found', 'cicd_pipeline', 'No CI/CD pipeline definition found in provided input', 'MEDIUM', 'CWE-862', 'Provide the pipeline definitions, or add CI so pushes get a test/security gate; zero recognised files is no-input, never clean.'),
 )

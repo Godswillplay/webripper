@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
+from .fixture_scope import is_fixture_path
 from .models import Severity
 from .supply_reachability import (  # noqa: F401  (re-exported lane API)
     CHECK_DEFS,
@@ -86,6 +87,8 @@ _KNOWN_FILES = {
     "go.sum",
     "cargo.lock",
     "pom.xml",
+    "pyproject.toml",
+    "setup.py",
 }
 
 _PUBLIC_NPM_HOSTS = frozenset({
@@ -150,7 +153,9 @@ def _canonical_filename(path_or_name: str) -> str:
         candidate = f"{m.group(1)}{m.group(2)}".lower()
         if candidate in _KNOWN_FILES:
             return candidate
-    if base.startswith("requirements") and base.endswith(".txt"):
+    if base.endswith("requirements.txt") or (
+            base.startswith("requirements") and base.endswith(".txt")):
+        # requirements.txt, dev-requirements.txt, requirements-dev.txt
         return "requirements.txt"
     return base
 
@@ -454,6 +459,9 @@ class SupplyChainResult:
     sbom_ingest: Dict[str, Any] = field(
         default_factory=lambda: {"documents": 0, "components": 0,
                                  "vex_statements": 0})
+    # Dogfood: planted fixture manifests excluded from headline.
+    include_test_fixtures: bool = False
+    excluded_test_fixture_files: List[str] = field(default_factory=list)
 
     def summary(self) -> Dict[str, Any]:
         by_sev: Dict[str, int] = {}
@@ -488,6 +496,14 @@ class SupplyChainResult:
                 "denied": list(self.registry_live.get("denied") or []),
             },
             "sbom_ingest": dict(self.sbom_ingest),
+            "include_test_fixtures": bool(self.include_test_fixtures),
+            "excluded_test_fixture_files": len(
+                self.excluded_test_fixture_files),
+            "fixture_issues": sum(
+                1 for i in self.issues if i.metadata.get("fixture")),
+            "headline_issues": sum(
+                1 for i in self.issues
+                if not i.metadata.get("fixture")),
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -501,6 +517,9 @@ class SupplyChainResult:
             "sbom_spdx": self.sbom_spdx,
             "registries": sorted(set(self.registries)),
             "errors": list(self.errors),
+            "include_test_fixtures": bool(self.include_test_fixtures),
+            "excluded_test_fixture_files": list(
+                self.excluded_test_fixture_files),
             "reachability": [dict(r) for r in self.reachability],
             "registry_live": dict(self.registry_live),
             "sbom_ingest": dict(self.sbom_ingest),
@@ -1678,6 +1697,262 @@ def _parse_requirements_txt(
         ))
 
     return deps, registries
+
+
+# ---------------------------------------------------------------------------
+# Python manifest surfaces beyond requirements.txt (dogfood FN):
+# dev-requirements.txt, pyproject.toml ([project] / optional /
+# dependency-groups / poetry / build-system) and setup.py
+# (install_requires et al., AST-parsed, never executed).
+# ---------------------------------------------------------------------------
+
+def _pypi_dep_from_spec(spec: str, rel_path: str, ln: int,
+                        issues: List[SupplyChainIssue], *,
+                        dev: bool = False,
+                        group: str = "") -> Optional[Dependency]:
+    text = str(spec or "").strip().split(";", 1)[0].strip()
+    if not text:
+        return None
+    if re.match(r"^(?:git|hg|svn|bzr)\+", text, re.I):
+        egg_m = re.search(r"#egg=([A-Za-z0-9._-]+)", text)
+        pkg = normalize_package_name(
+            "pypi", egg_m.group(1)) if egg_m else text.rsplit(
+                "/", 1)[-1]
+        if _is_unpinned_git_url(text):
+            issues.append(SupplyChainIssue(
+                kind="lockfile-unpinned-vcs",
+                title=f"Unpinned VCS dependency reference for {pkg}",
+                description=f"VCS requirement {pkg} does not pin an "
+                            "immutable commit SHA.",
+                severity=Severity.MEDIUM, confidence="LIKELY",
+                cwe="CWE-494",
+                owasp="A08:2021 Software and Data Integrity Failures",
+                file_path=rel_path, line_number=ln, package=pkg,
+                ecosystem="pypi", evidence=_redact_url(text)))
+        return Dependency(name=pkg, version="", ecosystem="pypi",
+                          source_file=rel_path, resolved_url=text,
+                          direct=True, dev=dev, pinned=False,
+                          line_number=ln)
+    m = re.match(
+        r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*"
+        r"(?:@\s*(\S+)|([<>=!~].*)?)$", text)
+    if not m:
+        return None
+    pkg = normalize_package_name("pypi", m.group(1))
+    url = m.group(2) or ""
+    constraint = (m.group(3) or "").strip()
+    if url:
+        pinned = bool(_SHA_HEX_RE.search(url)) or bool(
+            re.search(r"==[A-Za-z0-9._\-+]+$", url))
+        if not pinned:
+            issues.append(SupplyChainIssue(
+                kind="requirements-unpinned",
+                title=f"Unpinned direct-URL dependency for {pkg}",
+                description=f"Requirement '{text}' is a direct URL "
+                            "without an immutable pin.",
+                severity=Severity.LOW, confidence="LIKELY",
+                cwe="CWE-1104",
+                owasp="A08:2021 Software and Data Integrity Failures",
+                file_path=rel_path, line_number=ln, package=pkg,
+                ecosystem="pypi", evidence=_redact_url(text),
+                remediation="Pin to an exact version (==) or an "
+                            "immutable commit SHA."))
+        return Dependency(name=pkg, version="", ecosystem="pypi",
+                          source_file=rel_path, resolved_url=url,
+                          direct=True, dev=dev, pinned=pinned,
+                          line_number=ln)
+    pin = re.fullmatch(r"==\s*([A-Za-z0-9._\-+]+)", constraint)
+    if pin:
+        return Dependency(name=pkg, version=pin.group(1),
+                          ecosystem="pypi", source_file=rel_path,
+                          direct=True, dev=dev, pinned=True,
+                          line_number=ln,
+                          extra={"manifest_group": group} if group
+                          else {})
+    issues.append(SupplyChainIssue(
+        kind="requirements-unpinned",
+        title=f"Unpinned version range for {pkg}",
+        description=f"Requirement '{text}' in "
+                    f"{os.path.basename(rel_path)} is not pinned to "
+                    "an exact version.",
+        severity=Severity.LOW, confidence="LIKELY", cwe="CWE-1104",
+        owasp="A08:2021 Software and Data Integrity Failures",
+        file_path=rel_path, line_number=ln, package=pkg,
+        ecosystem="pypi", evidence=text,
+        remediation="Pin dependencies to exact versions (==) with "
+                    "--hash=sha256:... in a lockfile."))
+    return Dependency(name=pkg, version="", ecosystem="pypi",
+                      source_file=rel_path, direct=True, dev=dev,
+                      pinned=False, line_number=ln,
+                      extra={"manifest_group": group} if group else {})
+
+
+def _spec_line(text: str, spec: str, name: str = "") -> int:
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if spec and spec in line:
+            return idx
+    for idx, line in enumerate(text.splitlines(), start=1):
+        if name and name.lower() in line.lower():
+            return idx
+    return 0
+
+
+def _parse_pyproject_toml(rel_path: str, text: str,
+                          issues: List[SupplyChainIssue]
+                          ) -> List[Dependency]:
+    deps: List[Dependency] = []
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return deps
+
+    def add_specs(specs: Any, *, dev: bool, group: str) -> None:
+        if not isinstance(specs, (list, tuple)):
+            return
+        for spec in specs:
+            if not isinstance(spec, str):
+                continue        # {include-group = ...} etc.
+            dep = _pypi_dep_from_spec(
+                spec, rel_path, _spec_line(text, spec), issues,
+                dev=dev, group=group)
+            if dep is not None:
+                deps.append(dep)
+
+    build = data.get("build-system") or {}
+    if isinstance(build, dict):
+        add_specs(build.get("requires"), dev=True, group="build")
+    project = data.get("project") or {}
+    if isinstance(project, dict):
+        add_specs(project.get("dependencies"), dev=False, group="")
+        optional = project.get("optional-dependencies") or {}
+        if isinstance(optional, dict):
+            for group_name, specs in sorted(optional.items()):
+                add_specs(specs, dev=group_name.lower() in (
+                    "dev", "test", "tests", "lint", "docs"),
+                    group=str(group_name))
+    groups = data.get("dependency-groups") or {}
+    if isinstance(groups, dict):
+        for group_name, specs in sorted(groups.items()):
+            add_specs(specs, dev=True, group=str(group_name))
+
+    def add_poetry(table: Any, *, dev: bool, group: str) -> None:
+        if not isinstance(table, dict):
+            return
+        for name, constraint in sorted(table.items()):
+            if str(name).lower() == "python":
+                continue
+            version = ""
+            if isinstance(constraint, str):
+                version = constraint.strip()
+            elif isinstance(constraint, dict):
+                version = str(constraint.get("version") or "").strip()
+                if constraint.get("git"):
+                    spec = f"{name} @ git+{constraint['git']}"
+                    dep = _pypi_dep_from_spec(
+                        spec, rel_path, _spec_line(text, "", name),
+                        issues, dev=dev, group=group)
+                    if dep is not None:
+                        deps.append(dep)
+                    continue
+            if not version:
+                continue
+            if re.fullmatch(r"\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.]+)?",
+                            version):
+                spec = f"{name}=={version}"
+            else:
+                spec = f"{name}{version if version[0] in '<>=!~^' else ' ' + version}"
+                spec = spec.replace("^", ">=").replace("~", "~=")
+            dep = _pypi_dep_from_spec(
+                spec, rel_path, _spec_line(text, "", name), issues,
+                dev=dev, group=group)
+            if dep is not None:
+                deps.append(dep)
+
+    poetry = ((data.get("tool") or {}).get("poetry") or {})
+    if isinstance(poetry, dict):
+        add_poetry(poetry.get("dependencies"), dev=False, group="")
+        add_poetry(poetry.get("dev-dependencies"), dev=True,
+                   group="dev")
+        for group_name, table in sorted(
+                (poetry.get("group") or {}).items()):
+            if isinstance(table, dict):
+                add_poetry(table.get("dependencies"), dev=True,
+                           group=str(group_name))
+    return deps
+
+
+def _parse_setup_py(rel_path: str, text: str,
+                    issues: List[SupplyChainIssue]
+                    ) -> List[Dependency]:
+    """setup.py install_requires/extras via AST; never executed."""
+    import ast as _ast
+
+    deps: List[Dependency] = []
+    try:
+        tree = _ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return deps
+    named_lists: Dict[str, List[Tuple[str, int]]] = {}
+
+    def literal_specs(node: Any) -> List[Tuple[str, int]]:
+        out: List[Tuple[str, int]] = []
+        if isinstance(node, (_ast.List, _ast.Tuple)):
+            for elt in node.elts:
+                if isinstance(elt, _ast.Constant) and isinstance(
+                        elt.value, str):
+                    out.append((elt.value,
+                                int(getattr(elt, "lineno", 0) or 0)))
+                elif isinstance(elt, _ast.Name) and \
+                        elt.id in named_lists:
+                    out.extend(named_lists[elt.id])
+        elif isinstance(node, _ast.Name) and node.id in named_lists:
+            out.extend(named_lists[node.id])
+        elif isinstance(node, _ast.BinOp) and isinstance(
+                node.op, _ast.Add):
+            out.extend(literal_specs(node.left))
+            out.extend(literal_specs(node.right))
+        return out
+
+    for node in tree.body:
+        if isinstance(node, _ast.Assign):
+            specs = literal_specs(node.value)
+            if specs:
+                for target in node.targets:
+                    if isinstance(target, _ast.Name):
+                        named_lists[target.id] = specs
+    dep_kwargs = {"install_requires": False, "setup_requires": True,
+                  "tests_require": True}
+    for node in _ast.walk(tree):
+        if not isinstance(node, _ast.Call):
+            continue
+        func = node.func
+        fname = func.attr if isinstance(func, _ast.Attribute) else \
+            func.id if isinstance(func, _ast.Name) else ""
+        if fname != "setup":
+            continue
+        for kw in node.keywords:
+            if kw.arg in dep_kwargs:
+                for spec, ln in literal_specs(kw.value):
+                    dep = _pypi_dep_from_spec(
+                        spec, rel_path, ln, issues,
+                        dev=dep_kwargs[kw.arg], group=kw.arg or "")
+                    if dep is not None:
+                        deps.append(dep)
+            elif kw.arg == "extras_require" and isinstance(
+                    kw.value, _ast.Dict):
+                for key_node, val_node in zip(kw.value.keys,
+                                              kw.value.values):
+                    group = key_node.value if isinstance(
+                        key_node, _ast.Constant) else "extras"
+                    for spec, ln in literal_specs(val_node):
+                        dep = _pypi_dep_from_spec(
+                            spec, rel_path, ln, issues,
+                            dev=str(group).lower() in (
+                                "dev", "test", "tests"),
+                            group=str(group))
+                        if dep is not None:
+                            deps.append(dep)
+    return deps
 
 
 def _parse_pip_conf(rel_path: str, text: str, issues: List[SupplyChainIssue]) -> Set[str]:
@@ -3172,6 +3447,7 @@ def analyse_supply_chain_files(
     baseline_dependencies: Any = None,
     sbom_documents: Optional[Sequence[Any]] = None,
     registry_live: Any = None,
+    include_test_fixtures: bool = False,
 ) -> SupplyChainResult:
     """Analyze an in-memory mapping of `{relative_path: text_content}`.
 
@@ -3187,7 +3463,9 @@ def analyse_supply_chain_files(
     """
     if len(files) > _MAX_FILES:
         files = dict(sorted(files.items())[:_MAX_FILES])
-    result = SupplyChainResult(source_dir=source_label, files_scanned=len(files))
+    result = SupplyChainResult(
+        source_dir=source_label, files_scanned=len(files),
+        include_test_fixtures=bool(include_test_fixtures))
     npmrc_infos: List[Dict[str, Any]] = []
     declared_npm: Dict[str, Tuple[str, str, bool, bool]] = {}
     locked_npm: Dict[str, str] = {}
@@ -3201,6 +3479,11 @@ def analyse_supply_chain_files(
             content = content[:_MAX_FILE_BYTES]
         canon = _canonical_filename(rel_path)
         if canon not in _KNOWN_FILES:
+            continue
+        if not include_test_fixtures and is_fixture_path(rel_path):
+            # Planted detector-fixture manifests are not headline
+            # findings; source files stay collected for reachability.
+            result.excluded_test_fixture_files.append(rel_path)
             continue
         result.files_matched.append(rel_path)
         if canon == "package.json":
@@ -3263,6 +3546,19 @@ def analyse_supply_chain_files(
             result.dependencies.extend(_parse_cargo_lock(rel_path, content, result.issues))
         elif canon == "pom.xml":
             result.dependencies.extend(_parse_pom_xml(rel_path, content))
+        elif canon == "pyproject.toml":
+            result.dependencies.extend(
+                _parse_pyproject_toml(rel_path, content, result.issues))
+        elif canon == "setup.py":
+            setup_deps = _parse_setup_py(rel_path, content,
+                                         result.issues)
+            if not setup_deps and not re.search(
+                    r"install_requires|extras_require|setup_requires",
+                    content):
+                # A module that merely shares the name (no setup()
+                # dependency declaration) is not a manifest.
+                result.files_matched.remove(rel_path)
+            result.dependencies.extend(setup_deps)
 
     # If only package.json exists without a lockfile, still populate dependencies for SBOM / vuln checks
     if declared_npm and not any(d.ecosystem == "npm" for d in result.dependencies):
@@ -3508,6 +3804,13 @@ def analyse_supply_chain_files(
         seen_wave3.add(sig)
         result.issues.append(_wave3_issue(finding))
     result.registries = sorted(registries)
+    for issue in result.issues:
+        if is_fixture_path(issue.file_path):
+            issue.metadata["fixture"] = True
+            issue.metadata["scope"] = "test-fixture"
+    for dep in result.dependencies:
+        if is_fixture_path(dep.source_file):
+            dep.extra["fixture"] = True
 
     result.sbom_cyclonedx = generate_cyclonedx_sbom(
         result.dependencies,
@@ -3536,6 +3839,7 @@ def analyse_supply_chain(
     baseline_dependencies: Any = None,
     sbom_documents: Optional[Sequence[Any]] = None,
     registry_live: Any = None,
+    include_test_fixtures: bool = False,
 ) -> SupplyChainResult:
     """Scan a local directory offline (manifests/lockfiles plus, for
     Wave 3 reachability/SBOM ingest, bounded source and SBOM files)."""
@@ -3602,4 +3906,5 @@ def analyse_supply_chain(
         registry_live=registry_live,
         intel_db_path=intel_db_path,
         use_intel_db=use_intel_db,
+        include_test_fixtures=include_test_fixtures,
     )

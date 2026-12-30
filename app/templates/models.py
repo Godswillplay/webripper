@@ -127,6 +127,7 @@ class TemplateRunReport:
     cluster_stats: Dict[str, Any] = field(default_factory=dict)
     calibrations: List[Dict[str, Any]] = field(default_factory=list)
     suppressed_matches: List[Dict[str, Any]] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -144,4 +145,5 @@ class TemplateRunReport:
             "cluster_stats": dict(self.cluster_stats),
             "calibrations": list(self.calibrations),
             "suppressed_matches": list(self.suppressed_matches),
+            "warnings": list(self.warnings),
         }

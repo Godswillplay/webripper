@@ -276,7 +276,7 @@ class RipperSettings:
     template_tags: str = ""       # Comma-separated template tag filter
     template_severity: str = ""   # Comma-separated template severity filter
     template_kev_only: bool = False  # Filter templates to local CISA KEV CVE IDs
-    template_budget: int = 100    # Maximum HTTP requests for template checks
+    template_budget: int = 500    # Max HTTP requests for template checks (covers the 154-template corpus; truncation warns loudly)
     template_clustering: bool = True   # Dedupe identical safe template requests
     template_calibration: bool = True  # Random-path host baseline vs soft-404s
     whitebox_source_dir: str = ""  # Opt-in local source tree for white-box lane
@@ -302,6 +302,7 @@ class RipperSettings:
     saas_posture_paths: List[str] = field(default_factory=list)  # Provided SaaS admin exports (offline)
     iac_paths: List[str] = field(default_factory=list)           # Provided IaC definitions/state/plans (offline)
     sast_whitebox_paths: List[str] = field(default_factory=list)  # Provided source files/dirs for SAST taint analysis (offline)
+    include_test_fixtures: bool = False  # Opt-in: scan tests/fixtures/benchmarks trees in sast/privacy/supply (tagged fixture, excluded from headline by default)
     network_infra_paths: List[str] = field(default_factory=list) # Provided network scan/config/ACL exports (offline)
     detection_soc_paths: List[str] = field(default_factory=list) # Provided detection rules/alerts/SOC configs (offline)
     binary_malware_paths: List[str] = field(default_factory=list) # Provided binaries / .yar rules for static triage (never executes)
@@ -517,6 +518,7 @@ class RipperSettings:
             "saas_posture_paths": list(self.saas_posture_paths),
             "iac_paths": list(self.iac_paths),
             "sast_whitebox_paths": list(self.sast_whitebox_paths),
+            "include_test_fixtures": self.include_test_fixtures,
             "network_infra_paths": list(self.network_infra_paths),
             "detection_soc_paths": list(self.detection_soc_paths),
             "binary_malware_paths": list(self.binary_malware_paths),

@@ -6,6 +6,24 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 7 dogfood fixes (2026-12-31 self-dogfood): SAST/privacy/
+  supply-chain exclude `tests/`/`fixtures/`/`benchmarks/` trees by
+  default (`--include-test-fixtures` opts in, tagged `fixture`,
+  counted separately from the headline); privacy walks skip
+  `.git`/`__pycache__`/binary/bytecode and suppress own-detector
+  strings, with a source-tree input warning; CI/CD zero recognised
+  files is a MEDIUM no-input finding (`cicd_pipeline.no_pipeline_found`),
+  never grade A / coverage `ran`; supply chain also scans
+  `dev-requirements.txt`, `pyproject.toml` and `setup.py`
+  dependency declarations; `--template-budget` default 100 -> 500
+  (covers the 154-template corpus) with loud truncation warnings
+  in the run report and executive summary; `wr-exposed-dotenv`
+  matches any one strong secret key instead of requiring three;
+  SAST gains sink-only `sast.shell_true_string_command` and
+  `sast.tls_verification_disabled` (scanner/probe-context exempt).
+  Catalog 1,559 checks; specialist ground truth 949/949 planted,
+  0 clean/trap FP.
+
 - Specialist Wave 7 GT lift (lane 1): mobile 14->57, osint_defense
   14->58, email_security 14->57, sast_whitebox 14->45 planted
   ground-truth issues (924/924 total, 103 traps, 0 clean/trap FP;

@@ -370,6 +370,12 @@ class RipperSettings:
     budget_discovery_requests: int = 0  # hard discovery sub-cap (0 = global cap only)
     chain_executor: bool = False     # stateful creds->login->authz chain (dry-run default)
     chain_execute: bool = False      # actually execute chain steps (needs authorized+allowlist)
+    counterfactual: bool = False     # twin-calibrated counterfactual authz experiments (dry-run default)
+    counterfactual_execute: bool = False  # execute probes (needs authorized+allowlist+approval)
+    counterfactual_spec: str = ""    # JSON spec file: disposable identity universe (no credentials)
+    counterfactual_spec_json: str = ""  # inline JSON spec (MCP; never serialized with canaries)
+    counterfactual_budget: int = 24  # hard probe budget across counterfactual experiments
+    counterfactual_severity_probe: bool = True  # after stranger-confirmed, probe anon to split severity
     steering_file: str = ""          # MCP/operator steering directives JSON (tighten-only)
     specialist_orchestration_enabled: bool = True  # lane dispatch from hypotheses
     specialist_lane_budgets: str = ""  # e.g. "auth=100,api=50" planned requests
@@ -587,6 +593,11 @@ class RipperSettings:
             "budget_discovery_requests": self.budget_discovery_requests,
             "chain_executor": self.chain_executor,
             "chain_execute": self.chain_execute,
+            "counterfactual": self.counterfactual,
+            "counterfactual_execute": self.counterfactual_execute,
+            "counterfactual_spec": self.counterfactual_spec,
+            "counterfactual_budget": self.counterfactual_budget,
+            "counterfactual_severity_probe": self.counterfactual_severity_probe,
             "steering_file": self.steering_file,
             "specialist_orchestration_enabled": self.specialist_orchestration_enabled,
             "specialist_lane_budgets": self.specialist_lane_budgets,
@@ -1113,6 +1124,7 @@ class ReconReport:
     specialist_coverage: dict = field(default_factory=dict)  # per-lane ran/skipped/no-input (registry)
     http_budget: dict = field(default_factory=dict)  # measured hard HTTP budget usage/denials
     chain_execution: dict = field(default_factory=dict)  # stateful chain verdict/steps (no secrets)
+    counterfactual_experiments: dict = field(default_factory=dict)  # twin-calibrated experiments (no secrets/canaries)
     mode: str = "scanner"
 
     @property
@@ -1235,6 +1247,7 @@ class ReconReport:
             "task_leases": self.task_leases,
             "http_budget": self.http_budget,
             "chain_execution": self.chain_execution,
+            "counterfactual_experiments": self.counterfactual_experiments,
             "universal": self.universal,
             "mode": self.mode,
         }

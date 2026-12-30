@@ -53,6 +53,7 @@ FAMILIES: Dict[str, Tuple[str, float, int]] = {
     "deserialization": ("vulns", 90.0, 6),
     "credential-reuse": ("chain_executor", 94.0, 8),
     "authenticated-authz": ("bola", 93.0, 8),
+    "counterfactual-authz": ("counterfactual", 95.0, 4),
 }
 
 # Keywords that let a finding confirm a hypothesis of each family.
@@ -78,6 +79,8 @@ _FAMILY_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "deserialization": ("deserial", "pickle", "unserialize", "objectinput"),
     "credential-reuse": ("credential", "leaked", "exposed .env", "chain"),
     "authenticated-authz": ("chain", "authenticated", "idor", "bola"),
+    "counterfactual-authz": ("counterfactual", "canary", "authorization",
+                              "bola", "idor", "private"),
 }
 
 _ID_PARAMS = frozenset({
@@ -118,7 +121,7 @@ ACTIVE_SCANNERS = frozenset({
     "vulns", "access", "business_logic", "bola", "cors", "scenarios",
     "graphql", "llmapp", "mcptarget", "portscan", "subdomains", "jwt", "oauth",
     "api_security", "auth_session",
-    "github_dork", "screenshots",
+    "github_dork", "screenshots", "counterfactual",
 })
 
 
@@ -610,6 +613,8 @@ def _sanitise_proposals(raw: Any, target_url: str) -> List[Hypothesis]:
         endpoint = str(item.get("endpoint", "")).strip()
         if family not in FAMILIES or not endpoint:
             continue
+        if family == "counterfactual-authz":
+            continue  # needs an operator-supplied disposable universe
         if endpoint.startswith("/") and target_url:
             endpoint = urljoin(target_url, endpoint)
         parts = urlsplit(endpoint)

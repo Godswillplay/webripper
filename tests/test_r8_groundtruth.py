@@ -35,6 +35,7 @@ EXPECTED_MODULES = {
     "binary_malware",  # Wave 5
     "backup_resilience", "ai_llm_mcp",  # Wave 5
     "voip_uc",  # Wave 6
+    "counterfactual",  # Wave 7 flagship (not a specialist lane)
 }
 # Per-module clean-control false-positive budget (measured).
 FP_BUDGET = {m: 0 for m in EXPECTED_MODULES}
@@ -57,7 +58,8 @@ def test_all_specialist_modules_covered():
               "iot_ot": 34, "network_ad": 24, "voip_uc": 34,
               # Wave 7 GT lift: thinnest lanes 14 -> >=45 each
               "mobile": 57, "osint_defense": 58,
-              "email_security": 57, "sast_whitebox": 45}
+              "email_security": 57, "sast_whitebox": 45,
+              "counterfactual": 4}
     for module in EXPECTED_MODULES:
         planted = sum(len(c.expected) for c in PLANTED
                       if c.module == module)

@@ -228,7 +228,7 @@ def _validate_proxy_url(raw: Any) -> str:
 # Actual scanner names (app/scanners/*, templates, whitebox) plus the
 # family names plan files may use and the aliases the worker resolves.
 _VALID_SCANNERS = frozenset({
-    "access", "api_security", "auth_session", "bola", "business_logic", "client_discovery", "cookies",
+    "access", "api_security", "auth_session", "bola", "business_logic", "client_discovery", "cookies", "counterfactual",
     "cors", "cves", "dns", "emails", "endpoints", "forms", "github_dork",
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
     "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
@@ -665,6 +665,8 @@ def _validate_root_opts(opts: Any) -> List[str]:
     _check_input_file(errors, "--browser-session", opts.browser_session_file)
     _check_input_file(errors, "--diff", opts.diff)
     _check_input_file(errors, "--universal-input", opts.universal_input_file)
+    _check_input_file(errors, "--counterfactual-spec",
+                      getattr(opts, "counterfactual_spec", ""))
     _check_input_file(errors, "--live-ssh-key", opts.live_ssh_key)
     for path in opts.import_files or []:
         _check_input_file(errors, "--import", path)
@@ -975,6 +977,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--budget-discovery-requests", dest="budget_discovery_requests", type=_int_range(0, 10000000, "--budget-discovery-requests"), default=0, help="Hard discovery sub-cap within --budget-requests (0 = global cap only)")
     p.add_argument("--budget-seconds", dest="hypothesis_time_budget_seconds", type=_float_range(0.0, 86400.0, "--budget-seconds"), default=0.0, help="Hard HTTP time cap in seconds enforced in the HTTP layer (0 = unlimited)")
     p.add_argument("--chain-executor", dest="chain_executor", action="store_true", help="Enable stateful leaked-creds -> login -> authenticated re-crawl -> authz chain executor (dry-run plan only unless --chain-execute)")
+    p.add_argument("--counterfactual", dest="counterfactual", action="store_true", help="Enable twin-calibrated counterfactual authorization experiments over a disposable identity universe (dry-run plan only unless --counterfactual-execute; requires --counterfactual-spec)")
+    p.add_argument("--counterfactual-execute", dest="counterfactual_execute", action="store_true", help="Execute counterfactual probes; requires --authorized and --live-allowlist/--scope-hosts plus active-probe approval (read-only GET/HEAD, hard budget, kill switch, audit)")
+    p.add_argument("--counterfactual-spec", dest="counterfactual_spec", default="", help="JSON spec file for counterfactual experiments: identities by session source (identity_a/identity_b/anonymous, never credentials) and disposable canary objects (private twin/shared/public/deleted)")
+    p.add_argument("--counterfactual-budget", dest="counterfactual_budget", type=_int_range(1, 100000, "--counterfactual-budget"), default=24, help="Hard probe budget across counterfactual experiments (default: 24)")
+    p.add_argument("--no-counterfactual-severity-probe", dest="counterfactual_severity_probe", action="store_false", default=True, help="Do not spend one extra anonymous probe after a stranger-confirmed counterfactual leak to split stranger vs anonymous severity")
     p.add_argument("--chain-execute", dest="chain_execute", action="store_true", help="Execute chain steps; requires --authorized and --live-allowlist/--scope-hosts plus state-changing approval")
     p.add_argument("--steering-file", dest="steering_file", default="", help="Steering directives JSON (MCP steer_scan; tighten-only budgets/approvals/skip/prioritise)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
@@ -3746,6 +3753,16 @@ def _scan_target(
         budget_discovery_requests=max(0, int(getattr(opts, "budget_discovery_requests", 0) or 0)),
         chain_executor=bool(getattr(opts, "chain_executor", False)),
         chain_execute=bool(getattr(opts, "chain_execute", False)),
+        counterfactual=bool(getattr(opts, "counterfactual", False)
+                            or getattr(opts, "counterfactual_execute", False)
+                            or getattr(opts, "counterfactual_spec", "")),
+        counterfactual_execute=bool(
+            getattr(opts, "counterfactual_execute", False)),
+        counterfactual_spec=getattr(opts, "counterfactual_spec", "") or "",
+        counterfactual_budget=max(
+            1, int(getattr(opts, "counterfactual_budget", 24) or 24)),
+        counterfactual_severity_probe=bool(
+            getattr(opts, "counterfactual_severity_probe", True)),
         steering_file=getattr(opts, "steering_file", "") or "",
         ai_model=getattr(opts, "ai_model", "dolphin3-cyber:8b") or "dolphin3-cyber:8b",
         ai_endpoint=getattr(opts, "ai_endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",
@@ -4278,6 +4295,7 @@ def _scan_target(
             data["ai_summary"] = getattr(report, "ai_summary", "") or ""
             data["http_budget"] = getattr(report, "http_budget", {}) or {}
             data["chain_execution"] = getattr(report, "chain_execution", {}) or {}
+            data["counterfactual_experiments"] = getattr(report, "counterfactual_experiments", {}) or {}
             with open(out_json, "w", encoding="utf-8") as f:
                 f.write(_dumps_strict(data, indent=2))
             if not opts.quiet:

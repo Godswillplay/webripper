@@ -201,7 +201,35 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "default": "",
                     "description": "Steering directives JSON written by steer_scan (tighten-only)"
-                }
+                },
+                "counterfactual": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Enable twin-calibrated counterfactual authorization experiments (dry-run plan unless counterfactual_execute)"
+                },
+                "counterfactual_execute": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Execute counterfactual probes; requires authorized and live_allowlist plus active-probe approval"
+                },
+                "counterfactual_spec": {
+                    "type": "object",
+                    "description": "Inline counterfactual spec object: disposable identity universe (identities by session source identity_a/identity_b/anonymous, never credentials; canary objects private twin/shared/public/deleted). Inline only: MCP clients must not point the server at arbitrary local spec files"
+                },
+                "counterfactual_budget": {
+                    "type": "integer",
+                    "default": 24,
+                    "description": "Hard probe budget across counterfactual experiments"
+                },
+                "counterfactual_severity_probe": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "After a stranger-confirmed leak, spend one anonymous probe to split severity"
+                },
+                "identity_a_cookie": {"type": "string", "default": "", "description": "Identity A (owner) cookie for BOLA/counterfactual"},
+                "identity_b_cookie": {"type": "string", "default": "", "description": "Identity B (stranger) cookie for BOLA/counterfactual"},
+                "identity_a_token": {"type": "string", "default": "", "description": "Identity A bearer token"},
+                "identity_b_token": {"type": "string", "default": "", "description": "Identity B bearer token"}
             }
         }
     },
@@ -353,6 +381,18 @@ TOOLS: List[Dict[str, Any]] = [
         }
     },
     {
+        "name": "get_counterfactual_experiments",
+        "description": "Read twin-calibrated counterfactual authorization experiments (priced decision tree, manufactured expected matrix, controls, tiered outcomes incl. refuted/inconclusive negatives, replay records) from a scan report JSON.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "report_path": {"type": "string", "description": "Path to scan report JSON (CLI --json or recon report)"},
+                "limit": {"type": "integer", "default": 20, "description": "Max experiments to list"}
+            },
+            "required": ["report_path"]
+        }
+    },
+    {
         "name": "get_task_leases",
         "description": "Read leased objective queue state from a scan report JSON or a lease SQLite DB.",
         "inputSchema": {
@@ -495,6 +535,18 @@ def _handle_scan(args: Dict[str, Any]) -> str:
     scan_oauth = bool(args.get("scan_oauth", True))
     scan_llmapp = bool(args.get("scan_llmapp", False))
     scan_mcptarget = bool(args.get("scan_mcptarget", False))
+    counterfactual = bool(args.get("counterfactual", False)
+                          or args.get("counterfactual_execute", False)
+                          or args.get("counterfactual_spec"))
+    counterfactual_execute = bool(args.get("counterfactual_execute", False))
+    cf_spec = args.get("counterfactual_spec")
+    if cf_spec is not None and not isinstance(cf_spec, (dict, list)):
+        raise _InvalidParamsError(
+            "Invalid 'counterfactual_spec': expected an inline spec object")
+    if counterfactual and not cf_spec:
+        return ("Refused: counterfactual experiments need an inline "
+                "'counterfactual_spec' object (disposable identity "
+                "universe); spec files are CLI-only.")
     auth_cookie = str(args.get("cookie") or args.get("auth_cookie") or "")
     auth_token = str(args.get("token") or args.get("auth_token") or "")
 
@@ -521,6 +573,8 @@ def _handle_scan(args: Dict[str, Any]) -> str:
         or scan_auth_session
         or scan_llmapp
         or scan_mcptarget
+        or counterfactual_execute
+        or "counterfactual" in active_scanners
     )
     if active_requested and not authorized:
         return (
@@ -571,6 +625,15 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             ai_model=str(args.get("ai_model") or "dolphin3-cyber:8b"),
             chain_executor=bool(args.get("chain_executor", False)),
             chain_execute=bool(args.get("chain_execute", False)),
+            counterfactual=counterfactual,
+            counterfactual_execute=counterfactual_execute,
+            counterfactual_spec_json=json.dumps(cf_spec) if cf_spec else "",
+            counterfactual_budget=max(1, int(args.get("counterfactual_budget") or 24)),
+            counterfactual_severity_probe=bool(args.get("counterfactual_severity_probe", True)),
+            identity_a_cookie=str(args.get("identity_a_cookie") or ""),
+            identity_b_cookie=str(args.get("identity_b_cookie") or ""),
+            identity_a_token=str(args.get("identity_a_token") or ""),
+            identity_b_token=str(args.get("identity_b_token") or ""),
             live_allowlist=str(args.get("live_allowlist") or ""),
             steering_file=str(args.get("steering_file") or ""),
             scan_scenarios=True,
@@ -1028,10 +1091,47 @@ def _handle_get_planner_state(args: Dict[str, Any]) -> str:
     if data.get("http_budget"):
         lines += ["--- Hard HTTP budget (measured) ---",
                   json.dumps(data["http_budget"], indent=2, default=str)]
+    if data.get("counterfactual_experiments"):
+        lines += ["--- Counterfactual experiments ---",
+                  json.dumps((data["counterfactual_experiments"] or {}).get(
+                      "summary") or {}, indent=2, default=str)[:2000]]
     if data.get("chain_execution"):
         lines += ["--- Chain execution ---",
                   json.dumps(data["chain_execution"], indent=2,
                              default=str)[:2000]]
+    return "\n".join(lines)
+
+
+def _handle_get_counterfactual_experiments(args: Dict[str, Any]) -> str:
+    data, err = _load_report_json(args)
+    if err:
+        return err
+    cf = data.get("counterfactual_experiments") or {}
+    if not cf:
+        return ("No counterfactual_experiments in report "
+                "(--counterfactual not enabled or old report).")
+    try:
+        limit = max(1, min(200, int(args.get("limit", 20) or 20)))
+    except (ValueError, TypeError) as exc:
+        raise _InvalidParamsError(f"Invalid 'limit' parameter: {exc}") from exc
+    experiments = cf.get("experiments") or []
+    lines = ["=== Counterfactual Authorization Experiments ===",
+             json.dumps(cf.get("summary") or {}, indent=2, default=str),
+             f"--- Experiments (top {min(limit, len(experiments))} of "
+             f"{len(experiments)}) ---"]
+    for exp in experiments[:limit]:
+        if isinstance(exp, dict):
+            plan = exp.get("plan") or {}
+            lines.append(
+                f"{exp.get('experiment_id', '')} "
+                f"[{exp.get('outcome', '')}/{exp.get('tier', '')}] "
+                f"{exp.get('name', '')} leaked_to={exp.get('leaked_to', [])} "
+                f"requests={exp.get('requests_sent', 0)} "
+                f"expected={plan.get('expected_requests')} "
+                f"worst={plan.get('worst_case_requests')} "
+                f"full_matrix={plan.get('full_matrix_requests')} "
+                f"controls={exp.get('controls_satisfied', [])} "
+                f"{exp.get('reason', '')}".rstrip())
     return "\n".join(lines)
 
 
@@ -1310,6 +1410,8 @@ def process_request(request: Any) -> Optional[Union[Dict[str, Any], List[Dict[st
                 content_text = _handle_list_specialist_lanes(args)
             elif tool_name == "get_planner_state":
                 content_text = _handle_get_planner_state(args)
+            elif tool_name == "get_counterfactual_experiments":
+                content_text = _handle_get_counterfactual_experiments(args)
             elif tool_name == "get_task_leases":
                 content_text = _handle_get_task_leases(args)
             elif tool_name == "steer_task_lease":

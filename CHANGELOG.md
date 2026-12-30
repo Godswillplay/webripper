@@ -6,6 +6,28 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 7 flagship: twin-calibrated counterfactual authorization
+  experiment engine (`app/counterfactual.py`). A disposable identity
+  universe (owner/stranger/anonymous x private twin/shared/public/
+  deleted canary objects, sessions referenced by source, credential
+  keys in specs rejected) manufactures the expected access matrix;
+  exact optimal-decision-tree pricing over patched / authenticated /
+  anonymous / anonymous-only bypass / invalid-session / soft-404 /
+  shape-leak hypotheses finds the cheapest decisive adaptive probe
+  sequence under calibration controls (owner positive + deleted
+  negative twin to confirm, + stranger positive control to refute;
+  expected ~3.6 requests, worst 5, vs 15-cell full matrix). Dry-run
+  by default; execution behind authorized + allowlist + active-probe
+  approval + hard budget + kill switch + audit, read-only GET/HEAD.
+  Exact canary leak is proof-gated VERIFIED, shape-only LIKELY/
+  observed, broken controls/soft-404/429 inconclusive. Integrated
+  with hypothesis planner (`counterfactual-authz`), exchange/coverage
+  ledgers, HTML/JSON/CLI reports, CLI flags
+  (`--counterfactual*`) and MCP (inline `counterfactual_spec`,
+  `get_counterfactual_experiments`; 17 tools). Catalog 1,562 checks
+  (+3 counterfactual); ground truth 953/953 planted, 0 clean/trap FP
+  (112 traps).
+
 - Wave 7 discovery fixes (2026-12-31 varied-target benchmark):
   cold scans ingest discovered OpenAPI/Swagger specs (bounded common
   paths + path/template hints, scope-checked, parse-or-ignore) into

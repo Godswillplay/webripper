@@ -5100,6 +5100,152 @@ TRAPS.extend([
                   "literal and shlex.quote exec are safe"),
 ])
 
+# ------------------------------------------- Wave 7 flagship counterfactual
+# Twin-calibrated counterfactual authorization experiments: planted
+# canary leaks must fire, the patched twin must stay silent, and trap
+# universes (soft-404, expired sessions, deleted-canary echo, rate
+# limit) must abstain inconclusive with zero findings.
+def _cf_run(mode, canaries=True):
+    import json as _json
+
+    def run():
+        from app.counterfactual import run_counterfactual
+        from app.models import ReconReport, RipperSettings
+        canary = {
+            "101": "wr-gt-canary-owner", "202": "wr-gt-canary-twin",
+            "303": "wr-gt-canary-shared", "404": "wr-gt-canary-public",
+            "505": "wr-gt-canary-deleted"}
+        owners = {"101": "owner", "202": "stranger", "303": "owner",
+                  "404": "owner", "505": "owner"}
+        visibility = {"101": "private", "202": "private", "303": "shared",
+                      "404": "public", "505": "deleted"}
+
+        def transport(probe, headers):
+            actor = probe["actor"]
+            oid = probe["url"].rsplit("/", 1)[-1]
+            if mode == "rate-limited" and actor != "owner":
+                return 429, "slow down", ""
+            if visibility[oid] == "deleted":
+                if mode == "soft404":
+                    return 200, "<html>not found shell</html>", ""
+                if mode == "deleted-echo":
+                    return 200, _json.dumps({"body": canary[oid]}), ""
+                return 404, '{"error":"not found"}', ""
+            allowed = (visibility[oid] == "public" or actor == owners[oid]
+                       or (visibility[oid] == "shared" and actor == "stranger"))
+            if mode == "vulnerable" and visibility[oid] == "private" \
+                    and actor == "stranger":
+                allowed = True
+            if mode == "anon-vulnerable" and visibility[oid] == "private" \
+                    and actor in ("stranger", "anon"):
+                allowed = True
+            if mode == "anon-only" and visibility[oid] == "private" \
+                    and actor == "anon":
+                allowed = True
+            if mode == "owner-invalid" and actor == "owner":
+                allowed = False
+            if mode == "stranger-invalid" and actor == "stranger":
+                allowed = False
+            if allowed:
+                body = {"id": oid, "owner": owners[oid],
+                        "title": "alpha document",
+                        "body": canary[oid] if canaries
+                        else "private alpha contents here"}
+                return 200, _json.dumps(body), ""
+            if mode == "soft404" and visibility[oid] == "private":
+                return 200, "<html>not found shell</html>", ""
+            return (401 if actor == "anon" else 403), \
+                '{"error":"denied"}', ""
+
+        def obj(label, oid, owner, vis, **kw):
+            base = {"label": label, "object_id": oid, "owner": owner,
+                    "visibility": vis,
+                    "canary": canary[oid] if canaries else ""}
+            base.update(kw)
+            return base
+
+        spec = {
+            "name": f"gt-{mode}",
+            "operation": {"method": "GET",
+                          "url_template": "http://127.0.0.1:9/api/docs/{object_id}"},
+            "identities": [
+                {"label": "owner", "role": "owner", "source": "identity_a"},
+                {"label": "stranger", "role": "stranger",
+                 "source": "identity_b"},
+                {"label": "anon", "role": "anonymous",
+                 "source": "anonymous"}],
+            "objects": [
+                obj("owner-private", "101", "owner", "private"),
+                obj("stranger-private", "202", "stranger", "private"),
+                obj("shared", "303", "owner", "shared",
+                    shared_with=["stranger"]),
+                obj("public", "404", "owner", "public"),
+                obj("deleted", "505", "owner", "private",
+                    lifecycle="deleted")]}
+        settings = RipperSettings(
+            url="http://127.0.0.1:9", authorized=True,
+            identity_a_cookie="session=gt-owner",
+            identity_b_cookie="session=gt-stranger",
+            counterfactual=True, counterfactual_execute=True,
+            counterfactual_spec_json=_json.dumps(spec),
+            live_allowlist="127.0.0.1", use_external_tools=False)
+        result = run_counterfactual(
+            ReconReport(url=settings.url), settings, transport=transport)
+        return result["findings"]
+    return run
+
+
+PLANTED.extend([
+    PlantedCase("counterfactual", "flagship-stranger-canary-leak",
+                _cf_run("vulnerable"),
+                (ExpectedIssue(
+                    "counterfactual.stranger_private_canary_leak",
+                    check_ids=("counterfactual.stranger_private_canary_leak",),
+                    min_severity="HIGH", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "flagship-anon-canary-leak",
+                _cf_run("anon-vulnerable"),
+                (ExpectedIssue(
+                    "counterfactual.anonymous_private_canary_leak",
+                    check_ids=("counterfactual.anonymous_private_canary_leak",),
+                    min_severity="CRITICAL", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "flagship-anon-only-bypass",
+                _cf_run("anon-only"),
+                (ExpectedIssue(
+                    "counterfactual.anonymous_private_canary_leak",
+                    check_ids=("counterfactual.anonymous_private_canary_leak",),
+                    min_severity="CRITICAL", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "flagship-shape-leak-no-canary",
+                _cf_run("vulnerable", canaries=False),
+                (ExpectedIssue(
+                    "counterfactual.private_shape_leak",
+                    check_ids=("counterfactual.private_shape_leak",),
+                    min_severity="HIGH", tier_ceiling="observed"),)),
+])
+CLEAN.extend([
+    CleanCase("counterfactual", "flagship-patched-twin",
+              _cf_run("patched")),
+])
+TRAPS.extend([
+    TrapCase("counterfactual", "flagship-soft404-shell",
+             _cf_run("soft404"),
+             note="generic 200 shell on denied/deleted is not a leak"),
+    TrapCase("counterfactual", "flagship-stranger-session-expired",
+             _cf_run("stranger-invalid"),
+             note="expired stranger session must not read as patched/leak"),
+    TrapCase("counterfactual", "flagship-owner-session-expired",
+             _cf_run("owner-invalid"),
+             note="owner positive control failure abstains"),
+    TrapCase("counterfactual", "flagship-deleted-canary-echo",
+             _cf_run("deleted-echo"),
+             note="deleted twin returning its canary breaks calibration"),
+    TrapCase("counterfactual", "flagship-rate-limited",
+             _cf_run("rate-limited"),
+             note="429 mid-tree abstains, never a finding"),
+    TrapCase("counterfactual", "flagship-shared-public-by-design",
+             _cf_run("patched"),
+             note="shared-with-stranger and public readability are traps"),
+])
+
 MODULES = [c.module for c in PLANTED]
 
 

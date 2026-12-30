@@ -551,6 +551,18 @@ def _privacy(data):
     return lambda: _findings(analyze_privacy(data))
 
 
+def _privacy_consent_planted():
+    from app.privacy import analyze_consent_flow
+    from tests.test_wave4_privacy_consent import BAD_FLOW
+    return lambda: analyze_consent_flow(BAD_FLOW)
+
+
+def _privacy_consent_clean():
+    from app.privacy import analyze_consent_flow
+    from tests.test_wave4_privacy_consent import CLEAN_FLOW
+    return lambda: analyze_consent_flow(CLEAN_FLOW)
+
+
 # -------------------------------------------------------------------- web3
 _WEB3_BAD = {
     "Vault.sol": """pragma solidity ^0.7.0;
@@ -1038,6 +1050,26 @@ PLANTED: List[PlantedCase] = [
             "container_image.rbac_bind_escalate",
             "container_image.rbac_cluster_admin_path",
             "container_image.netpol_metadata_egress"))),
+    PlantedCase("privacy", "pre-consent-diff+consent-flow",
+                _privacy_consent_planted(), tuple(
+                    ExpectedIssue(cid, check_ids=(cid,),
+                                  min_severity=sev, tier_ceiling="observed")
+                    for cid, sev in (
+                        ("privacy-pre-consent-tracker-request", "HIGH"),
+                        ("privacy-pre-consent-tracking-cookie", "HIGH"),
+                        ("privacy-pre-consent-storage-identifier", "MEDIUM"),
+                        ("privacy-pre-consent-pii-egress", "HIGH"),
+                        ("privacy-pre-consent-tcf-mismatch", "HIGH"),
+                        ("privacy-post-reject-tracker-continues", "HIGH"),
+                        ("privacy-post-reject-cookie-persists", "HIGH"),
+                        ("privacy-post-reject-storage-persists", "MEDIUM"),
+                        ("privacy-consent-withdrawal-ineffective", "HIGH"),
+                        ("privacy-gpc-ignored-in-capture", "HIGH"),
+                        ("privacy-consent-accept-reject-asymmetry", "MEDIUM"),
+                        ("privacy-consent-state-not-persisted", "MEDIUM"),
+                        ("privacy-consent-partial-ignored", "MEDIUM"),
+                        ("privacy-consent-event-before-decision", "MEDIUM"),
+                    ))),
 ]
 
 CLEAN: List[CleanCase] = [
@@ -1065,6 +1097,7 @@ CLEAN: List[CleanCase] = [
     CleanCase("iac", "terraform-hardened", _iac_clean()),
     CleanCase("cloud", "ciem-scoped-readonly", _ciem_clean()),
     CleanCase("container_k8s", "image-hardened", _image_clean()),
+    CleanCase("privacy", "consent-flow-clean", _privacy_consent_clean()),
 ]
 
 MODULES = [c.module for c in PLANTED]
@@ -1336,6 +1369,73 @@ def _wave2_traps():
 
 
 TRAPS.extend(_wave2_traps())
+
+
+def _wave4_privacy_traps():
+    from app.privacy import analyze_consent_flow
+    return [
+        TrapCase(
+            "privacy", "cookieless-ping-and-cmp-host",
+            lambda: analyze_consent_flow({
+                "site_domain": "acme-corp.com",
+                "pre_consent": {
+                    "log": {"entries": [
+                        {"request": {"method": "GET",
+                                     "url": "https://cdn.cookielaw.org/ot.js"}},
+                        {"request": {"method": "GET",
+                                     "url": "https://www.google-analytics.com/g/collect?v=2&gcs=G100"}},
+                    ]},
+                    "cookies": [
+                        {"name": "OptanonConsent", "domain": "acme-corp.com"},
+                        {"name": "aws-waf-token", "domain": "acme-corp.com"},
+                    ],
+                },
+            }),
+            note="CMP host, essential cookie, and Consent Mode v2 cookieless ping",
+        ),
+        TrapCase(
+            "privacy", "deletion-cookie-on-reject",
+            lambda: analyze_consent_flow({
+                "site_domain": "acme-corp.com",
+                "pre_consent": {"log": {"entries": [
+                    {"request": {"method": "GET", "url": "https://acme-corp.com/"}},
+                ]}},
+                "post_reject": {
+                    "log": {"entries": [
+                        {"request": {"method": "GET", "url": "https://acme-corp.com/"},
+                         "response": {"headers": [
+                             {"name": "Set-Cookie", "value": "_ga=; Max-Age=0; Path=/"},
+                         ]}},
+                    ]},
+                    "cookies": [
+                        {"name": "_fbp", "domain": "acme-corp.com", "expires_days": 0},
+                    ],
+                },
+            }),
+            note="Max-Age=0 / expires_days=0 clears tracking cookie on reject",
+        ),
+        TrapCase(
+            "privacy", "partial-consent-analytics-only",
+            lambda: analyze_consent_flow({
+                "site_domain": "acme-corp.com",
+                "post_customize": {
+                    "accepted_categories": ["necessary", "analytics"],
+                    "denied_categories": ["advertising"],
+                    "log": {"entries": [
+                        {"request": {"method": "GET",
+                                     "url": "https://cdn.amplitude.com/libs/amplitude.js"}},
+                    ]},
+                    "cookies": [
+                        {"name": "amp_xyz", "domain": "acme-corp.com", "max_age": 3600},
+                    ],
+                },
+            }),
+            note="analytics allowed under partial consent, adtech absent",
+        ),
+    ]
+
+
+TRAPS.extend(_wave4_privacy_traps())
 
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:

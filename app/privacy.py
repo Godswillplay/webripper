@@ -43,6 +43,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .forensics import redact_text as _forensics_redact
 from .models import Finding, ScanResult, Severity
+from .privacy_consent import (
+    CONSENT_FLOW_CHECK_IDS,
+    analyze_consent_flow,
+    analyze_consent_flow_from_files,
+    analyze_consent_flow_with_summary,
+    analyze_pre_consent_differential,
+)
 
 MAX_LINES = 200_000
 MAX_LINE_CHARS = 8192
@@ -2790,7 +2797,8 @@ _AREA_MARKERS = {
 
 
 def _finalize(findings: List[Finding], lines: List[Line],
-              sources: List[str], errors: List[str]) -> PrivacyResult:
+              sources: List[str], errors: List[str],
+              consent_flow_summary: Optional[Dict[str, Any]] = None) -> PrivacyResult:
     unique = _dedupe(findings)
     unique.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9),
                                str(f.metadata.get("area")),
@@ -2810,20 +2818,26 @@ def _finalize(findings: List[Finding], lines: List[Line],
         "sources": list(sources),
         "tier": TIER,
     }
+    if consent_flow_summary:
+        summary["consent_flow"] = consent_flow_summary
     return PrivacyResult(findings=unique, summary=summary,
                          errors=errors, sources=sources)
 
 
 def _analyze_lines(lines: List[Line], sources: List[str],
-                   errors: List[str]) -> PrivacyResult:
+                   errors: List[str],
+                   extra_findings: Optional[List[Finding]] = None,
+                   consent_flow_summary: Optional[Dict[str, Any]] = None) -> PrivacyResult:
     findings = (_pii_lines(lines) + _cookie_lines(lines) +
                 _retention_lines(lines) + _rights_lines(lines) +
                 _egress_lines(lines) + _consent_signal_lines(lines) +
                 _tracker_sdk_lines(lines) +
                 _retention_schedule_lines(lines) + _dsar_lines(lines) +
                 _reidentification_lines(lines) +
-                _sensitive_inference_lines(lines))
-    return _finalize(findings, lines, sources, errors)
+                _sensitive_inference_lines(lines) +
+                list(extra_findings or []))
+    return _finalize(findings, lines, sources, errors,
+                     consent_flow_summary=consent_flow_summary)
 
 
 def analyze_privacy(data: Any) -> PrivacyResult:
@@ -2835,10 +2849,18 @@ def analyze_privacy(data: Any) -> PrivacyResult:
     string values are treated as document text).  Section keys such
     as ``records``, ``page``, ``cookies``, ``retention`` and
     ``policy`` are recognised but not required -- detectors key off
-    content.  Raw personal data is never stored in the result.
+    content.  Multi-state capture bundles (``pre_consent``,
+    ``post_reject``, ``post_accept``, ``withdrawn``, ``gpc``,
+    ``revisit``, ``post_customize``) trigger pre-consent differential
+    and consent-flow analysis.  Raw personal data is never stored in
+    the result.
     """
     lines, errors = _to_lines(data, "provided")
-    return _analyze_lines(lines, ["provided"], errors)
+    cf_findings, cf_summary = analyze_consent_flow_with_summary(
+        data, source="provided")
+    return _analyze_lines(lines, ["provided"], errors,
+                          extra_findings=cf_findings,
+                          consent_flow_summary=cf_summary)
 
 
 def analyze_privacy_paths(paths: Sequence[str]) -> PrivacyResult:
@@ -2847,6 +2869,10 @@ def analyze_privacy_paths(paths: Sequence[str]) -> PrivacyResult:
     Bounded: at most MAX_FILES files, MAX_FILE_BYTES each.  Unreadable
     paths are recorded in ``errors`` rather than raising.  ``.json``
     files are parsed and flattened; everything else is read as text.
+    Multi-state consent capture bundles and phase-named HAR/JSON files
+    (e.g. ``pre_consent.har.json``, ``post_reject.har.json``,
+    ``gpc.json``) trigger pre-consent differential and consent-flow
+    analysis.
     """
     files: List[str] = []
     errors: List[str] = []
@@ -2869,6 +2895,7 @@ def analyze_privacy_paths(paths: Sequence[str]) -> PrivacyResult:
             errors.append(f"{path}: not found")
     lines: List[Line] = []
     sources: List[str] = []
+    json_docs: List[Tuple[str, str]] = []
     for path in files[:MAX_FILES]:
         name = os.path.basename(path)
         try:
@@ -2881,12 +2908,17 @@ def analyze_privacy_paths(paths: Sequence[str]) -> PrivacyResult:
             errors.append(f"{name}: {exc.strerror or exc}")
             continue
         sources.append(name)
+        if text.lstrip()[:1] == "{":
+            json_docs.append((name, text))
         file_lines, _ = _to_lines(text, name)
         lines.extend(file_lines)
         if len(lines) > MAX_LINES:
             lines = lines[:MAX_LINES]
             break
-    result = _analyze_lines(lines, sources, errors)
+    cf_findings, cf_summary = analyze_consent_flow_from_files(json_docs)
+    result = _analyze_lines(lines, sources, errors,
+                            extra_findings=cf_findings,
+                            consent_flow_summary=cf_summary)
     result.summary["files"] = len(files[:MAX_FILES])
     return result
 

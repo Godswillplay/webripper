@@ -97,6 +97,24 @@ class HardHttpBudget:
                 self.discovery_used += 1
             self.by_source[src] = self.by_source.get(src, 0) + 1
 
+    def exhausted(self) -> str:
+        """Reason the global cap is spent ('' if requests may still run).
+
+        The discovery sub-cap alone does not exhaust the budget: active
+        checks may still spend the remaining global allowance.
+        """
+        if not self.enabled:
+            return ""
+        with self._lock:
+            if self.time_cap_seconds and \
+                    time.monotonic() - self._started >= \
+                    self.time_cap_seconds:
+                return "time budget exhausted"
+            if self.request_cap and \
+                    self.requests_used >= self.request_cap:
+                return "request budget exhausted"
+        return ""
+
     def remaining(self) -> Optional[int]:
         if not self.request_cap:
             return None

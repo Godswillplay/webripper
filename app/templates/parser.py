@@ -451,6 +451,25 @@ def load_template_file(path: str) -> Template:
     return parse_template_text(content, source_path=path)
 
 
+# Parsed-template cache: the corpus was re-parsed from YAML on every
+# TemplateScanner instantiation. Keyed by directory + per-file
+# (mtime_ns, size) fingerprint, so edits invalidate; callers get deep
+# copies so runner/selection mutation can never poison the cache.
+_TEMPLATE_CACHE: Dict[str, Tuple[Tuple, List[Template],
+                                 List[TemplateSkipRecord]]] = {}
+
+
+def _template_dir_fingerprint(files: List[str]) -> Tuple:
+    parts = []
+    for fp in files:
+        try:
+            st = os.stat(fp)
+            parts.append((fp, st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append((fp, 0, -1))
+    return tuple(parts)
+
+
 def load_templates_from_dir(directory: str) -> Tuple[List[Template], List[TemplateSkipRecord]]:
     """Recursively load all `.yaml`/`.yml` templates from *directory*.
 
@@ -472,6 +491,13 @@ def load_templates_from_dir(directory: str) -> Tuple[List[Template], List[Templa
         for fn in sorted(filenames):
             if fn.lower().endswith((".yaml", ".yml")):
                 files.append(os.path.join(root, fn))
+
+    import copy as _copy
+    cache_key = os.path.abspath(directory)
+    fingerprint = _template_dir_fingerprint(files)
+    cached = _TEMPLATE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == fingerprint:
+        return _copy.deepcopy(cached[1]), _copy.deepcopy(cached[2])
 
     for fp in files:
         try:
@@ -506,4 +532,8 @@ def load_templates_from_dir(directory: str) -> Tuple[List[Template], List[Templa
             ))
         runnable.append(tmpl)
 
+    if len(_TEMPLATE_CACHE) < 16:
+        _TEMPLATE_CACHE[cache_key] = (
+            fingerprint, _copy.deepcopy(runnable),
+            _copy.deepcopy(skip_records))
     return runnable, skip_records

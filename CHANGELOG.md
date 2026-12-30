@@ -6,6 +6,28 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 8 PERF (seeded scan wall time + request economy): seeded
+  `--urls` mode no longer rescans the whole accumulated surface per
+  seeded URL. One crawl surface is shared per origin+auth (seeded
+  URLs outside it get a depth-1 mini-crawl merged in, skipping
+  well-known probes and known assets); surface/discovery/offline
+  scanners are memoized by (origin, path-shape, surface fingerprint,
+  auth fingerprint); active scanners (vulns/cors/access/api-security/
+  business/BOLA) filter candidates already tested, with capped
+  sub-checks marking only candidates actually tested so freed caps
+  go to untested endpoints; discovery fetches (script bundles, specs,
+  endpoint parses), parsed templates, skill packs, and identical
+  validation verdicts are cached; auth probes are throttled between
+  scanners; read-only candidate checks run with bounded concurrency
+  (workers-capped, sequential under operator delay); and a spent hard
+  HTTP budget terminates remaining network scanners/seeded targets
+  early instead of grinding through per-request denials. Opt out with
+  `--no-seeded-cache`; per-run stats land in `seeded_perf`. Local
+  fixture (8 seeded same-origin URLs, aggressive + templates/bola/
+  access/business/api-security, 3ms server delay): 193.5s/7043
+  requests -> 37.1s/1584 requests, with more unique findings
+  (freed candidate caps reach previously crowded-out endpoints).
+
 - Wave 7 discovery round 2 (benchmark re-run gaps): LIKE-search SQLi
   with masked errors is caught by a control-gated error-status
   differential (quote breaker 5xx vs benign/escaped-quote/double-quote

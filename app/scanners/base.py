@@ -96,6 +96,9 @@ class BaseScanner(ABC):
         self._anomalies: List[Anomaly] = []
         self._anomaly_keys: set = set()
         self._ua_index = 0
+        # Seeded multi-URL shared cache, attached by the worker only in
+        # seeded mode (None = single-target, behaviour unchanged).
+        self._perf_cache = None
 
     @property
     @abstractmethod

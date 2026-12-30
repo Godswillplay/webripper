@@ -438,10 +438,24 @@ class BusinessLogicScanner(BaseScanner):
                 score -= 1
             return score
 
-        checkout = sorted((c for c in candidates if self._is_checkout(c)),
-                          key=_prio)[:_MAX_ENDPOINTS]
-        profile = sorted((c for c in candidates if self._is_profile(c)),
-                         key=_prio)[:_MAX_ENDPOINTS]
+        from ..perf_cache import filter_new_candidates_capped
+
+        def _cand_key(family: str):
+            return lambda c: (
+                f"{family}:{c.method}:{urlparse(c.url).netloc}"
+                f"{urlparse(c.url).path}:"
+                f"{tuple(sorted(c.params.keys()))}")
+
+        checkout = filter_new_candidates_capped(
+            self,
+            sorted((c for c in candidates if self._is_checkout(c)),
+                   key=_prio),
+            key=_cand_key("checkout"), cap=_MAX_ENDPOINTS)
+        profile = filter_new_candidates_capped(
+            self,
+            sorted((c for c in candidates if self._is_profile(c)),
+                   key=_prio),
+            key=_cand_key("profile"), cap=_MAX_ENDPOINTS)
         self._log(
             f"Business-logic checks: {len(checkout)} checkout, {len(profile)} profile candidates")
         try:

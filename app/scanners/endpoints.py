@@ -2125,13 +2125,37 @@ class EndpointScanner(BaseScanner):
         if not target_urls:
             return {}
 
+        # Seeded mode: parsed discovery responses are shared across
+        # seeded URLs (same origin+auth), not re-fetched per target.
+        cache = getattr(self, "_perf_cache", None)
+        cached_results: Dict[str, Dict[str, Any]] = {}
+        to_fetch = target_urls
+        auth_fp = ""
+        if cache is not None:
+            from ..perf_cache import auth_fingerprint
+            auth_fp = auth_fingerprint(self._settings)
+            to_fetch = []
+            for u in target_urls:
+                hit = cache.fetch_get("endpoint_parse", u, auth_fp)
+                if hit is None:
+                    to_fetch.append(u)
+                elif hit:
+                    cached_results[u] = hit
+        if not to_fetch:
+            return cached_results
         try:
-            return self._run_coro_sync(
-                self._fetch_and_parse_async(target_urls, options_only_urls=options_only_urls)
+            fetched = self._run_coro_sync(
+                self._fetch_and_parse_async(to_fetch, options_only_urls=options_only_urls)
             )
         except Exception as exc:
             self._log(f"Discovered-endpoint fetch error: {exc}")
-            return {}
+            return cached_results
+        if cache is not None:
+            for u in to_fetch:
+                cache.fetch_put("endpoint_parse", u, auth_fp,
+                                fetched.get(u) or {})
+        cached_results.update(fetched)
+        return cached_results
 
     async def _fetch_and_parse_async(
         self,
@@ -2422,11 +2446,34 @@ class EndpointScanner(BaseScanner):
                 and u.rstrip("/") not in (already_downloaded or set())]
         if not urls:
             return []
-        try:
-            return self._run_coro_sync(self._fetch_specs_async(urls))
-        except Exception as exc:
-            self._log(f"OpenAPI spec ingestion error: {exc}")
-            return []
+        cache = getattr(self, "_perf_cache", None)
+        found: List[Tuple[str, List[Tuple[str, str, List[str], str]]]] = []
+        to_fetch = urls
+        auth_fp = ""
+        if cache is not None:
+            from ..perf_cache import auth_fingerprint
+            auth_fp = auth_fingerprint(self._settings)
+            to_fetch = []
+            for u in urls:
+                hit = cache.fetch_get("spec", u, auth_fp)
+                if hit is None:
+                    to_fetch.append(u)
+                elif hit:
+                    found.append((u, hit))
+        if to_fetch:
+            try:
+                fetched = self._run_coro_sync(
+                    self._fetch_specs_async(to_fetch))
+            except Exception as exc:
+                self._log(f"OpenAPI spec ingestion error: {exc}")
+                return found
+            if cache is not None:
+                by_url = dict(fetched)
+                for u in to_fetch:
+                    cache.fetch_put("spec", u, auth_fp,
+                                    by_url.get(u) or [])
+            found.extend(fetched)
+        return found
 
     def _collect_script_srcs(self, html_content: str, page_url: str) -> List[str]:
         """Same-origin script bundle URLs referenced by a page."""
@@ -2472,6 +2519,22 @@ class EndpointScanner(BaseScanner):
         import aiohttp
 
         found: List[Tuple[str, str]] = []
+        # Seeded mode: bundle bodies are shared across seeded URLs.
+        cache = getattr(self, "_perf_cache", None)
+        auth_fp = ""
+        to_fetch = list(urls[:_MAX_SCRIPT_FETCH])
+        if cache is not None:
+            from ..perf_cache import auth_fingerprint
+            auth_fp = auth_fingerprint(self._settings)
+            to_fetch = []
+            for u in urls[:_MAX_SCRIPT_FETCH]:
+                hit = cache.fetch_get("script", u, auth_fp)
+                if hit is None:
+                    to_fetch.append(u)
+                elif hit:
+                    found.append((u, hit))
+            if not to_fetch:
+                return found
         timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
         timeout = aiohttp.ClientTimeout(total=timeout_val)
         connector = aiohttp.TCPConnector(ssl=False)
@@ -2486,23 +2549,21 @@ class EndpointScanner(BaseScanner):
             max_line_size=131072,
             max_field_size=131072,
         ) as session:
-            for idx, url in enumerate(urls[:_MAX_SCRIPT_FETCH]):
-                if idx > 0 and delay > 0:
-                    await asyncio.sleep(delay)
+            async def _fetch_one(url: str):
                 if not self._is_in_scope_url(url):
-                    continue
+                    return None
                 try:
                     async with session.get(
                             url, allow_redirects=True, proxy=proxy) as resp:
                         if resp.status != 200:
-                            continue
+                            return None
                         if not self._is_in_scope_url(str(resp.url)):
-                            continue
+                            return None
                         ct = (resp.headers.get("Content-Type", "") or "").lower()
                         if ct and not any(t in ct for t in (
                                 "javascript", "ecmascript", "text/plain",
                                 "application/octet-stream")):
-                            continue
+                            return None
                         # content.read(n) returns one chunk, not n bytes.
                         chunks = []
                         total = 0
@@ -2513,10 +2574,38 @@ class EndpointScanner(BaseScanner):
                                 break
                         raw = b"".join(chunks)
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-                    continue
+                    return None
                 if len(raw) > _MAX_SCRIPT_BYTES:
-                    continue
-                found.append((url, raw.decode("utf-8", errors="ignore")))
+                    return None
+                return (url, raw.decode("utf-8", errors="ignore"))
+
+            workers = max(1, min(5, int(
+                getattr(self._settings, "workers", 3) or 3)))
+            if delay > 0 or workers == 1 or len(to_fetch) <= 1:
+                results = []
+                for idx, url in enumerate(to_fetch):
+                    if idx > 0 and delay > 0:
+                        await asyncio.sleep(delay)
+                    results.append(await _fetch_one(url))
+            else:
+                sem = asyncio.Semaphore(workers)
+
+                async def _bounded(u: str):
+                    async with sem:
+                        return await _fetch_one(u)
+
+                results = await asyncio.gather(
+                    *(_bounded(u) for u in to_fetch),
+                    return_exceptions=True)
+            fetched_by_url = {}
+            for item in results:
+                if isinstance(item, tuple):
+                    found.append(item)
+                    fetched_by_url[item[0]] = item[1]
+            if cache is not None:
+                for u in to_fetch:
+                    cache.fetch_put("script", u, auth_fp,
+                                    fetched_by_url.get(u) or "")
         return found
 
     def _discover_wrappers_and_scripts(

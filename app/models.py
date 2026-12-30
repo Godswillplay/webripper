@@ -384,6 +384,7 @@ class RipperSettings:
     lease_seconds: float = 300.0  # objective lease duration / heartbeat window
     active_scanners: List[str] = field(default_factory=list)  # explicit scanner whitelist
     wordlist_path: str = ""     # custom wordlist override
+    seeded_perf_cache: bool = True  # seeded --urls: shared crawl/surface/candidate caches
 
     # Scan profile
     profile: str = "standard"   # quick / standard / aggressive
@@ -591,6 +592,7 @@ class RipperSettings:
             "hypothesis_time_budget_seconds": self.hypothesis_time_budget_seconds,
             "enable_llm_hypothesis_proposer": self.enable_llm_hypothesis_proposer,
             "budget_discovery_requests": self.budget_discovery_requests,
+            "seeded_perf_cache": self.seeded_perf_cache,
             "chain_executor": self.chain_executor,
             "chain_execute": self.chain_execute,
             "counterfactual": self.counterfactual,
@@ -1123,6 +1125,7 @@ class ReconReport:
     universal: dict = field(default_factory=dict)     # mode/redteam lanes + audit log
     specialist_coverage: dict = field(default_factory=dict)  # per-lane ran/skipped/no-input (registry)
     http_budget: dict = field(default_factory=dict)  # measured hard HTTP budget usage/denials
+    seeded_perf: dict = field(default_factory=dict)  # seeded-mode cache stats (crawl/scanner/candidate skips)
     chain_execution: dict = field(default_factory=dict)  # stateful chain verdict/steps (no secrets)
     counterfactual_experiments: dict = field(default_factory=dict)  # twin-calibrated experiments (no secrets/canaries)
     mode: str = "scanner"
@@ -1246,6 +1249,7 @@ class ReconReport:
             "asset_graph": self.asset_graph,
             "task_leases": self.task_leases,
             "http_budget": self.http_budget,
+            "seeded_perf": self.seeded_perf,
             "chain_execution": self.chain_execution,
             "counterfactual_experiments": self.counterfactual_experiments,
             "universal": self.universal,

@@ -243,8 +243,10 @@ class CORSScanner(BaseScanner):
         for p in pages:
             _consider_candidate(p)
 
+        collect_cap = _MAX_CORS_URLS * 8 if getattr(
+            self, "_perf_cache", None) else _MAX_CORS_URLS
         for cand in priority_candidates + general_candidates:
-            if len(urls_to_test) >= _MAX_CORS_URLS:
+            if len(urls_to_test) >= collect_cap:
                 break
             nk = _norm_key(cand)
             if nk not in seen_norm:
@@ -288,6 +290,10 @@ class CORSScanner(BaseScanner):
         target_url = (self._settings.url or "").split("#")[0]
 
         urls_to_test = self._collect_urls_to_test(base_url, target_url)
+        from ..perf_cache import filter_new_candidates_capped
+        urls_to_test = filter_new_candidates_capped(
+            self, urls_to_test, key=lambda u: u.rstrip("/"),
+            cap=_MAX_CORS_URLS)
 
         async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(),

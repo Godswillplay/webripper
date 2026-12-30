@@ -1385,6 +1385,10 @@ class WebRipper:
 
     async def _probe_well_known(self, session: aiohttp.ClientSession) -> None:
         """Probe well-known paths concurrently via HEAD (falling back to GET on 405), filtering soft-404s."""
+        if getattr(self._settings, "_perf_known_urls", None):
+            # Seeded mini-crawl: origin well-known paths were already
+            # probed by the shared full crawl.
+            return
         proxy = self._settings.proxy or None
         delay = float(self._settings.delay or 0.0)
         pending = []
@@ -1445,9 +1449,12 @@ class WebRipper:
     async def _deep_scan(self, session: aiohttp.ClientSession) -> None:
         """Fetch discovered JS/CSS files (within configured scope) concurrently, save them, and scan for more URLs."""
         delay = float(self._settings.delay or 0.0)
+        _known = set(getattr(self._settings, "_perf_known_urls", None)
+                     or ())
         to_scan = sorted(
             (u for u in list(self._discovered)
-             if self._is_scannable(u) and self._is_asset_in_scope(u)
+             if u not in _known
+             and self._is_scannable(u) and self._is_asset_in_scope(u)
              and self._is_robot_allowed(u)),
             # JS before CSS/maps so bundles persist within max_files.
             key=lambda u: (0 if urlparse(u).path.lower().endswith(
@@ -1898,7 +1905,7 @@ class WebRipper:
         origin_netloc = origin_parsed.netloc.lower()
         already_downloaded = self._downloaded_urls | {
             r.url for r in self._results if r.url and r.status == 200 and r.local_path
-        }
+        } | set(getattr(self._settings, "_perf_known_urls", None) or ())
         filtered: list[str] = []
         # Script/style bundles first: they carry the SPA route surface,
         # and an alphabetical cap can drop main.<hash>.js behind images.

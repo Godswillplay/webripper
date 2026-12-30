@@ -626,6 +626,7 @@ def analyze_kerberos(kerb: Dict[str, Any], *, host: str = "",
     spn_names = set(_str_list(_first(kerb, "spn_accounts",
                                      "kerberoastable_accounts")))
     risky_spn: List[str] = []
+    clean_spn: set = set()
     for acct in accts:
         spns = _str_list(_first(acct, "spns", "service_principal_names",
                                 "spn"))
@@ -639,11 +640,35 @@ def analyze_kerberos(kerb: Dict[str, Any], *, host: str = "",
         never = (_bool(_first(acct, "password_never_expires",
                               "pwd_never_expires")) is True
                  or _uac(acct, "dont_expire_password"))
-        if privileged or (age is not None and age > 365) or never:
+        # Crackability scoring: a gMSA / long-password / AES-only
+        # account with a young password is not a finding at all
+        # (the old presence-only LOW was the clean-control FP).
+        types = [str(e).upper() for e in _str_list(_first(
+            acct, "encryption_types", "supported_encryption_types",
+            "msds_supported_encryption_types"))]
+        aes_only = bool(types) and all("AES" in t for t in types)
+        gmsa = (_bool(_first(acct, "gmsa", "is_gmsa",
+                             "group_managed_service_account",
+                             "managed_service_account")) is True
+                or "gmsa" in str(acct.get("type") or "").lower()
+                or "msds-groupmanagedserviceaccount" in str(
+                    acct.get("object_class") or "").lower())
+        pw_length = _num(_first(acct, "password_length",
+                                "pwd_length"))
+        long_password = (pw_length is not None and pw_length >= 25) \
+            or _bool(_first(acct, "long_random_password",
+                            "password_long_random")) is True
+        if privileged or (age is not None and age > 365 and not (
+                gmsa or long_password)) or (never and not (
+                gmsa or long_password)):
             risky_spn.append(name)
+        elif gmsa or long_password or (aes_only and age is not None
+                                       and age <= 180):
+            clean_spn.add(name)  # managed/long/AES+young
         else:
             spn_names.add(name)
     spn_names -= set(risky_spn)
+    spn_names -= clean_spn
     if risky_spn:
         names = sorted(set(risky_spn))
         out.append(_finding(
@@ -838,6 +863,9 @@ _EDGE_EXPLANATIONS = {
     "getchanges": "can replicate directory changes from",
     "getchangesall": "can replicate all directory secrets from",
     "dcsync": "can replicate directory secrets from",
+    "enroll": "can enrol in certificate template",
+    "certauthas": "issues certificates authenticating as / granting",
+    "getchanges": "can replicate directory changes from",
 }
 # Edges whose abuse is direct object control (higher severity paths).
 _CONTROL_EDGES = {
@@ -867,27 +895,475 @@ def _is_high_value(node: Dict[str, Any]) -> bool:
     return str(node.get("type") or "").lower() == "domain"
 
 
+# ---------------------------------------------------------------------------
+# ADCS (certificate services) posture over provided template/CA exports
+# ---------------------------------------------------------------------------
+
+_LOW_PRIV_PRINCIPALS = {
+    "everyone", "authenticated users", "domain users", "domain computers",
+    "users", "builtin\\users", "nt authority\\authenticated users",
+    "anonymous", "guest",
+}
+_CLIENT_AUTH_EKU = ("1.3.6.1.5.5.7.3.2", "client authentication",
+                    "1.3.6.1.4.1.311.20.2.2", "smart card logon",
+                    "1.3.6.1.5.2.3.4", "pkinit")
+_ANY_PURPOSE_EKU = ("2.5.29.37.0", "any purpose", "anypurpose")
+_AGENT_EKU = ("1.3.6.1.4.1.311.20.2.1", "certificate request agent",
+              "enrollment agent")
+_WRITE_ACL_RIGHTS = {"genericall", "writedacl", "writeowner",
+                     "genericwrite", "fullcontrol", "writeproperty",
+                     "write"}
+_PRIVILEGED_HOLDER = re.compile(
+    r"(?i)(domain admins|enterprise admins|schema admins|"
+    r"administrators|pki|cert(ificate)?[-_ ]?admin|ca[-_ ]?admin|"
+    r"system|domain controllers)")
+
+
+def _is_low_priv(principal: Any) -> bool:
+    name = str(principal or "").strip().lower()
+    short = name.split("\\")[-1]
+    return name in _LOW_PRIV_PRINCIPALS or short in _LOW_PRIV_PRINCIPALS
+
+
+def _eku_text(template: Dict[str, Any]) -> Tuple[List[str], str]:
+    ekus = [str(e) for e in _str_list(_first(
+        template, "ekus", "extended_key_usage", "extended_key_usages",
+        "application_policies", "eku"))]
+    return ekus, " ".join(ekus).lower()
+
+
+def _template_guarded(template: Dict[str, Any]) -> bool:
+    if _bool(_first(template, "manager_approval",
+                    "requires_manager_approval",
+                    "ca_certificate_manager_approval")) is True:
+        return True
+    signatures = _num(_first(template, "authorized_signatures",
+                             "required_signatures",
+                             "ra_signature_count"))
+    return signatures is not None and signatures >= 1
+
+
+def _supplies_subject(template: Dict[str, Any]) -> bool:
+    if _bool(_first(template, "enrollee_supplies_subject",
+                    "supply_in_request",
+                    "subject_supplied_in_request")) is True:
+        return True
+    flags = _first(template, "subject_name_flags",
+                   "certificate_name_flags", "msPKI-Certificate-Name-Flag")
+    if isinstance(flags, (int, float)):
+        return bool(int(flags) & 0x1)  # ENROLLEE_SUPPLIES_SUBJECT
+    return "enrollee_supplies_subject" in str(flags or "").lower() \
+        or "supply" in str(flags or "").lower()
+
+
+def _low_priv_enrollers(template: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    for entry in _as_list(_first(template, "enrollment_permissions",
+                                 "enroll_permissions", "permissions")):
+        if isinstance(entry, dict):
+            principal = _first(entry, "principal", "name", "account")
+            rights = _rights_text(_first(entry, "rights", "access",
+                                         "permission"))
+            if _is_low_priv(principal) and (
+                    "enroll" in rights or not rights):
+                out.append(str(principal))
+        elif _is_low_priv(entry):
+            out.append(str(entry))
+    for principal in _str_list(_first(template, "enrollable_by",
+                                      "can_enroll")):
+        if _is_low_priv(principal):
+            out.append(principal)
+    return sorted(set(out))
+
+
+def _acl_low_priv_writers(entries: Any) -> List[str]:
+    out: List[str] = []
+    for entry in _as_list(entries):
+        if not isinstance(entry, dict):
+            continue
+        principal = _first(entry, "principal", "name", "account")
+        rights = {_edge_key(r) for r in _str_list(
+            _first(entry, "rights", "access", "permission"))}
+        if not rights:
+            rights = {_edge_key(_rights_text(entry.get("rights")))}
+        if _is_low_priv(principal) and rights & _WRITE_ACL_RIGHTS:
+            out.append(str(principal))
+    return sorted(set(out))
+
+
+def _adcs_finding(check: str, sev: Severity, title: str, desc: str,
+                  *, subject: str, evidence: Any,
+                  remediation: str,
+                  confidence: str = "LIKELY") -> Finding:
+    check_id = f"network_ad.adcs_{check}"
+    return _finding(sev, "adcs", title, desc, evidence=evidence,
+                    remediation=remediation, confidence=confidence,
+                    check_id=check_id, kind=check_id, subject=subject)
+
+
+def analyze_adcs(adcs: Any) -> Dict[str, Any]:
+    """ADCS ESC-family checks over provided template/CA exports.
+
+    Observed tier: every finding cites the template/CA object it was
+    read from.  Guarded templates (manager approval or authorised
+    signatures) do not fire the enrolment-abuse checks -- approval is
+    the compensating control, not a detail to wave past.
+    """
+    empty = {"findings": [], "templates": 0, "cas": 0,
+             "enrollable_templates": []}
+    if not isinstance(adcs, dict) or not adcs:
+        return empty
+    templates = [t for t in _as_list(_first(
+        adcs, "templates", "certificate_templates", "adcs_templates"))
+        if isinstance(t, dict)][:_MAX_LIST]
+    cas = [c for c in _as_list(_first(
+        adcs, "cas", "certificate_authorities", "authorities"))
+        if isinstance(c, dict)][:_MAX_LIST]
+    findings: List[Finding] = []
+    enrollable: List[Dict[str, Any]] = []
+
+    for template in templates:
+        name = str(_first(template, "name", "template_name", "id")
+                   or "?")
+        ekus, eku_text = _eku_text(template)
+        client_auth = any(marker in eku_text
+                          for marker in _CLIENT_AUTH_EKU)
+        any_purpose = any(marker in eku_text
+                          for marker in _ANY_PURPOSE_EKU) or (
+                              "ekus" in template and not ekus)
+        agent = any(marker in eku_text for marker in _AGENT_EKU)
+        supplies = _supplies_subject(template)
+        guarded = _template_guarded(template)
+        enrollers = _low_priv_enrollers(template)
+        schema_version = _num(_first(template, "schema_version",
+                                     "msPKI-Template-Schema-Version"))
+        auth_capable = client_auth or any_purpose
+        if enrollers and auth_capable and supplies and not guarded:
+            enrollable.append({"template": name,
+                               "principals": enrollers,
+                               "esc": "esc1"})
+        evidence = {"template": name, "ekus": ekus[:10],
+                    "enrollee_supplies_subject": supplies,
+                    "low_priv_enrollers": enrollers,
+                    "manager_approval": guarded,
+                    "schema_version": schema_version}
+        if supplies and client_auth and enrollers and not guarded:
+            findings.append(_adcs_finding(
+                "esc1", Severity.CRITICAL,
+                f"ADCS ESC1: template {name} lets low-privileged "
+                "enrollers supply the subject for client-auth certs",
+                f"{', '.join(enrollers)} can enrol in {name} with a "
+                "subject/SAN of their choosing and a client-"
+                "authentication EKU, i.e. request a certificate as "
+                "another principal (including privileged ones).",
+                subject=name, evidence=evidence,
+                remediation="Remove enrollee-supplies-subject, "
+                            "restrict enrolment, or require manager "
+                            "approval/authorised signatures."))
+        if any_purpose and enrollers and not guarded:
+            findings.append(_adcs_finding(
+                "esc2", Severity.HIGH,
+                f"ADCS ESC2: any-purpose template {name} enrolable "
+                "by low-privileged principals",
+                "An any-purpose (or EKU-less) certificate can be "
+                "used for authentication and other purposes beyond "
+                "the template's intent.",
+                subject=name, evidence=evidence,
+                remediation="Scope EKUs to the single intended "
+                            "purpose; restrict enrolment."))
+        if agent and enrollers and not guarded:
+            findings.append(_adcs_finding(
+                "esc3", Severity.HIGH,
+                f"ADCS ESC3: enrollment-agent template {name} "
+                "enrolable by low-privileged principals",
+                "Enrollment-agent certificates can request "
+                "certificates on behalf of other users.",
+                subject=name, evidence=evidence,
+                remediation="Restrict agent templates to dedicated "
+                            "enrollment-agent accounts with approval."))
+        writers = _acl_low_priv_writers(_first(
+            template, "acl", "template_acl", "security_descriptor"))
+        owner = _first(template, "owner", "template_owner")
+        if _is_low_priv(owner):
+            writers = sorted(set(writers + [str(owner)]))
+        if writers:
+            findings.append(_adcs_finding(
+                "esc4", Severity.HIGH,
+                f"ADCS ESC4: weak ACL on template {name}",
+                f"{', '.join(writers)} can rewrite template {name} "
+                "(write/DACL/owner rights), turning it into an "
+                "ESC1-style template at will.",
+                subject=name,
+                evidence={**evidence, "acl_writers": writers},
+                remediation="Remove write rights for low-privileged "
+                            "principals on certificate templates."))
+        no_sec_ext = _bool(_first(
+            template, "no_security_extension",
+            "ct_flag_no_security_extension")) is True or \
+            "no_security_extension" in str(_first(
+                template, "certificate_name_flags",
+                "subject_name_flags") or "").lower()
+        if no_sec_ext and supplies and auth_capable and enrollers \
+                and not guarded:
+            findings.append(_adcs_finding(
+                "esc9", Severity.HIGH,
+                f"ADCS ESC9: template {name} omits the security "
+                "extension with supplied subject",
+                "Certificates without the NTDS CA security extension "
+                "rely on weak name mapping, so a supplied subject "
+                "can impersonate another account.",
+                subject=name, evidence=evidence,
+                remediation="Clear the no-security-extension flag; "
+                            "enforce strong certificate binding."))
+        for policy in _as_list(_first(
+                template, "issuance_policies", "application_policies_detail")):
+            if not isinstance(policy, dict):
+                continue
+            linked = _first(policy, "oid_group_link",
+                            "msds_oidtogrouplink", "linked_group",
+                            "group_link")
+            if linked and enrollers and not guarded:
+                findings.append(_adcs_finding(
+                    "esc13", Severity.HIGH,
+                    f"ADCS ESC13: template {name} issuance policy "
+                    f"linked to group {linked}",
+                    "Enrolling in this template grants the linked "
+                    "group's privileges via the issuance-policy OID.",
+                    subject=name,
+                    evidence={**evidence, "oid_group_link": str(linked)},
+                    remediation="Remove the OID-to-group link or "
+                                "restrict enrolment to the group's "
+                                "intended members."))
+                enrollable.append({"template": name,
+                                   "principals": enrollers,
+                                   "esc": "esc13",
+                                   "group": str(linked)})
+        if schema_version is not None and schema_version <= 1 \
+                and supplies and auth_capable and enrollers \
+                and not guarded:
+            findings.append(_adcs_finding(
+                "esc15", Severity.HIGH,
+                f"ADCS ESC15: schema-v1 template {name} with "
+                "supplied subject",
+                "Schema v1 templates let the requester inject "
+                "application policies/EKUs into the issued "
+                "certificate (EKUwu-class), bypassing template "
+                "EKU scoping.",
+                subject=name, evidence=evidence,
+                remediation="Upgrade to schema v2+ templates, "
+                            "remove supplied subject, restrict "
+                            "enrolment."))
+
+    for ca in cas:
+        name = str(_first(ca, "name", "ca_name", "id") or "?")
+        writers = _acl_low_priv_writers(_first(
+            ca, "acl", "ca_acl", "security_descriptor"))
+        if writers:
+            findings.append(_adcs_finding(
+                "esc5", Severity.HIGH,
+                f"ADCS ESC5: weak ACL on CA/PKI object {name}",
+                f"{', '.join(writers)} hold write-class rights on "
+                "the CA object, a direct path to template/CA "
+                "takeover.",
+                subject=name,
+                evidence={"ca": name, "acl_writers": writers},
+                remediation="Restrict CA/PKI container ACLs to PKI "
+                            "administrators."))
+        edit_flags = str(_first(ca, "edit_flags", "policy_flags")
+                         or "")
+        if "EDITF_ATTRIBUTESUBJECTALTNAME2" in edit_flags.upper() \
+                or _bool(ca.get("san_edit_flag")) is True:
+            findings.append(_adcs_finding(
+                "esc6", Severity.CRITICAL,
+                f"ADCS ESC6: CA {name} honours requester-supplied "
+                "SAN (EDITF_ATTRIBUTESUBJECTALTNAME2)",
+                "Any enrollee can put an arbitrary SAN in the "
+                "request and receive a certificate as that "
+                "principal.",
+                subject=name,
+                evidence={"ca": name, "edit_flags": edit_flags[:200]},
+                remediation="Clear EDITF_ATTRIBUTESUBJECTALTNAME2 "
+                            "on the CA policy module."))
+        for field_name, label in (("manage_ca", "ManageCA"),
+                                  ("manage_certificates",
+                                   "ManageCertificates")):
+            holders = [h for h in _str_list(_first(
+                ca, field_name, field_name + "_holders"))
+                if not _PRIVILEGED_HOLDER.search(h)]
+            if holders:
+                findings.append(_adcs_finding(
+                    "esc7", Severity.HIGH,
+                    f"ADCS ESC7: {label} on {name} held by "
+                    + ", ".join(holders[:5]),
+                    f"{label} rights let holders approve requests, "
+                    "manage templates/CA configuration and issue "
+                    "certificates outside normal enrolment policy.",
+                    subject=f"{name}:{label}",
+                    evidence={"ca": name, "right": label,
+                              "holders": holders[:15]},
+                    remediation="Restrict ManageCA/ManageCertificates "
+                                "to PKI administrators."))
+        endpoints: List[Dict[str, Any]] = []
+        web = ca.get("web_enrollment")
+        if isinstance(web, dict) and _bool(
+                web.get("enabled")) is not False:
+            endpoints.append(web)
+        endpoints.extend(e for e in _as_list(_first(
+            ca, "enrollment_endpoints", "web_enrollment_endpoints"))
+            if isinstance(e, dict))
+        for endpoint in endpoints:
+            url = str(_first(endpoint, "url", "endpoint") or "")
+            epa = _bool(_first(endpoint, "extended_protection",
+                               "epa", "channel_binding"))
+            if url.lower().startswith("http://"):
+                findings.append(_adcs_finding(
+                    "esc8", Severity.CRITICAL,
+                    f"ADCS ESC8: HTTP web enrollment relay endpoint "
+                    f"on {name}: {url}",
+                    "NTLM relay to HTTP certificate enrollment "
+                    "yields a certificate as the relayed principal "
+                    "(classic DC/machine-account relay).",
+                    subject=f"{name}:{url}",
+                    evidence={"ca": name, "url": url,
+                              "extended_protection": epa},
+                    remediation="Disable HTTP web enrollment or "
+                                "require HTTPS with Extended "
+                                "Protection (EPA) and signing."))
+            elif url.lower().startswith("https://") and epa is False:
+                findings.append(_adcs_finding(
+                    "esc8", Severity.MEDIUM,
+                    f"ADCS ESC8 shape: HTTPS web enrollment without "
+                    f"Extended Protection on {name}: {url}",
+                    "Without EPA/channel binding, relayed NTLM "
+                    "authentication to enrollment remains possible "
+                    "in some configurations.",
+                    subject=f"{name}:{url}",
+                    evidence={"ca": name, "url": url,
+                              "extended_protection": epa},
+                    confidence="POSSIBLE",
+                    remediation="Enable Extended Protection for "
+                                "Authentication on enrollment "
+                                "endpoints."))
+        if _bool(_first(ca, "rpc_enrollment_encryption_required",
+                        "enforce_encryption_rpc",
+                        "if_enforceencrypticertrequest")) is False:
+            findings.append(_adcs_finding(
+                "esc11", Severity.HIGH,
+                f"ADCS ESC11: RPC enrollment on {name} does not "
+                "require encryption",
+                "Unencrypted RPC certificate requests allow NTLM "
+                "relay to the CA RPC interface.",
+                subject=name,
+                evidence={"ca": name,
+                          "rpc_enrollment_encryption_required": False},
+                remediation="Require encrypted RPC enrollment "
+                            "(IF_ENFORCEENCRYPTICERTREQUEST)."))
+    for container in _as_list(_first(adcs, "pki_containers",
+                                     "pki_objects")):
+        if not isinstance(container, dict):
+            continue
+        writers = _acl_low_priv_writers(container.get("acl"))
+        cname = str(container.get("name") or "pki-container")
+        if writers:
+            findings.append(_adcs_finding(
+                "esc5", Severity.HIGH,
+                f"ADCS ESC5: weak ACL on PKI container {cname}",
+                f"{', '.join(writers)} can write PKI container "
+                "objects (templates/CA configuration).",
+                subject=cname,
+                evidence={"container": cname, "acl_writers": writers},
+                remediation="Restrict PKI container ACLs to PKI "
+                            "administrators."))
+
+    mapping = adcs.get("certificate_mapping")
+    if isinstance(mapping, dict):
+        enforcement = _num(_first(
+            mapping, "strong_certificate_binding_enforcement",
+            "certificate_binding_enforcement"))
+        if enforcement is not None and enforcement < 2:
+            findings.append(_adcs_finding(
+                "esc10", Severity.HIGH if enforcement == 0
+                else Severity.MEDIUM,
+                "ADCS ESC10: weak certificate mapping enforcement "
+                f"(level {int(enforcement)})",
+                "DCs accept weakly-mapped certificates, so a "
+                "certificate with a spoofed subject can authenticate "
+                "as another account.",
+                subject="certificate_mapping",
+                evidence={"strong_certificate_binding_enforcement":
+                          int(enforcement)},
+                remediation="Set StrongCertificateBindingEnforcement "
+                            "to 2 (full enforcement) on DCs."))
+        weak_maps = _str_list(_first(
+            mapping, "weak_explicit_mappings",
+            "alt_security_identities_weak"))
+        if weak_maps:
+            findings.append(_adcs_finding(
+                "esc14", Severity.MEDIUM,
+                "ADCS ESC14: weak explicit certificate mappings for "
+                + ", ".join(weak_maps[:5]),
+                "Explicit altSecurityIdentities mappings without "
+                "strong issuer/serial binding can be abused with "
+                "certificates from another CA.",
+                subject="certificate_mapping",
+                evidence={"weak_explicit_mappings": weak_maps[:15]},
+                remediation="Use strong explicit mappings "
+                            "(issuer + serial) only."))
+    return {"findings": findings, "templates": len(templates),
+            "cas": len(cas), "enrollable_templates": enrollable}
+
+
+# ---------------------------------------------------------------------------
+# AD attack-path analysis over a provided graph (graph_engine backed)
+# ---------------------------------------------------------------------------
+
+_ACL_EDGE_KINDS = {
+    "genericall": "GenericAll", "fullcontrol": "GenericAll",
+    "writedacl": "WriteDacl", "writeowner": "WriteOwner",
+    "addmember": "AddMember", "addself": "AddSelf",
+    "forcechangepassword": "ForceChangePassword",
+    "genericwrite": "GenericWrite", "writeproperty": "GenericWrite",
+    "addkeycredentiallink": "AddKeyCredentialLink",
+    "dcsync": "DCSync", "getchangesall": "DCSync",
+    "getchanges": "GetChanges", "readgmsapassword": "ReadGMSAPassword",
+    "readlapspassword": "ReadLAPSPassword", "writespn": "WriteSPN",
+    "owns": "Owns", "allowedtoact": "AllowedToAct",
+    "allowedtodelegate": "AllowedToDelegate",
+}
+
+
 def analyze_ad_graph(graph: Dict[str, Any], *,
-                     max_path_findings: int = 25) -> Dict[str, Any]:
+                     max_path_findings: int = 25,
+                     adcs: Optional[Dict[str, Any]] = None,
+                     ) -> Dict[str, Any]:
     """Shortest paths to high-value nodes, choke points, tiering issues.
 
-    Deterministic: adjacency and all outputs are sorted, BFS tie-breaks
-    on node/edge names, so identical input yields identical output.
-    Returns paths/choke_points/tiering_violations plus Finding objects
-    (paths and choke points tier ``simulated``).
+    Built on :mod:`app.graph_engine` (typed nodes/edges, per-edge
+    citation).  Explicit edges plus derived edges from provided ACL
+    entries, sessions, local-admin lists, delegation/RBCD attributes,
+    shadow-credential (msDS-KeyCredentialLink) writers, DCSync
+    holders and enrolable ADCS templates.  Deterministic; paths and
+    choke points are tier ``simulated``, direct-right observations
+    (DCSync/shadow-credential writers) tier ``observed``.
     """
+    from .graph_engine import Graph
+
     empty: Dict[str, Any] = {"paths": [], "choke_points": [],
                              "tiering_violations": [], "findings": [],
                              "nodes": 0, "edges": 0,
                              "paths_total": 0, "paths_truncated": False,
-                             "high_value_targets": []}
-    if not isinstance(graph, dict) or not graph:
+                             "high_value_targets": [],
+                             "graph": {}, "truncated": False}
+    graph = graph if isinstance(graph, dict) else {}
+    if not graph and not adcs:
         return empty
     nodes: Dict[str, Dict[str, Any]] = {}
     raw_nodes = _first(graph, "nodes", "principals", "objects")
     if isinstance(raw_nodes, (list, tuple)):
         raw_nodes = list(raw_nodes)[:_MAX_GRAPH_NODES]
-    for raw in _as_list(raw_nodes):
+    object_entries: List[Dict[str, Any]] = []
+    for raw in (raw_nodes if isinstance(raw_nodes, (list, tuple))
+                else _as_list(raw_nodes)):
         if isinstance(raw, str):
             raw = {"id": raw}
         if not isinstance(raw, dict):
@@ -895,12 +1371,63 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
         nid = str(_first(raw, "id", "name", "object_id") or "")
         if nid:
             nodes[nid] = raw
-    edges: List[Tuple[str, str, str]] = []  # source, edge-type, target
-    seen_edges = set()
+            object_entries.append(raw)
+    # Extra object records may carry ACL/session/delegation detail
+    # without being declared as nodes first.
+    for raw in _as_list(graph.get("objects")):
+        if isinstance(raw, dict):
+            nid = str(_first(raw, "id", "name", "object_id") or "")
+            if nid and nid not in nodes:
+                nodes[nid] = raw
+            if nid:
+                object_entries.append(raw)
+    if not nodes and not adcs:
+        return empty
+
+    engine = Graph(max_nodes=_MAX_GRAPH_NODES, max_edges=_MAX_GRAPH_EDGES)
+    for nid in sorted(nodes):
+        node = nodes[nid]
+        engine.add_node(nid, type=str(node.get("type") or "unknown"),
+                        label=nid,
+                        attrs={"tier": _node_tier(node),
+                               "high_value": _is_high_value(node)})
+
+    def resolve(name: Any) -> str:
+        """Map a principal reference to a known node id when possible."""
+        text = str(name or "").strip()
+        if text in nodes:
+            return text
+        short = text.split("\\")[-1]
+        if short in nodes:
+            return short
+        if short.endswith("$") and short[:-1] in nodes:
+            return short[:-1]
+        return text
+
+    derived_findings: List[Finding] = []
+
+    def add_edge(src: Any, dst: Any, kind: str, citation: str,
+                 *, require_known: bool = False) -> None:
+        s, d = resolve(src), resolve(dst)
+        if not s or not d or s == d:
+            return
+        if require_known and (s not in nodes or d not in nodes):
+            return
+        if s not in nodes:
+            nodes[s] = {"id": s}
+            engine.add_node(s, type="principal", label=s)
+        if d not in nodes:
+            nodes[d] = {"id": d}
+            engine.add_node(d, type="principal", label=d)
+        engine.add_edge(s, d, kind, citation=citation)
+
+    # Explicit edges: unknown endpoints are ignored (export noise),
+    # matching the pre-engine behaviour.
     raw_edges = _first(graph, "edges", "relationships", "links")
     if isinstance(raw_edges, (list, tuple)):
         raw_edges = list(raw_edges)[:_MAX_GRAPH_EDGES]
-    for raw in _as_list(raw_edges):
+    for raw in (raw_edges if isinstance(raw_edges, (list, tuple))
+                else _as_list(raw_edges)):
         if not isinstance(raw, dict):
             continue
         src = str(_first(raw, "source", "from", "start", "principal")
@@ -910,127 +1437,209 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
                            "edge") or "RelatedTo")
         if str(raw.get("direction") or "").lower() == "reverse":
             src, dst = dst, src
-        if src not in nodes or dst not in nodes or src == dst:
-            continue
-        key = (src, _edge_key(etype), dst)
-        if key in seen_edges:
-            continue
-        seen_edges.add(key)
-        edges.append((src, etype, dst))
-    if not nodes:
-        return empty
+        citation = str(_first(raw, "citation", "source_record",
+                              "evidence") or f"edge {src} -[{etype}]-> {dst}")
+        add_edge(src, dst, etype, citation, require_known=True)
 
-    adjacency: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
-    reverse: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
-    for src, etype, dst in edges:
-        adjacency[src].append((etype, dst))
-        reverse[dst].append((etype, src))
-    for mapping in (adjacency, reverse):
-        for key in mapping:
-            mapping[key].sort(key=lambda e: (_edge_key(e[0]), e[1]))
+    # Derived edges from ACL entries (graph-level and per-object).
+    def acl_edges(entries: Any, default_object: str = "") -> None:
+        for entry in _as_list(entries):
+            if not isinstance(entry, dict):
+                continue
+            principal = _first(entry, "principal", "name", "account",
+                               "source")
+            obj = _first(entry, "object", "target", "on") \
+                or default_object
+            for right in _str_list(_first(entry, "rights", "access",
+                                          "permission")):
+                kind = _ACL_EDGE_KINDS.get(_edge_key(right))
+                if kind and principal and obj:
+                    add_edge(principal, obj, kind,
+                             f"ACL on {obj}: {principal} has {right}")
+
+    acl_edges(graph.get("acl"))
+    acl_edges(graph.get("acls"))
+    for entry in object_entries:
+        oid = str(_first(entry, "id", "name", "object_id") or "")
+        if not oid:
+            continue
+        acl_edges(_first(entry, "acl", "acls", "permissions"), oid)
+        for group in _str_list(_first(entry, "member_of", "groups",
+                                      "memberOf")):
+            add_edge(oid, group, "MemberOf", f"{oid} member_of {group}")
+        for principal in _str_list(_first(
+                entry, "local_admins", "admins", "admin_to_principals")):
+            add_edge(principal, oid, "AdminTo",
+                     f"{principal} is local admin on {oid}")
+        for user in _str_list(_first(entry, "sessions", "session_users",
+                                     "logged_on_users")):
+            add_edge(oid, user, "HasSession",
+                     f"session of {user} on {oid}")
+        for writer in _str_list(_first(
+                entry, "key_credential_link_writers",
+                "msds_keycredentiallink_writers",
+                "shadow_credential_writers")):
+            add_edge(writer, oid, "AddKeyCredentialLink",
+                     f"{writer} can write msDS-KeyCredentialLink "
+                     f"on {oid}")
+            if not _PRIVILEGED_HOLDER.search(str(writer)):
+                check_id = "network_ad.shadow_credential_writer"
+                derived_findings.append(_finding(
+                    Severity.HIGH, "ad_graph",
+                    f"Shadow-credential writer: {writer} can write "
+                    f"msDS-KeyCredentialLink on {oid}",
+                    "Writing a key credential enables certificate-"
+                    "based authentication as the target (shadow "
+                    "credentials). Observed in provided ACL data.",
+                    evidence={"writer": str(writer), "target": oid},
+                    remediation="Remove KeyCredentialLink write "
+                                "rights from non-admin principals; "
+                                "monitor the attribute.",
+                    check_id=check_id, kind=check_id,
+                    writer=str(writer), target=oid))
+        for actor in _str_list(_first(
+                entry, "allowed_to_act_on_behalf",
+                "msds_allowed_to_act_on_behalf_of_other_identity",
+                "rbcd_actors")):
+            add_edge(actor, oid, "AllowedToAct",
+                     f"RBCD on {oid} allows {actor}")
+        for target in _str_list(_first(
+                entry, "allowed_to_delegate_to",
+                "msds_allowed_to_delegate_to",
+                "constrained_delegation")):
+            host = target.split("/", 1)[-1].split(":")[0] \
+                if "/" in target else target
+            add_edge(oid, host, "AllowedToDelegate",
+                     f"{oid} may delegate to {target}")
+        for holder in _str_list(_first(entry, "dcsync_holders",
+                                       "replication_holders")):
+            add_edge(holder, oid, "DCSync",
+                     f"{holder} holds replication rights on {oid}")
+
+    for session in _as_list(graph.get("sessions")):
+        if isinstance(session, dict):
+            host = _first(session, "host", "computer", "machine")
+            user = _first(session, "user", "account", "principal")
+            if host and user:
+                add_edge(host, user, "HasSession",
+                         f"session of {user} on {host}")
+    for entry in _as_list(_first(graph, "local_admins", "admin_to")):
+        if isinstance(entry, dict):
+            principal = _first(entry, "principal", "user", "account")
+            computer = _first(entry, "computer", "host", "target")
+            if principal and computer:
+                add_edge(principal, computer, "AdminTo",
+                         f"{principal} is local admin on {computer}")
 
     targets = sorted(n for n, node in nodes.items()
                      if _is_high_value(node))
+    # DCSync holders: edge to the domain/DC target + observed finding.
+    dcsync_target = next(
+        (t for t in targets
+         if str(nodes[t].get("type") or "").lower() == "domain"),
+        targets[0] if targets else "Domain Admins")
+    for holder in _str_list(_first(graph, "dcsync_holders",
+                                   "replication_holders",
+                                   "get_changes_all_holders")):
+        add_edge(holder, dcsync_target, "DCSync",
+                 f"{holder} holds DCSync replication rights")
+        if not _PRIVILEGED_HOLDER.search(holder):
+            check_id = "network_ad.dcsync_holder"
+            derived_findings.append(_finding(
+                Severity.CRITICAL, "ad_graph",
+                f"DCSync rights held by {holder}",
+                "Replication rights (GetChanges+GetChangesAll) "
+                "allow extracting every domain credential hash, "
+                "including krbtgt. Observed in provided data.",
+                evidence={"holder": holder, "target": dcsync_target},
+                remediation="Remove replication rights from "
+                            "non-DC principals; audit DS-Replication "
+                            "ACLs on the domain root.",
+                check_id=check_id, kind=check_id, holder=holder))
 
-    def distances_to_targets(
-            banned: Optional[str] = None) -> Dict[str, Tuple[int, str, str]]:
-        """Multi-source reverse BFS: node -> (dist, next_hop, edge)."""
-        dist: Dict[str, Tuple[int, str, str]] = {}
-        queue: deque = deque()
-        for target in targets:
-            if target != banned:
-                dist[target] = (0, "", "")
-                queue.append(target)
-        while queue:
-            current = queue.popleft()
-            for etype, predecessor in reverse.get(current, []):
-                if predecessor == banned or predecessor in dist:
-                    continue
-                dist[predecessor] = (dist[current][0] + 1, current, etype)
-                queue.append(predecessor)
-        return dist
+    # ADCS enrolment edges: low-priv enroller -> template -> DA/group.
+    if adcs:
+        adcs_result = analyze_adcs(adcs)
+        for item in adcs_result["enrollable_templates"]:
+            template_node = f"template:{item['template']}"
+            destination = item.get("group") or "Domain Admins"
+            if destination not in nodes:
+                nodes[destination] = {"id": destination, "type": "group",
+                                      "high_value": True}
+                engine.add_node(destination, type="group",
+                                label=destination,
+                                attrs={"high_value": True})
+            for principal in item["principals"]:
+                add_edge(principal, template_node, "Enroll",
+                         f"{principal} can enrol in ADCS template "
+                         f"{item['template']} ({item['esc'].upper()})")
+            add_edge(template_node, destination, "CertAuthAs",
+                     f"certificate from {item['template']} "
+                     f"authenticates as / grants {destination}")
+        targets = sorted(n for n, node in nodes.items()
+                         if _is_high_value(node)
+                         or n == "Domain Admins")
 
-    dist = distances_to_targets()
-    sources = [src for src in dist
-               if dist[src][0] > 0
-               and _bool(nodes[src].get("enabled")) is not False]
-    # Shortest first (source is unique, so this matches the old
-    # (length, source, target) ordering for every materialised path).
-    sources.sort(key=lambda src: (dist[src][0], src))
+    if not engine.nodes:
+        return empty
+    enabled_sources = [n for n in engine.nodes
+                       if _bool(nodes.get(n, {}).get("enabled"))
+                       is not False]
+    engine_paths = engine.paths_to_targets(
+        targets, sources=enabled_sources, max_steps=_MAX_PATH_STEPS)
+    reachable: set = set()
+    for target in targets:
+        reachable |= engine.reachable_to(target)
+    paths_total = len([s for s in reachable
+                       if s in set(enabled_sources)
+                       and s not in set(targets)])
     paths: List[Dict[str, Any]] = []
-    steps_budget = _MAX_PATH_STEPS
-    for source in sources:
-        if dist[source][0] > steps_budget:
-            break
-        steps_budget -= dist[source][0]
-        steps, cursor = [], source
-        while dist[cursor][0] > 0:
-            _, nxt, etype = dist[cursor]
-            steps.append({
-                "from": cursor, "edge": etype, "to": nxt,
-                "explanation": f"{cursor} "
-                               f"{_EDGE_EXPLANATIONS.get(_edge_key(etype), 'is related to')} "
-                               f"{nxt}"})
-            cursor = nxt
+    for path in engine_paths:
+        steps = [{
+            "from": e.src, "edge": e.kind, "to": e.dst,
+            "citation": e.citation,
+            "explanation": f"{e.src} "
+                           f"{_EDGE_EXPLANATIONS.get(_edge_key(e.kind), 'is related to')} "
+                           f"{e.dst}",
+        } for e in path.edges]
         paths.append({
-            "source": source, "target": cursor,
-            "length": len(steps), "steps": steps,
-            "path": " ".join(
-                [source] + [f"-[{s['edge']}]-> {s['to']}" for s in steps]),
+            "source": path.source, "target": path.target,
+            "length": path.length, "steps": steps,
+            "path": path.to_text(),
             "control_edges": [s["edge"] for s in steps
                               if _edge_key(s["edge"]) in _CONTROL_EDGES],
         })
-    paths_truncated = len(paths) < len(sources)
+    paths_truncated = len(paths) < paths_total
 
-    # Choke points: intermediates on many shortest paths, verified by
-    # removal impact (sources that lose every path to a target).
-    through: Counter = Counter()
-    for path in paths:
-        for step in path["steps"][:-1]:
-            through[step["to"]] += 1
-    choke_points: List[Dict[str, Any]] = []
-    reachable_sources = set(sources)
-    for node, count in sorted(through.items(),
-                              key=lambda kv: (-kv[1], kv[0]))[:50]:
-        if count < 2:
-            continue
-        without = distances_to_targets(banned=node)
-        disconnected = sorted(
-            s for s in reachable_sources
-            if s != node and (s not in without or without[s][0] == 0)
-            and s not in targets)
-        choke_points.append({
-            "node": node, "paths_through": count,
-            "sources_disconnected_if_removed": len(disconnected),
-            "disconnected_sources": disconnected[:15],
-        })
-    choke_points.sort(key=lambda c: (
-        -c["sources_disconnected_if_removed"], -c["paths_through"],
-        c["node"]))
+    choke_points = engine.choke_points(
+        targets, sources=enabled_sources, max_candidates=50)
 
-    # Tiering violations: lower tier (higher number) reaching tier 0,
-    # or a tier-0 session exposed on a lower-tier host.
     violations: List[Dict[str, Any]] = []
-    for src, etype, dst in sorted(edges, key=lambda e: (e[0], e[2], e[1])):
-        src_tier, dst_tier = _node_tier(nodes[src]), _node_tier(nodes[dst])
-        key = _edge_key(etype)
+    for edge in sorted(engine.edges,
+                       key=lambda e: (e.src, e.dst, e.kind)):
+        src_tier = _node_tier(nodes.get(edge.src, {}))
+        dst_tier = _node_tier(nodes.get(edge.dst, {}))
+        key = _edge_key(edge.kind)
         reason = ""
         if dst_tier == 0 and src_tier is not None and src_tier > 0:
-            reason = (f"tier-{src_tier} principal holds {etype} over "
-                      f"tier-0 {dst}")
+            reason = (f"tier-{src_tier} principal holds {edge.kind} "
+                      f"over tier-0 {edge.dst}")
         elif key == "hassession" and dst_tier == 0 and \
                 (src_tier is None or src_tier > 0):
-            reason = f"tier-0 session exposed on lower-tier {src}"
+            reason = f"tier-0 session exposed on lower-tier {edge.src}"
         if reason and len(violations) < _MAX_VIOLATIONS:
-            violations.append({"source": src, "edge": etype,
-                               "target": dst, "source_tier": src_tier,
-                               "target_tier": dst_tier, "reason": reason})
+            violations.append({"source": edge.src, "edge": edge.kind,
+                               "target": edge.dst,
+                               "source_tier": src_tier,
+                               "target_tier": dst_tier,
+                               "reason": reason})
 
-    findings: List[Finding] = []
+    findings: List[Finding] = list(derived_findings)
     for path in paths[:max_path_findings]:
         sev = (Severity.CRITICAL if path["length"] <= 2
                else Severity.HIGH if path["length"] <= 4
                else Severity.MEDIUM)
+        check_id = "network_ad.attack_path"
         findings.append(_finding(
             sev, "ad_graph",
             f"AD attack path: {path['source']} -> {path['target']} "
@@ -1043,12 +1652,14 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
             remediation="Break the cheapest edge: remove excess ACLs/"
                         "membership, tier privileged accounts, and "
                         "rotate exposed credentials.",
+            check_id=check_id, kind=check_id,
             source=path["source"], target=path["target"],
             length=path["length"], path=path["path"],
             steps=path["steps"]))
     for choke in choke_points[:10]:
         if choke["sources_disconnected_if_removed"] < 1:
             continue
+        check_id = "network_ad.choke_point"
         findings.append(_finding(
             Severity.HIGH, "ad_graph",
             f"AD choke point: {choke['node']} on "
@@ -1062,8 +1673,9 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
             remediation="Prioritise ACL/membership cleanup and "
                         "monitoring on this node; it is the highest-"
                         "leverage break point.",
-            **choke))
+            check_id=check_id, kind=check_id, **choke))
     for violation in violations:
+        check_id = "network_ad.tiering_violation"
         findings.append(_finding(
             Severity.HIGH, "ad_graph",
             f"AD tiering violation: {violation['source']} "
@@ -1074,13 +1686,15 @@ def analyze_ad_graph(graph: Dict[str, Any], *,
             evidence=violation,
             remediation="Enforce tiering: separate admin accounts per "
                         "tier, deny tier-0 logon to lower-tier hosts.",
-            **violation))
+            check_id=check_id, kind=check_id, **violation))
     return {"paths": paths, "choke_points": choke_points,
             "tiering_violations": violations, "findings": findings,
-            "nodes": len(nodes), "edges": len(edges),
-            "paths_total": len(sources),
+            "nodes": len(engine.nodes), "edges": len(engine.edges),
+            "paths_total": paths_total,
             "paths_truncated": paths_truncated,
-            "high_value_targets": targets}
+            "high_value_targets": targets,
+            "graph": engine.summary(),
+            "truncated": engine.truncated}
 
 
 # ---------------------------------------------------------------------------
@@ -1498,7 +2112,8 @@ def analyze_network_ad_data(ctx: Any,
     Accepted shapes (all optional): ``hosts[]`` with per-host
     ``smb``/``ldap``/``kerberos`` blocks, top-level ``kerberos`` /
     ``accounts`` / ``password_policy``, ``ad_graph`` (aliases
-    ``directory_graph``/``graph``), and ``dns``.
+    ``directory_graph``/``graph``), ``adcs`` (template/CA exports,
+    ESC family), and ``dns``.
     """
     started = time.time()
     if ctx is not None and getattr(ctx, "kill_switch", None) is not None:
@@ -1539,10 +2154,19 @@ def analyze_network_ad_data(ctx: Any,
             accounts=accounts if isinstance(accounts, list) else None,
             password_policy=policy if isinstance(policy, dict) else None))
 
+    adcs = _first(data, "adcs", "certificate_services", "pki",
+                  "adcs_export")
+    if not isinstance(adcs, dict) and (
+            data.get("certificate_templates") or data.get("cas")):
+        adcs = data
+    adcs_result = analyze_adcs(adcs if isinstance(adcs, dict) else {})
+    findings.extend(adcs_result["findings"])
+
     graph = _first(data, "ad_graph", "directory_graph", "graph",
                    "ad_directory_graph")
-    graph_result = analyze_ad_graph(graph if isinstance(graph, dict)
-                                    else {})
+    graph_result = analyze_ad_graph(
+        graph if isinstance(graph, dict) else {},
+        adcs=adcs if isinstance(adcs, dict) and adcs else None)
     findings.extend(graph_result["findings"])
 
     dns_result = analyze_dns(data.get("dns") if isinstance(
@@ -1565,8 +2189,8 @@ def analyze_network_ad_data(ctx: Any,
                          decider=getattr(ctx, "decider", "operator"))
     return ScanResult(
         scanner_name="network_ad",
-        description="SMB/LDAP/Kerberos posture, AD attack paths, DNS "
-                    "posture over provided data",
+        description="SMB/LDAP/Kerberos posture, AD attack paths, "
+                    "ADCS ESC checks, DNS posture over provided data",
         scan_time=time.time() - started,
         findings=deduped,
         metadata={
@@ -1583,7 +2207,16 @@ def analyze_network_ad_data(ctx: Any,
                 "choke_points": graph_result["choke_points"][:20],
                 "tiering_violations":
                     graph_result["tiering_violations"][:50],
+                "graph": graph_result.get("graph", {}),
+                "truncated": graph_result.get("truncated", False),
+                "paths_total": graph_result.get("paths_total", 0),
+                "paths_truncated":
+                    graph_result.get("paths_truncated", False),
             },
+            "adcs": {"templates": adcs_result["templates"],
+                     "cas": adcs_result["cas"],
+                     "enrollable_templates":
+                         adcs_result["enrollable_templates"][:50]},
             "dns": {"inventory": dns_result["inventory"]},
         })
 

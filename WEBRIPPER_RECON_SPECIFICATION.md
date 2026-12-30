@@ -41,7 +41,7 @@ webripper/
 │   ├── correlator.py                # 17 correlated attack chains engine
 │   ├── report.py / renderers.py / sarif.py
 │   │                                # HTML/JSON reports, drafts, SARIF export
-│   ├── intelligence/                # intel.db (30,296 records), engine, updater
+│   ├── intelligence/                # intel.db (30,380 records), engine, updater
 │   ├── mcp/                         # Stdio JSON-RPC 2.0 MCP server
 │   ├── scanners/                    # 33 scanner modules + discovery.py helper
 │   ├── templates/                   # YAML template engine + built-in corpus

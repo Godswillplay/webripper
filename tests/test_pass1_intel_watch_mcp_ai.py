@@ -54,7 +54,7 @@ class TestIntelligenceFixes:
         engine = ScenarioEngine()
         stats = engine.stats()
         assert stats["scenarios"] == 1362
-        assert stats["total_records"] == 30296
+        assert stats["total_records"] == 30380
 
         conn = sqlite3.connect(engine.db_path)
         try:

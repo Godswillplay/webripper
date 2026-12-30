@@ -11,7 +11,7 @@
  [>] AGENT-NATIVE AUTOMATED RECONNAISSANCE ENGINE // PURE-CLI CYBER DEFENSE PLATFORM // PYTHON 3.11+
 ========================================================================================================
  ┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │  CORE: Pure Python 3.11+       AUDIT: 33 Scanner Modules       INTELLIGENCE: 30,296 FTS5 Recs   │
+ │  CORE: Pure Python 3.11+       AUDIT: 33 Scanner Modules       INTELLIGENCE: 30,380 FTS5 Recs   │
  │  RUNTIME: Headless / Zero-GUI  CHAINS: 17 Attack Path Correlators PROTOCOL: MCP JSON-RPC 2.0 Stdio│
  └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -35,7 +35,7 @@ Designed for DevSecOps engineers, security researchers, and autonomous AI coding
 ### Key Capabilities
 * **Pure CLI & Agent-Native Architecture**: Completely headless with zero desktop GUI dependencies. Run interactively with the terminal wizard (`--wizard`) or non-interactively in CI/CD pipelines and AI agent tool loops.
 * **Semantic Exit Codes**: Deterministic status codes (`0` Clean, `1` Error, `2` High/Critical Finding, `3` Target Unreachable, `4` Rate Limited, `5` WAF Blocked, `6` Candidate Queue Incomplete) for automated build gating (§8).
-* **Local Scenario Intelligence (the `scenarios` scanner)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,296 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
+* **Local Scenario Intelligence (the `scenarios` scanner)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,380 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
 * **Native Model Context Protocol (MCP) Server**: Embedded stdio JSON-RPC 2.0 server (`python -m app.mcp`) providing 10 agent tools (`webripper_scan`, `list_specialist_lanes`, `lookup_vulnerability_intelligence`, `run_canary_probe`, `get_attack_chains`, `list_scans`, `webripper_watch_poll`, `webripper_diff_scans`, `dismiss_finding`, `get_feedback_stats`).
 * **Real-Time NDJSON Streaming & Diffing**: Stream live structured audit events via `--json-stream` and automatically calculate security regressions against baselines using `--diff`.
 * **17 Correlated Attack Chains**: Correlates isolated findings into composite attack paths (e.g., Next.js Server Actions + Source Maps, Spring Boot Actuators + Cloud IMDS SSRF, Subdomain Takeover + OAuth Callback Whitelist).
@@ -90,7 +90,7 @@ flowchart TD
         Mirror --> InfraAudit[Perimeter: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
         Mirror --> ActiveAudit[Active: Injections, BOLA, GraphQL, LLM, MCP Target, GitHub Dorks, Screenshots]
         Mirror --> IntelAudit[scenarios scanner: Scenario Intelligence & Canary Probing]
-        IntelAudit <--> IntelDB[(Local SQLite FTS5: 30,296 Records)]
+        IntelAudit <--> IntelDB[(Local SQLite FTS5: 30,380 Records)]
     end
 
     subgraph BRAIN [04. Correlation & AI Engine]
@@ -169,7 +169,7 @@ flowchart TD
 
 ## 4. Local Vulnerability Scenario Intelligence Engine
 
-WebRipper Recon 5.0 embeds a local SQLite FTS5 database ([`app/intelligence/intel.db`](app/intelligence/intel.db)) containing **30,296 indexed intelligence records**:
+WebRipper Recon 5.0 embeds a local SQLite FTS5 database ([`app/intelligence/intel.db`](app/intelligence/intel.db)) containing **30,380 indexed intelligence records**:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -177,7 +177,7 @@ WebRipper Recon 5.0 embeds a local SQLite FTS5 database ([`app/intelligence/inte
 ├────────────────────────────────────────────────────────────────────────┤
 │ • 11,835 Nuclei Community Signatures & Matchers                       │
 │ • 15,219 HackerOne Disclosed Bug Bounty Reports (with Payouts)         │
-│ •  1,790 CISA Known Exploited Vulnerabilities (KEV) Catalog            │
+│ •  1,874 CISA Known Exploited Vulnerabilities (KEV) Catalog            │
 │ •  1,362 Curated Scenario Canary Recipes                               │
 │ •     76 Subdomain Takeover Cloud Fingerprints                         │
 │ •     14 PortSwigger Advanced Web Research Methodologies               │
@@ -704,7 +704,7 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 ### Available MCP Tools
 
 * **`webripper_scan`**: Runs an authorized background security audit against a target URL with configurable profiles and scanner filters (requires `'authorized': true` for active modules).
-* **`lookup_vulnerability_intelligence`**: Instantly searches 30,296 records across Nuclei, HackerOne, CISA KEV, and PortSwigger recipes using SQLite FTS5.
+* **`lookup_vulnerability_intelligence`**: Instantly searches 30,380 records across Nuclei, HackerOne, CISA KEV, and PortSwigger recipes using SQLite FTS5.
 * **`run_canary_probe`**: Executes a single canary verification probe (designed read-only) against a specific URL endpoint.
 * **`get_attack_chains`**: Synthesizes correlated multi-stage attack paths from past or active scan findings with weakest-link confidence validation.
 * **`list_scans`**: Queries scan history, finding counts, and risk grades from local SQLite history.

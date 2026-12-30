@@ -471,6 +471,16 @@ def _replay_counterfactual(finding: Finding, settings: Any,
     inconclusive -- never fixed on a different check.
     """
     proof = _proof(finding)
+    if proof.get("operation_kind") in ("write", "delete"):
+        # A write/delete proof must never be replayed as a bare read
+        # (that would neither reproduce nor refute it, and re-running
+        # the mutation needs the disposable universe + rollback).
+        return _result(
+            "inconclusive",
+            "counterfactual_write_proof_requires_disposable_universe",
+            sender, "counterfactual_authz",
+            note="re-run the multi-operation counterfactual experiment "
+                 "with its disposable universe to retest")
     replay = proof.get("replay") if isinstance(proof.get("replay"), list) else []
     actor = str(proof.get("actor", "") or "")
     if not replay or not actor:

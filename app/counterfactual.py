@@ -73,6 +73,13 @@ CHECK_IDS = (
     "counterfactual.stranger_private_canary_leak",
     "counterfactual.anonymous_private_canary_leak",
     "counterfactual.private_shape_leak",
+    # Wave 8 multi-operation: unauthorized write persisted / delete
+    # effective on a disposable object, owner read-back verified and
+    # rolled back (app.counterfactual_ops).
+    "counterfactual.stranger_private_write_persisted",
+    "counterfactual.anonymous_private_write_persisted",
+    "counterfactual.stranger_private_delete_effective",
+    "counterfactual.anonymous_private_delete_effective",
 )
 
 _ROLES = ("owner", "stranger", "anonymous")
@@ -765,8 +772,12 @@ class _HttpTransport:
             urllib.request.HTTPSHandler(context=self._ctx), _NoRedirect(),
             urllib.request.ProxyHandler(
                 {"http": proxy, "https": proxy} if proxy else {}))
-        req = urllib.request.Request(probe["url"], headers=req_headers,
-                                     method=probe["method"])
+        body = probe.get("body") or ""
+        if body and body.lstrip().startswith("{"):
+            req_headers.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(
+            probe["url"], headers=req_headers, method=probe["method"],
+            data=body.encode("utf-8") if body else None)
         timeout = float(getattr(self.settings, "timeout", 10) or 10)
         delay = float(getattr(self.settings, "delay", 0.0) or 0.0)
         if delay > 0:
@@ -813,7 +824,7 @@ def _load_specs(settings: Any) -> List[ExperimentSpec]:
     return []
 
 
-def run_counterfactual(recon: Any, settings: Any, approval_gate: Any = None,
+def _run_counterfactual_single(recon: Any, settings: Any, approval_gate: Any = None,
                        transport: Optional[Callable] = None,
                        specs: Optional[Sequence[ExperimentSpec]] = None,
                        provision: Optional[Callable] = None,
@@ -1239,6 +1250,81 @@ def run_counterfactual(recon: Any, settings: Any, approval_gate: Any = None,
             "hypotheses_remaining": [], "checked_at": _now()}]
         result["summary"]["experiments"] = 1
         result["summary"]["outcomes"] = {"inconclusive": 1}
+    return result
+
+
+def _raw_spec_list(settings: Any) -> Optional[List[Any]]:
+    raw_json = str(getattr(settings, "counterfactual_spec_json", "") or "")
+    path = str(getattr(settings, "counterfactual_spec", "") or "")
+    try:
+        if raw_json.strip():
+            data = json.loads(raw_json)
+        elif path.strip():
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.loads(fh.read())
+        else:
+            return None
+    except Exception:
+        return None     # single-op path reports the load error
+    if isinstance(data, dict) and isinstance(data.get("experiments"), list):
+        return list(data["experiments"])
+    if isinstance(data, list):
+        return list(data)
+    return [data]
+
+
+def run_counterfactual(recon: Any, settings: Any, approval_gate: Any = None,
+                       transport: Optional[Callable] = None,
+                       specs: Optional[Sequence[ExperimentSpec]] = None,
+                       provision: Optional[Callable] = None,
+                       cleanup: Optional[Callable] = None) -> Dict[str, Any]:
+    """Plan or execute counterfactual experiments.
+
+    Specs carrying ``operations`` (Wave 8 multi-operation read/write/
+    delete experiments, app.counterfactual_ops) and classic
+    single-operation specs may be mixed; both share one hard probe
+    budget, multi-operation first.
+    """
+    if specs is not None:
+        return _run_counterfactual_single(
+            recon, settings, approval_gate=approval_gate,
+            transport=transport, specs=specs, provision=provision,
+            cleanup=cleanup)
+    raw_list = _raw_spec_list(settings)
+    if not raw_list or not any(
+            isinstance(r, dict) and r.get("operations") for r in raw_list):
+        return _run_counterfactual_single(
+            recon, settings, approval_gate=approval_gate,
+            transport=transport, provision=provision, cleanup=cleanup)
+    from .counterfactual_ops import run_multiop
+    multi = [r for r in raw_list
+             if isinstance(r, dict) and r.get("operations")]
+    single = [r for r in raw_list if r not in multi]
+    result = run_multiop(recon, settings, approval_gate=approval_gate,
+                         transport=transport, raw_specs=multi,
+                         provision=provision, cleanup=cleanup)
+    if single:
+        import dataclasses
+        budget = int(getattr(settings, "counterfactual_budget", 24) or 0)
+        remaining = max(0, budget - result["summary"]["requests_sent"])
+        sub_settings = dataclasses.replace(
+            settings, counterfactual_budget=remaining,
+            counterfactual_spec_json=json.dumps({"experiments": single}),
+            counterfactual_spec="")
+        sub = _run_counterfactual_single(
+            recon, sub_settings, approval_gate=approval_gate,
+            transport=transport, provision=provision, cleanup=cleanup)
+        result["experiments"].extend(sub["experiments"])
+        result["findings"].extend(sub["findings"])
+        summary = result["summary"]
+        summary["experiments"] = len(result["experiments"])
+        summary["requests_sent"] += sub["summary"]["requests_sent"]
+        summary["findings"] = len(result["findings"])
+        outcomes: Dict[str, int] = {}
+        for exp in result["experiments"]:
+            outcomes[exp["outcome"]] = outcomes.get(exp["outcome"], 0) + 1
+        summary["outcomes"] = outcomes
+        summary["allocation"] = sub["summary"].get("allocation") or []
     return result
 
 

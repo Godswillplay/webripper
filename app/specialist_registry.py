@@ -438,7 +438,9 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                    "never credentials); dry-run plan by default, "
                    "execution needs --counterfactual-execute + "
                    "--authorized + allowlist + active-probe approval "
-                   "(read-only GET/HEAD, hard budget, kill switch, audit)",
+                   "(read GET/HEAD; multi-operation write/delete only "
+                   "on disposable objects with verified rollback; "
+                   "hard budget, kill switch, audit)",
         cli_flags=("--counterfactual", "--counterfactual-execute",
                    "--counterfactual-spec", "--counterfactual-budget",
                    "--no-counterfactual-severity-probe"),

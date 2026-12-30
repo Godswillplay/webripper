@@ -36,6 +36,16 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
+from .mobile_deep import (
+    CHECK_DEFS,
+    CHECK_IDS,
+    deep_finalize,
+    deep_inspect_signing_block,
+    deep_observe_path,
+    deep_process_entry,
+    deep_process_manifest,
+    new_deep_state,
+)
 from .models import Finding, ScanResult, Severity
 from .scanners.base import BaseScanner
 from .scanners.secrets import (
@@ -638,6 +648,12 @@ class MobileAnalysisResult:
     skipped_files: int = 0
     truncated: bool = False
     errors: List[str] = field(default_factory=list)
+    dex_inventory: List[Dict[str, Any]] = field(default_factory=list)
+    bundles: List[Dict[str, Any]] = field(default_factory=list)
+    sdk_inventory: List[Dict[str, Any]] = field(default_factory=list)
+    signing: Dict[str, Any] = field(default_factory=dict)
+    privacy_manifests: List[Dict[str, Any]] = field(default_factory=list)
+    deep_state: Any = field(default=None, repr=False, compare=False)
     _seen_keys: Set[Tuple[str, str, str, str]] = field(default_factory=set, repr=False)
     _seen_urls: Set[str] = field(default_factory=set, repr=False)
 
@@ -716,6 +732,11 @@ class MobileAnalysisResult:
             "url_schemes": list(self.url_schemes),
             "associated_domains": list(self.associated_domains),
             "network_config": dict(self.network_config),
+            "dex_inventory": list(self.dex_inventory),
+            "bundles": list(self.bundles),
+            "sdk_inventory": list(self.sdk_inventory),
+            "signing": dict(self.signing),
+            "privacy_manifests": list(self.privacy_manifests),
             "discovered_urls": list(self.discovered_urls),
             "files_examined": self.files_examined,
             "skipped_files": self.skipped_files,
@@ -1643,6 +1664,10 @@ def _process_entry(rel_path: str, raw: bytes, res: MobileAnalysisResult) -> None
     lower = posix.lower()
     base = posixpath.basename(lower)
     res.files_examined += 1
+    try:
+        deep_process_entry(res, posix, raw)
+    except Exception as exc:  # deep lane must never break the artifact walk
+        res.errors.append(f"{posix}: mobile deep analysis failed ({exc})")
 
     # Flag bundled keystore/private key archive files by extension
     if lower.endswith(_KEYSTORE_SUFFIXES):
@@ -1664,6 +1689,11 @@ def _process_entry(rel_path: str, raw: bytes, res: MobileAnalysisResult) -> None
         try:
             root = _load_android_xml(raw)
             _analyze_android_manifest(root, posix, res)
+            try:
+                deep_process_manifest(res, root, posix)
+            except Exception as exc:
+                res.errors.append(
+                    f"{posix}: mobile deep manifest failed ({exc})")
         except Exception as exc:
             res.errors.append(f"{posix}: failed to parse AndroidManifest ({exc})")
         return
@@ -1752,6 +1782,10 @@ def _walk_zip_artifact(path: Path, res: MobileAnalysisResult) -> None:
                 res.skipped_files += 1
                 res.errors.append(f"skipped unsafe archive entry: {info.filename}")
                 continue
+            try:
+                deep_observe_path(res, info.filename, info.file_size)
+            except Exception:
+                pass
             lower = info.filename.lower()
             is_dex = lower.endswith(".dex")
             max_single = _MAX_DEX_BYTES if is_dex else _MAX_FILE_BYTES
@@ -1771,9 +1805,13 @@ def _walk_zip_artifact(path: Path, res: MobileAnalysisResult) -> None:
             base = posixpath.basename(lower)
             interesting = (
                 is_dex
-                or base in ("androidmanifest.xml", "info.plist", "embedded.mobileprovision", "google-services.json", "googleservice-info.plist", "network_security_config.xml")
+                or base in ("androidmanifest.xml", "info.plist", "embedded.mobileprovision", "google-services.json", "googleservice-info.plist", "network_security_config.xml", "privacyinfo.xcprivacy", "podfile.lock", "podfile", "package.json", "pubspec.yaml", "pubspec.yml", "package.resolved", "libs.versions.toml", "pom.xml", "config.xml")
                 or lower.endswith(_TEXT_SUFFIXES)
                 or lower.endswith(_KEYSTORE_SUFFIXES)
+                or lower.endswith((".rsa", ".dsa", ".ec", ".sf", ".xcprivacy",
+                                   ".hbc", ".smali", ".toml", ".lock",
+                                   ".resolved", ".html", ".htm", ".map"))
+                or "apksigner" in base
             )
             if not interesting:
                 continue
@@ -1808,6 +1846,10 @@ def _walk_directory_artifact(root: Path, res: MobileAnalysisResult) -> None:
             res.skipped_files += 1
             continue
         rel = str(fpath.relative_to(root)).replace("\\", "/")
+        try:
+            deep_observe_path(res, rel)
+        except Exception:
+            pass
         lower = rel.lower()
         max_single = _MAX_DEX_BYTES if lower.endswith(".dex") else _MAX_FILE_BYTES
         try:
@@ -1828,6 +1870,9 @@ def analyze_mobile_artifact(artifact_path: str) -> MobileAnalysisResult:
     """Statically analyze an Android/iOS package, directory, or config file."""
     path = Path(artifact_path or "").expanduser()
     res = MobileAnalysisResult(artifact_path=str(path))
+    res.deep_state = new_deep_state(
+        artifact_ext=path.suffix.lower(),
+        is_archive=path.suffix.lower() in _MOBILE_EXTENSIONS)
     if not path.exists():
         res.errors.append(f"mobile artifact does not exist: {path}")
         return res
@@ -1835,6 +1880,10 @@ def analyze_mobile_artifact(artifact_path: str) -> MobileAnalysisResult:
     if path.is_dir():
         _walk_directory_artifact(path, res)
     elif path.suffix.lower() in _MOBILE_EXTENSIONS or zipfile.is_zipfile(path):
+        try:
+            deep_inspect_signing_block(res, path)
+        except Exception as exc:
+            res.errors.append(f"{path}: signing block check failed ({exc})")
         _walk_zip_artifact(path, res)
     else:
         max_single = _MAX_DEX_BYTES if path.suffix.lower() == ".dex" else _MAX_FILE_BYTES
@@ -1855,6 +1904,10 @@ def analyze_mobile_artifact(artifact_path: str) -> MobileAnalysisResult:
         elif ext == ".ipa":
             res.platform = "ios"
 
+    try:
+        deep_finalize(res)
+    except Exception as exc:  # aggregated deep checks must not lose findings
+        res.errors.append(f"{path}: mobile deep finalize failed ({exc})")
     return res
 
 
@@ -1893,7 +1946,9 @@ class MobileScanner(BaseScanner):
                 "target_sdk": None, "min_os_version": "",
                 "permissions": [], "exported_components": [],
                 "url_schemes": [], "associated_domains": [],
-                "network_config": {}, "discovered_urls": [],
+                "network_config": {}, "dex_inventory": [], "bundles": [],
+                "sdk_inventory": [], "signing": {},
+                "privacy_manifests": [], "discovered_urls": [],
                 "files_examined": 0, "skipped_files": 0,
                 "truncated": False, "errors": [], "summary": {},
             }
@@ -1925,6 +1980,11 @@ class MobileScanner(BaseScanner):
             url_schemes=payload["url_schemes"],
             associated_domains=payload["associated_domains"],
             network_config=payload["network_config"],
+            dex_inventory=payload.get("dex_inventory", []),
+            bundles=payload.get("bundles", []),
+            sdk_inventory=payload.get("sdk_inventory", []),
+            signing=payload.get("signing", {}),
+            privacy_manifests=payload.get("privacy_manifests", []),
             discovered_urls=payload["discovered_urls"],
             files_examined=payload["files_examined"],
             skipped_files=payload["skipped_files"],

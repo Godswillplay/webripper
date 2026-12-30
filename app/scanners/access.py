@@ -30,7 +30,7 @@ from yarl import URL
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
-from .discovery import input_params, iter_discovered
+from .discovery import input_params, is_destructive_path, iter_discovered
 from ..models import Finding, ScanResult, Severity
 
 _MAX_HEADER_ENDPOINTS = 20
@@ -238,6 +238,8 @@ class AccessScanner(BaseScanner):
                 u = urljoin(target_url, u)
             u = u.split("#")[0]
             if u in seen or not self._is_url_in_scope(u):
+                continue
+            if is_destructive_path(u):
                 continue
             if urlparse(u).path.lower().endswith(_STATIC_EXTS):
                 continue

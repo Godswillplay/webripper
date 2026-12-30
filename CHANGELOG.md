@@ -48,6 +48,37 @@ All notable changes to WebRipper are recorded here. The version below is
   (`/checkout` in `"/rest/basket/"+id+"/checkout"`) are no longer
   emitted as endpoints. Client discovery merges the same bundle
   surface and reads bundles up to 4MB.
+- Wave 8 VAmPI lane (cold auth flow + session preservation): new
+  `auth_flow` scanner -- with `--authorized` plus an auth-consuming
+  lane (`--bola`/`--api-security`/`--business-logic`/`--auth-session`,
+  or explicit `--auth-flow`; `--no-auth-flow` opts out) it discovers
+  register/login/profile endpoints from the OpenAPI/crawl surface
+  (well-known spec fallback at the root), registers two disposable
+  accounts, logs them in, and publishes tokens/test credentials to
+  downstream lanes so BOLA/JWT/enumeration/rate-limit/password-change
+  checks run cold; it also proves templated-path SQLi
+  (control/true/false differential, replayed by the SQLi validator),
+  canary-object BOLA (Identity A creates, Identity B reads the secret,
+  anonymous denied), and registration mass assignment (privilege
+  fields persisted on the profile endpoint vs a non-privileged
+  baseline, disposable privileged account cleaned up). Session
+  preservation: DB-init/reset routes (`/createdb` class) are never
+  crawled, downloaded, or probed by discovery/access/cors/bola/
+  business/vulns/api-security/validator/chain replay (a GET there
+  wipes test accounts -- the seeded-session killer), business-logic
+  mass-assignment probes skip password/delete routes, and the worker
+  re-authenticates (or re-registers) disposable identities before
+  each scanner if the session was invalidated. A 404 root is
+  reachable surface, not "target unreachable" (seeded object paths
+  that do not exist no longer abort the target). Login-oracle fixes:
+  enumeration/password-change verification no longer treat HTTP 200
+  `status: fail` as acceptance, and denial/success markers cover
+  "Username does not exist" / "Password is not correct" /
+  `auth_token`. Local VAmPI cold (root only, benchmark flags +
+  `--authorized`): 7/9 planted VERIFIED + rate-limit LIKELY (was
+  1/9); without `--authorized` unchanged at 37 findings / 5 VERIFIED
+  and no accounts registered; seeded 6/6 targets complete with the
+  operator session alive at the end.
 
 - Wave 7 discovery round 2 (benchmark re-run gaps): LIKE-search SQLi
   with masked errors is caught by a control-gated error-status

@@ -230,6 +230,9 @@ class BaseValidator:
         Execute an HTTP request and return a standardized HTTPResponse.
         Uses urllib.request (zero extra dependencies, fully local/fixture compatible).
         """
+        from ..scanners.discovery import is_destructive_path
+        if is_destructive_path(url):
+            return HTTPResponse(status=0, error="destructive route refused")
         req_headers = self._build_request_headers(headers)
 
         body_bytes: Optional[bytes] = None

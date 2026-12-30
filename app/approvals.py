@@ -57,6 +57,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "live_api_security": "active-probe",
     # Intended or likely mutation of target state.
     "business_logic": "state-changing",
+    "auth_flow": "state-changing",
     "stored_xss": "state-changing",
     "redteam": "state-changing",
     "redteam_post_exploitation": "state-changing",

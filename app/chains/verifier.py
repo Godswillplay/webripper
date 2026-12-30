@@ -307,6 +307,11 @@ class ChainVerifier:
         parsed = urlparse((url or "").strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return _ProbeResponse(status=0, error=f"Invalid or unsupported URL: {url!r}")
+        from ..scanners.discovery import is_destructive_path
+        if is_destructive_path(url):
+            # A GET on a DB-init/reset route is state-destroying, not
+            # read-only, whatever the method says.
+            return _ProbeResponse(status=0, error="destructive route refused")
 
         # Safety invariant: Only safe/read-only HTTP methods (plus POST for JSON-RPC/GraphQL introspection)
         safe_method = method.upper()

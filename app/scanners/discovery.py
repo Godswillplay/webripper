@@ -13,6 +13,22 @@ import re
 from typing import Any, Dict, List
 from urllib.parse import urljoin, urlparse
 
+# GET routes that mutate/reset server state by design (DB init/seed/
+# reset). Probing them as if they were read-only endpoints destroys
+# test accounts and data later scanners depend on -- never fetch or
+# burst them during discovery/exposure/rate-limit checks.
+DESTRUCTIVE_PATH_RE = re.compile(
+    r"/(?:createdb|create[-_]db|db[-_]init|init[-_]db|seed[-_]db|"
+    r"populate[-_]db|reset[-_]db|drop[-_]db|wipe[-_]db|truncate|"
+    r"factory[-_]reset)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def is_destructive_path(url_or_path: str) -> bool:
+    path = urlparse(url_or_path or "").path or (url_or_path or "")
+    return bool(DESTRUCTIVE_PATH_RE.search(path))
+
 # Param sources that describe real inputs. "json_response" keys are
 # response fields, not inputs, and must not be fuzzed as parameters.
 INPUT_PARAM_SOURCES = frozenset({
@@ -67,6 +83,8 @@ def iter_discovered(recon: Any, target_url: str = "") -> List[Dict[str, Any]]:
             )
             if not cand or "${" in cand or "{" in cand:
                 continue
+            if is_destructive_path(cand):
+                continue  # never hand DB-init/reset routes to probers
             if cand.startswith("/") and target_url:
                 cand = urljoin(target_url, cand)
             parsed = urlparse(cand)

@@ -3739,8 +3739,12 @@ class EndpointScanner(BaseScanner):
                 if not full_u.startswith(("http://", "https://")):
                     continue
                 # Never blindly GET destructive manager actions
-                # (stop/delete/logout) or re-execute a lab start.
+                # (stop/delete/logout), DB-init/reset routes, or
+                # re-execute a lab start.
+                from .discovery import is_destructive_path
                 if _DESTRUCTIVE_PATH_RE.search(urlparse(full_u).path or ""):
+                    continue
+                if is_destructive_path(full_u):
                     continue
                 if full_u.split("#", 1)[0] in executed_starts:
                     continue

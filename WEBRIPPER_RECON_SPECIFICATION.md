@@ -43,7 +43,7 @@ webripper/
 │   │                                # HTML/JSON reports, drafts, SARIF export
 │   ├── intelligence/                # intel.db (30,380 records), engine, updater
 │   ├── mcp/                         # Stdio JSON-RPC 2.0 MCP server
-│   ├── scanners/                    # 33 scanner modules + discovery.py helper
+│   ├── scanners/                    # 35 scanner modules + discovery.py helper
 │   ├── templates/                   # YAML template engine + built-in corpus
 │   ├── tools/                       # External CLI tool orchestration
 │   └── ...                          # planner, chains, validation, watch, plans,
@@ -133,7 +133,7 @@ reproducible; only actual sleeps are jittered.
 - **Python Interpreter**: Python 3.11+
 - **Test Suite**: Pytest suite in `tests/` covering:
   - CLI argument parsing, interactive wizard, and semantic exit codes.
-  - Scanner logic across all 33 scanner modules, the 29 specialist lanes, and external tools.
+  - Scanner logic across all 35 scanner modules, the 29 specialist lanes, and external tools.
   - Correlation engine and 17 attack chain synthesis.
   - SQLite FTS5 intelligence engine search and canary probe validation.
   - Model Context Protocol (MCP) server tools, resources, and error handling.

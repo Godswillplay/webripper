@@ -1,9 +1,11 @@
 """
 Cold auth-flow discovery + disposable-identity bootstrap.
 
-When (and only when) the operator passed --authorized and enabled an
-auth-consuming lane (bola / api_security / business_logic /
-auth_session, or --auth-flow explicitly), this scanner:
+When the operator passed --authorized, or supplied BOTH test
+identities (identity A + B, distinct) for a seeded+auth scan, and
+enabled an auth-consuming lane (bola / api_security /
+business_logic / auth_session, or --auth-flow explicitly), this
+scanner:
 
   1. Discovers register/login/profile endpoints from the discovered
      surface (OpenAPI ingestion, crawl, captured requests), falling
@@ -41,6 +43,8 @@ from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
 
+from ..localhost_resolver import lab_connector
+
 from .base import BaseScanner, run_coro_sync
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
@@ -59,6 +63,40 @@ _PRIVILEGE_EXTRA = {"admin": True, "is_admin": True, "isAdmin": True,
                     "role": "admin", "is_staff": True, "is_superuser": True}
 _SECRET_FIELD_RE = re.compile(r"secret|private|content|body|description|note", re.I)
 _TITLE_FIELD_RE = re.compile(r"title|name|slug|id$", re.I)
+
+
+def auth_lane_enabled(settings) -> bool:
+    """An auth-consuming lane (or explicit --auth-flow) was opted into."""
+    return bool(
+        getattr(settings, "auth_flow_explicit", False)
+        or getattr(settings, "scan_bola", False)
+        or getattr(settings, "scan_api_security", False)
+        or getattr(settings, "scan_business_logic", False)
+        or getattr(settings, "scan_auth_session", False))
+
+
+def auth_flow_authorized(settings) -> Tuple[bool, str]:
+    """Authorization for the state-changing auth-flow proofs.
+
+    Either explicit --authorized, or the seeded+auth shape: operator
+    supplied two distinct test identities AND enabled an auth lane.
+    Supplying a test-identity pair for BOLA-style differential testing
+    is already an active-testing opt-in on that target; requiring the
+    extra flag made seeded scans strictly weaker than cold
+    --authorized (book BOLA / mass assignment / SQLi proofs never
+    ran). A lone identity, the same identity twice, or no auth lane
+    does not authorize. This satisfies auth_flow only; it does not
+    flip the global authorized flag for other lanes.
+    """
+    if not auth_lane_enabled(settings):
+        return False, "no_auth_lane"
+    if getattr(settings, "authorized", False):
+        return True, "authorized_flag"
+    token_a = str(getattr(settings, "identity_a_token", "") or "")
+    token_b = str(getattr(settings, "identity_b_token", "") or "")
+    if token_a and token_b and token_a != token_b:
+        return True, "supplied_identity_pair"
+    return False, "not_authorized"
 
 
 def extract_token(body: str) -> str:
@@ -275,9 +313,15 @@ class AuthFlowScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
         s = self._settings
-        if not getattr(s, "authorized", False):
-            self._log("Auth-flow bootstrap skipped: --authorized not set")
-            return self._build_result(start, skipped="not_authorized")
+        allowed, reason = auth_flow_authorized(s)
+        if not allowed:
+            self._log("Auth-flow bootstrap skipped: --authorized not set "
+                      "and no supplied identity pair + auth lane "
+                      f"({reason})")
+            return self._build_result(start, skipped=reason)
+        if reason == "supplied_identity_pair":
+            self._log("Auth-flow proofs authorized by supplied identity "
+                      "pair + auth lane (seeded+auth parity)")
         try:
             from ..approvals import ApprovalGate
             gate = ApprovalGate(getattr(s, "approval_policy", "") or None,
@@ -301,7 +345,7 @@ class AuthFlowScanner(BaseScanner):
             total=min(float(getattr(s, "timeout", 15) or 15), 15.0))
         async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
-            connector=aiohttp.TCPConnector(ssl=False),
+            connector=lab_connector(),
             headers=self._anon_headers(),
         ) as session:
             register = self._find(endpoints, _REGISTER_RE, ("POST", "PUT"))
@@ -702,7 +746,7 @@ async def _refresh(settings) -> bool:
 
     async with aiohttp.ClientSession(
         trace_configs=aiohttp_trace_configs(), timeout=timeout,
-        connector=aiohttp.TCPConnector(ssl=False),
+        connector=lab_connector(),
         headers=scanner._anon_headers(),
     ) as session:
         # Probe first: a live session needs no re-login (avoids lockouts).

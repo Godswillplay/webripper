@@ -21,6 +21,8 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiohttp
 
+from ..localhost_resolver import lab_connector
+
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
 from .base import BaseScanner
@@ -240,7 +242,7 @@ class OAuthScanner(BaseScanner):
         timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
         async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
-            connector=aiohttp.TCPConnector(ssl=False),
+            connector=lab_connector(),
             cookie_jar=aiohttp.DummyCookieJar(),
             headers=self._build_headers(),
         ) as session:

@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
+
+from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
@@ -157,7 +159,7 @@ class GraphQLScanner(BaseScanner):
 
     async def _run_audit(self) -> None:
         timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         base_headers = self._build_headers()
         proxy = self._get_proxy()
 
@@ -995,7 +997,7 @@ class GraphQLScanner(BaseScanner):
 
         # Use an isolated ClientSession + DummyCookieJar so parent session._default_headers/cookies NEVER leak!
         iso_timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
-        iso_connector = aiohttp.TCPConnector(ssl=False)
+        iso_connector = lab_connector()
         async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(),
             timeout=iso_timeout,
@@ -1084,14 +1086,14 @@ class GraphQLScanner(BaseScanner):
             aiohttp.ClientSession(
                 trace_configs=aiohttp_trace_configs(),
                 timeout=iso_timeout,
-                connector=aiohttp.TCPConnector(ssl=False),
+                connector=lab_connector(),
                 headers=hdrs_a,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as sess_a,
             aiohttp.ClientSession(
                 trace_configs=aiohttp_trace_configs(),
                 timeout=iso_timeout,
-                connector=aiohttp.TCPConnector(ssl=False),
+                connector=lab_connector(),
                 headers=hdrs_b,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as sess_b,

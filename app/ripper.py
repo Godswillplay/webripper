@@ -42,6 +42,8 @@ from urllib.parse import (
 )
 
 import aiohttp
+
+from .localhost_resolver import lab_connector
 from .ledger import aiohttp_trace_configs
 from bs4 import BeautifulSoup
 
@@ -416,7 +418,7 @@ class WebRipper:
             eff_timeout = 30.0
         try:
             timeout = aiohttp.ClientTimeout(total=eff_timeout)
-            connector = aiohttp.TCPConnector(ssl=False)
+            connector = lab_connector()
 
             # Build realistic browser headers with client hints and custom overrides
             headers = generate_browser_headers(
@@ -775,7 +777,7 @@ class WebRipper:
             self._merge_auth_headers(headers)
 
             timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
-            connector = aiohttp.TCPConnector(ssl=False)
+            connector = lab_connector()
             async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,

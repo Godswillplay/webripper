@@ -30,6 +30,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
+
+from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
@@ -508,7 +510,7 @@ class BusinessLogicScanner(BaseScanner):
         return aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
-            connector=aiohttp.TCPConnector(ssl=False),
+            connector=lab_connector(),
             headers=self._build_headers(),
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             max_line_size=131072, max_field_size=131072,

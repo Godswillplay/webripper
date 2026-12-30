@@ -20,6 +20,7 @@ from ..bundle_discovery import (
     analyze_bundle, extract_chunk_refs, extract_source_map_refs,
     well_known_candidates)
 from ..ledger import aiohttp_trace_configs
+from ..localhost_resolver import lab_connector
 from ..models import Finding, ScanResult, Severity
 
 
@@ -2453,7 +2454,7 @@ class EndpointScanner(BaseScanner):
         results: Dict[str, Dict[str, Any]] = {}
         timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
         timeout = aiohttp.ClientTimeout(total=timeout_val)
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         headers = self._build_headers()
         proxy = self._get_proxy()
         delay = self._effective_delay()
@@ -2667,7 +2668,7 @@ class EndpointScanner(BaseScanner):
             getattr(self._settings, "url", "") or "").netloc or "").lower()
         timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
         timeout = aiohttp.ClientTimeout(total=timeout_val)
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         headers = self._build_headers()
         proxy = self._get_proxy()
         delay = self._effective_delay()
@@ -2827,7 +2828,7 @@ class EndpointScanner(BaseScanner):
                 return found
         timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
         timeout = aiohttp.ClientTimeout(total=timeout_val)
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         headers = self._build_headers()
         proxy = self._get_proxy()
         delay = self._effective_delay()
@@ -2915,7 +2916,7 @@ class EndpointScanner(BaseScanner):
         origin = f"{parsed.scheme}://{parsed.netloc}"
         timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
         timeout = aiohttp.ClientTimeout(total=timeout_val)
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         headers = self._build_headers()
         proxy = self._get_proxy()
         delay = self._effective_delay()
@@ -3222,7 +3223,10 @@ class EndpointScanner(BaseScanner):
         timeout_val = min(
             float(getattr(self._settings, "timeout", 10) or 10), 15.0)
         timeout = aiohttp.ClientTimeout(total=timeout_val)
-        connector = aiohttp.TCPConnector(ssl=False)
+        # Lab URLs are per-lab *.localhost hostnames (Host routing);
+        # pin localhost names to loopback -- system DNS may wildcard
+        # them off-box, leaking the manager session cookie.
+        connector = lab_connector()
         base_headers = self._build_headers()
         proxy = self._get_proxy()
         delay = self._effective_delay()

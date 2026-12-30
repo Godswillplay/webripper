@@ -22,6 +22,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode
 
 import aiohttp
+
+from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
@@ -659,7 +661,8 @@ class VulnScanner(BaseScanner):
     async def _run_tests(self, targets: List[Dict]) -> None:
         """Run all vulnerability tests against collected targets."""
         timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 10))
-        connector = aiohttp.TCPConnector(ssl=False)
+        # Lab-origin targets are *.localhost hostnames; pin to loopback.
+        connector = lab_connector()
         headers = self._build_headers()
 
         proxy = self._get_proxy()

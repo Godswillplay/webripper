@@ -280,7 +280,14 @@ class BaseValidator:
                 handlers.append(_NoRedirectHandler())
 
             opener = urllib.request.build_opener(*handlers)
-            req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+            # *.localhost lab origins: pin to loopback (system DNS may
+            # wildcard them off-box), Host header keeps lab routing.
+            from ..localhost_resolver import pin_localhost_url
+            connect_url, host_header = pin_localhost_url(url)
+            if host_header and not any(
+                    k.lower() == "host" for k in req_headers):
+                req_headers["Host"] = host_header
+            req = urllib.request.Request(connect_url, data=body_bytes, headers=req_headers, method=method)
             from ..http_budget import acquire_budget
             acquire_budget("validator", settings=self.settings)
 

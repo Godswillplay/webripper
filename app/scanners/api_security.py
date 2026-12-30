@@ -39,6 +39,8 @@ from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
 
+from ..localhost_resolver import lab_connector
+
 from .base import BaseScanner
 from .discovery import is_destructive_path, iter_discovered
 from ..ledger import aiohttp_trace_configs
@@ -397,7 +399,7 @@ class APISecurityScanner(BaseScanner):
 
     async def _run_checks(self, candidates: List[str], authorized: bool) -> None:
         timeout = aiohttp.ClientTimeout(total=min(float(getattr(self._settings, "timeout", 15) or 15), 15.0))
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,

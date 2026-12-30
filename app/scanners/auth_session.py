@@ -35,6 +35,8 @@ from urllib.parse import parse_qsl, urljoin, urlparse
 
 import aiohttp
 
+from ..localhost_resolver import lab_connector
+
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
 from .base import BaseScanner
@@ -639,7 +641,7 @@ class AuthSessionScanner(BaseScanner):
 
     async def _run_active_checks(self) -> None:
         timeout = aiohttp.ClientTimeout(total=min(float(getattr(self._settings, "timeout", 15) or 15), 20.0))
-        connector = aiohttp.TCPConnector(ssl=False)
+        connector = lab_connector()
         async with aiohttp.ClientSession(
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,

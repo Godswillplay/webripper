@@ -3185,8 +3185,8 @@ def analyse_supply_chain_files(
     ``registry_live`` (``RegistryLiveConfig``/dict; disabled and
     dry-run by default, fail-closed without allowlist+authorized).
     """
-    if len(files) > _MAX_FILES * 2:
-        files = dict(sorted(files.items())[:_MAX_FILES * 2])
+    if len(files) > _MAX_FILES:
+        files = dict(sorted(files.items())[:_MAX_FILES])
     result = SupplyChainResult(source_dir=source_label, files_scanned=len(files))
     npmrc_infos: List[Dict[str, Any]] = []
     declared_npm: Dict[str, Tuple[str, str, bool, bool]] = {}

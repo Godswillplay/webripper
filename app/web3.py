@@ -432,37 +432,6 @@ def _match_brace(src: str, open_idx: int) -> int:
     return len(src) - 1
 
 
-@dataclass
-class _Fn:
-    name: str
-    header: str
-    params: List[str]
-    body: str
-    body_offset: int
-    offset: int
-
-    @property
-    def visibility(self) -> str:
-        for vis in ("external", "public", "internal", "private"):
-            if re.search(r"\b" + vis + r"\b", self.header):
-                return vis
-        return "public"  # legacy default
-
-    @property
-    def mutability(self) -> str:
-        for mut in ("view", "pure", "payable"):
-            if re.search(r"\b" + mut + r"\b", self.header):
-                return mut
-        return ""
-
-    @property
-    def modifiers(self) -> List[str]:
-        header = re.sub(r"returns\s*\([^)]*\)", " ", self.header)
-        words = re.findall(r"[A-Za-z_]\w*", header)
-        skip = {"external", "public", "internal", "private", "view",
-                "pure", "payable", "virtual", "override", "memory",
-                "calldata", "storage"}
-        return [w for w in words if w not in skip]
 
 
 _FN_RE = re.compile(
@@ -494,44 +463,6 @@ def _match_maps(src: str):
     return paren, brace, stops
 
 
-def _parse_functions(src: str) -> List[_Fn]:
-    import bisect
-    paren_map, brace_map, stops = _match_maps(src)
-    fns: List[_Fn] = []
-    body_budget = 8_000_000
-    examined = 0
-    for m in _FN_RE.finditer(src):
-        examined += 1
-        if examined > 4000:
-            break
-        name = m.group(2) or m.group(1)
-        paren = src.find("(", m.start())
-        close = paren_map.get(paren, len(src) - 1)
-        params_raw = src[paren + 1:min(close, paren + 2049)]
-        params = []
-        for part in params_raw.split(",")[:200]:
-            idents = [w for w in re.findall(r"[A-Za-z_]\w*", part)
-                      if w not in ("calldata", "memory", "storage",
-                                   "payable", "indexed")]
-            if len(idents) >= 2:
-                params.append(idents[-1])
-        # Header runs to '{' (body) or ';' (interface declaration).
-        pos = bisect.bisect_right(stops, close)
-        j = stops[pos] if pos < len(stops) else len(src)
-        if j >= len(src) or src[j] == ";":
-            continue
-        header = src[close + 1:min(j, close + 8193)]
-        end = brace_map.get(j, len(src) - 1)
-        body = src[j + 1:end]
-        fns.append(_Fn(name=name, header=header, params=params,
-                       body=body, body_offset=j + 1,
-                       offset=m.start()))
-        # Overlapping/unclosed bodies each rescan to EOF in later passes;
-        # cap cumulative body size so total work stays linear-ish.
-        body_budget -= len(body)
-        if len(fns) >= 2000 or body_budget <= 0:
-            break
-    return fns
 
 
 _GUARD_MOD_RE = re.compile(
@@ -543,10 +474,6 @@ _GUARD_BODY_RE = re.compile(
     r"|require\s*\(\s*_msgSender\(\)\s*==)")
 
 
-def _is_guarded(fn: _Fn) -> bool:
-    if any(_GUARD_MOD_RE.match(m) for m in fn.modifiers):
-        return True
-    return bool(_GUARD_BODY_RE.search(fn.body))
 
 
 _SENSITIVE_RE = re.compile(
@@ -577,20 +504,6 @@ _LOCAL_DECL_RE = re.compile(
     r"|\(([^()]*)\)\s*=[^=]")
 
 
-def _locals(fn: _Fn) -> set:
-    names = set(fn.params)
-    for m in _LOCAL_DECL_RE.finditer(fn.body):
-        if m.group(1):
-            names.add(m.group(1))
-        elif m.group(2):
-            for part in m.group(2).split(","):
-                idents = re.findall(r"[A-Za-z_]\w*", part)
-                idents = [w for w in idents if w not in
-                           ("uint256", "uint", "address", "bool",
-                            "bytes", "memory", "calldata")]
-                if idents:
-                    names.add(idents[-1])
-    return names
 
 
 def _pragma_pre08(src: str) -> bool:

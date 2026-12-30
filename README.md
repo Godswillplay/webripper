@@ -38,7 +38,7 @@ Designed for DevSecOps engineers, security researchers, and autonomous AI coding
 * **Local Scenario Intelligence (the `scenarios` scanner)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,380 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
 * **Native Model Context Protocol (MCP) Server**: Embedded stdio JSON-RPC 2.0 server (`python -m app.mcp`) providing 10 agent tools (`webripper_scan`, `list_specialist_lanes`, `lookup_vulnerability_intelligence`, `run_canary_probe`, `get_attack_chains`, `list_scans`, `webripper_watch_poll`, `webripper_diff_scans`, `dismiss_finding`, `get_feedback_stats`).
 * **Real-Time NDJSON Streaming & Diffing**: Stream live structured audit events via `--json-stream` and automatically calculate security regressions against baselines using `--diff`.
-* **17 Correlated Attack Chains**: Correlates isolated findings into composite attack paths (e.g., Next.js Server Actions + Source Maps, Spring Boot Actuators + Cloud IMDS SSRF, Subdomain Takeover + OAuth Callback Whitelist).
+* **23 Correlated Attack Chains**: Correlates isolated findings into composite attack paths (e.g., Next.js Server Actions + Source Maps, Spring Boot Actuators + Cloud IMDS SSRF, Subdomain Takeover + OAuth Callback Whitelist).
 * **Stealth Playwright Crawler**: Anti-fingerprinted browser crawling with Shadow DOM penetration, network traffic recording (Fetch/XHR/WebSocket), and adaptive auto-throttling.
 * **Interactive D3.js Threat Dossier**: Self-contained single-file HTML reports featuring force-directed attack graphs, CVSS 3.1 risk scores, and machine-readable JSON exports.
 
@@ -94,7 +94,7 @@ flowchart TD
     end
 
     subgraph BRAIN [04. Correlation & AI Engine]
-        StaticAudit & InfraAudit & ActiveAudit & IntelAudit --> Correlator[17 Attack Chain Correlator]
+        StaticAudit & InfraAudit & ActiveAudit & IntelAudit --> Correlator[23 Attack Chain Correlator]
         Correlator --> CVSS[CVSS v3.1 Scoring & Risk Grade]
         Correlator --> History[(SQLite Scan History & Diff Engine)]
     end
@@ -212,7 +212,7 @@ python -m app.main --intel-query "Next.js Server Actions"
 
 ---
 
-## 5. Correlated Attack Chains (Chains 1–17)
+## 5. Correlated Attack Chains (Chains 1–23)
 
 The correlation engine ([`app/correlator.py`](app/correlator.py)) synthesizes isolated low- and medium-severity findings into actionable multi-step attack scenarios. The 17 chain rules, in code order:
 
@@ -233,6 +233,14 @@ The correlation engine ([`app/correlator.py`](app/correlator.py)) synthesizes is
 * **Chain 15**: CORS Origin Reflection + Sensitive API Route → Client-Side Mass Data Exfiltration.
 * **Chain 16**: Production GraphQL Introspection + Disclosed IDOR / Batch Mutation.
 * **Chain 17**: HTTP Request Smuggling + Unkeyed Header → Web Cache Poisoning.
+* **Chain 18**: Identity Weakness → Cloud Privilege Escalation (cross-lane: `identity_sso`/`saas_posture` + `cloud`/`cloud_ciem`).
+* **Chain 19**: CI/CD Compromise → Supply-Chain Tampering → Container Workload (cross-lane: `cicd_pipeline` + `supply_chain`, optional `container_image` hop).
+* **Chain 20**: Email/OSINT Spoofing → Identity Compromise (cross-lane: `email_security`/`osint_defense` + `identity_sso`).
+* **Chain 21**: Mobile Weakness → API Abuse (cross-lane: `mobile` + `api_security`).
+* **Chain 22**: Network/Host Exposure → Active Directory Compromise (cross-lane: `network_infra`/`host_endpoint` + `network_ad`, optional host credential hop).
+* **Chain 23**: Container/Kubernetes Escape Path → Cloud Compromise (cross-lane: `container_image` + `cloud`/`cloud_ciem`).
+
+Cross-lane chains 18–23 match only on real `check_id`/`kind` values from the correct lanes (titles alone never chain), require every hop to be at least MEDIUM, and take severity, confidence and tier from the weakest hop — correlation never upgrades a hop. One chain per family; chains appear in the HTML/JSON report with lane and weakest-hop provenance, and members are boosted in the priority queue.
 
 ```text
   [ ATTACK CHAIN CORRELATION // MULTI-STAGE EXPLOIT MAPPING ]

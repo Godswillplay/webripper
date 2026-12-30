@@ -38,7 +38,7 @@ flowchart TD
     end
 
     subgraph STAGE_4 [Stage 4: Correlation & Risk Assessment]
-        StaticScanners & PerimeterScanners & ActiveScanners & ScenarioScanner --> Correlator[app/correlator.py: 17 Attack Chains]
+        StaticScanners & PerimeterScanners & ActiveScanners & ScenarioScanner --> Correlator[app/correlator.py: 23 Attack Chains]
         Correlator --> CVSS[app/cvss.py: CVSS 3.1 & Risk Grade Calculation]
     end
 

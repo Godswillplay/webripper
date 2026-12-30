@@ -724,19 +724,24 @@ def _redacted_text(value: Any, limit: int = 200) -> str:
     return _clip(redact_text(_clean_text(value)), limit)
 
 
-def _chain_member_keys(report: Any) -> Tuple[set, set]:
-    ids, keys = set(), set()
+def _chain_member_keys(report: Any) -> Tuple[set, set, Dict[Any, list]]:
+    ids, keys, names = set(), set(), {}
     for chain in getattr(report, "attack_chains", None) or []:
+        chain_name = _redacted_text(getattr(chain, "name", ""), 200)
         for step in getattr(chain, "steps", None) or []:
             member = getattr(step, "finding", None)
             if member is None:
                 continue
             ids.add(id(member))
-            keys.add((_clean_text(getattr(member, "category", "")).lower(),
-                      _clean_text(getattr(member, "title", "")).lower(),
-                      _clean_text(getattr(member, "url", "") or
-                                  getattr(member, "file_path", ""))))
-    return ids, keys
+            key = (_clean_text(getattr(member, "category", "")).lower(),
+                   _clean_text(getattr(member, "title", "")).lower(),
+                   _clean_text(getattr(member, "url", "") or
+                               getattr(member, "file_path", "")))
+            keys.add(key)
+            for ref in (id(member), key):
+                if chain_name and chain_name not in names.setdefault(ref, []):
+                    names[ref].append(chain_name)
+    return ids, keys, names
 
 
 def _lane_findings(report_or_findings: Any) -> List[Tuple[str, Finding]]:
@@ -764,7 +769,8 @@ def _build_priority_queue(report_or_findings: Any,
                           limit: int = 100) -> Dict[str, Any]:
     reference = (getattr(report_or_findings, "end_time", "") or
                  getattr(report_or_findings, "start_time", ""))
-    chain_ids, chain_keys = _chain_member_keys(report_or_findings)
+    chain_ids, chain_keys, chain_names = _chain_member_keys(
+        report_or_findings)
     entries = []
     for lane, finding in _lane_findings(report_or_findings):
         key = (_clean_text(getattr(finding, "category", "")).lower(),
@@ -787,6 +793,9 @@ def _build_priority_queue(report_or_findings: Any,
             "remediation": _redacted_text(
                 getattr(finding, "remediation", ""), 300),
             "in_attack_chain": in_chain,
+            "attack_chains": sorted(set(
+                chain_names.get(id(finding), [])
+                + chain_names.get(key, []))),
             **scored,
         })
     # Deterministic total order: score, then severity/CVSS, then identity.
@@ -2326,6 +2335,20 @@ def _generate_html_report(report: ReconReport) -> str:
                 if step.command:
                     html += f'<div class="chain-cmd"><code>{_esc(step.command)}</code></div>\n'
             html += '</div>\n'
+            _cmeta = _meta_dict(chain)
+            if _cmeta.get("family"):
+                _weak = _as_dict(_cmeta.get("weakest_hop"))
+                _lanes = " → ".join(
+                    _clean_text(x) for x in (_cmeta.get("lanes") or []))
+                html += (
+                    '<div class="chain-meta"><strong>Cross-lane:</strong> '
+                    f'{_esc(_lanes)} · weakest hop '
+                    f'{_esc(_clean_text(_weak.get("check_id")))} '
+                    f'({_esc(_clean_text(_weak.get("severity")))}, '
+                    f'{_esc(_clean_text(_weak.get("confidence")))}, '
+                    f'tier {_esc(_clean_text(_cmeta.get("tier")))}) — '
+                    'chain severity/confidence/tier never exceed the '
+                    'weakest hop.</div>\n')
             html += f'<div class="chain-meta"><strong>Impact:</strong> {_esc(chain.impact)}</div>\n'
             html += f'<div class="chain-meta"><strong>Time to exploit:</strong> {_esc(chain.time_to_exploit)}</div>\n'
             html += f'<div class="chain-meta"><strong>Fix:</strong> {_esc(chain.remediation)}</div>\n'

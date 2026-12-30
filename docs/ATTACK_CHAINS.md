@@ -4,7 +4,7 @@
 
 Real-world security breaches rarely result from a single isolated vulnerability. Instead, attackers chain multiple lower-severity weaknesses together to achieve high-impact outcomes (e.g. data breaches, administrative takeovers, or remote code execution).
 
-WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](../app/correlator.py)) analyzes findings across all 33 scanner modules plus external tools and synthesizes them into **17 composite attack chains**.
+WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](../app/correlator.py)) analyzes findings across all 33 scanner modules plus external tools and synthesizes them into **23 composite attack chains**.
 
 ---
 
@@ -29,6 +29,14 @@ WebRipper Recon's **Correlation Engine** ([`app/correlator.py`](../app/correlato
 | **15** | CORS Origin Reflection + Sensitive API → Client-Side Data Exfiltration | **HIGH** | `cors`, `paths`/`endpoints` | Client-side private PII exfiltration. |
 | **16** | GraphQL Introspection → Batched Mutation Rate-Limit Bypass | **HIGH** | `graphql`/`scenarios`/`endpoints`/`paths`, `bola`/`vulns` | Schema leak & brute-force bypass. |
 | **17** | HTTP Request Smuggling → Persistent Web Cache Poisoning | **CRITICAL** | `scenarios`/`vulns`, `headers` | Mass client-side code execution. |
+| **18** | Identity Weakness → Cloud Privilege Escalation | weakest hop | `identity_sso`/`saas_posture`, `cloud`/`cloud_ciem` | SSO flaw reaches cloud privesc role. |
+| **19** | CI/CD Compromise → Supply-Chain Tampering → Container Workload | weakest hop | `cicd_pipeline`, `supply_chain`, `container_image` | Poisoned build ships to production workload. |
+| **20** | Email/OSINT Spoofing → Identity Compromise | weakest hop | `email_security`/`osint_defense`, `identity_sso` | Spoofed phishing lands on weak identity controls. |
+| **21** | Mobile Weakness → API Abuse | weakest hop | `mobile`, `api_security` | Extracted mobile trust replayed against flawed API. |
+| **22** | Network/Host Exposure → Active Directory Compromise | weakest hop | `network_infra`/`host_endpoint`, `network_ad` | Entry host credentials reach AD dominance path. |
+| **23** | Container/Kubernetes Escape Path → Cloud Compromise | weakest hop | `container_image`, `cloud`/`cloud_ciem` | Workload identity/RBAC reaches cloud privesc. |
+
+Cross-lane chains 18–23 (plus the earlier CI/CD-OIDC, network-to-internal and detection-blind-spot correlations) match only on real `check_id`/`kind` values with lane proof, require MEDIUM-or-above hops, dedup to one chain per family, and take severity/confidence/tier from the weakest hop — no tier upgrade. Unrelated or title-only lookalike findings do not chain.
 
 ---
 

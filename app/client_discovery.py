@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
-MAX_TEXT_BYTES = 2_000_000
+MAX_TEXT_BYTES = 4_000_000  # framework bundles carry routes past 1-2MB
 MAX_ITEMS = 500
 
 _ROUTE_PATTERNS = (
@@ -427,6 +427,37 @@ def analyze_client_code(text: str, *, source: str = "") -> ClientSurface:
     surface.source_map_refs = sorted(
         {m.group(1)[:300] for m in _SOURCE_MAP_REF.finditer(content)
          if not m.group(1).startswith("data:")})[:50]
+
+    # Real-bundle shapes the regexes above miss: relative route tables
+    # with nested children, and API bases held in variables/properties
+    # (this.host = this.hostServer + "/api/...") used bare at call
+    # sites.  Bundle placeholders {id} become this module's :id style.
+    try:
+        from .bundle_discovery import analyze_bundle
+        bundle = analyze_bundle(content, source=source)
+    except Exception:
+        bundle = None
+    if bundle is not None:
+        merged_routes = set(surface.routes) | set(bundle.routes)
+        surface.routes = sorted(
+            r for r in merged_routes
+            if not re.search(
+                r"\.(?:js|css|png|jpe?g|gif|svg|ico|woff2?|map)(?:\?|$)",
+                r, re.IGNORECASE))[:MAX_ITEMS]
+        seen = {(c["method"], c["url"]) for c in surface.api_calls}
+        for call in bundle.api_calls:
+            url = re.sub(r"\{([A-Za-z_$][\w$]*)\}", r":\1", call["url"])
+            path = re.sub(r"\{([A-Za-z_$][\w$]*)\}", r":\1", call["path"])
+            key = (call["method"], url)
+            if key in seen or len(surface.api_calls) >= MAX_ITEMS:
+                continue
+            seen.add(key)
+            surface.api_calls.append({
+                "method": call["method"], "url": url, "path": path,
+                "params": list(call.get("params") or []),
+                "source": source,
+            })
+        surface.api_calls.sort(key=lambda c: (c["url"], c["method"]))
     return surface
 
 

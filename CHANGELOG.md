@@ -30,6 +30,24 @@ All notable changes to WebRipper are recorded here. The version below is
   the session before lab starts ran, 401); shell "Unterminated
   quoted string" no longer matches the SQL error oracle (only the
   PostgreSQL phrasing). No new flags or catalog checks.
+- Wave 8 JUICE lane (real frontend-bundle discovery): new
+  `app/bundle_discovery.py` extracts SPA surface from production
+  bundles -- relative route tables with nested `children`, API bases
+  held in variables/properties (`this.host = this.hostServer +
+  "/api/..."`, nearest-assignment wins when classes reuse the name)
+  resolved at call sites, split/concatenated/template URL
+  construction, webpack runtime chunk-filename maps and Vite
+  `__vite__mapDeps` lazy chunks, and source-map references (external
+  and inline data:). Endpoint discovery fetches lazy chunks over
+  bounded rounds (app bundles prioritized over polyfills/vendor
+  inside the existing 12 x 4MB budget), follows referenced source
+  maps (<=6 x 8MB) into their original sources, scans downloaded
+  `.map` files, and probe-verifies bundle-hinted well-known paths
+  (`ftp/legal.md`, bare `security.txt`) against a soft-404 baseline
+  so SPA shells do not become phantom endpoints. Concat fragments
+  (`/checkout` in `"/rest/basket/"+id+"/checkout"`) are no longer
+  emitted as endpoints. Client discovery merges the same bundle
+  surface and reads bundles up to 4MB.
 
 - Wave 7 discovery round 2 (benchmark re-run gaps): LIKE-search SQLi
   with masked errors is caught by a control-gated error-status

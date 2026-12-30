@@ -16,6 +16,9 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from .base import BaseScanner
+from ..bundle_discovery import (
+    analyze_bundle, extract_chunk_refs, extract_source_map_refs,
+    well_known_candidates)
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
 
@@ -1057,10 +1060,24 @@ def _js_url_from_expr(expr: str) -> str:
         else:
             return ""
     url = "".join(out)
-    # Leading base-url variable: {apiBase}/api/login -> /api/login
-    m = re.match(r"^\{[A-Za-z_$][A-Za-z0-9_$]*\}(/.*)$", url, re.DOTALL)
+    # Leading base-url variable: {apiBase}/api/login -> /api/login.
+    # But {host}/application-version is a fragment of a path-valued
+    # base (this.host = ".../rest/admin"): only strip when the
+    # variable names an origin/base or the suffix is a full API path,
+    # otherwise the joined path is unknowable here (bundle constant
+    # propagation resolves it) and the fragment would be a phantom.
+    m = re.match(r"^\{([A-Za-z_$][A-Za-z0-9_$]*)\}(/.*)$", url, re.DOTALL)
     if m:
-        url = m.group(1)
+        key, suffix = m.group(1), m.group(2)
+        base_like = re.search(
+            r"base|origin|server|backend|gateway|api_?url|api_?host",
+            key, re.IGNORECASE)
+        api_head = re.match(
+            r"/(?:api|rest|auth|graphql|oauth2?|ftp|v[0-9]+)(?:/|$|\?)",
+            suffix, re.IGNORECASE)
+        if not base_like and not api_head:
+            return ""
+        url = suffix
     if url.startswith("{"):
         return ""
     return url
@@ -1337,6 +1354,10 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
 
 _MAX_SCRIPT_FETCH = 12          # same-origin script bundles per scan
 _MAX_SCRIPT_BYTES = 4_000_000   # per fetched bundle
+_MAX_MAP_FETCH = 6              # source maps followed per scan
+_MAX_MAP_BYTES = 8_000_000      # per fetched source map
+_MAX_CHUNK_ROUNDS = 2           # lazy chunks of lazy chunks
+_MAX_HINT_PROBES = 24           # bundle-hinted well-known candidates
 _MAX_JS_READ_BYTES = 4_000_000  # downloaded bundle read cap (routes
                                 # in framework bundles sit past 1MB)
 
@@ -1841,7 +1862,8 @@ class EndpointScanner(BaseScanner):
         if not self._report:
             return []
         files = getattr(self._report, "files", None) or getattr(self._report, "downloaded_files", None) or []
-        valid_exts = _RE_JS_EXTS + _RE_HTML_EXTS + _RE_OPENAPI_EXTS + _RE_PROTO_EXTS
+        valid_exts = (_RE_JS_EXTS + _RE_HTML_EXTS + _RE_OPENAPI_EXTS
+                      + _RE_PROTO_EXTS + (".map",))
         selected = []
         for f in files:
             if getattr(f, "error", "") or not getattr(f, "local_path", ""):
@@ -1876,6 +1898,8 @@ class EndpointScanner(BaseScanner):
         lower = (getattr(file_result, "local_path", "") or "").lower()
         ct = (getattr(file_result, "content_type", "") or "").lower()
         url_path = urlparse(getattr(file_result, "url", "") or "").path.lower()
+        if lower.endswith(".map") or url_path.endswith(".map"):
+            return "sourcemap"
         if lower.endswith(_RE_JS_EXTS) or "javascript" in ct or "ecmascript" in ct:
             return "js"
         if lower.endswith(_RE_HTML_EXTS) or "text/html" in ct or url_path.endswith(_RE_HTML_EXTS):
@@ -1898,9 +1922,20 @@ class EndpointScanner(BaseScanner):
         wrappers: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         """Extract API routes, fetch/axios/XHR calls, literals, WS, and router paths from JS code."""
+        def _is_concat_fragment(m) -> bool:
+            # A literal that is an operand of "+" is a fragment of a
+            # larger expression ("/checkout" in "/rest/basket/"+id+
+            # "/checkout", "/search?q=" in host+"/search?q="+term);
+            # the joined form is recovered by call/bundle resolution.
+            before = content[max(0, m.start() - 8):m.start()].rstrip()
+            after = content[m.end():m.end() + 8].lstrip()
+            return before.endswith("+") or after.startswith("+")
+
         # Extract API paths (allow short paths like /ws and /v1)
         for m in _RE_API_PATH.finditer(content):
             path = m.group(1).strip()
+            if _is_concat_fragment(m) or path.endswith(("=", "?", "&")):
+                continue
             if len(path) >= 3 and not path.startswith("//"):
                 record_fn(path, source)
 
@@ -1999,6 +2034,8 @@ class EndpointScanner(BaseScanner):
         # Extract general path-like string literals (e.g. "/fetch", "/checkout", "/backup")
         for m in _RE_PATH_LITERAL.finditer(content):
             path = m.group(1).strip()
+            if _is_concat_fragment(m):
+                continue
             if _looks_like_route_path(path):
                 record_fn(path, source)
 
@@ -2047,6 +2084,72 @@ class EndpointScanner(BaseScanner):
                 csrf_header=req.get("csrf_header", ""),
                 param_values=req.get("param_values") or None,
             )
+
+        # Real-bundle shapes: relative route tables with nested
+        # children, API bases held in variables/properties
+        # (this.host = this.hostServer + "/api/...") used bare at
+        # call sites, split/concatenated/template URL construction.
+        try:
+            bundle = analyze_bundle(content, source=source)
+        except Exception:
+            bundle = None
+        if bundle is not None:
+            for route in bundle.routes:
+                record_fn(route, source, method="ROUTE")
+            for call in bundle.api_calls:
+                params = list(call.get("params") or [])
+                # Concrete query strings stay on the key (like
+                # js_request extraction); placeholder queries become
+                # named params on the bare path.
+                call_url = call.get("url") or call["path"]
+                _p, _, query = call_url.partition("?")
+                key = call["path"]
+                concrete_query = bool(query) and "{" not in query
+                if concrete_query:
+                    key = f"{key}?{query}"
+                record_fn(
+                    key, source, method=call["method"],
+                    params=params or None,
+                    param_source="" if concrete_query
+                    else "bundle_call" if params else "",
+                )
+            for path in bundle.paths:
+                record_fn(path, source)
+
+    def _extract_from_source_map(
+        self, content: str, source: str, record_fn,
+        graphql_ops: Set[str], base_urls: Set[str],
+        wrappers: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
+        """Routes/API calls from a source map's original sources."""
+        try:
+            from ..client_discovery import analyze_source_map
+            surface = analyze_source_map(content, source=source)
+        except Exception:
+            surface = None
+        if surface is not None:
+            for route in surface.routes:
+                record_fn(route, source, method="ROUTE")
+            for call in surface.api_calls:
+                params = list(call.get("params") or [])
+                record_fn(
+                    call["path"], source, method=call["method"],
+                    params=params or None,
+                    param_source="source_map" if params else "",
+                )
+        # Original sources also go through full JS extraction (forms,
+        # wrappers, literals the surface summary does not carry).
+        try:
+            doc = json.loads(content)
+        except (json.JSONDecodeError, ValueError):
+            doc = None
+        if isinstance(doc, dict):
+            originals = [c for c in (doc.get("sourcesContent") or [])[:200]
+                         if isinstance(c, str) and c.strip()]
+            if originals:
+                self._extract_from_js_text(
+                    "\n".join(originals), source, record_fn,
+                    graphql_ops, base_urls, wrappers)
 
     def _extract_from_html_content(
         self,
@@ -2648,7 +2751,13 @@ class EndpointScanner(BaseScanner):
         return srcs
 
     async def _fetch_scripts_async(
-            self, urls: List[str]) -> List[Tuple[str, str]]:
+            self, urls: List[str], *,
+            max_count: int = _MAX_SCRIPT_FETCH,
+            max_bytes: int = _MAX_SCRIPT_BYTES,
+            content_types: Tuple[str, ...] = (
+                "javascript", "ecmascript", "text/plain",
+                "application/octet-stream"),
+    ) -> List[Tuple[str, str]]:
         """Boundedly fetch script bundles; only 200 JS-ish bodies count."""
         import aiohttp
 
@@ -2667,7 +2776,7 @@ class EndpointScanner(BaseScanner):
             max_line_size=131072,
             max_field_size=131072,
         ) as session:
-            for idx, url in enumerate(urls[:_MAX_SCRIPT_FETCH]):
+            for idx, url in enumerate(urls[:max_count]):
                 if idx > 0 and delay > 0:
                     await asyncio.sleep(delay)
                 if not self._is_in_scope_url(url):
@@ -2680,9 +2789,7 @@ class EndpointScanner(BaseScanner):
                         if not self._is_in_scope_url(str(resp.url)):
                             continue
                         ct = (resp.headers.get("Content-Type", "") or "").lower()
-                        if ct and not any(t in ct for t in (
-                                "javascript", "ecmascript", "text/plain",
-                                "application/octet-stream")):
+                        if ct and not any(t in ct for t in content_types):
                             continue
                         # content.read(n) returns one chunk, not n bytes.
                         chunks = []
@@ -2690,20 +2797,87 @@ class EndpointScanner(BaseScanner):
                         async for chunk in resp.content.iter_chunked(65536):
                             chunks.append(chunk)
                             total += len(chunk)
-                            if total > _MAX_SCRIPT_BYTES:
+                            if total > max_bytes:
                                 break
                         raw = b"".join(chunks)
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
                     continue
-                if len(raw) > _MAX_SCRIPT_BYTES:
+                if len(raw) > max_bytes:
                     continue
                 found.append((url, raw.decode("utf-8", errors="ignore")))
         return found
 
+    async def _probe_hint_candidates_async(
+            self, candidates: List[str]) -> List[str]:
+        """Verify bundle-hinted well-known paths against the origin.
+
+        A candidate counts only when its response differs from a
+        known-nonexistent baseline (SPA soft-404 shells answer every
+        path with the index page, so status alone proves nothing).
+        """
+        import hashlib
+
+        import aiohttp
+
+        target = getattr(self._settings, "url", "") or ""
+        parsed = urlparse(target)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return []
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
+        timeout = aiohttp.ClientTimeout(total=timeout_val)
+        connector = aiohttp.TCPConnector(ssl=False)
+        headers = self._build_headers()
+        proxy = self._get_proxy()
+        delay = self._effective_delay()
+
+        async def _fetch(session, url):
+            try:
+                async with session.get(
+                        url, allow_redirects=True, proxy=proxy) as resp:
+                    if not self._is_in_scope_url(str(resp.url)):
+                        return None
+                    raw = await resp.content.read(65536)
+                    return (resp.status,
+                            hashlib.sha256(raw).hexdigest())
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                return None
+
+        verified: List[str] = []
+        async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
+            timeout=timeout,
+            connector=connector,
+            headers=headers,
+            max_line_size=131072,
+            max_field_size=131072,
+        ) as session:
+            baseline = await _fetch(
+                session, origin + "/.wellripper-probe-nonexistent-404")
+            for idx, path in enumerate(candidates[:_MAX_HINT_PROBES]):
+                if idx > 0 and delay > 0:
+                    await asyncio.sleep(delay)
+                if not path.startswith("/") or path.startswith("//"):
+                    continue
+                url = origin + path
+                if not self._is_in_scope_url(url):
+                    continue
+                got = await _fetch(session, url)
+                if got is None:
+                    continue
+                status, digest = got
+                if status not in (200, 401, 403):
+                    continue
+                if baseline is not None and got == baseline:
+                    continue  # SPA shell / soft-404: not real surface
+                verified.append(path)
+        return verified
+
     def _discover_wrappers_and_scripts(
             self, all_files: list,
-    ) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str, str]]]:
-        """Pre-pass: wrapper definitions + bounded script-bundle fetch.
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str, str]],
+               List[str]]:
+        """Pre-pass: wrapper definitions + bounded bundle discovery.
 
         Cold SPA/lab discovery fails when bundles are referenced by
         the index/lab page but never entered the downloaded surface
@@ -2712,8 +2886,14 @@ class EndpointScanner(BaseScanner):
         literal endpoint lives in an inline handler. Fetching
         same-origin script srcs (bounded count/size, scope-checked)
         and joining wrapper definitions with call sites closes both.
-        Lazy import() chunks named by fetched/downloaded bundles get
-        the remaining fetch budget.
+        Lazy chunks named by fetched/downloaded bundles -- dynamic
+        import(), webpack runtime chunk-filename maps, Vite
+        mapDeps -- get the remaining fetch budget over bounded
+        rounds; referenced source maps are followed (their original
+        sources carry renamed-away surface); bundle-hinted
+        well-known paths are probe-verified against a soft-404
+        baseline. Returns (wrappers, fetched, verified_hints) where
+        fetched entries ending in .map are source-map documents.
         """
         wrappers: Dict[str, Dict[str, Any]] = {}
         fetched: List[Tuple[str, str, str]] = []
@@ -2749,6 +2929,18 @@ class EndpointScanner(BaseScanner):
                 wrappers.update(extract_js_wrappers(content))
                 js_texts.append((file_url, content))
 
+        def _script_priority(url: str) -> int:
+            # App bundles carry routes; polyfills/vendor/runtime do not.
+            name = os.path.basename(urlparse(url).path).lower()
+            if any(t in name for t in ("polyfill", "vendor", "runtime",
+                                       "framework", "styles")):
+                return 2
+            if any(t in name for t in ("main", "app", "index", "bundle")):
+                return 0
+            return 1
+
+        script_srcs.sort(key=_script_priority)
+        scripts_fetched = 0
         if self._fetch_discovered_enabled and script_srcs:
             try:
                 got = self._run_coro_sync(
@@ -2760,45 +2952,128 @@ class EndpointScanner(BaseScanner):
                 fetched.append((url, text, os.path.basename(urlparse(url).path)))
                 wrappers.update(extract_js_wrappers(text))
                 js_texts.append((url, text))
+            scripts_fetched = len(got)
             if fetched:
                 self._log(
                     f"Fetched {len(fetched)} same-origin script bundle(s) "
                     "for route extraction")
 
-        # Lazy chunks: import('./chunk-xyz.js') inside known bundles.
-        remaining = _MAX_SCRIPT_FETCH - len(fetched)
-        if self._fetch_discovered_enabled and remaining > 0:
-            chunk_srcs: List[str] = []
-            known = downloaded_urls | {u for u, _t, _s in fetched}
-            for base_url, text in js_texts:
-                if not base_url:
-                    continue
-                for m in re.finditer(
-                        r"\bimport\s*\(\s*['\"`]([^'\"`]+\.(?:mjs|cjs|js))['\"`]\s*\)",
-                        text):
-                    resolved = urljoin(base_url, m.group(1))
-                    norm = resolved.split("#", 1)[0]
-                    if norm in known or norm in chunk_srcs:
+        # Lazy chunks: dynamic import / webpack chunk map / Vite
+        # mapDeps inside known bundles, bounded rounds so chunks of
+        # chunks are reached without unbounded crawling.
+        if self._fetch_discovered_enabled:
+            chunk_scanned = 0  # js_texts already mined for chunk refs
+            for _round in range(_MAX_CHUNK_ROUNDS):
+                remaining = _MAX_SCRIPT_FETCH - scripts_fetched
+                if remaining <= 0:
+                    break
+                chunk_srcs: List[str] = []
+                known = downloaded_urls | {u for u, _t, _s in fetched}
+                new_texts = js_texts[chunk_scanned:]
+                chunk_scanned = len(js_texts)
+                for base_url, text in new_texts:
+                    if not base_url:
                         continue
-                    if not self._is_in_scope_url(norm):
-                        continue
-                    chunk_srcs.append(norm)
+                    for ref in extract_chunk_refs(text):
+                        resolved = urljoin(base_url, ref)
+                        norm = resolved.split("#", 1)[0]
+                        if norm in known or norm in chunk_srcs:
+                            continue
+                        if not self._is_in_scope_url(norm):
+                            continue
+                        chunk_srcs.append(norm)
+                        if len(chunk_srcs) >= remaining:
+                            break
                     if len(chunk_srcs) >= remaining:
                         break
-                if len(chunk_srcs) >= remaining:
+                if not chunk_srcs:
                     break
-            if chunk_srcs:
                 try:
                     got = self._run_coro_sync(
-                        self._fetch_scripts_async(chunk_srcs))
+                        self._fetch_scripts_async(
+                            chunk_srcs, max_count=remaining))
                 except Exception as exc:
                     self._log(f"Lazy chunk fetch error: {exc}")
-                    got = []
+                    break
+                if not got:
+                    break
+                scripts_fetched += len(got)
                 for url, text in got:
                     fetched.append(
                         (url, text, os.path.basename(urlparse(url).path)))
                     wrappers.update(extract_js_wrappers(text))
-        return wrappers, fetched
+                    js_texts.append((url, text))
+                self._log(
+                    f"Fetched {len(got)} lazy chunk(s) for route extraction")
+
+        # Source maps referenced by known bundles (external + inline):
+        # original sources carry routes/API calls minification renamed.
+        if self._fetch_discovered_enabled:
+            map_srcs: List[str] = []
+            known = downloaded_urls | {u for u, _t, _s in fetched}
+            for base_url, text in js_texts:
+                refs, inline = extract_source_map_refs(text)
+                for doc in inline:
+                    fetched.append((base_url, doc, "inline.js.map"))
+                if not base_url:
+                    continue
+                for ref in refs:
+                    resolved = urljoin(base_url, ref)
+                    norm = resolved.split("#", 1)[0]
+                    if norm in known or norm in map_srcs:
+                        continue
+                    if not self._is_in_scope_url(norm):
+                        continue
+                    map_srcs.append(norm)
+                    if len(map_srcs) >= _MAX_MAP_FETCH:
+                        break
+                if len(map_srcs) >= _MAX_MAP_FETCH:
+                    break
+            if map_srcs:
+                try:
+                    got = self._run_coro_sync(
+                        self._fetch_scripts_async(
+                            map_srcs, max_count=_MAX_MAP_FETCH,
+                            max_bytes=_MAX_MAP_BYTES,
+                            content_types=(
+                                "json", "javascript", "ecmascript",
+                                "text/plain", "application/octet-stream")))
+                except Exception as exc:
+                    self._log(f"Source map fetch error: {exc}")
+                    got = []
+                for url, text in got:
+                    source = os.path.basename(urlparse(url).path)
+                    if not source.endswith(".map"):
+                        source += ".map"
+                    fetched.append((url, text, source))
+                if got:
+                    self._log(
+                        f"Fetched {len(got)} source map(s) "
+                        "for route extraction")
+
+        # Well-known paths hinted by bundles, probe-verified so SPA
+        # soft-404 shells do not become phantom endpoints.
+        verified_hints: List[str] = []
+        if self._fetch_discovered_enabled and js_texts:
+            candidates: List[str] = []
+            for _url, text in js_texts:
+                for cand in well_known_candidates(text):
+                    if cand not in candidates:
+                        candidates.append(cand)
+            candidates = candidates[:_MAX_HINT_PROBES]
+            if candidates:
+                try:
+                    verified_hints = self._run_coro_sync(
+                        self._probe_hint_candidates_async(candidates))
+                except Exception as exc:
+                    self._log(f"Well-known hint probe error: {exc}")
+                    verified_hints = []
+                if verified_hints:
+                    self._log(
+                        f"Verified {len(verified_hints)} bundle-hinted "
+                        "well-known path(s)")
+        return wrappers, fetched, verified_hints
+
 
     def _execute_lab_starts(self, endpoints, record_fn, graphql_ops,
                             base_urls, wrappers) -> Set[str]:
@@ -3177,8 +3452,8 @@ class EndpointScanner(BaseScanner):
         # Wrapper definitions + bounded same-origin script-bundle
         # fetch (cold SPA/lab surface), before extraction so inline
         # handlers can join with external lab-manager definitions.
-        js_wrappers, fetched_scripts = self._discover_wrappers_and_scripts(
-            all_files)
+        (js_wrappers, fetched_scripts,
+         verified_hints) = self._discover_wrappers_and_scripts(all_files)
         self._script_texts = [text for _u, text, _s in fetched_scripts]
         for _fr in all_files:
             if self._classify_file_kind(_fr) == "js":
@@ -3196,7 +3471,9 @@ class EndpointScanner(BaseScanner):
                 with open(file_result.local_path, "r", encoding="utf-8", errors="ignore") as f:
                     # Framework bundles carry routes past 1MB.
                     content = f.read(
-                        _MAX_JS_READ_BYTES if kind == "js" else 1_000_000)
+                        _MAX_MAP_BYTES if kind == "sourcemap"
+                        else _MAX_JS_READ_BYTES if kind == "js"
+                        else 1_000_000)
             except (OSError, IOError):
                 continue
 
@@ -3279,17 +3556,35 @@ class EndpointScanner(BaseScanner):
                 )
                 continue
 
+            if kind == "sourcemap":
+                self._extract_from_source_map(
+                    content, source, _record_endpoint,
+                    graphql_ops, base_urls, js_wrappers)
+                continue
+
             # JS / unknown text fallback
             self._extract_from_js_text(
                 content, source, _record_endpoint, graphql_ops, base_urls,
                 js_wrappers)
 
         # Script bundles fetched cold (script src / modulepreload /
-        # lazy import chunks) that never entered the downloaded surface.
+        # lazy chunks / source maps) that never entered the
+        # downloaded surface.
         for _script_url, script_text, script_source in fetched_scripts:
-            self._extract_from_js_text(
-                script_text, script_source, _record_endpoint,
-                graphql_ops, base_urls, js_wrappers)
+            if script_source.endswith(".map"):
+                self._extract_from_source_map(
+                    script_text, script_source, _record_endpoint,
+                    graphql_ops, base_urls, js_wrappers)
+            else:
+                self._extract_from_js_text(
+                    script_text, script_source, _record_endpoint,
+                    graphql_ops, base_urls, js_wrappers)
+
+        # Bundle-hinted well-known paths, probe-verified against a
+        # soft-404 baseline during discovery.
+        for hint_path in verified_hints:
+            _record_endpoint(
+                hint_path, "bundle_hint:verified", method="GET")
 
         # Ingest dynamic network requests recorded during stealth crawl
         captured = (getattr(self._report, "captured_requests", None) or []) if self._report else []
@@ -3551,6 +3846,7 @@ class EndpointScanner(BaseScanner):
                 for qname in parse_qs(qs_part, keep_blank_values=True).keys():
                     if qname and qname not in params:
                         params.append(qname)
+                    if qname:
                         param_sources.setdefault(qname, "url_query")
 
             inferred_params: List[str] = []

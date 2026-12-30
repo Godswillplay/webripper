@@ -25,9 +25,6 @@ DESTRUCTIVE_PATH_RE = re.compile(
 )
 
 
-def is_destructive_path(url_or_path: str) -> bool:
-    path = urlparse(url_or_path or "").path or (url_or_path or "")
-    return bool(DESTRUCTIVE_PATH_RE.search(path))
 
 # Param sources that describe real inputs. "json_response" keys are
 # response fields, not inputs, and must not be fuzzed as parameters.
@@ -47,9 +44,14 @@ _DESTRUCTIVE_PATH_RE = re.compile(
 
 
 def is_destructive_path(url_or_path: str) -> bool:
-    """True for logout/stop/delete-style session-ending actions."""
+    """True for logout/stop/delete actions and DB-init/reset routes.
+
+    Both classes mutate server/session state on a bare GET and must
+    never be replayed by discovery or interaction scanners.
+    """
     path = urlparse(url_or_path or "").path or (url_or_path or "")
-    return bool(_DESTRUCTIVE_PATH_RE.search(path))
+    return bool(DESTRUCTIVE_PATH_RE.search(path)
+                or _DESTRUCTIVE_PATH_RE.search(path))
 
 
 def _clean_str_list(value: Any) -> List[str]:

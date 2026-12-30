@@ -1023,6 +1023,13 @@ def run_universal_lanes(settings: Any,
                 data.get("network_infra") or data.get("net_infra") or {}
             ).to_scan_result()
         _run("network_infra", _network_infra_lane)
+    if data.get("detection_soc") or data.get("soc"):
+        def _detection_soc_lane() -> ScanResult:
+            from .detection_soc import analyze_detection_soc
+            return analyze_detection_soc(
+                data.get("detection_soc") or data.get("soc") or {}
+            ).to_scan_result()
+        _run("detection_soc", _detection_soc_lane)
     if data.get("cloud_ciem"):
         def _ciem_lane() -> ScanResult:
             from .cloud_ciem import analyze_cloud_ciem

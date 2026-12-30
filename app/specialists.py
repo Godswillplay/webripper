@@ -100,6 +100,7 @@ def _default_lanes() -> List[SpecialistLane]:
                        "cloud", "cloud_posture", "cloud_ciem",
                        "container_k8s", "container_image", "iac",
                        "crypto_tls", "network_ad", "network_infra",
+                       "detection_soc",
                        "supply_chain",
                        "database", "forensics", "iot_ot", "wireless",
                        "physical", "web3", "host_endpoint",

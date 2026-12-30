@@ -1143,6 +1143,21 @@ def _network_infra_expected():
     return tuple(
         ExpectedIssue(cid, check_ids=(cid,), tier_ceiling="simulated")
         for cid in CHECK_IDS)
+def _detection_soc_planted():
+    from app.detection_soc import analyze_detection_soc
+    from tests.test_wave5_detection_soc import _planted_structured
+    return lambda: _findings(
+        analyze_detection_soc(_planted_structured(), source="soc-planted.json"))
+def _detection_soc_clean():
+    from app.detection_soc import analyze_detection_soc
+    from tests.test_wave5_detection_soc import _clean_structured
+    return lambda: _findings(
+        analyze_detection_soc(_clean_structured(), source="soc-clean.json"))
+def _detection_soc_expected():
+    from app.detection_soc import CHECK_IDS
+    return tuple(
+        ExpectedIssue(cid, check_ids=(cid,), tier_ceiling="simulated")
+        for cid in CHECK_IDS)
 def _wave4_email_live_planted():
     def _run():
         from app.email_security import analyze_email_security_live
@@ -1514,6 +1529,8 @@ PLANTED: List[PlantedCase] = [
                 _wave2_expected("iac")),
     PlantedCase("network_infra", "scan+acl+segmentation+graph",
                 _network_infra_planted(), _network_infra_expected()),
+    PlantedCase("detection_soc", "coverage+quality+alert-tuning",
+                _detection_soc_planted(), _detection_soc_expected()),
     PlantedCase("cloud", "ciem-effective-permission-graph", _ciem_planted(), (
         ExpectedIssue("effective admin",
                       check_ids=("cloud_ciem.aws_effective_admin",),
@@ -1699,6 +1716,8 @@ CLEAN: List[CleanCase] = [
     CleanCase("iac", "terraform-hardened", _iac_clean()),
     CleanCase("network_infra", "segmented-default-deny",
               _network_infra_clean()),
+    CleanCase("detection_soc", "hardened-soc-program",
+              _detection_soc_clean()),
     CleanCase("cloud", "ciem-scoped-readonly", _ciem_clean()),
     CleanCase("container_k8s", "image-hardened", _image_clean()),
     CleanCase("sast_whitebox", "source-hardened", _sast_clean()),
@@ -2210,6 +2229,102 @@ def _wave4_privacy_traps():
 
 
 TRAPS.extend(_wave4_privacy_traps())
+
+
+def _wave5_detection_soc_traps():
+    from app.detection_soc import analyze_detection_soc
+    return [
+        TrapCase("detection_soc", "scoped-wildcard-prefix",
+                 lambda: _findings(analyze_detection_soc({
+                     "reference_date": "2026-12-30",
+                     "rules": [{
+                         "id": "trap-1",
+                         "title": "System32 Script Launch",
+                         "status": "stable",
+                         "level": "medium",
+                         "enabled": True,
+                         "author": "soc",
+                         "description": "Detects script launch from System32.",
+                         "date": "2026-10-01",
+                         "logsource": {"category": "process_creation",
+                                       "product": "windows"},
+                         "detection": {
+                             "selection": {
+                                 "Image|endswith": "C:\\Windows\\System32\\*.exe",
+                                 "CommandLine|contains": "downloadstring",
+                             },
+                             "filter_admin": {"User": "DOMAIN\\svc_patch"},
+                             "condition": "selection and not filter_admin",
+                         },
+                         "tags": ["attack.execution", "attack.t1059.001"],
+                         "falsepositives": ["Approved patch script"],
+                         "routing": "tier1-queue",
+                     }],
+                 }, source="trap-wc.json")),
+                 note="bounded prefix wildcard with specific filter"),
+        TrapCase("detection_soc", "scoped-future-suppression",
+                 lambda: _findings(analyze_detection_soc({
+                     "reference_date": "2026-12-30",
+                     "suppressions": [{
+                         "id": "sup-ok",
+                         "rule_id": "soc-099",
+                         "match": {"host": "build-01", "user": "ci-bot"},
+                         "reason": "CHG-888 approved build runner",
+                         "owner": "secops-lead",
+                         "expires_at": "2028-01-01",
+                     }],
+                 }, source="trap-sup.json")),
+                 note="scoped suppression with owner, reason and future expiry"),
+        TrapCase("detection_soc", "high-volume-true-positives",
+                 lambda: _findings(analyze_detection_soc({
+                     "reference_date": "2026-12-30",
+                     "alerts": [
+                         {
+                             "id": f"tp-{i}",
+                             "rule_id": "clean-tp",
+                             "severity": "high",
+                             "timestamp": f"2026-12-30T0{i % 9}:{(i * 7) % 60:02d}:00Z",
+                             "host": f"srv-{i}",
+                             "user": f"u-{i}",
+                             "status": "closed",
+                             "disposition": "false_positive" if i == 0 else "true_positive",
+                             "routing": "tier1-queue",
+                             "ticket": f"INC-{i}",
+                         }
+                         for i in range(10)
+                     ],
+                 }, source="trap-tp.json")),
+                 note="90% TP alerts must not trigger high FP rate"),
+        TrapCase("detection_soc", "simple-alternation-regex",
+                 lambda: _findings(analyze_detection_soc({
+                     "reference_date": "2026-12-30",
+                     "rules": [{
+                         "id": "trap-re",
+                         "title": "Safe Alternation Regex",
+                         "status": "stable",
+                         "level": "medium",
+                         "enabled": True,
+                         "author": "soc",
+                         "description": "Simple non-nested regex.",
+                         "date": "2026-10-01",
+                         "logsource": {"category": "process_creation",
+                                       "product": "linux"},
+                         "detection": {
+                             "selection": {
+                                 "CommandLine|re": r"\b(curl|wget)\s+https?://[a-z0-9.-]+",
+                             },
+                             "condition": "selection",
+                         },
+                         "tags": ["attack.command_and_control", "attack.t1105"],
+                         "falsepositives": ["Updates"],
+                         "routing": "tier1-queue",
+                     }],
+                 }, source="trap-re.json")),
+                 note="non-nested alternation regex is safe"),
+    ]
+
+
+TRAPS.extend(_wave5_detection_soc_traps())
 
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:

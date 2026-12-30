@@ -648,6 +648,45 @@ def correlate(report: Any) -> List[AttackChain]:
                         "harden the exposed internal service.",
         ))
 
+    # --- Cross-lane (Wave 5): detection_soc blind spot + high-risk exposure ---
+    det_blind = _by_check({"detection_soc.logsource_blind_spot",
+                           "detection_soc.attck_required_technique_uncovered",
+                           "detection_soc.suppression_overbroad",
+                           "detection_soc.alert_auto_close_risk",
+                           "detection_soc.rule_disabled_critical_coverage"})
+    exposed_high = _by_check({"network_infra.exposed_admin_service",
+                              "network_infra.exposed_database_service",
+                              "network_infra.segmentation_untrusted_to_data",
+                              "network_infra.segmentation_untrusted_to_mgmt",
+                              "database.public_bind",
+                              "cloud.s3_public_read",
+                              "host_endpoint.ssh_root_login"})
+    if det_blind is not None and exposed_high is not None:
+        chains.append(AttackChain(
+            name="Detection Blind Spot → Unmonitored Exposure Compromise",
+            severity=Severity.HIGH,
+            steps=[
+                AttackChainStep(
+                    description="Exposed or weakened attack surface: "
+                                f"{exposed_high.title}",
+                    finding=exposed_high,
+                    source=str(getattr(exposed_high, "category", "exposure")),
+                    command=""),
+                AttackChainStep(
+                    description="Detection/SOC blind spot masks exploitation: "
+                                f"{det_blind.title}",
+                    finding=det_blind, source="detection_soc", command=""),
+            ],
+            impact="An exposed surface paired with disabled telemetry, "
+                   "overbroad suppression, or missing high-risk detection "
+                   "coverage extends attacker dwell time and prevents timely "
+                   "SOC response.",
+            time_to_exploit="Silent persistence window until telemetry is restored",
+            remediation="Restore blind-spot log sources, remove overbroad "
+                        "suppressions, disable high/critical auto-close, and "
+                        "remediate the exposed service concurrently.",
+        ))
+
     # Deduplicate chains by name
     unique_chains: List[AttackChain] = []
     seen_names = set()

@@ -1123,9 +1123,9 @@ class VulnScanner(BaseScanner):
                 return Finding(
                     severity=Severity.CRITICAL,
                     category="vulns",
-                    title=f"SQLi: {target['param']} @ {urlparse(target['base_url']).path}",
+                    title=f"SQLi: {extra_meta.get('parameter') or target['param']} @ {urlparse(target['base_url']).path}",
                     description=f"SQL injection candidate via {desc_name} detection. "
-                                f"Parameter '{target['param']}' passes unsanitized input to SQL query.",
+                                f"Parameter '{extra_meta.get('parameter') or target['param']}' passes unsanitized input to SQL query.",
                     evidence=evidence,
                     url=url[:2000],
                     confidence="LIKELY",
@@ -1161,21 +1161,39 @@ class VulnScanner(BaseScanner):
                     benign_user = "wr_no_such_user_" + secrets.token_hex(4)
                     benign_pass = "WrWrong!" + secrets.token_hex(4)
 
+                    # Isolated session: the shared scanner jar is
+                    # being fuzzed concurrently by other targets; a
+                    # stray authenticated (or logged-out) session
+                    # would poison the denied baseline. Credential
+                    # differentials get their own cookie jar.
+                    auth_session = aiohttp.ClientSession(
+                        cookie_jar=aiohttp.CookieJar(unsafe=True),
+                        trace_configs=aiohttp_trace_configs(),
+                        timeout=aiohttp.ClientTimeout(
+                            total=min(self._settings.timeout, 10)),
+                        connector=lab_connector(),
+                        headers=self._build_headers(),
+                        max_line_size=131072, max_field_size=131072)
+
                     async def _auth_probe(value):
                         overrides = {}
                         if password_field:
                             overrides[password_field] = benign_pass
                         st, _h, bd, _u, final = \
                             await self._dispatch_probe_full(
-                                session, probe_target, value, proxy,
+                                auth_session, probe_target, value, proxy,
                                 allow_redirects=True,
                                 overrides=overrides)
                         return AuthResponse(st, final, bd)
 
-                    try:
-                        auth_baseline = await _auth_probe(benign_user)
-                    except (aiohttp.ClientError, asyncio.TimeoutError):
-                        auth_baseline = None
+                    auth_baseline = None
+                    for _attempt in (1, 2):
+                        try:
+                            auth_baseline = await _auth_probe(benign_user)
+                            break
+                        except (aiohttp.ClientError,
+                                asyncio.TimeoutError):
+                            auth_baseline = None
                     if auth_baseline is not None and \
                             auth_baseline.looks_denied():
                         for true_payload, false_payload in \
@@ -1210,7 +1228,9 @@ class VulnScanner(BaseScanner):
                                  "password_field": password_field,
                                  "parameter": identity_field},
                             ))
+                            await auth_session.close()
                             return
+                    await auth_session.close()
 
             # Test error-based SQLi (incl. UNION column-count oracle)
             status_oracle: Optional[Tuple[str, int, str]] = None

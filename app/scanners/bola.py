@@ -27,6 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, parse_qs, urlencode, urljoin, urlparse
 
 from .base import BaseScanner
+from .discovery import is_destructive_path
 from ..ledger import record_exchange
 from ..models import (
     Confidence,
@@ -2038,6 +2039,8 @@ class BOLAScanner(BaseScanner):
                 cand_u = urljoin(target_url, cand_u)
             if not self._is_url_in_scope(cand_u):
                 return
+            if is_destructive_path(cand_u):
+                return  # never replay logout/stop/delete actions
             raw_method = str(meta.get("method", "GET") or "GET").upper()
             cand_method = "GET" if raw_method in ("UNKNOWN", "ROUTE") else raw_method
             base_item: Dict[str, Any] = {"url": cand_u, "method": cand_method}

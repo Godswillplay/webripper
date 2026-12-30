@@ -9,6 +9,7 @@ otherwise discovered endpoints are never actually exercised.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List
 from urllib.parse import urljoin, urlparse
 
@@ -17,8 +18,22 @@ from urllib.parse import urljoin, urlparse
 INPUT_PARAM_SOURCES = frozenset({
     "form", "link_query", "url_query", "url_template", "inferred",
     "captured", "captured_request", "network_capture", "openapi",
-    "fetched", "probe", "js_request",
+    "fetched", "probe", "js_request", "js_form",
 })
+
+
+# Session-ending / destructive actions are never replayed by
+# interaction scanners: GETting /logout/ kills the operator session
+# for every later target, and stop/delete are state-changing.
+_DESTRUCTIVE_PATH_RE = re.compile(
+    r"(?:^|/)(?:logout|signout|sign-out|log-out|stop|delete|destroy|"
+    r"remove|terminate|shutdown)(?:[/_\-]|$)", re.IGNORECASE)
+
+
+def is_destructive_path(url_or_path: str) -> bool:
+    """True for logout/stop/delete-style session-ending actions."""
+    path = urlparse(url_or_path or "").path or (url_or_path or "")
+    return bool(_DESTRUCTIVE_PATH_RE.search(path))
 
 
 def _clean_str_list(value: Any) -> List[str]:
@@ -56,6 +71,8 @@ def iter_discovered(recon: Any, target_url: str = "") -> List[Dict[str, Any]]:
                 cand = urljoin(target_url, cand)
             parsed = urlparse(cand)
             if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                continue
+            if _DESTRUCTIVE_PATH_RE.search(parsed.path or ""):
                 continue
             param_sources = meta.get("param_sources")
             if not isinstance(param_sources, dict):

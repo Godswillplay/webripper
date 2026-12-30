@@ -152,6 +152,15 @@ _RE_JS_API_PATH = re.compile(
     r"""['"`]((?:/api/|/v[1-9]/|/graphql)[^'"`\s\\]+)['"`]""",
     re.I,
 )
+# Destructive/session-ending paths are never crawled or downloaded:
+# following /logout/ kills the operator session before authenticated
+# discovery (lab-start flows, seeded pages) can run, and GETting a
+# stop/delete action is state-changing by accident.
+_RE_DESTRUCTIVE_PATH = re.compile(
+    r"(?:^|/)(?:logout|signout|sign-out|log-out|stop|delete|destroy|"
+    r"remove|terminate|shutdown)(?:[/_\-]|$)",
+    re.IGNORECASE)
+
 _LAZY_ATTRS = (
     "data-src", "data-background", "data-lazy", "data-original",
     "data-lazy-src", "data-href", "data-url", "data-bg", "data-poster", "data-image",
@@ -1298,7 +1307,8 @@ class WebRipper:
                 if href_lower.startswith(("javascript:", "mailto:", "tel:", "callto:", "sms:", "blob:", "data:")):
                     continue
                 normalized = _normalize_url(href, base_url)
-                if normalized:
+                if normalized and not _RE_DESTRUCTIVE_PATH.search(
+                        urlparse(normalized).path or ""):
                     links.add(normalized)
         except Exception:
             pass
@@ -2436,6 +2446,8 @@ class WebRipper:
             return
         normalized = _normalize_url(raw_url, base)
         if normalized:
+            if _RE_DESTRUCTIVE_PATH.search(urlparse(normalized).path or ""):
+                return
             if not self._settings.include_external and is_ad_or_tracker(normalized):
                 return
             self._discovered.add(normalized)

@@ -20,6 +20,7 @@ import aiohttp
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
+from .discovery import is_destructive_path
 from .endpoints import (
     _RE_API_PATH,
     _RE_AXIOS_METHOD,
@@ -164,6 +165,8 @@ class CORSScanner(BaseScanner):
             u = _resolve_candidate(raw_u)
             if not u or not self._is_url_in_scope(u):
                 return
+            if is_destructive_path(u):
+                return  # never replay logout/stop/delete actions
             nk = _norm_key(u)
             if nk in seen_norm:
                 return

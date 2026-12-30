@@ -6,6 +6,31 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 8 PyGoat lab flow: browser-less JS form execution model
+  (`app/scanners/js_forms.py`) joins HTML form/input inventory with
+  handler code -- mutated body objects, `FormData(form)`,
+  `URLSearchParams` appends, XHR `setRequestHeader` -- and records
+  the CSRF header name + literal parameter values on JS/wrapper
+  requests; lab-manager start flows are executed (auth + CSRF
+  header, bounded 8) when discovery finds a start/launch endpoint,
+  the returned lab URL is scope-guarded (loopback / target host /
+  subdomain only; unrelated public and metadata hosts never
+  followed), and the lab origin is crawled bounded (16 pages) so
+  its forms/JS inputs become vuln targets tagged `via_lab_start`
+  (exact lab netlocs only join vuln scope); destructive manager
+  actions (stop/delete/logout) are never executed by discovery;
+  POST probes refresh rotating hidden CSRF tokens from the form
+  page and send the cookie-matching CSRF header (scanner and
+  validators); new command/code-injection probe family (shell
+  separators + eval arithmetic canaries, hint-gated) with a
+  two-canary proof validator (`app/validation/cmdi.py`);
+  authenticated sessions are preserved end-to-end -- crawler,
+  discovery consumers, CORS/BOLA replay and vuln fuzzing never
+  follow logout/stop/delete actions (previously the crawl killed
+  the session before lab starts ran, 401); shell "Unterminated
+  quoted string" no longer matches the SQL error oracle (only the
+  PostgreSQL phrasing). No new flags or catalog checks.
+
 - Wave 7 discovery round 2 (benchmark re-run gaps): LIKE-search SQLi
   with masked errors is caught by a control-gated error-status
   differential (quote breaker 5xx vs benign/escaped-quote/double-quote

@@ -33,7 +33,7 @@ _KNOWN_SQL_ERRORS = [
     "valid postgresql result",
     "invalid input syntax for type",
     "operator does not exist",
-    "unterminated quoted string",
+    "unterminated quoted string at or near",
     "sqlite3.operationalerror",
     "sqlite3.warning",
     "sqlite_error",

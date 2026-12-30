@@ -72,7 +72,7 @@ _SQLI_ERROR_PATTERNS = re.compile(
     r"|valid MySQL result|MySqlClient\.|Unknown column\s+'|Operand should contain \d+ column"
     r"|PostgreSQL.*ERROR|pg_query|pg_exec|syntax error at or near"
     r"|invalid input syntax for (?:type )?(?:integer|numeric|bigint|smallint|double|real|uuid|boolean)"
-    r"|operator does not exist:|unterminated quoted string|Npgsql\."
+    r"|operator does not exist:|unterminated quoted string at or near|Npgsql\."
     r"|Microsoft.*ODBC.*Driver|ODBC.*SQL Server"
     r"|ORA-\d{5}|Oracle.*Driver|PLS-\d{4}"
     r"|SQLite3?::|\[SQLITE_ERROR\]|SQLITE_ERROR:|unrecognized token"
@@ -171,7 +171,7 @@ class VulnScanner(BaseScanner):
 
     @property
     def description(self) -> str:
-        return "Active vulnerability testing (XSS, SQLi, SSRF, LFI, Open Redirect, SSTI, CRLF)"
+        return "Active vulnerability testing (XSS, SQLi, SSRF, LFI, Open Redirect, SSTI, CRLF, Command Injection)"
 
     def scan(self) -> ScanResult:
         start = time.time()
@@ -221,9 +221,27 @@ class VulnScanner(BaseScanner):
             p = urlparse(u)
             return p.scheme in ("http", "https") and bool(p.netloc)
 
+        # Lab origins returned by an in-scope lab-start flow (exact
+        # netlocs recorded by endpoint discovery) are in scope for
+        # driving lab inputs; nothing else cross-origin is.
+        lab_netlocs: Set[str] = set()
+        if self._recon and hasattr(self._recon, "scan_results"):
+            for _sr in self._recon.scan_results:
+                for _f in _sr.findings:
+                    _meta = _f.metadata if isinstance(
+                        getattr(_f, "metadata", None), dict) else {}
+                    if _meta.get("lab_origin"):
+                        lab_netlocs.add(
+                            urlparse(_meta["lab_origin"]).netloc.lower())
+                    if _meta.get("via_lab_start") and _meta.get("full_url"):
+                        lab_netlocs.add(
+                            urlparse(_meta["full_url"]).netloc.lower())
+
         def _is_in_scope(u: str) -> bool:
             if not _is_valid_http_url(u):
                 return False
+            if urlparse(u).netloc.lower() in lab_netlocs:
+                return True
             if getattr(self._settings, "include_external", False):
                 return True
             target_url = self._get_target_url() or ""
@@ -253,8 +271,18 @@ class VulnScanner(BaseScanner):
 
         def _add_target(base_url: str, param: str, original: str, all_params: Dict[str, str],
                         source: str, method: str = "GET", content_type: str = "query",
-                        inferred: bool = False) -> None:
+                        inferred: bool = False, csrf_header: str = "",
+                        page_url: str = "") -> None:
             if not _is_valid_http_url(base_url) or not param:
+                return
+            # Never fuzz session-ending / destructive actions:
+            # probing /logout/?next= kills the operator session for
+            # every later seeded target and lab-start flow.
+            if re.search(
+                    r"(?:^|/)(?:logout|signout|sign-out|log-out|stop|"
+                    r"delete|destroy|remove|terminate|shutdown)"
+                    r"(?:[/_\-]|$)",
+                    urlparse(base_url).path or "", re.IGNORECASE):
                 return
             key = f"{method.upper()}:{content_type}:{base_url}|{param}"
             if key in seen:
@@ -272,6 +300,8 @@ class VulnScanner(BaseScanner):
                         "method": method.upper(),
                         "content_type": content_type,
                         "inferred": False,
+                        "csrf_header": csrf_header,
+                        "page_url": page_url,
                     })
                 return
             seen.add(key)
@@ -284,6 +314,8 @@ class VulnScanner(BaseScanner):
                 "method": method.upper(),
                 "content_type": content_type,
                 "inferred": bool(inferred),
+                "csrf_header": csrf_header,
+                "page_url": page_url,
             }
             if inferred:
                 inferred_targets.append(entry)
@@ -524,6 +556,9 @@ class VulnScanner(BaseScanner):
                                 f"{source_tag}_form",
                                 method=fa_method,
                                 content_type=fa_ctype,
+                                csrf_header=str(
+                                    meta.get("csrf_header", "") or ""),
+                                page_url=str(meta.get("page_url", "") or ""),
                             )
 
                     # Wire discovered link query parameters
@@ -565,18 +600,25 @@ class VulnScanner(BaseScanner):
                             if isinstance(p, str) and p.strip()
                             and param_sources.get(p, "") != "json_response"
                         ]
-                        all_p = {p: "test" for p in clean_names}
+                        param_values = meta.get("param_values") or {}
+                        if not isinstance(param_values, dict):
+                            param_values = {}
+                        all_p = {p: str(param_values.get(p, "test"))
+                                 for p in clean_names}
                         for param_name in clean_names:
                             is_inf = param_name in inferred_set
                             _add_target(
                                 full_base,
                                 param_name,
-                                "test",
+                                all_p[param_name],
                                 all_p,
                                 "inferred" if is_inf else source_tag,
                                 method=req_method,
                                 content_type=req_ctype,
                                 inferred=is_inf,
+                                csrf_header=str(
+                                    meta.get("csrf_header", "") or ""),
+                                page_url=str(meta.get("page_url", "") or ""),
                             )
                     elif inferred_set:
                         all_p = {p: "test" for p in sorted(inferred_set)}
@@ -631,6 +673,7 @@ class VulnScanner(BaseScanner):
                     await self._test_redirect(session, None, target, proxy)
                     await self._test_ssti(session, None, target, proxy, baseline_cache=baseline_cache)
                     await self._test_crlf(session, None, target, proxy, baseline_cache=baseline_cache)
+                    await self._test_command_injection(session, None, target, proxy, baseline_cache=baseline_cache)
 
             if delay > 0 or len(targets) <= 1:
                 for i, target in enumerate(targets):
@@ -640,6 +683,69 @@ class VulnScanner(BaseScanner):
                     *(_run_target(i, target) for i, target in enumerate(targets)),
                     return_exceptions=True,
                 )
+
+    _CSRF_FIELD_HINTS = ("csrf", "xsrf", "__requestverificationtoken",
+                         "authenticity_token")
+
+    async def _csrf_context(self, session, target, proxy):
+        """Fresh CSRF field values + cookie token for a POST target.
+
+        Django-style labs rotate/mask the hidden token and require
+        the X-CSRFToken header to match the csrftoken cookie; a
+        token captured at crawl time (or no header at all) makes
+        every POST probe 403 and the lab input is never driven.
+        Re-GET the form page once per target page and reuse.
+        """
+        all_params = target.get("all_params") or {}
+        csrf_fields = [k for k in all_params
+                       if any(h in k.lower()
+                              for h in self._CSRF_FIELD_HINTS)]
+        csrf_header = target.get("csrf_header") or ""
+        if not csrf_fields and not csrf_header:
+            return {}, ""
+        cache = getattr(self, "_csrf_cache", None)
+        if cache is None:
+            cache = self._csrf_cache = {}
+        page_url = target.get("page_url") or target["base_url"]
+        if page_url in cache:
+            return cache[page_url]
+        field_values: Dict[str, str] = {}
+        cookie_token = ""
+        # Token already in the operator cookie (JS getCookie shape):
+        # enough for header-only flows without a refresh fetch.
+        settings_cookie = "; ".join(filter(None, [
+            getattr(self._settings, "custom_cookies", "") or "",
+            getattr(self._settings, "auth_cookie", "") or ""]))
+        for part in settings_cookie.split(";"):
+            part = part.strip()
+            if part.startswith(("csrftoken=", "csrf_token=", "_csrf=")):
+                cookie_token = part.split("=", 1)[1]
+        if csrf_fields:
+            try:
+                async with session.get(
+                        page_url, allow_redirects=True,
+                        proxy=proxy) as resp:
+                    body = await resp.text(errors="ignore")
+                    for raw_cookie in resp.headers.getall(
+                            "Set-Cookie", []):
+                        m = re.match(
+                            r"\s*(csrftoken|csrf_token|_csrf)=([^;]+)",
+                            raw_cookie)
+                        if m:
+                            cookie_token = m.group(2)
+                    for field in csrf_fields:
+                        m = re.search(
+                            r'name=["\']' + re.escape(field) +
+                            r'["\'][^>]*value=["\']([^"\']*)["\']', body) \
+                            or re.search(
+                                r'value=["\']([^"\']*)["\'][^>]*name=["\']'
+                                + re.escape(field) + r'["\']', body)
+                        if m:
+                            field_values[field] = m.group(1)
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                pass
+        cache[page_url] = (field_values, cookie_token)
+        return cache[page_url]
 
     async def _dispatch_target_probe(
         self,
@@ -660,12 +766,37 @@ class VulnScanner(BaseScanner):
         all_params = dict(target.get("all_params") or {})
         all_params[target["param"]] = payload
 
+        req_headers: Dict[str, str] = {}
+        if method == "POST":
+            field_values, cookie_token = await self._csrf_context(
+                session, target, proxy)
+            for field, value in field_values.items():
+                if field != target["param"]:
+                    all_params[field] = value
+            header_name = target.get("csrf_header") or (
+                "X-CSRFToken" if cookie_token else "")
+            token = cookie_token or next(
+                iter(field_values.values()), "")
+            if header_name and token:
+                req_headers[header_name] = token
+            if cookie_token:
+                # Keep the Cookie header in sync with a refreshed
+                # csrftoken so header==cookie checks pass.
+                base_cookie = "; ".join(filter(None, [
+                    getattr(self._settings, "custom_cookies", "") or "",
+                    getattr(self._settings, "auth_cookie", "") or ""]))
+                parts = [p.strip() for p in base_cookie.split(";")
+                         if p.strip() and not p.strip().startswith(
+                             ("csrftoken=", "csrf_token=", "_csrf="))]
+                parts.append(f"csrftoken={cookie_token}")
+                req_headers["Cookie"] = "; ".join(parts)
+
         if method == "POST":
             effective_url = base_url
             if content_type == "json":
-                cm = session.post(base_url, json=all_params, allow_redirects=allow_redirects, proxy=proxy)
+                cm = session.post(base_url, json=all_params, headers=req_headers or None, allow_redirects=allow_redirects, proxy=proxy)
             else:
-                cm = session.post(base_url, data=all_params, allow_redirects=allow_redirects, proxy=proxy)
+                cm = session.post(base_url, data=all_params, headers=req_headers or None, allow_redirects=allow_redirects, proxy=proxy)
         else:
             effective_url = _inject_param(base_url, target.get("all_params") or {}, target["param"], payload)
             cm = session.get(effective_url, allow_redirects=allow_redirects, proxy=proxy)
@@ -1528,6 +1659,121 @@ class VulnScanner(BaseScanner):
                         "owasp": "A03:2021 Injection",
                     },
                 ))
+
+        if sem is not None:
+            async with sem:
+                await _body()
+        else:
+            await _body()
+
+    # ------------------------------------------------------------------
+    # Command / Code Injection Testing
+    # ------------------------------------------------------------------
+
+    _CMDI_PARAM_HINTS = (
+        "cmd", "command", "exec", "shell", "domain", "host", "hostname",
+        "ip", "ping", "lookup", "nslookup", "dig", "val", "expression",
+        "expr", "calc", "calculate", "input", "query", "search", "q",
+        "name", "target", "address", "url", "file", "path",
+    )
+    _CMDI_PATH_HINTS = (
+        "cmd", "command", "exec", "shell", "ping", "lookup", "nslookup",
+        "dig", "eval", "calc", "lab",
+    )
+
+    @staticmethod
+    def _cmdi_payloads(original: str, tok: str, a: int, b: int):
+        """(style, payload, expected) canaries; product never literal."""
+        base = original if original and len(original) <= 64 \
+            and not any(c in original for c in ";|&$`'\"<>") else "127.0.0.1"
+        expected = f"wrcmd{tok}{a * b}"
+        echo = f"echo wrcmd{tok}$(( {a} * {b} ))"
+        return [
+            ("shell", f"{base}; {echo}", expected),
+            ("shell", f"{base} && {echo}", expected),
+            ("shell", f"{base} | {echo}", expected),
+            ("shell", f"$({echo})", expected),
+            ("shell", f"`{echo}`", expected),
+            ("shell", f"{base}\n{echo}", expected),
+            ("eval", f"'wrcmd{tok}'+str({a}*{b})", expected),
+            ("eval", f"'wrcmd{tok}'+({a}*{b})", expected),
+        ]
+
+    async def _test_command_injection(self, session, sem, target, proxy,
+                                      baseline_cache=None) -> None:
+        """Shell/eval injection via randomized arithmetic canaries.
+
+        Utility lab inputs (domain lookup -> shell, expression ->
+        eval) were never probed at all: no payload family existed.
+        Candidate only; the validator replays a second canary.
+        """
+        param_lower = target["param"].lower()
+        path_lower = urlparse(target["base_url"]).path.lower()
+        if not (any(h == param_lower or h in param_lower
+                    for h in self._CMDI_PARAM_HINTS)
+                or any(h in path_lower for h in self._CMDI_PATH_HINTS)):
+            return
+
+        async def _body() -> None:
+            try:
+                _, _, baseline_body, _ = await self._get_baseline(
+                    session, target, proxy, baseline_cache=baseline_cache)
+            except Exception:
+                baseline_body = ""
+            tok = secrets.token_hex(3)
+            a = secrets.randbelow(700) + 300
+            b = secrets.randbelow(700) + 300
+            for style, payload, expected in self._cmdi_payloads(
+                    target.get("original", "") or "", tok, a, b):
+                if expected in baseline_body:
+                    return
+                try:
+                    status, _, body, url = \
+                        await self._dispatch_target_probe(
+                            session, target, payload, proxy,
+                            allow_redirects=True)
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    continue
+                if status == 0:
+                    continue
+                if expected in body.replace(payload, ""):
+                    self._add_finding(Finding(
+                        severity=Severity.CRITICAL,
+                        category="vulns",
+                        title=(f"Command Injection: {target['param']} @ "
+                               f"{urlparse(target['base_url']).path}"),
+                        description=(
+                            f"Command/code injection candidate in "
+                            f"parameter '{target['param']}'. A randomized "
+                            f"{style} arithmetic canary evaluated "
+                            f"server-side to its wrapped product; "
+                            f"proof-based validation confirms with a "
+                            f"second round."),
+                        evidence=f"Payload: {payload} -> {expected}",
+                        url=url[:2000],
+                        confidence="LIKELY",
+                        remediation=(
+                            "Never pass user input to a shell or eval. "
+                            "Use argument-array APIs with an allowlist "
+                            "for utility inputs (host/domain/expression)."),
+                        metadata={
+                            "vuln_type": "Command Injection",
+                            "parameter": target["param"],
+                            "payload": payload,
+                            "original": target.get("original", ""),
+                            "all_params": dict(
+                                target.get("all_params") or {}),
+                            "content_type": target.get(
+                                "content_type", "query"),
+                            "method": target.get("method", "GET"),
+                            "cmdi_style": style,
+                            "csrf_header": target.get("csrf_header", ""),
+                            "page_url": target.get("page_url", ""),
+                            "cwe": "CWE-78",
+                            "owasp": "A03:2021 Injection",
+                        },
+                    ))
+                    return
 
         if sem is not None:
             async with sem:

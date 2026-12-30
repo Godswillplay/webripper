@@ -198,6 +198,17 @@ class BaseValidator:
             else:
                 _set_ci(req_headers, "Authorization", f"Bearer {auth_token}")
 
+        # Django-style CSRF: JS sends X-CSRFToken read from the
+        # csrftoken cookie; replaying a POST without it 403s before
+        # the lab handler runs. Explicit headers still override below.
+        cookie_header = _get_ci(req_headers, "cookie") or ""
+        for part in cookie_header.split(";"):
+            part = part.strip()
+            if part.startswith(("csrftoken=", "csrf_token=", "_csrf=")):
+                if _get_ci(req_headers, "x-csrftoken") is None:
+                    req_headers["X-CSRFToken"] = part.split("=", 1)[1]
+                break
+
         # Explicit per-request headers override settings defaults (case-insensitively)
         if extra_headers:
             for k, v in extra_headers.items():

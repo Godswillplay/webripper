@@ -1106,6 +1106,36 @@ def _js_body_params(
     return [], ""
 
 
+_JS_CSRF_HEADER = re.compile(
+    r"['\"](X-CSRFToken|X-CSRF-Token|X-XSRF-TOKEN|X-XSRFToken|CSRF-Token)['\"]",
+    re.IGNORECASE)
+
+
+def _js_csrf_header(entries: Dict[str, str]) -> str:
+    """CSRF header name declared in a JS options/headers object."""
+    headers_expr = entries.get("headers", "") or ""
+    if headers_expr.strip().startswith("{"):
+        block, _ = _js_balanced(headers_expr.strip(), 0)
+        for key, val in _js_object_entries(block):
+            if "csrf" in key.lower() or "xsrf" in key.lower():
+                return key
+            if re.search(r"csrf|xsrf|getCookie", val, re.IGNORECASE) \
+                    and key.lower().startswith("x-"):
+                return key
+    m = _JS_CSRF_HEADER.search(headers_expr)
+    return m.group(1) if m else ""
+
+
+def _js_literal_values(block: str) -> Dict[str, str]:
+    """String-literal values from a JS object literal body."""
+    values: Dict[str, str] = {}
+    for key, val in _js_object_entries(block):
+        m = re.match(r"^(['\"`])((?:(?!\1).)*)\1$", val.strip(), re.DOTALL)
+        if m and "${" not in m.group(2):
+            values[key] = m.group(2)
+    return values
+
+
 def extract_js_requests(content: str) -> List[Dict[str, Any]]:
     """Extract JS-constructed requests: [{url, method, params, content_type}].
 
@@ -1133,7 +1163,9 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
 
     results: List[Dict[str, Any]] = []
 
-    def _emit(url_expr: str, method: str, params: List[str], ctype: str) -> None:
+    def _emit(url_expr: str, method: str, params: List[str], ctype: str,
+              csrf_header: str = "",
+              param_values: Optional[Dict[str, str]] = None) -> None:
         url = _js_url_from_expr(url_expr)
         if url.endswith("?{params}") or url.endswith("&{params}"):
             url = ""  # params ride in a URLSearchParams variable; resolve below
@@ -1153,6 +1185,8 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
         results.append({
             "url": url, "method": (method or "GET").upper(),
             "params": list(params)[:25], "content_type": ctype,
+            "csrf_header": csrf_header,
+            "param_values": dict(param_values or {}),
         })
 
     for m in list(_JS_CALL_START.finditer(content))[:400]:
@@ -1166,6 +1200,8 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
         method = verb_m.group(1).upper() if verb_m else "GET"
         params: List[str] = []
         ctype = ""
+        csrf_header = ""
+        param_values: Dict[str, str] = {}
 
         if callee.endswith(".ajax"):
             # $.ajax({url, method/type, data, contentType})
@@ -1187,7 +1223,9 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
             ct_val = entries.get("contentType", "")
             if "json" in ct_val.lower():
                 ctype = "json"
-            _emit(url_expr, method, params, ctype or ("query" if method == "GET" else "form"))
+            _emit(url_expr, method, params,
+                  ctype or ("query" if method == "GET" else "form"),
+                  csrf_header=_js_csrf_header(entries))
             continue
 
         url_expr = args[0]
@@ -1216,6 +1254,14 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
                 headers_expr = entries.get("headers", "")
                 if "application/json" in headers_expr.lower() and params:
                     ctype = "json"
+                csrf_header = _js_csrf_header(entries)
+                body_expr = entries.get("body", "") or entries.get("data", "")
+                bm = re.search(r"JSON\s*\.\s*stringify\s*\(\s*\{",
+                               body_expr)
+                if bm:
+                    bblock, _ = _js_balanced(
+                        body_expr, body_expr.index("{", bm.start()))
+                    param_values = _js_literal_values(bblock)
                 if "url" in entries and not _js_url_from_expr(url_expr):
                     url_expr = entries["url"]
             elif second:
@@ -1243,12 +1289,14 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
                 elif method != "GET":
                     params = _js_param_keys(block)
                     ctype = "json"
+                    param_values = _js_literal_values(block)
             elif second:
                 params, ctype = _js_body_params(
                     second, formdata_vars, urlparams_vars)
         if method == "GET" and not ctype:
             ctype = "query"
-        _emit(url_expr, method, params, ctype)
+        _emit(url_expr, method, params, ctype, csrf_header=csrf_header,
+              param_values=param_values)
 
     # XHR: open(method, url) ... send(body)
     for m in list(_JS_XHR_OPEN.finditer(content))[:100]:
@@ -1268,7 +1316,9 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
             if s_args.strip():
                 params, ctype = _js_body_params(
                     s_args.strip(), formdata_vars, urlparams_vars)
-        _emit(args[1], method, params, ctype)
+        csrf_m = _JS_CSRF_HEADER.search(content[end:end + 1600])
+        _emit(args[1], method, params, ctype,
+              csrf_header=csrf_m.group(1) if csrf_m else "")
 
     return results[:400]
 
@@ -1332,8 +1382,10 @@ def _wrapper_request_shape(body: str, params: List[str]) -> Optional[Dict[str, A
                         break
             if "application/json" in entries.get("headers", "").lower():
                 ctype = "json"
+            csrf_header = _js_csrf_header(entries)
         shape = _wrapper_shape(url_expr, params, method, ctype,
-                               data_idx, body_params)
+                               data_idx, body_params,
+                               csrf_header=locals().get("csrf_header", ""))
         if shape:
             return shape
     # $.ajax({url: expr, type/method, data: expr, contentType})
@@ -1420,7 +1472,8 @@ def _wrapper_request_shape(body: str, params: List[str]) -> Optional[Dict[str, A
 
 def _wrapper_shape(url_expr: str, params: List[str], method: str,
                    ctype: str, data_idx: int,
-                   body_params: List[str]) -> Optional[Dict[str, Any]]:
+                   body_params: List[str],
+                   csrf_header: str = "") -> Optional[Dict[str, Any]]:
     """Classify a wrapper's URL expression; None if not a wrapper."""
     url_expr = (url_expr or "").strip()
     url_template = _js_url_from_expr(url_expr)
@@ -1450,7 +1503,7 @@ def _wrapper_shape(url_expr: str, params: List[str], method: str,
         "url_template": url_template,
         "url_from_dataset": url_from_dataset,
         "data_idx": data_idx, "body_params": list(body_params),
-        "params": list(params),
+        "params": list(params), "csrf_header": csrf_header,
     }
 
 
@@ -1539,6 +1592,7 @@ def extract_wrapper_calls(
             if not url or url.startswith("{"):
                 continue
             params: List[str] = list(shape.get("body_params") or [])
+            param_values: Dict[str, str] = {}
             if 0 <= data_idx < len(args):
                 arg = args[data_idx].strip()
                 if arg.startswith("{"):
@@ -1546,18 +1600,99 @@ def extract_wrapper_calls(
                     for k in _js_param_keys(block):
                         if k not in params:
                             params.append(k)
+                    param_values = _js_literal_values(block)
                 else:
                     bp, _bc = _js_body_params(arg, {}, {})
                     for k in bp:
                         if k not in params:
                             params.append(k)
+                    lit = re.match(
+                        r"^(['\"`])((?:(?!\1).)*)\1$", arg, re.DOTALL)
+                    if lit and len(params) == 1:
+                        # launchLabPost('echo_lab') -> {lab: 'echo_lab'}
+                        param_values = {params[0]: lit.group(2)}
             results.append({
                 "url": url, "method": shape.get("method", "GET"),
                 "params": params[:25],
                 "content_type": shape.get("content_type", ""),
+                "csrf_header": shape.get("csrf_header", ""),
+                "param_values": param_values,
             })
     return results[:200]
 
+
+
+# ---------------------------------------------------------------------------
+# Lab-manager start flows
+#
+# Theory/lab pages launch a separate lab origin through JS:
+# onclick launchLab('xss_lab') -> external manager script
+# fetch(`/challenge/start-lab/${name}/`) -> JSON {status, url} ->
+# window.open(url). The vulnerable inputs live on that returned
+# origin (often a subdomain or another loopback port), so recording
+# the start endpoint is not enough: the flow must be executed with
+# the operator's auth/CSRF and the lab surface crawled bounded.
+# ---------------------------------------------------------------------------
+
+_LAB_START_PATH_RE = re.compile(
+    r"(?:start|launch|provision|create|open)[\-_/]?"
+    r"(?:lab|labs|session|workspace|instance|environment|challenge)"
+    r"|(?:lab|labs|session|workspace|instance|environment)"
+    r"[\-_/](?:start|launch|provision|create|open)",
+    re.IGNORECASE)
+_DESTRUCTIVE_PATH_RE = re.compile(
+    r"(?:stop|delete|destroy|remove|terminate|logout|signout|shutdown)"
+    r"(?:[\-_/]|$)|[\-_/](?:stop|delete|destroy|remove|terminate)"
+    r"(?:[\-_/]|$)",
+    re.IGNORECASE)
+_MAX_LAB_STARTS = 8
+_MAX_LAB_PAGES = 16
+_LAB_URL_FIELDS = ("url", "lab_url", "labUrl", "redirect_url",
+                   "redirect", "location", "href", "open_url")
+
+
+def _lab_url_allowed(url: str, target_url: str) -> bool:
+    """Scope guard for a server-returned lab URL.
+
+    Only loopback, the target host itself (any port), or a subdomain
+    of the target host may be followed. A start endpoint returning
+    an unrelated public host or a cloud-metadata address is not a
+    lab flow we execute -- following it would turn discovery into
+    an SSRF/open-redirect amplifier.
+    """
+    parsed = urlparse(url or "")
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in ("169.254.169.254", "metadata.google.internal") or \
+            host.startswith("169.254."):
+        return False
+    if host == "localhost" or host.endswith(".localhost") or \
+            host == "::1" or host.startswith("127."):
+        return True
+    target_host = (urlparse(target_url or "").hostname or "").lower()
+    if not target_host:
+        return False
+    return host == target_host or host.endswith("." + target_host)
+
+
+def _extract_lab_url(payload: Any) -> str:
+    """Lab URL from a start-flow JSON payload (shallow, bounded)."""
+    if isinstance(payload, dict):
+        for field in _LAB_URL_FIELDS:
+            val = payload.get(field)
+            if isinstance(val, str) and val.startswith(("http://", "https://", "/")):
+                return val
+        for val in payload.values():
+            if isinstance(val, dict):
+                found = _extract_lab_url(val)
+                if found:
+                    return found
+    return ""
 
 # ---------------------------------------------------------------------------
 # Scanner
@@ -1578,6 +1713,10 @@ class EndpointScanner(BaseScanner):
         super().__init__(rip_report, settings, progress_callback=progress_callback, recon=recon)
         self._probe_common_paths_enabled = bool(probe_common_paths)
         self._fetch_discovered_enabled = bool(fetch_discovered)
+        # Origins returned by an in-scope lab-start flow and validated
+        # by _lab_url_allowed; exact netlocs only.
+        self._lab_origins: Set[str] = set()
+        self._script_texts: List[str] = []
 
     def _effective_delay(self) -> float:
         """Return configured delay or rate_limit_delay in seconds."""
@@ -1673,6 +1812,8 @@ class EndpointScanner(BaseScanner):
         if any(tp in netloc for tp in _THIRD_PARTY_DOMAINS):
             return False
         if getattr(self._settings, "include_external", False):
+            return True
+        if netloc in getattr(self, "_lab_origins", set()):
             return True
         target = getattr(self._settings, "url", "") or ""
         if not target:
@@ -1903,6 +2044,8 @@ class EndpointScanner(BaseScanner):
                 params=params or None,
                 param_source="js_request" if params else "",
                 content_type=req["content_type"],
+                csrf_header=req.get("csrf_header", ""),
+                param_values=req.get("param_values") or None,
             )
 
     def _extract_from_html_content(
@@ -2022,6 +2165,44 @@ class EndpointScanner(BaseScanner):
                         param_source="form",
                         forms=[form_entry],
                     )
+
+            # 2b. JS-driven forms: onsubmit/onclick handlers building
+            # bodies from input ids / FormData(form) / mutated objects,
+            # with CSRF headers read from cookies. Plain form
+            # extraction sees none of these parameters.
+            try:
+                from .js_forms import extract_js_form_requests
+                js_reqs = extract_js_form_requests(
+                    html_content,
+                    list(getattr(self, "_script_texts", []) or []),
+                    effective_base)
+            except Exception:
+                js_reqs = []
+            for req in js_reqs:
+                resolved = urljoin(effective_base, req["url"]) \
+                    if effective_base else req["url"]
+                if not self._is_in_scope_url(resolved):
+                    continue
+                parsed_r = urlparse(resolved)
+                target_netloc_local = (
+                    urlparse(getattr(self._settings, "url", "") or "")
+                    .netloc or "").lower()
+                if parsed_r.netloc and target_netloc_local and \
+                        parsed_r.netloc.lower() != target_netloc_local:
+                    path_key = resolved
+                else:
+                    path_key = parsed_r.path or "/"
+                record_fn(
+                    path_key, source,
+                    method=req["method"],
+                    full_url=resolved,
+                    params=req["params"] or None,
+                    param_source="js_form" if req["params"] else "",
+                    content_type=req["content_type"],
+                    csrf_header=req.get("csrf_header", ""),
+                    param_values=req.get("param_values") or None,
+                    page_url=effective_base,
+                )
 
             # 3. Same-origin <a href="...?k=v"> link query parameters
             link_entries = extract_link_query_params(
@@ -2619,6 +2800,244 @@ class EndpointScanner(BaseScanner):
                     wrappers.update(extract_js_wrappers(text))
         return wrappers, fetched
 
+    def _execute_lab_starts(self, endpoints, record_fn, graphql_ops,
+                            base_urls, wrappers) -> Set[str]:
+        """Execute discovered lab-start flows; crawl returned lab origins."""
+        candidates = []
+        for key, info in endpoints.items():
+            full_u = info.get("full_url", "") or ""
+            if not full_u.startswith(("http://", "https://")):
+                continue
+            path = urlparse(full_u).path or ""
+            if not _LAB_START_PATH_RE.search(path):
+                continue
+            if _DESTRUCTIVE_PATH_RE.search(path):
+                continue
+            if "{" in path or "}" in path:
+                continue  # unsubstituted template, no concrete lab name
+            methods = [m for m in sorted(info.get("methods") or [])
+                       if m in ("GET", "POST")]
+            if not methods:
+                methods = ["GET"]
+            # Prefer the method the JS actually used; POST starts carry
+            # literal params (lab name) + CSRF header from the wrapper.
+            method = "POST" if "POST" in methods and (
+                info.get("param_values") or info.get("csrf_header")) \
+                else methods[0]
+            if any(c[1] == full_u and c[2] == method for c in candidates):
+                continue
+            candidates.append((key, full_u, method, info))
+            if len(candidates) >= _MAX_LAB_STARTS:
+                break
+        if not candidates:
+            return set()
+        return self._run_coro_sync(self._execute_lab_starts_async(
+            candidates, record_fn, graphql_ops, base_urls, wrappers))
+
+    def _csrf_headers_for(self, info) -> Dict[str, str]:
+        """CSRF header from the csrftoken cookie, as the JS would send."""
+        headers = self._build_headers()
+        cookie = headers.get("Cookie", "") or ""
+        token = ""
+        for part in cookie.split(";"):
+            part = part.strip()
+            if part.startswith(("csrftoken=", "csrf_token=", "_csrf=")):
+                token = part.split("=", 1)[1]
+                break
+        if not token:
+            return {}
+        return {info.get("csrf_header") or "X-CSRFToken": token}
+
+    async def _execute_lab_starts_async(self, candidates, record_fn,
+                                        graphql_ops, base_urls,
+                                        wrappers) -> Set[str]:
+        import aiohttp
+
+        executed: Set[str] = set()
+        target_url = getattr(self._settings, "url", "") or ""
+        timeout_val = min(
+            float(getattr(self._settings, "timeout", 10) or 10), 15.0)
+        timeout = aiohttp.ClientTimeout(total=timeout_val)
+        connector = aiohttp.TCPConnector(ssl=False)
+        base_headers = self._build_headers()
+        proxy = self._get_proxy()
+        delay = self._effective_delay()
+
+        async with aiohttp.ClientSession(
+                trace_configs=aiohttp_trace_configs(),
+                timeout=timeout, connector=connector,
+                headers=base_headers,
+                max_line_size=131072, max_field_size=131072) as session:
+            for key, full_u, method, info in candidates:
+                executed.add(full_u.split("#", 1)[0])
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                req_headers = dict(self._csrf_headers_for(info))
+                params = list(info.get("params") or [])
+                values = dict(info.get("param_values") or {})
+                body = {p: values.get(p, "test") for p in params}
+                ctype = (info.get("content_types") or {}).get(method, "")
+                lab_url = ""
+                status = 0
+                try:
+                    if method == "POST":
+                        if ctype == "json" or values:
+                            cm = session.post(
+                                full_u, json=body, headers=req_headers,
+                                allow_redirects=False, proxy=proxy)
+                        else:
+                            cm = session.post(
+                                full_u, data=body, headers=req_headers,
+                                allow_redirects=False, proxy=proxy)
+                    else:
+                        cm = session.get(
+                            full_u, headers=req_headers,
+                            allow_redirects=False, proxy=proxy)
+                    async with cm as resp:
+                        status = resp.status
+                        raw = await resp.content.read(262_144)
+                        location = resp.headers.get("Location", "") or ""
+                        if location:
+                            lab_url = urljoin(full_u, location)
+                        if not lab_url and raw:
+                            try:
+                                payload = json.loads(
+                                    raw.decode("utf-8", errors="ignore"))
+                            except (json.JSONDecodeError, ValueError):
+                                payload = None
+                            found = _extract_lab_url(payload)
+                            if found:
+                                lab_url = urljoin(full_u, found)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    continue
+                if status:
+                    info["lab_status"] = status
+                if not lab_url or status >= 400:
+                    if status:
+                        self._log(
+                            f"Lab start {method} {urlparse(full_u).path} "
+                            f"-> HTTP {status} (no lab URL followed)")
+                    continue
+                if not _lab_url_allowed(lab_url, target_url):
+                    self._log(
+                        f"Lab start returned out-of-scope URL, not "
+                        f"followed: {lab_url[:120]}")
+                    continue
+                parsed_lab = urlparse(lab_url)
+                lab_origin = f"{parsed_lab.scheme}://{parsed_lab.netloc}"
+                info["lab_url"] = lab_url
+                info["lab_origin"] = lab_origin
+                self._lab_origins.add(parsed_lab.netloc.lower())
+                self._log(
+                    f"Lab start {method} {urlparse(full_u).path} -> "
+                    f"{lab_url} (crawling lab surface bounded)")
+                await self._crawl_lab_origin(
+                    session, lab_url, record_fn, graphql_ops, base_urls,
+                    wrappers, proxy)
+        return executed
+
+    async def _crawl_lab_origin(self, session, lab_url, record_fn,
+                                graphql_ops, base_urls, wrappers,
+                                proxy) -> None:
+        """Bounded BFS of a lab origin: pages, forms, JS requests."""
+        import aiohttp
+
+        parsed_root = urlparse(lab_url)
+        lab_netloc = parsed_root.netloc.lower()
+        target_netloc = (urlparse(
+            getattr(self._settings, "url", "") or "").netloc or "").lower()
+        delay = self._effective_delay()
+
+        def lab_record(key, source, **kw):
+            # Cross-origin lab endpoints keep their full URL as key so
+            # they never collide with manager-origin paths.
+            full = kw.get("full_url") or ""
+            if not full and key.startswith("/"):
+                full = f"{parsed_root.scheme}://{parsed_root.netloc}{key}"
+                kw["full_url"] = full
+            if full and urlparse(full).netloc.lower() == lab_netloc \
+                    and lab_netloc != target_netloc \
+                    and not key.startswith(("http://", "https://")):
+                key = full
+            kw["via_lab_start"] = True
+            record_fn(key, source, **kw)
+
+        queue: List[str] = [lab_url]
+        seen: Set[str] = set()
+        script_budget = 4
+        while queue and len(seen) < _MAX_LAB_PAGES:
+            page_url = queue.pop(0)
+            norm = page_url.split("#", 1)[0]
+            if norm in seen:
+                continue
+            seen.add(norm)
+            if _DESTRUCTIVE_PATH_RE.search(urlparse(norm).path or ""):
+                continue
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                async with session.get(
+                        norm, allow_redirects=True, proxy=proxy) as resp:
+                    if resp.status != 200:
+                        continue
+                    final_url = str(resp.url)
+                    if urlparse(final_url).netloc.lower() != lab_netloc:
+                        continue
+                    ct = (resp.headers.get("Content-Type", "") or "").lower()
+                    raw = await resp.content.read(1_000_000)
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                continue
+            text = raw.decode("utf-8", errors="ignore")
+            if "javascript" in ct or norm.split("?")[0].endswith(
+                    (".js", ".mjs")):
+                self._extract_from_js_text(
+                    text, "lab:start", lab_record, graphql_ops, base_urls,
+                    wrappers)
+                continue
+            if "html" not in ct and "<html" not in text[:2000].lower() \
+                    and "<form" not in text.lower():
+                continue
+            self._extract_from_html_content(
+                text, final_url, "lab:start", lab_netloc, lab_record,
+                graphql_ops, base_urls, wrappers)
+            # Queue same-lab navigation: links, JS location assignments,
+            # form actions (GET renders the form page), script bundles.
+            next_urls: List[str] = []
+            for m in re.finditer(
+                    r"""(?:href|action)\s*=\s*['"]([^'"]+)['"]""", text):
+                next_urls.append(m.group(1))
+            for m in re.finditer(
+                    r"""(?:window\.)?location(?:\.href)?\s*=\s*['"]([^'"]+)['"]""",
+                    text):
+                next_urls.append(m.group(1))
+            for raw_next in next_urls:
+                if raw_next.startswith(("javascript:", "mailto:", "#",
+                                        "data:")):
+                    continue
+                resolved = urljoin(final_url, raw_next).split("#", 1)[0]
+                rp = urlparse(resolved)
+                if rp.netloc.lower() != lab_netloc:
+                    continue
+                if _DESTRUCTIVE_PATH_RE.search(rp.path or ""):
+                    continue
+                path_l = (rp.path or "").lower()
+                if path_l.endswith((".js", ".mjs")):
+                    if script_budget <= 0:
+                        continue
+                    script_budget -= 1
+                elif path_l.endswith(_STATIC_ASSET_EXTS):
+                    continue
+                if resolved not in seen and resolved not in queue:
+                    queue.append(resolved)
+            for src in self._collect_script_srcs(text, final_url):
+                if urlparse(src).netloc.lower() != lab_netloc:
+                    continue
+                if script_budget <= 0:
+                    break
+                if src not in seen and src not in queue:
+                    script_budget -= 1
+                    queue.append(src)
+
     def scan(self) -> ScanResult:
         start = time.time()
 
@@ -2656,6 +3075,10 @@ class EndpointScanner(BaseScanner):
             grpc_service: str = "",
             grpc_method: str = "",
             content_type: str = "",
+            csrf_header: str = "",
+            param_values: Optional[Dict[str, str]] = None,
+            page_url: str = "",
+            via_lab_start: bool = False,
         ) -> None:
             key = _sanitize_endpoint_path(key)
             if not key:
@@ -2681,10 +3104,26 @@ class EndpointScanner(BaseScanner):
                     "grpc_service": "",
                     "grpc_method": "",
                     "content_types": {},
+                    "csrf_header": "",
+                    "param_values": {},
+                    "page_url": "",
+                    "via_lab_start": False,
+                    "lab_url": "",
+                    "lab_origin": "",
+                    "lab_status": 0,
                 }
             elif full_url and (not endpoints[key]["full_url"].startswith(("http://", "https://", "ws://", "wss://"))):
                 endpoints[key]["full_url"] = full_url
             entry = endpoints[key]
+            if csrf_header and not entry.get("csrf_header"):
+                entry["csrf_header"] = csrf_header
+            if param_values:
+                for pk, pv in param_values.items():
+                    entry.setdefault("param_values", {}).setdefault(pk, pv)
+            if page_url and not entry.get("page_url"):
+                entry["page_url"] = page_url
+            if via_lab_start:
+                entry["via_lab_start"] = True
             if protocol and not entry["protocol"]:
                 entry["protocol"] = protocol
             if grpc_service and not entry["grpc_service"]:
@@ -2740,6 +3179,16 @@ class EndpointScanner(BaseScanner):
         # handlers can join with external lab-manager definitions.
         js_wrappers, fetched_scripts = self._discover_wrappers_and_scripts(
             all_files)
+        self._script_texts = [text for _u, text, _s in fetched_scripts]
+        for _fr in all_files:
+            if self._classify_file_kind(_fr) == "js":
+                try:
+                    with open(_fr.local_path, "r", encoding="utf-8",
+                              errors="ignore") as _fh:
+                        self._script_texts.append(
+                            _fh.read(_MAX_JS_READ_BYTES))
+                except (OSError, IOError):
+                    continue
 
         for file_result in all_files:
             kind = self._classify_file_kind(file_result)
@@ -2914,6 +3363,22 @@ class EndpointScanner(BaseScanner):
                     allowed_methods=allow_verbs or None,
                 )
 
+        # Lab-manager start flows: theory pages launch a separate lab
+        # origin via JS (launchLab('x') -> fetch start-lab -> JSON
+        # {url} -> window.open). Discovery alone records the start
+        # endpoint; the vulnerable lab inputs live on the returned
+        # origin and are never reached unless the flow is executed
+        # (auth + CSRF header) and the lab surface crawled bounded.
+        executed_starts: Set[str] = set()
+        if self._fetch_discovered_enabled and endpoints:
+            try:
+                executed_starts = self._execute_lab_starts(
+                    endpoints, _record_endpoint, graphql_ops, base_urls,
+                    js_wrappers)
+            except Exception as exc:
+                self._log(f"Lab start flow error: {exc}")
+        self._executed_lab_starts = executed_starts
+
         # Ingest discovered OpenAPI/Swagger specs into the endpoint set so
         # downstream scanners see the API surface on cold scans (bounded,
         # scope-checked; only bodies that parse as specs count).
@@ -2978,6 +3443,12 @@ class EndpointScanner(BaseScanner):
                 full_u = info.get("full_url", "")
                 if not full_u.startswith(("http://", "https://")):
                     continue
+                # Never blindly GET destructive manager actions
+                # (stop/delete/logout) or re-execute a lab start.
+                if _DESTRUCTIVE_PATH_RE.search(urlparse(full_u).path or ""):
+                    continue
+                if full_u.split("#", 1)[0] in executed_starts:
+                    continue
                 norm_u = full_u.split("#", 1)[0]
                 if norm_u in downloaded_urls or norm_u.rstrip("/") in downloaded_urls:
                     # Preserve safe OPTIONS verb discovery without re-GETting already-downloaded content
@@ -3003,6 +3474,7 @@ class EndpointScanner(BaseScanner):
                     fk = f"{fk}?{pf_u.query}"
                 if target_netloc and pf_u.netloc and pf_u.netloc.lower() != target_netloc:
                     fk = fetched_url
+                via_lab = pf_u.netloc.lower() in self._lab_origins
                 allow_verbs = parsed_info.get("allowed_methods") or []
                 f_forms = parsed_info.get("forms") or []
                 f_links = parsed_info.get("link_params") or []
@@ -3018,6 +3490,7 @@ class EndpointScanner(BaseScanner):
                     link_params=f_links or None,
                     json_keys=f_jkeys or None,
                     allowed_methods=allow_verbs or None,
+                    via_lab_start=via_lab,
                 )
                 for pname in (parsed_info.get("params") or []):
                     _record_endpoint(
@@ -3026,6 +3499,7 @@ class EndpointScanner(BaseScanner):
                         full_url=fetched_url,
                         params=[pname],
                         param_source=f_psources.get(pname, "fetched"),
+                        via_lab_start=via_lab,
                     )
                 for verb in allow_verbs:
                     if verb not in ("OPTIONS", "HEAD"):
@@ -3036,27 +3510,31 @@ class EndpointScanner(BaseScanner):
                     fa = frm.get("action", "")
                     fp = frm.get("path", "")
                     if fp:
+                        fa_lab = urlparse(fa).netloc.lower() in self._lab_origins
                         _record_endpoint(
-                            fp,
+                            fa if fa_lab else fp,
                             "fetch:form",
                             method=frm.get("method", "GET"),
                             full_url=fa if fa.startswith(("http://", "https://")) else None,
                             params=[fl["name"] for fl in frm.get("fields", []) if fl.get("name")],
                             param_source="form",
                             forms=[frm],
+                            via_lab_start=fa_lab,
                         )
                 for lp in f_links:
                     lp_u = lp.get("url", "")
                     lp_p = lp.get("path", "")
                     if lp_p:
+                        lp_lab = urlparse(lp_u).netloc.lower() in self._lab_origins
                         _record_endpoint(
-                            lp_p,
+                            lp_u if lp_lab else lp_p,
                             "fetch:link",
                             method="GET",
                             full_url=lp_u if lp_u.startswith(("http://", "https://")) else None,
                             params=list((lp.get("params") or {}).keys()),
                             param_source="link_query",
                             link_params=[lp],
+                            via_lab_start=lp_lab,
                         )
 
         # Extract URL template/query parameters + apply parameter-name inference
@@ -3194,6 +3672,19 @@ class EndpointScanner(BaseScanner):
                 method_ctype = (info.get("content_types") or {}).get(method, "")
                 if method_ctype:
                     ep_meta["content_type"] = method_ctype
+                if info.get("csrf_header"):
+                    ep_meta["csrf_header"] = info["csrf_header"]
+                if info.get("param_values"):
+                    ep_meta["param_values"] = dict(info["param_values"])
+                if info.get("page_url"):
+                    ep_meta["page_url"] = info["page_url"]
+                if info.get("via_lab_start"):
+                    ep_meta["via_lab_start"] = True
+                if info.get("lab_url"):
+                    ep_meta["lab_url"] = info["lab_url"]
+                    ep_meta["lab_origin"] = info.get("lab_origin", "")
+                if info.get("lab_status"):
+                    ep_meta["lab_status"] = info["lab_status"]
 
                 self._add_finding(Finding(
                     severity=Severity.INFO,

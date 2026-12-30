@@ -14,6 +14,7 @@ from ..models import EventType, Finding, ProgressEvent, ReconReport, RipperSetti
 from .authz import AuthzValidator
 from .base import BaseValidator
 from .canaries import CanaryValidator
+from .cmdi import CommandInjectionValidator
 from .cors import CORSValidator
 from .crlf import CRLFValidator
 from .exposed_files import ExposedFilesValidator
@@ -47,6 +48,7 @@ class ValidationEngine:
             XSSValidator(self.settings),
             SQLiValidator(self.settings),
             SSTIValidator(self.settings),
+            CommandInjectionValidator(self.settings),
             CRLFValidator(self.settings),
             CORSValidator(self.settings),
             OpenRedirectValidator(self.settings),

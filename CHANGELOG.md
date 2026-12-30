@@ -6,6 +6,14 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Privacy lane depth (round 11): data-flow/egress analysis (PII fields to
+  third-party domains, cleartext egress, hashed-identifier sharing), TCF v2
+  and GPP consent-string parsing with stale/malformed/contradiction and
+  Consent Mode v2 checks, tracker-SDK inventory with consent-gate and
+  advertising-ID checks, retention-schedule vs actual config cross-checks,
+  DSAR/export completeness, quasi-identifier re-identification risk
+  (k-anonymity), and sensitive-inference detection. Provided data only,
+  raw PII never stored, absence findings capped at POSSIBLE.
 - Adversarial QA (round 10): credential-leak redaction hardening, ANSI/control
   stripping, poisoned-fixture parser bounds, template-regex ReDoS screen, and
   capped archive extraction.

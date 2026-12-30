@@ -180,7 +180,7 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="privacy", title="Privacy / compliance surface",
         module="app.privacy", entry_point="PrivacyScanner",
-        input_kind="dataset/page/cookie/retention/policy file or directory",
+        input_kind="dataset/page/cookie/retention/policy/HAR/SDK-manifest/DSAR-export file or directory",
         cli_flags=("--privacy",),
         settings_fields=("privacy_paths",),
         report_field="privacy", scanner_names=("privacy",),

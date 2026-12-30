@@ -52,9 +52,79 @@ _RE_HASH = re.compile(r"^[0-9a-f]{16,64}$", re.IGNORECASE)
 _RE_INT = re.compile(r"^\d+$")
 
 _ID_PATH_PATTERN = re.compile(
-    r"/(?:users|accounts|orders|invoices|orgs|organizations|documents|items|profiles|messages|files|projects|tenants|customers|records|data|reports|private|members|clients|baskets|carts|payments|transactions|wallets|subscriptions|tickets|bookings|reservations|shipments|notes|comments|posts|keys|secrets|tokens|notifications|alerts|webhooks|devices|vehicles|addresses|cards|payouts|refunds)/([a-zA-Z0-9_\-]+)",
+    r"/(?:users|accounts|orders|invoices|orgs|organizations|documents|items|profiles|messages|files|projects|tenants|customers|records|data|reports|private|members|clients|baskets|carts|payments|transactions|wallets|subscriptions|tickets|bookings|reservations|shipments|notes|comments|posts|keys|secrets|tokens|notifications|alerts|webhooks|devices|vehicles|addresses|cards|payouts|refunds)/(?!v\d+(?:/|$))([a-zA-Z0-9_\-]+)",
     re.IGNORECASE,
 )
+
+# Generic collection/item shapes, including versioned APIs and slug ids:
+# /books/v1/alpha-tales, /api/notes/2, /users/v1/admin. The collection is
+# any plural segment (or a known singular collection like "private"); the
+# item must not be an action/verb segment. Differential proof downstream
+# is what separates a public catalog item from a BOLA finding.
+_KNOWN_COLLECTIONS = frozenset({
+    "users", "accounts", "orders", "invoices", "orgs", "organizations",
+    "documents", "items", "profiles", "messages", "files", "projects",
+    "tenants", "customers", "records", "data", "reports", "private",
+    "members", "clients", "baskets", "carts", "payments", "transactions",
+    "wallets", "subscriptions", "tickets", "bookings", "reservations",
+    "shipments", "notes", "comments", "posts", "keys", "secrets",
+    "tokens", "notifications", "alerts", "webhooks", "devices",
+    "vehicles", "addresses", "cards", "payouts", "refunds", "books",
+    "articles", "products", "teams", "groups", "roles",
+})
+_NON_COLLECTION_SEGMENTS = frozenset({
+    "api", "static", "assets", "public", "css", "js", "img", "images",
+    "fonts", "media", "uploads", "v1", "v2", "v3",
+})
+_ACTION_SEGMENTS = frozenset({
+    "login", "logout", "register", "signup", "sign-up", "signin",
+    "sign-in", "search", "debug", "_debug", "health", "healthz",
+    "metrics", "status", "new", "create", "edit", "delete", "export",
+    "import", "upload", "download", "callback", "verify", "reset",
+    "forgot", "password", "change-password", "token", "refresh",
+    "list", "all", "count", "stats", "settings", "profile", "account",
+    "dashboard", "admin-panel", "openapi.json", "swagger", "docs",
+    "graphql", "webhook", "auth", "oauth", "sso", "mfa", "otp",
+})
+_STATIC_ITEM_EXTS = (
+    ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+    ".woff", ".woff2", ".map", ".json", ".xml", ".txt", ".pdf",
+)
+
+
+def _collection_item_id(path: str) -> Optional[Tuple[str, str]]:
+    """Return (object_id, id_location) for collection/item paths, or None.
+
+    Handles an optional version segment between collection and item
+    (``/books/v1/<slug>``) so the version is never mistaken for the id,
+    and prefers the deepest collection/item pair in nested paths.
+    """
+    segments = [s for s in (path or "").split("/") if s]
+    best: Optional[Tuple[str, str]] = None
+    for i in range(len(segments) - 1):
+        coll = segments[i].lower()
+        if coll in _NON_COLLECTION_SEGMENTS or re.fullmatch(r"v\d+", coll):
+            continue
+        if coll not in _KNOWN_COLLECTIONS and not (
+                len(coll) >= 3 and coll.endswith("s")
+                and re.fullmatch(r"[a-z][a-z0-9_\-]*", coll)):
+            continue
+        item = segments[i + 1]
+        versioned = False
+        if re.fullmatch(r"v\d+", item.lower()):
+            if i + 2 >= len(segments):
+                continue
+            item = segments[i + 2]
+            versioned = True
+        item_low = item.lower()
+        if (item_low in _ACTION_SEGMENTS or item.startswith("_")
+                or re.fullmatch(r"v\d+", item_low)
+                or item_low.endswith(_STATIC_ITEM_EXTS)
+                or len(item) < 1
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-.~]*", item)):
+            continue
+        best = (item, "path_versioned_collection" if versioned else "path_collection")
+    return best
 
 _RE_ADJACENT_ID_PATH = re.compile(
     r"^(.*?/(?!v\d+(?:/|$))[A-Za-z][A-Za-z0-9_\-]*/)(\d+)(/.*)?$"
@@ -70,7 +140,8 @@ _RECORD_FIELD_KEYS = frozenset({
     "order_id", "invoice_id", "doc_id", "document_id",
     "member_id", "record_id", "customer_id", "profile_id",
     "email", "username", "name", "full_name", "first_name", "last_name",
-    "owner", "owner_id", "title", "phone", "address", "role",
+    "owner", "owner_id", "title", "book_title", "secret", "phone",
+    "address", "role",
     "tenant", "tenant_id", "sub", "data",
 })
 
@@ -160,7 +231,7 @@ class ReplayResponse:
             "status": self.status,
             "headers": self.headers,
             "body_hash": self.body_hash,
-            "body_snippet": self.body[:500] if self.body else "",
+            "body_snippet": _redact_body_snippet(self.body),
             "elapsed_ms": round(self.elapsed_ms, 2),
             "url": self.url,
             "error": self.error,
@@ -228,9 +299,13 @@ def extract_object_id_candidates(captured_requests_or_urls: List[Any]) -> List[D
         obj_id: Optional[str] = None
         id_location: Optional[str] = None
 
-        # 1. Resource path regex match (e.g. /documents/{doc_id})
-        path_match = _ID_PATH_PATTERN.search(path)
-        if path_match:
+        # 1. Collection/item path, incl. versioned slug ids
+        #    (e.g. /books/v1/alpha-tales, /documents/{doc_id})
+        coll_item = _collection_item_id(path)
+        path_match = None if coll_item else _ID_PATH_PATTERN.search(path)
+        if coll_item:
+            obj_id, id_location = coll_item
+        elif path_match:
             obj_id = path_match.group(1)
             id_location = "path"
         else:
@@ -781,28 +856,112 @@ _BOPLA_PRIVATE_KEYS = frozenset({
 })
 
 
-def _leaked_sensitive_fields(body_a: str, body_b: str) -> List[str]:
-    """Return sensitive field names whose exact non-empty values match across A and B."""
+_SENSITIVE_KEY_SUBSTRINGS = (
+    "secret", "password", "passwd", "apikey", "privatekey", "accesstoken",
+    "refreshtoken", "sessiontoken", "totp", "mfasecret", "creditcard",
+    "cardnumber", "socialsecurity", "bankaccount", "routingnumber",
+    "private note", "privatenote", "owneronly", "internalnote",
+)
+_MASKED_VALUE_RE = re.compile(
+    r"^(?:\*+|x+|<[^>]*>|\[?\s*(?:redacted|hidden|masked|omitted|none|null|n/a)\s*\]?)$",
+    re.IGNORECASE,
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    norm = re.sub(r"[^a-z0-9]", "", (key or "").lower())
+    if norm in _BOPLA_PRIVATE_KEYS:
+        return True
+    return any(sub.replace(" ", "") in norm for sub in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _sensitive_leaf_values(body: str) -> Dict[str, Any]:
+    """Map sensitive JSON leaf paths (nested included) to their values."""
     try:
-        data_a = json.loads(body_a)
-        data_b = json.loads(body_b)
+        data = json.loads(body or "")
     except Exception:
-        return []
-    if not isinstance(data_a, dict) or not isinstance(data_b, dict):
-        return []
-    leaked: List[str] = []
-    for k, val_a in data_a.items():
-        if not isinstance(k, str) or k not in data_b:
-            continue
-        norm_k = re.sub(r"[^a-z0-9]", "", k.lower())
-        if norm_k not in _BOPLA_PRIVATE_KEYS:
-            continue
-        val_b = data_b[k]
-        if val_a in (None, "", [], {}) or val_b in (None, "", [], {}):
-            continue
-        if val_a == val_b:
-            leaked.append(k)
-    return leaked
+        return {}
+    out: Dict[str, Any] = {}
+
+    def _walk(node: Any, path: str, depth: int) -> None:
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if not isinstance(k, str):
+                    continue
+                child = f"{path}.{k}" if path else k
+                if _is_sensitive_key(k) and not isinstance(v, (dict, list)):
+                    if v not in (None, "", True, False):
+                        s = str(v).strip()
+                        if len(s) >= 4 and not _MASKED_VALUE_RE.match(s):
+                            out[child] = v
+                _walk(v, child, depth + 1)
+        elif isinstance(node, list):
+            for idx, item in enumerate(node[:10]):
+                _walk(item, f"{path}[{idx}]", depth + 1)
+
+    _walk(data, "", 0)
+    return out
+
+
+def _leaked_sensitive_fields(body_a: str, body_b: str) -> List[str]:
+    """Sensitive field paths whose exact non-empty values match across A and B.
+
+    Nested objects are walked (``meta.book_secret``), and compound key
+    names (``book_secret``, ``owner_secret``) count as sensitive. Values
+    themselves are never returned — only field paths.
+    """
+    leaves_a = _sensitive_leaf_values(body_a)
+    leaves_b = _sensitive_leaf_values(body_b)
+    return sorted(p for p, v in leaves_a.items()
+                  if p in leaves_b and leaves_b[p] == v)
+
+
+def _owner_value(body: str) -> str:
+    try:
+        data = json.loads(body or "")
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    for key in ("owner", "owner_id", "owner_username", "user_id",
+                "username", "tenant", "tenant_id"):
+        val = data.get(key)
+        if isinstance(val, (str, int)) and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _redact_body_snippet(body: str, limit: int = 500) -> str:
+    """Proof snippet with sensitive JSON values redacted (paths kept)."""
+    if not body:
+        return ""
+    try:
+        data = json.loads(body)
+    except Exception:
+        redacted = re.sub(
+            r"(?i)\b(secret|password|passwd|api[_-]?key|access[_-]?token|"
+            r"refresh[_-]?token|private[_-]?key)\b(\s*[:=]\s*)[^\s,;\"']+",
+            r"\1\2<redacted>", body)
+        return redacted[:limit]
+
+    def _walk(node: Any, depth: int = 0) -> Any:
+        if depth > 6:
+            return "<truncated>"
+        if isinstance(node, dict):
+            return {
+                k: (f"<redacted len={len(str(v))}>"
+                    if isinstance(k, str) and _is_sensitive_key(k)
+                    and not isinstance(v, (dict, list)) and v not in (None, "")
+                    else _walk(v, depth + 1))
+                for k, v in node.items()
+            }
+        if isinstance(node, list):
+            return [_walk(v, depth + 1) for v in node[:10]]
+        return node
+
+    return json.dumps(_walk(data))[:limit]
 
 
 def _bfla_path_variants(url: str) -> List[Tuple[str, str]]:
@@ -837,6 +996,7 @@ def evaluate_differential_response(
     resp_b: ReplayResponse,
     resp_anon: ReplayResponse,
     marker_a: str = "",
+    marker_b: str = "",
     self_scoped: bool = False,
     has_identity_b: bool = True,
     url: str = "",
@@ -852,7 +1012,28 @@ def evaluate_differential_response(
 
     ct_a = resp_a.header("content-type")
 
-    # 2. Check Anonymous access (Missing Authentication / Unauthenticated IDOR)
+    b_ok = (has_identity_b and not resp_b.error and resp_b.status == 200
+            and not is_login_or_error_response(resp_b, ct_a))
+
+    # 2. Strongest cross-identity proof first: Identity B (non-owner)
+    #    received Identity A's marker, the exact owner-only sensitive
+    #    field values (e.g. a book's ``secret``), or a sensitive field on
+    #    an object whose owner is someone other than B. This outranks an
+    #    anonymous public subset of the same object.
+    if b_ok and not self_scoped:
+        if marker_a and marker_a.lower() in resp_b.body.lower():
+            return True, "BOLA_VERIFIED_WITH_MARKER", Confidence.VERIFIED, Severity.CRITICAL
+        leaked_priv = _leaked_sensitive_fields(resp_a.body, resp_b.body)
+        if leaked_priv:
+            return True, "BOLA_BOPLA_SENSITIVE_FIELDS_LEAKED", Confidence.VERIFIED, Severity.HIGH
+        owner_b_view = _owner_value(resp_b.body)
+        if (marker_b and owner_b_view
+                and owner_b_view.lower() != marker_b.lower()
+                and _sensitive_leaf_values(resp_b.body)):
+            return True, "BOLA_OWNER_MISMATCH_SENSITIVE_FIELD", Confidence.VERIFIED, Severity.HIGH
+
+    # 3. Anonymous access (Missing Authentication / Unauthenticated IDOR)
+    anon_public = False
     if not resp_anon.error and resp_anon.status == 200 and not is_login_or_error_response(resp_anon, ct_a):
         marker_in_anon = bool(marker_a and marker_a.lower() in resp_anon.body.lower())
         sim_anon = compute_body_similarity(resp_a.body, resp_anon.body)
@@ -869,31 +1050,24 @@ def evaluate_differential_response(
                 if reason in ("explicit_requires_auth", "www_authenticate_header"):
                     return True, "MISSING_AUTHENTICATION_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.CRITICAL
                 return True, f"MISSING_AUTHENTICATION_{reason.upper()}", Confidence.LIKELY, Severity.HIGH
-            # No evidence this endpoint should require auth — do not flag a public page as Missing Authentication
-            return False, "PUBLIC_RESOURCE_NO_AUTH_EVIDENCE", Confidence.INFO, Severity.INFO
+            # No evidence this endpoint should require auth. Do not flag a
+            # public page, but still let the Identity B similarity check
+            # below run: B may receive more than the public subset.
+            anon_public = True
 
-    # 3. Check Identity B access (BOLA / IDOR) only when a distinct Identity B is configured
-    if has_identity_b and not resp_b.error and resp_b.status == 200 and not is_login_or_error_response(resp_b, ct_a):
-        marker_leaked = bool(marker_a and marker_a.lower() in resp_b.body.lower())
+    # 4. Identity B similarity (near-identical object payload)
+    if b_ok and not self_scoped and not _distinct_caller_records(resp_a.body, resp_b.body):
         sim_b = compute_body_similarity(resp_a.body, resp_b.body)
+        if sim_b >= 0.85 and not anon_public:
+            return True, "BOLA_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.HIGH
+        if sim_b >= 0.60 and not anon_public:
+            return True, "BOLA_SUSPECTED", Confidence.LIKELY, Severity.MEDIUM
 
-        if marker_leaked:
-            # Absolute machine-provable proof: Identity B received Identity A's private identifier
-            return True, "BOLA_VERIFIED_WITH_MARKER", Confidence.VERIFIED, Severity.CRITICAL
-        elif not self_scoped and not _distinct_caller_records(resp_a.body, resp_b.body):
-            if sim_b >= 0.85:
-                # Near identical resource payload returned to Identity B
-                return True, "BOLA_HIGH_SIMILARITY", Confidence.VERIFIED, Severity.HIGH
-            leaked_priv = _leaked_sensitive_fields(resp_a.body, resp_b.body)
-            if leaked_priv:
-                # Exact private/PII properties of Identity A leaked to Identity B (BOPLA)
-                return True, "BOPLA_SENSITIVE_FIELDS_LEAKED", Confidence.VERIFIED, Severity.HIGH
-            elif sim_b >= 0.60:
-                return True, "BOLA_SUSPECTED", Confidence.LIKELY, Severity.MEDIUM
+    if anon_public:
+        return False, "PUBLIC_RESOURCE_NO_AUTH_EVIDENCE", Confidence.INFO, Severity.INFO
 
-    # 4. Access control enforced (401, 403, 404, or redirected to login)
+    # 5. Access control enforced (401, 403, 404, or redirected to login)
     return False, "ACCESS_CONTROL_ENFORCED", Confidence.INFO, Severity.INFO
-
 
 def evaluate_bfla_response(
     resp_a: ReplayResponse,
@@ -1282,7 +1456,7 @@ class BOLAScanner(BaseScanner):
             "baseline_response": {
                 "status": resp_a.status,
                 "body_hash": resp_a.body_hash,
-                "body_snippet": resp_a.body[:500] if resp_a.body else "",
+                "body_snippet": _redact_body_snippet(resp_a.body),
                 "length": len(resp_a.body),
             },
             "replay_request": {
@@ -1294,12 +1468,12 @@ class BOLAScanner(BaseScanner):
             "replay_response": {
                 "status": resp_b.status,
                 "body_hash": resp_b.body_hash,
-                "body_snippet": resp_b.body[:500] if resp_b.body else "",
+                "body_snippet": _redact_body_snippet(resp_b.body),
                 "length": len(resp_b.body),
             },
             "anonymous_response": {
                 "status": resp_anon.status,
-                "body_snippet": resp_anon.body[:500] if resp_anon.body else "",
+                "body_snippet": _redact_body_snippet(resp_anon.body),
                 "length": len(resp_anon.body),
             },
             "observed_delta": {
@@ -1363,6 +1537,7 @@ class BOLAScanner(BaseScanner):
             resp_b=resp_b,
             resp_anon=resp_anon,
             marker_a=marker_a,
+            marker_b=cfg.get("b_marker", ""),
             self_scoped=self_scoped,
             has_identity_b=has_id_b,
             url=url,
@@ -1426,6 +1601,11 @@ class BOLAScanner(BaseScanner):
             ]
             if marker_a and marker_a.lower() in resp_b.body.lower():
                 evidence_lines.append(f"Tenant Marker Leak:    '{marker_a}' disclosed to Identity B")
+            leaked_fields = _leaked_sensitive_fields(resp_a.body, resp_b.body)
+            if leaked_fields:
+                evidence_lines.append(
+                    "Sensitive Field Leak:  " + ", ".join(leaked_fields)
+                    + " (exact owner values, redacted in proof)")
 
             title = f"Broken Object Level Authorization (BOLA / IDOR): {parsed_path}"
             description = (
@@ -1455,6 +1635,9 @@ class BOLAScanner(BaseScanner):
                 "object_id": obj_id,
                 "id_location": id_location,
                 "classification": classification,
+                "leaked_sensitive_fields": (
+                    _leaked_sensitive_fields(resp_a.body, resp_b.body)
+                    if not is_missing_auth else []),
             },
         )
 
@@ -1671,9 +1854,13 @@ class BOLAScanner(BaseScanner):
         if not self._is_url_in_scope(url) or not self._is_url_in_scope(not_found_url):
             return None
 
+        # Anonymous first, then the non-owner Identity B (the cleanest
+        # cross-tenant proof), then the current/owner session.
         contexts: List[Tuple[str, Dict[str, str]]] = [
             ("ANON", self._build_identity_headers("ANON", req_headers)),
         ]
+        if self._has_distinct_identity_b(cfg):
+            contexts.append(("B", self._build_identity_headers("B", req_headers)))
         if self._has_identity_a(cfg):
             contexts.append(("A", self._build_identity_headers("A", req_headers)))
 
@@ -1699,8 +1886,8 @@ class BOLAScanner(BaseScanner):
 
                 is_unauth = (ctx_label == "ANON")
                 classification = (
-                    "ADJACENT_ID_IDOR_UNAUTHENTICATED"
-                    if is_unauth
+                    "ADJACENT_ID_IDOR_UNAUTHENTICATED" if is_unauth
+                    else "ADJACENT_ID_IDOR_IDENTITY_B" if ctx_label == "B"
                     else "ADJACENT_ID_IDOR_AUTHENTICATED"
                 )
                 severity = Severity.CRITICAL if is_unauth else Severity.HIGH
@@ -1719,7 +1906,8 @@ class BOLAScanner(BaseScanner):
                     "verified_at": datetime.now(timezone.utc).isoformat(),
                     "vulnerability_type": "IDOR_ADJACENT_ID",
                     "classification": classification,
-                    "identity": "Anonymous" if is_unauth else "Current Session",
+                    "identity": ("Anonymous" if is_unauth else "Identity B"
+                                 if ctx_label == "B" else "Current Session"),
                     "target_url": url,
                     "adjacent_url": adj_url,
                     "original_id": orig_id,
@@ -1735,7 +1923,7 @@ class BOLAScanner(BaseScanner):
                         "url": url,
                         "status": orig_resp.status,
                         "body_hash": orig_resp.body_hash,
-                        "body_snippet": orig_resp.body[:500] if orig_resp.body else "",
+                        "body_snippet": _redact_body_snippet(orig_resp.body),
                         "length": len(orig_resp.body),
                     },
                     "adjacent_request": {
@@ -1746,18 +1934,20 @@ class BOLAScanner(BaseScanner):
                     "adjacent_response": {
                         "status": adj_resp.status,
                         "body_hash": adj_resp.body_hash,
-                        "body_snippet": adj_resp.body[:500] if adj_resp.body else "",
+                        "body_snippet": _redact_body_snippet(adj_resp.body),
                         "length": len(adj_resp.body),
                     },
                     "poc_curl": poc_curl,
                 }
 
                 parsed_path = urlparse(adj_url).path
-                ctx_desc = "unauthenticated" if is_unauth else "with current session"
+                ctx_desc = ("unauthenticated" if is_unauth else
+                            "with non-owner Identity B" if ctx_label == "B"
+                            else "with current session")
                 return Finding(
                     severity=severity,
                     category="bola",
-                    title=f"Adjacent-ID IDOR ({'Unauthenticated' if is_unauth else 'Session'}): {parsed_path}",
+                    title=f"Adjacent-ID IDOR ({'Unauthenticated' if is_unauth else 'Identity B' if ctx_label == 'B' else 'Session'}): {parsed_path}",
                     description=(
                         f"Adjacent numeric ID enumeration {ctx_desc} on {url} returned another record "
                         f"at {adj_url} (id={adj_id}, original id={orig_id}). Response differed from "
@@ -1787,6 +1977,8 @@ class BOLAScanner(BaseScanner):
                         "original_id": orig_id,
                         "adjacent_id": adj_id,
                         "differing_fields": diff_fields,
+                        "leaked_sensitive_fields": sorted(
+                            _sensitive_leaf_values(adj_resp.body)),
                         "classification": classification,
                     },
                 )
@@ -1925,6 +2117,13 @@ class BOLAScanner(BaseScanner):
         bfla_candidates: List[Dict[str, Any]] = []
         if has_id_a:
             bola_candidates = extract_object_id_candidates(all_items)
+            # Bounded replay volume: sensitive-looking object paths first.
+            bola_candidates.sort(key=lambda c: (
+                0 if re.search(r"secret|private|admin|account|user|order|"
+                               r"invoice|payment|document|note|book",
+                               c.get("url", ""), re.IGNORECASE) else 1,
+                c.get("url", "")))
+            bola_candidates = bola_candidates[:100]
             bfla_candidates = extract_admin_route_candidates(all_items)
 
             self._log(f"Extracted {len(bola_candidates)} BOLA candidates and {len(bfla_candidates)} BFLA candidates")

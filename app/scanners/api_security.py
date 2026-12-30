@@ -11,17 +11,31 @@ Proof-based checks for REST/API endpoints discovered in scope:
      (ONLY when authorized=True) against rate-limit-sensitive API endpoints.
      Reports absence only when every request succeeds without HTTP 429 and
      without standard rate-limit headers (RateLimit-*, X-RateLimit-*, Retry-After).
+  3. Login enumeration oracle (CWE-204): known test account vs synthetic
+     nonexistent accounts, wrong password for all; named finding only when
+     the known/unknown responses differ while unknown/unknown controls match.
+  4. Login rate-limit absence (CWE-307): bounded failed-login burst against
+     a synthetic nonexistent account (never a real user), authorized only.
+  5. Unauthorized password change (CWE-862/CWE-639): non-owner Identity B
+     (or anonymous) changes the operator's own test account password with
+     no current password, verified by login, then restored. Requires
+     authorized + state-changing approval + test credentials; passwords
+     are never recorded in findings.
 """
 
 from __future__ import annotations
 
 import asyncio
+import difflib
+import hashlib
 import json
 import re
+import secrets as _secrets
+import statistics
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
 
@@ -33,6 +47,26 @@ from ..models import Finding, ScanResult, Severity
 _MAX_EXPOSURE_ENDPOINTS = 25
 _MAX_RATE_LIMIT_ENDPOINTS = 5
 _DEFAULT_BURST_SIZE = 10
+_LOGIN_BURST_SIZE = 12
+_LOGIN_PATH_RE = re.compile(r"/(?:login|signin|sign-in)/?$", re.IGNORECASE)
+_PW_CHANGE_PATH_RE = re.compile(
+    r"^(.*/(?:users|accounts|members|customers)(?:/v\d+)?)/([^/]+)/"
+    r"(password|change-password)/?$", re.IGNORECASE)
+_LOGIN_COLLECTION_RE = re.compile(
+    r"^(.*/(?:users|accounts|members|customers)(?:/v\d+)?)/"
+    r"(?:login|signin|sign-in)/?$", re.IGNORECASE)
+_USER_NOT_FOUND_MARKERS = (
+    "user not found", "no such user", "unknown user", "user does not exist",
+    "account not found", "no account", "not registered", "user_not_found",
+)
+_WRONG_PASSWORD_MARKERS = (
+    "invalid password", "incorrect password", "wrong password",
+    "password is incorrect", "invalid_password",
+)
+_LOCKOUT_MARKERS = (
+    "locked", "too many", "rate limit", "try again later", "throttl",
+    "captcha", "temporarily blocked", "account disabled",
+)
 _MAX_BODY_BYTES = 262_144
 
 _CREDENTIAL_SECRET_KEYS = frozenset({
@@ -302,11 +336,11 @@ class APISecurityScanner(BaseScanner):
     def scan(self) -> ScanResult:
         start = time.time()
         candidates = self._collect_candidate_urls()
-        if not candidates:
+        authorized = bool(getattr(self._settings, "authorized", False))
+        if not candidates and not (authorized and self._login_url()):
             self._log("No in-scope API endpoints found for API security checks")
             return self._build_result(start, target=self._settings.url)
 
-        authorized = bool(getattr(self._settings, "authorized", False))
         self._log(
             f"API security scan on {len(candidates)} candidate endpoints "
             f"(rate-limit burst={'enabled' if authorized else 'skipped (not authorized)'})"
@@ -336,15 +370,25 @@ class APISecurityScanner(BaseScanner):
             for url in candidates[:_MAX_EXPOSURE_ENDPOINTS]:
                 await self._check_exposure(session, url)
 
-            # 2. Rate-limit absence check (strictly bounded burst, authorized only)
+            # 2. Rate-limit absence check (strictly bounded burst, authorized only).
+            #    Login paths get the POST failed-login burst below instead of
+            #    a meaningless GET burst.
             if authorized:
+                rl_pool = [u for u in candidates
+                           if not _LOGIN_PATH_RE.search(urlparse(u).path)]
                 rl_candidates = sorted(
-                    candidates,
+                    rl_pool,
                     key=lambda u: (0 if _AUTH_SENSITIVE_PATH_RE.search(urlparse(u).path) else 1,
                                    0 if "/api" in urlparse(u).path.lower() else 1),
                 )[:_MAX_RATE_LIMIT_ENDPOINTS]
                 for url in rl_candidates:
                     await self._check_rate_limit(session, url)
+
+                # 3-5. Auth-surface checks. Rate-limit burst runs last so a
+                # per-IP lockout cannot block password-change restoration.
+                await self._check_login_enumeration(session)
+                await self._check_unauthorized_password_change(session)
+                await self._check_login_rate_limit(session)
 
     async def _check_exposure(self, session: aiohttp.ClientSession, url: str) -> None:
         delay = self._effective_delay()
@@ -455,7 +499,7 @@ class APISecurityScanner(BaseScanner):
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if not statuses or 429 in statuses or rl_headers_seen:
             return
-        if all(s >= 500 or s == 404 for s in statuses):
+        if all(s >= 500 or s in (404, 405) for s in statuses):
             return
 
         path = urlparse(url).path or "/"
@@ -502,3 +546,416 @@ class APISecurityScanner(BaseScanner):
                 "proof_attached": True,
             },
         ))
+
+    # -- auth-surface discovery ------------------------------------------
+    def _auth_pool(self) -> List[Tuple[str, str]]:
+        pool: List[Tuple[str, str]] = []
+        for req in getattr(self._report, "captured_requests", None) or []:
+            if isinstance(req, dict) and req.get("url"):
+                pool.append((str(req.get("method") or "GET").upper(),
+                             str(req["url"])))
+            elif getattr(req, "url", ""):
+                pool.append((str(getattr(req, "method", "GET") or "GET").upper(),
+                             str(req.url)))
+        target = self._get_target_url()
+        for entry in iter_discovered(self._recon, target or ""):
+            pool.append((str(entry.get("method") or "GET").upper(),
+                         str(entry["url"])))
+        for page in getattr(self._report, "pages", None) or []:
+            if isinstance(page, str) and page:
+                pool.append(("GET", page))
+        return [(m, u.split("#")[0]) for m, u in pool
+                if u and "${" not in u and self._is_url_in_scope(u.split("#")[0])]
+
+    def _login_url(self) -> str:
+        explicit = str(getattr(self._settings, "auth_login_url", "") or "").strip()
+        if explicit:
+            target = self._get_target_url()
+            cand = urljoin(target, explicit) if explicit.startswith("/") and target else explicit
+            return cand if self._is_url_in_scope(cand) else ""
+        pool = self._auth_pool()
+        for wanted in ("POST", "PUT", None):
+            for method, url in pool:
+                if wanted and method != wanted:
+                    continue
+                if _LOGIN_PATH_RE.search(urlparse(url).path):
+                    return url
+        return ""
+
+    def _password_change_template(self) -> Tuple[str, str]:
+        """Return (url_template_with_{user}, method) or ('', '')."""
+        for method, url in self._auth_pool():
+            m = _PW_CHANGE_PATH_RE.match(urlparse(url).path)
+            if m:
+                parsed = urlparse(url)
+                template = (f"{parsed.scheme}://{parsed.netloc}"
+                            f"{m.group(1)}/{{user}}/{m.group(3)}")
+                return template, method if method in ("PUT", "PATCH", "POST") else "PUT"
+        login = self._login_url()
+        if login:
+            parsed = urlparse(login)
+            m = _LOGIN_COLLECTION_RE.match(parsed.path)
+            if m:
+                template = (f"{parsed.scheme}://{parsed.netloc}"
+                            f"{m.group(1)}/{{user}}/password")
+                return template, "PUT"
+        return "", ""
+
+    async def _auth_req(self, session, method, url, *, headers=None,
+                        json_body=None):
+        delay = self._effective_delay()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        t0 = time.perf_counter()
+        try:
+            async with session.request(
+                method, url, headers=headers or {}, json=json_body,
+                proxy=self._get_proxy(), allow_redirects=False,
+            ) as resp:
+                raw = await resp.content.read(_MAX_BODY_BYTES)
+                return (int(resp.status),
+                        {str(k).lower(): str(v) for k, v in resp.headers.items()},
+                        raw.decode("utf-8", errors="replace"),
+                        (time.perf_counter() - t0) * 1000.0)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return 0, {}, "", 0.0
+
+    @staticmethod
+    def _login_payload(username: str, password: str) -> Dict[str, str]:
+        if "@" in username:
+            return {"email": username, "password": password}
+        return {"username": username, "password": password}
+
+    def _synthetic_user(self, known: str = "") -> str:
+        suffix = _secrets.token_hex(4)
+        if "@" in known:
+            return f"webripper-nonexistent-{suffix}@example.invalid"
+        return f"webripper-nonexistent-{suffix}"
+
+    def _unauth_headers(self) -> Dict[str, str]:
+        return {k: v for k, v in self._build_headers().items()
+                if k.lower() not in ("authorization", "cookie")}
+
+    # -- 3. login enumeration oracle --------------------------------------
+    async def _check_login_enumeration(self, session) -> None:
+        login_url = self._login_url()
+        known_user = str(getattr(self._settings, "auth_test_username", "") or "").strip()
+        if not (login_url and known_user):
+            return
+        wrong_pw = "Wr-Wrong-" + _secrets.token_urlsafe(12) + "!9"
+        unknown1 = self._synthetic_user(known_user)
+        unknown2 = self._synthetic_user(known_user)
+        headers = self._unauth_headers()
+        results = {}
+        for label, user in (("known", known_user), ("unknown1", unknown1),
+                            ("unknown2", unknown2)):
+            results[label] = await self._auth_req(
+                session, "POST", login_url, headers=headers,
+                json_body=self._login_payload(user, wrong_pw))
+        statuses = {k: v[0] for k, v in results.items()}
+        if any(s in (0, 429, 503) for s in statuses.values()):
+            return  # throttled/unreachable: oracle would be unreliable
+        if statuses["known"] in (200, 201, 302) or all(
+                s == 404 for s in statuses.values()):
+            return  # wrong password accepted, or not a login endpoint
+
+        def _norm(body: str, user: str) -> str:
+            text = body.replace(user, "<user>").replace(wrong_pw, "<pw>")
+            return re.sub(r"\d{4,}", "<n>", text)[:2000]
+
+        bodies = {k: _norm(v[2], u) for k, v, u in (
+            ("known", results["known"], known_user),
+            ("unknown1", results["unknown1"], unknown1),
+            ("unknown2", results["unknown2"], unknown2))}
+        sim_controls = difflib.SequenceMatcher(
+            None, bodies["unknown1"], bodies["unknown2"]).ratio()
+        sim_known = difflib.SequenceMatcher(
+            None, bodies["known"], bodies["unknown1"]).ratio()
+        status_oracle = (statuses["known"] != statuses["unknown1"]
+                         and statuses["unknown1"] == statuses["unknown2"])
+        known_low = bodies["known"].lower()
+        unknown_low = bodies["unknown1"].lower()
+        marker_oracle = (
+            (any(m in unknown_low for m in _USER_NOT_FOUND_MARKERS)
+             and any(m in known_low for m in _WRONG_PASSWORD_MARKERS))
+            or (any(m in known_low for m in _USER_NOT_FOUND_MARKERS)
+                and any(m in unknown_low for m in _WRONG_PASSWORD_MARKERS)))
+        body_oracle = sim_controls >= 0.95 and sim_known < 0.85
+        if not (status_oracle or marker_oracle or body_oracle):
+            return
+        confidence = "VERIFIED" if (status_oracle or marker_oracle) else "LIKELY"
+        path = urlparse(login_url).path or "/"
+        self._add_finding(Finding(
+            severity=Severity.MEDIUM, confidence=confidence,
+            category="api_security",
+            title=f"Account Enumeration via Login Response Oracle: {path}",
+            description=(
+                f"Login at {login_url} answers differently for the known test "
+                f"account (HTTP {statuses['known']}) than for synthetic "
+                f"nonexistent accounts (HTTP {statuses['unknown1']}), while two "
+                "nonexistent-account controls match each other. Attackers can "
+                "enumerate valid usernames before password attacks."),
+            evidence=(
+                f"known user + wrong password -> HTTP {statuses['known']}\n"
+                f"nonexistent user + wrong password -> HTTP {statuses['unknown1']} "
+                f"(control repeat HTTP {statuses['unknown2']})\n"
+                f"body similarity known-vs-unknown={sim_known:.2f}, "
+                f"unknown-vs-unknown={sim_controls:.2f}"),
+            url=login_url,
+            remediation=(
+                "Return one generic authentication failure (same status, body "
+                "and timing) whether the account exists or the password is wrong."),
+            metadata={
+                "cwe": "CWE-204",
+                "owasp": "API2:2023 - Broken Authentication",
+                "statuses": statuses,
+                "similarity_known_vs_unknown": round(sim_known, 3),
+                "similarity_unknown_controls": round(sim_controls, 3),
+                "proof": {
+                    "validator": "login_enumeration_oracle",
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "request": {"method": "POST", "url": login_url,
+                                "note": "known test account vs synthetic "
+                                        "nonexistent accounts, wrong password"},
+                    "response": {"statuses": statuses},
+                    "observed_delta": (
+                        f"known={statuses['known']} unknown={statuses['unknown1']} "
+                        f"control={statuses['unknown2']}"),
+                },
+                "proof_attached": True,
+            },
+        ))
+
+    # -- 4. login rate-limit absence ---------------------------------------
+    async def _check_login_rate_limit(self, session) -> None:
+        login_url = self._login_url()
+        if not login_url:
+            return
+        known_user = str(getattr(self._settings, "auth_test_username", "") or "")
+        synthetic = self._synthetic_user(known_user)
+        headers = self._unauth_headers()
+        statuses: List[int] = []
+        elapsed: List[float] = []
+        for _ in range(_LOGIN_BURST_SIZE):
+            status, resp_headers, body, ms = await self._auth_req(
+                session, "POST", login_url, headers=headers,
+                json_body=self._login_payload(
+                    synthetic, "Wr-Wrong-" + _secrets.token_urlsafe(9) + "!9"))
+            if status in (0, 405):
+                return  # unreachable or not a POST login endpoint
+            statuses.append(status)
+            elapsed.append(ms)
+            if status == 429 or _has_rate_limit_headers(resp_headers):
+                return
+            if any(m in body.lower() for m in _LOCKOUT_MARKERS):
+                return
+        if len(statuses) < _LOGIN_BURST_SIZE:
+            return
+        # Progressive delay is a throttling signal, not absence.
+        first = statistics.median(elapsed[:3])
+        last = statistics.median(elapsed[-3:])
+        if last > max(3 * first, first + 2000):
+            return
+        path = urlparse(login_url).path or "/"
+        self._add_finding(Finding(
+            severity=Severity.MEDIUM, confidence="LIKELY",
+            category="api_security",
+            title=f"Rate Limit Absent on Login Endpoint: {path}",
+            description=(
+                f"A bounded burst of {_LOGIN_BURST_SIZE} failed logins for a "
+                f"synthetic nonexistent account at {login_url} completed with "
+                "no HTTP 429, lockout, CAPTCHA, rate-limit headers or "
+                f"progressive delay (statuses={statuses})."),
+            evidence=(
+                f"Burst: {_LOGIN_BURST_SIZE} POST failed logins to {login_url}\n"
+                f"Statuses: {statuses}\nRate-limit signals observed: none"),
+            url=login_url,
+            remediation=(
+                "Enforce per-account and per-IP login throttling/lockout "
+                "returning HTTP 429 with Retry-After after a small number "
+                "of failures."),
+            metadata={
+                "cwe": "CWE-307",
+                "owasp": "API4:2023 - Unrestricted Resource Consumption",
+                "burst_size": _LOGIN_BURST_SIZE,
+                "statuses": statuses,
+                "proof": {
+                    "validator": "login_rate_limit_absence",
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "request": {"method": "POST", "url": login_url,
+                                "burst_size": _LOGIN_BURST_SIZE,
+                                "account": "synthetic nonexistent"},
+                    "response": {"statuses": statuses},
+                    "observed_delta": (
+                        f"All {_LOGIN_BURST_SIZE} failed logins processed "
+                        "without throttling signals"),
+                },
+                "proof_attached": True,
+            },
+        ))
+
+    # -- 5. unauthorized password change -----------------------------------
+    async def _check_unauthorized_password_change(self, session) -> None:
+        login_url = self._login_url()
+        victim = str(getattr(self._settings, "auth_test_username", "") or "").strip()
+        victim_pw = str(getattr(self._settings, "auth_test_password", "") or "")
+        template, method = self._password_change_template()
+        if not (login_url and victim and victim_pw and template):
+            return
+        # State-changing: approval policy must allow it (ask/deny fail closed
+        # in a headless scan). Victim is the operator's own test account and
+        # the original password is restored after verification.
+        try:
+            from ..approvals import ApprovalGate
+            gate = ApprovalGate(
+                getattr(self._settings, "approval_policy", "") or None,
+                decider=str(getattr(self._settings, "approval_decider", "")
+                            or "operator"))
+            if not gate.check("unauthorized_password_change", "state-changing"):
+                self._log("Unauthorized password-change check skipped: "
+                          "state-changing approval denied")
+                return
+        except Exception:
+            return
+
+        attacker_headers = self._unauth_headers()
+        attacker_label = "anonymous"
+        b_token = str(getattr(self._settings, "identity_b_token", "") or "")
+        b_cookie = str(getattr(self._settings, "identity_b_cookie", "") or "")
+        if b_token:
+            attacker_headers["Authorization"] = (
+                b_token if b_token.lower().startswith("bearer ")
+                else f"Bearer {b_token}")
+            attacker_label = "Identity B (non-owner)"
+        elif b_cookie:
+            attacker_headers["Cookie"] = b_cookie
+            attacker_label = "Identity B (non-owner)"
+
+        temp_pw = "Wr-" + _secrets.token_urlsafe(18) + "!9"
+        body = {"password": temp_pw, "new_password": temp_pw,
+                "confirm_password": temp_pw}
+        methods = [method] + [m for m in ("PUT", "PATCH", "POST") if m != method]
+        control_status = 0
+        attack_status = 0
+        used_method = method
+        for cand_method in methods:
+            control_url = template.format(
+                user=quote(self._synthetic_user(victim), safe=""))
+            control_status, _, _, _ = await self._auth_req(
+                session, cand_method, control_url,
+                headers=attacker_headers, json_body=body)
+            if control_status == 405:
+                continue
+            used_method = cand_method
+            attack_url = template.format(user=quote(victim, safe=""))
+            attack_status, _, _, _ = await self._auth_req(
+                session, cand_method, attack_url,
+                headers=attacker_headers, json_body=body)
+            break
+        if attack_status not in (200, 201, 204):
+            return  # enforced (401/403/404) or endpoint absent
+
+        # Verify effect by logging in with the temporary password, then
+        # restore the original password whatever the outcome.
+        login_status, _, login_body, _ = await self._auth_req(
+            session, "POST", login_url, headers=self._unauth_headers(),
+            json_body=self._login_payload(victim, temp_pw))
+        verified = login_status in (200, 201)
+        restored = await self._restore_password(
+            session, template, used_method, victim, victim_pw, temp_pw,
+            attacker_headers, login_body)
+        path = urlparse(template.format(user="{user}")).path
+        self._add_finding(Finding(
+            severity=Severity.CRITICAL if verified else Severity.HIGH,
+            confidence="VERIFIED" if verified else "LIKELY",
+            category="api_security",
+            title=(f"Unauthorized Password Change (Other User, No Current "
+                   f"Password): {path}"),
+            description=(
+                f"{attacker_label} changed the test account's password via "
+                f"{used_method} {template.format(user=victim)} without the "
+                "current password"
+                + ("; login with the temporary password succeeded, proving "
+                   "account takeover of any user." if verified else
+                   "; the change was accepted but login verification did "
+                   "not confirm the effect.")
+                + (" Original password was restored after the check."
+                   if restored else
+                   " WARNING: original password could not be restored; "
+                   "reset the test account manually.")),
+            evidence=(
+                f"control (nonexistent user) -> HTTP {control_status}\n"
+                f"attack ({attacker_label}) -> HTTP {attack_status}\n"
+                f"login with temporary password -> HTTP {login_status}\n"
+                f"password restored: {restored}"),
+            url=template.format(user=victim),
+            remediation=(
+                "Require authentication as the account owner (or an admin), "
+                "verify the current password for self-service changes, and "
+                "authorize the target user id server-side on every request."),
+            metadata={
+                "cwe": "CWE-862",
+                "owasp": "API5:2023 - Broken Function Level Authorization",
+                "attacker_identity": attacker_label,
+                "method": used_method,
+                "control_status": control_status,
+                "attack_status": attack_status,
+                "login_verify_status": login_status,
+                "password_restored": restored,
+                "temp_password_fingerprint": (
+                    "sha256:" + hashlib.sha256(temp_pw.encode()).hexdigest()[:12]),
+                "proof": {
+                    "validator": "unauthorized_password_change",
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "request": {"method": used_method,
+                                "url": template.format(user=victim),
+                                "identity": attacker_label,
+                                "body": {"password": "<redacted temporary>"}},
+                    "response": {"status": attack_status,
+                                 "control_status": control_status,
+                                 "login_verify_status": login_status,
+                                 "password_restored": restored},
+                    "observed_delta": (
+                        f"non-owner password change accepted "
+                        f"({attack_status}); temporary-password login "
+                        f"{login_status}; restored={restored}"),
+                },
+                "proof_attached": True,
+            },
+        ))
+
+    async def _restore_password(self, session, template, method, victim,
+                                original_pw, temp_pw, attacker_headers,
+                                login_body) -> bool:
+        url = template.format(user=quote(victim, safe=""))
+        body = {"password": original_pw, "new_password": original_pw,
+                "confirm_password": original_pw,
+                "current_password": temp_pw}
+        status, _, _, _ = await self._auth_req(
+            session, method, url, headers=attacker_headers, json_body=body)
+        if status not in (200, 201, 204):
+            # Fall back to the temporary-login token, if one was issued.
+            token = ""
+            try:
+                data = json.loads(login_body or "{}")
+                if isinstance(data, dict):
+                    for key in ("auth_token", "access_token", "token", "jwt"):
+                        if isinstance(data.get(key), str) and data[key]:
+                            token = data[key]
+                            break
+            except Exception:
+                token = ""
+            if token:
+                headers = self._unauth_headers()
+                headers["Authorization"] = f"Bearer {token}"
+                status, _, _, _ = await self._auth_req(
+                    session, method, url, headers=headers, json_body=body)
+        if status not in (200, 201, 204):
+            return False
+        login_url = self._login_url()
+        if not login_url:
+            return True
+        verify_status, _, _, _ = await self._auth_req(
+            session, "POST", login_url, headers=self._unauth_headers(),
+            json_body=self._login_payload(victim, original_pw))
+        return verify_status in (200, 201)

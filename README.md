@@ -135,16 +135,16 @@ flowchart TD
 | — | `github_dork.py`| OSINT | Generates targeted GitHub search dork URLs to locate external repository leaks. |
 | — | `emails.py` | OSINT | Extracts corporate email addresses, author metadata, and contact directories. |
 | — | `screenshots.py`| Visual Recon | Captures high-resolution full-page PNG screenshots via Playwright. |
-| — | `bola.py` | AuthZ / IDOR | Dual-identity differential replay for BOLA/IDOR and BFLA (`--identity-a-*`/`--identity-b-*`), plus adjacent numeric ID (`id-1`/`id+1`) checking against a not-found baseline (runs when `--bola`/`scan_bola=True` even without configured identities; capped at 25 path shapes). |
+| — | `bola.py` | AuthZ / IDOR | Dual-identity differential replay for BOLA/IDOR and BFLA (`--identity-a-*`/`--identity-b-*`), including versioned collection/slug objects (`/books/v1/<slug>`) and owner-only sensitive-field (e.g. `secret`) leak proof with values redacted in proof; plus adjacent numeric ID (`id-1`/`id+1`) checking against a not-found baseline in anonymous / Identity B / session contexts (runs when `--bola`/`scan_bola=True` even without configured identities; capped at 25 path shapes). |
 | — | `graphql.py` | API Security | GraphQL introspection, sensitive schema fields, field-suggestion schema recovery, depth, batching, alias amplification, HTTP GET acceptance, and unauthenticated/dual-identity BOLA checks. |
 | — | `api_security.py` | API Security | Excessive data exposure / BOPLA (API3:2023) with redacted proof and bounded rate-limit absence checks (API4:2023, authorized only; opt-in via `--scanners api_security`). |
 | — | `llmapp.py` | AI Security | Prompt injection canary verification (`WR_CANARY_*`) on LLM/chat endpoints (`--llm`). |
 | — | `mcptarget.py` | Agent Sec | Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`). |
 | — | `access.py` | Access Control | Forwarding-header trust and SSRF canary checks (`--access`/`--no-access`; on by default, skipped in `quick`). |
 | — | `business.py` | Business Logic | Coupon reuse, negative values, mass assignment (`--business-logic`; state-changing, opt-in only). |
-| — | `client_discovery.py` | Client-Side | Client-side JS/source-map discovery feeding the scan surface (`--no-client-discovery` opts out). |
+| — | `client_discovery.py` | Client-Side | Client-side JS/source-map discovery feeding the scan surface: Angular/React/Vue route tables incl. nested `children`, hash routes (`#/…`, `#!/…`), `routerLink` arrays, template-literal/concatenated routes and API calls normalized to `:param` (`--no-client-discovery` opts out). |
 | — | `discovery.py` | Shared Helper | Consumes endpoint/path discovery metadata (params, forms, link params) for interaction scanners; not dispatched standalone. |
-| — | `jwt.py` | Auth Tokens | JWT checks (`--jwt`/`--no-jwt`; on by default, `alg=none` replay needs `--authorized`). |
+| — | `jwt.py` | Auth Tokens | JWT checks (`--jwt`/`--no-jwt`; on by default, `alg=none` replay needs `--authorized`); weak HMAC signing keys are checked offline against a bounded dictionary plus issuer/hostname-derived candidates — forged tokens are never sent by that check. |
 | — | `oauth.py` | Auth Flows | OAuth/OIDC checks (`--oauth`/`--no-oauth`; on by default, redirect probe needs `--authorized`). |
 | — | `auth_session.py` | Auth / Session | Proof-gated session fixation, logout invalidation, password reset flow, MFA bypass surface, and account enumeration timing checks (`--auth-session`; opt-in, active probes need `--authorized`). |
 | — | `supply_chain.py` | Supply Chain | Offline dependency confusion, lockfile integrity & manifest drift, CycloneDX 1.5 / SPDX 2.3 SBOM generation, and offline CVE/KEV/advisory-feed matching (`--supply-chain`, `--supply-chain-dir`). |
@@ -484,7 +484,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--no-access` | `on` | Disable forwarding-header trust and SSRF canary checks |
 | `--business-logic` | — | Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in) |
 | `--graphql` | — | Enable GraphQL schema and authorization auditor |
-| `--api-security` | — | Enable API security scanner (excessive data exposure / BOPLA and rate-limit absence; rate-limit burst requires `--authorized`; also `--scanners api_security`) |
+| `--api-security` | — | Enable API security scanner (excessive data exposure / BOPLA, rate-limit absence, login enumeration oracle, login rate-limit burst on a synthetic account, and unauthorized other-user password-change verification with restore; active auth probes require `--authorized`, password change also needs `--auth-test-user`/`--auth-test-password` + state-changing approval; also `--scanners api_security`) |
 | `--jwt` | `on` | Enable JWT checks (default: on; alg=none replay needs --authorized) |
 | `--no-jwt` | `on` | Disable JWT checks |
 | `--oauth` | `on` | Enable OAuth/OIDC checks (default: on; redirect probe needs --authorized) |

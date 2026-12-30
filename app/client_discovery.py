@@ -12,20 +12,40 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 MAX_TEXT_BYTES = 2_000_000
 MAX_ITEMS = 500
 
 _ROUTE_PATTERNS = (
-    re.compile(r"""\bpath\s*:\s*['"`]([^'"`]{1,200})['"`]"""),
+    re.compile(r"""\bpath\s*:\s*['"`]([^'"`]{0,200})['"`]"""),
     re.compile(r"""<Route\b[^>]*\bpath\s*=\s*[{]?\s*['"`]([^'"`]{1,200})['"`]"""),
-    re.compile(r"""\b(?:navigate|push|replace|redirect)\s*\(\s*['"`](/(?:[^'"`\s]{0,200}))['"`]"""),
-    re.compile(r"""<Link\b[^>]*\bto\s*=\s*[{]?\s*['"`]([^'"`]{1,200})['"`]"""),
-    re.compile(r"""\bhref\s*[:=]\s*['"`](/[^'"`\s]{0,200})['"`]"""),
+    re.compile(r"""\b(?:navigate|push|replace|redirect|navigateByUrl)\s*\(\s*['"`]((?:#?!?/)?[^'"`\s]{0,200})['"`]"""),
+    re.compile(r"""<(?:Link|NavLink|router-link|NuxtLink|a)\b[^>]*\bto\s*=\s*[{]?\s*['"`]([^'"`]{1,200})['"`]"""),
+    re.compile(r"""\bhref\s*[:=]\s*['"`]((?:#?!?/)[^'"`\s]{0,200})['"`]"""),
     re.compile(r"""\broute\s*\(\s*['"`]([^'"`]{1,200})['"`]"""),
+    # Angular template links and redirects
+    re.compile(r"""\brouterLink\s*=\s*['"`]([^'"`]{1,200})['"`]"""),
+    re.compile(r"""\bredirectTo\s*:\s*['"`]([^'"`]{1,200})['"`]"""),
+    re.compile(r"""\blocation\.hash\s*=\s*['"`](#[^'"`\s]{1,200})['"`]"""),
 )
+# Array-form navigation: navigate(['/orders', orderId]),
+# [routerLink]="['/books', bookId, 'secret']"
+_ARRAY_ROUTE = re.compile(
+    r"""(?:navigate|push|replace|routerLink\]?\s*=|to\s*=)\s*\(?\s*["'`]?\s*\[([^\]]{1,400})\]""")
+_ARRAY_ELEMENT = re.compile(
+    r"""['"`]([^'"`]*)['"`]|([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)""")
+# Concatenated navigation / API URLs: '/api/users/' + userId
+_CONCAT_ROUTE = re.compile(
+    r"""(?:navigate|push|replace|location\.hash\s*=|href\s*[:=])\s*\(?\s*['"`]([^'"`]{1,200})['"`]\s*\+\s*([A-Za-z_$][\w$.]*)""")
+_CONCAT_API = re.compile(
+    r"""\b(?:fetch|axios(?:\.(get|post|put|patch|delete|head|options))?|"""
+    r"""(?:http|api|client|request)\.(get|post|put|patch|delete|head|options))"""
+    r"""\s*\(\s*['"`]([^'"`]{1,300})['"`]\s*\+\s*([A-Za-z_$][\w$.]*)""",
+    re.IGNORECASE)
+_PATH_KEY = re.compile(r"""\bpath\s*:\s*['"`]([^'"`]{0,200})['"`]""")
+_CHILDREN_KEY = re.compile(r"""\bchildren\s*:\s*\[""")
 _API_CALL = re.compile(
     r"""\b(?:fetch|axios(?:\.(get|post|put|patch|delete|head|options))?|"""
     r"""(?:http|api|client|request)\.(get|post|put|patch|delete|head|options))"""
@@ -77,12 +97,29 @@ def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", "ignore")).hexdigest()[:12]
 
 
+def _normalize_templates(val: str) -> str:
+    """``/users/${user.id}`` / ``{{id}}`` / ``[id]`` / ``{id}`` -> ``:id``."""
+    def _param(expr: str) -> str:
+        idents = re.findall(r"[A-Za-z_$][\w$]*", expr or "")
+        return ":" + (idents[-1] if idents else "param")
+    val = re.sub(r"\$\{([^}]*)\}", lambda m: _param(m.group(1)), val)
+    val = re.sub(r"\{\{\s*([^}]*)\}\}", lambda m: _param(m.group(1)), val)
+    val = re.sub(r"\[([A-Za-z_]\w*)\]", r":\1", val)
+    val = re.sub(r"\{([A-Za-z_]\w*)\}", r":\1", val)
+    return val
+
+
 def _clean_path(raw: str) -> str:
-    val = (raw or "").strip()
-    if not val or val.startswith(("//", "data:", "blob:", "javascript:",
-                                   "mailto:", "#", "${")):
+    val = _normalize_templates((raw or "").strip())
+    if not val or val in ("**", "*") or val.startswith(
+            ("//", "data:", "blob:", "javascript:", "mailto:", "${")):
         return ""
     if any(ch in val for ch in (" ", "\t", "\n", "<", ">", '"', "'")):
+        return ""
+    # Hash-based SPA routes are real surface: #/admin, #!/legacy/reports
+    if val.startswith(("#/", "#!/")):
+        return val[:300]
+    if val.startswith("#"):
         return ""
     if val.startswith(("http://", "https://")):
         return val
@@ -92,8 +129,126 @@ def _clean_path(raw: str) -> str:
             val = "/" + val
         else:
             return ""
+    if val.endswith("/**"):
+        val = val[:-3] or "/"
     return val[:300]
 
+
+def _join_route(prefix: str, child: str) -> str:
+    child = _normalize_templates((child or "").strip())
+    if not child:
+        return _clean_path(prefix)
+    if child.startswith(("/", "#")):
+        return _clean_path(child)
+    base = _clean_path(prefix)
+    if not base:
+        return _clean_path(child)
+    if base.startswith("#"):
+        return base.rstrip("/") + "/" + child.strip("/")
+    return base.rstrip("/") + "/" + child.strip("/")
+
+
+def _balanced_span(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Index just past the balanced close for text[start] == open_ch."""
+    depth = 0
+    quote = ""
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def _parse_route_array(array_text: str, prefix: str, routes: Set[str]) -> None:
+    """Join nested ``children: [...]`` route tables (Angular/React/Vue)."""
+    i = 0
+    while i < len(array_text):
+        brace = array_text.find("{", i)
+        if brace < 0:
+            return
+        end = _balanced_span(array_text, brace, "{", "}")
+        item = array_text[brace:end]
+        pm = _PATH_KEY.search(item)
+        if pm:
+            full = _join_route(prefix, pm.group(1))
+            if full:
+                routes.add(full)
+            cm = _CHILDREN_KEY.search(item)
+            if cm:
+                arr_start = cm.end() - 1
+                arr_end = _balanced_span(item, arr_start, "[", "]")
+                _parse_route_array(item[arr_start:arr_end], full or prefix,
+                                   routes)
+        i = end
+
+
+def _extract_nested_routes(content: str) -> Tuple[Set[str], List[Tuple[int, int]]]:
+    routes: Set[str] = set()
+    consumed: List[Tuple[int, int]] = []
+    for m in _PATH_KEY.finditer(content):
+        if any(a <= m.start() < b for a, b in consumed):
+            continue  # already handled via its parent's children array
+        window = content[m.end():m.end() + 3000]
+        cm = _CHILDREN_KEY.search(window)
+        if not cm:
+            continue
+        if _PATH_KEY.search(window[:cm.start()]):
+            continue  # children belong to a later sibling route object
+        arr_start = m.end() + cm.end() - 1
+        arr_end = _balanced_span(content, arr_start, "[", "]")
+        consumed.append((arr_start, arr_end))
+        parent = _clean_path(m.group(1)) or "/"
+        _parse_route_array(content[arr_start:arr_end], parent, routes)
+    return routes, consumed
+
+
+def _extract_array_routes(content: str) -> Set[str]:
+    routes: Set[str] = set()
+    for m in _ARRAY_ROUTE.finditer(content):
+        parts: List[str] = []
+        for em in _ARRAY_ELEMENT.finditer(m.group(1)):
+            if em.group(1) is not None:
+                if em.group(1):
+                    parts.append(em.group(1).strip("/"))
+            elif em.group(2):
+                parts.append(":" + em.group(2).rsplit(".", 1)[-1])
+        if not parts:
+            continue
+        first = m.group(1).lstrip()
+        hash_prefix = ""
+        if first.startswith(("'#/", '"#/', "`#/")):
+            hash_prefix = "#"
+        elif first.startswith(("'#!/", '"#!/', "`#!/")):
+            hash_prefix = "#!"
+        elif not first.startswith(("'/", '"/', "`/")):
+            continue  # relative array nav without a leading slash: skip
+        route = hash_prefix + "/" + "/".join(p for p in parts if p)
+        cleaned = _clean_path(route)
+        if cleaned:
+            routes.add(cleaned)
+    for m in _CONCAT_ROUTE.finditer(content):
+        base = m.group(1)
+        param = ":" + m.group(2).rsplit(".", 1)[-1]
+        route = base.rstrip("/") + "/" + param if not base.endswith("/") \
+            else base + param
+        cleaned = _clean_path(route)
+        if cleaned:
+            routes.add(cleaned)
+    return routes
 
 @dataclass
 class ClientSurface:
@@ -161,15 +316,26 @@ def analyze_client_code(text: str, *, source: str = "") -> ClientSurface:
         return surface
     content = text[:MAX_TEXT_BYTES]
 
-    routes: Set[str] = set()
+    nested_routes, nested_spans = _extract_nested_routes(content)
+    routes: Set[str] = set(nested_routes)
     for pattern in _ROUTE_PATTERNS:
         for m in pattern.finditer(content):
+            # Child paths inside a nested route table were already joined
+            # to their parent; do not also emit them as top-level routes.
+            if pattern is _ROUTE_PATTERNS[0] and any(
+                    a <= m.start() < b for a, b in nested_spans):
+                continue
             path = _clean_path(m.group(1))
             # Skip asset paths; routes are navigation targets.
             if path and not re.search(
                     r"\.(?:js|css|png|jpe?g|gif|svg|ico|woff2?|map)(?:\?|$)",
                     path, re.IGNORECASE):
                 routes.add(path)
+    routes.update(_extract_array_routes(content))
+    routes = {r for r in routes
+              if not re.search(
+                  r"\.(?:js|css|png|jpe?g|gif|svg|ico|woff2?|map)(?:\?|$)",
+                  r, re.IGNORECASE)}
     surface.routes = sorted(routes)[:MAX_ITEMS]
 
     calls: Dict[Any, Dict[str, Any]] = {}
@@ -203,6 +369,12 @@ def analyze_client_code(text: str, *, source: str = "") -> ClientSurface:
     for m in _API_CALL.finditer(content):
         method = m.group(1) or m.group(2) or "GET"
         _add_call(method, m.group(3), content[m.end():m.end() + 1500])
+    for m in _CONCAT_API.finditer(content):
+        method = m.group(1) or m.group(2) or "GET"
+        base = m.group(3)
+        param = ":" + m.group(4).rsplit(".", 1)[-1]
+        url = base + param if base.endswith("/") else base.rstrip("/") + "/" + param
+        _add_call(method, url, content[m.end():m.end() + 1500])
     for m in _XHR_OPEN.finditer(content):
         _add_call(m.group(1), m.group(2))
     surface.api_calls = sorted(calls.values(),

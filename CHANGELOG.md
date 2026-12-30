@@ -6,6 +6,23 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 7 BOLA/JWT benchmark gaps: BOLA candidates cover versioned
+  collection/slug objects (`/books/v1/<slug>`, version segment no
+  longer mistaken for the id) with nested owner-only sensitive-field
+  (`secret`) differential proof outranking an anonymous public
+  subset, sensitive values redacted in proof, and adjacent-ID
+  probing in a non-owner Identity B context; JWT weak HMAC signing
+  keys are checked offline against a bounded dictionary (framework/
+  tutorial defaults + trivial mutations) plus issuer/hostname-derived
+  candidates, never sending forged tokens; SPA discovery extracts
+  Angular/React/Vue nested `children` route tables, hash routes,
+  `routerLink` arrays and template/concatenated routes into the
+  surface; `--api-security` gains authorized login enumeration-oracle,
+  synthetic-account login rate-limit, and unauthorized other-user
+  password-change checks (test account only, state-changing approval,
+  login-verified, password restored). No new flags, modules, or
+  catalog checks (catalog stays 1559).
+
 - Wave 7 discovery fixes (2026-12-31 varied-target benchmark):
   cold scans ingest discovered OpenAPI/Swagger specs (bounded common
   paths + path/template hints, scope-checked, parse-or-ignore) into

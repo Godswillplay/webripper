@@ -984,7 +984,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lease-db", dest="lease_db_path", default="", help="Persist leased objective queue to this SQLite path (resumable)")
     p.add_argument("--lease-seconds", dest="lease_seconds", type=_float_range(0.0, 86400.0, "--lease-seconds", lo_exclusive=True), default=300.0, help="Objective lease duration in seconds (default: 300)")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
-    p.add_argument("--api-security", dest="scan_api_security", action="store_true", help="Enable API security scanner (excessive data exposure / BOPLA and rate-limit absence; rate-limit burst requires --authorized)")
+    p.add_argument("--api-security", dest="scan_api_security", action="store_true", help="Enable API security scanner (excessive data exposure / BOPLA, rate-limit absence, login enumeration oracle, login rate-limit and unauthorized password-change checks; active auth probes require --authorized, password change also needs test credentials + state-changing approval)")
     p.add_argument("--jwt", dest="scan_jwt", action="store_true", default=True, help="Enable JWT checks (default: on; alg=none replay needs --authorized)")
     p.add_argument("--no-jwt", dest="scan_jwt", action="store_false", help="Disable JWT checks")
     p.add_argument("--oauth", dest="scan_oauth", action="store_true", default=True, help="Enable OAuth/OIDC checks (default: on; redirect probe needs --authorized)")

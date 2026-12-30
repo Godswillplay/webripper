@@ -38,8 +38,11 @@ _SENSITIVE_CLAIMS = frozenset({
     "refresh_token", "ssn", "social_security", "credit_card", "card_number",
     "cvv", "private_key", "session_secret",
 })
-# Small, public, commonly-seen development defaults. Offline use only.
-_WEAK_SECRETS = (
+# Bounded offline dictionary of public, commonly-seen development defaults
+# and their trivial mutations. This is deliberately NOT a password-cracking
+# wordlist: a few thousand candidates, checked locally against a token the
+# operator already captured. Forged tokens are never sent by this check.
+_WEAK_SECRET_BASES = (
     "secret", "password", "123456", "12345678", "changeme", "default",
     "jwtsecret", "jwt-secret", "your-secret", "your_secret", "supersecret",
     "super-secret", "mysecret", "my-secret", "test", "testing", "dev",
@@ -47,7 +50,68 @@ _WEAK_SECRETS = (
     "secret123", "jwt", "token", "auth", "key", "private", "s3cr3t",
     "P@ssw0rd", "secretkey", "secret-key", "signing-key", "signingkey",
     "hmac-secret", "shared-secret", "keyboard cat", "shhhhh", "hunter2",
+    # Framework / tutorial defaults and generic app words.
+    "flask-secret", "django-secret", "django-insecure", "express-secret",
+    "node-secret", "rails-secret", "laravel-secret", "spring-secret",
+    "myapp", "my-app", "app-secret", "application-secret", "api-secret",
+    "auth-secret", "session-secret", "cookie-secret", "jwt-secret-key",
+    "jwt_secret_key", "secret-key-123", "change-me", "change-me-please",
+    "please-change-me", "replace-me", "insecure", "not-secure",
+    "very-secret", "topsecret", "top-secret", "ultrasecret",
+    "master-key", "masterkey", "encryption-key", "private-key",
+    "public-key", "access-token", "refresh-token", "bearer", "oauth",
+    "sso-secret", "client-secret", "server-secret", "backend-secret",
+    "frontend-secret", "web-secret", "site-secret", "prod-secret",
+    "production-secret", "staging-secret", "local-secret",
+    "example", "sample", "demo", "placeholder", "todo", "fixme",
+    "password1", "passw0rd", "p@ssword", "welcome", "welcome123",
+    "monkey", "dragon", "football", "baseball", "sunshine", "iloveyou",
+    "trustno1", "starwars", "whatever", "freedom", "hello", "world",
+    "computer", "internet", "security", "secure", "random", "unknown",
+    "none", "null", "undefined", "empty", "blank", "root", "user",
+    "guest", "demo123", "test123", "admin123", "root123",
 )
+_WEAK_SECRET_SUFFIXES = (
+    "", "1", "12", "123", "1234", "12345", "123456", "!", "!!", "@123",
+    "-123", "_123", "2020", "2021", "2022", "2023", "2024", "2025", "2026",
+    "-key", "_key", "-secret", "_secret", "key", "secret",
+)
+_WEAK_SECRET_PREFIXES = ("", "my-", "my_", "the-", "super-", "super_")
+_MAX_DICTIONARY = 8192
+
+
+def _build_weak_dictionary() -> Tuple[str, ...]:
+    seen: Dict[str, None] = {}
+    for base in _WEAK_SECRET_BASES:
+        seen.setdefault(base, None)
+    # Numeric / keyboard sequences people paste as HMAC keys (added before
+    # mutations so the cap cannot starve them).
+    for cand in ("0000", "1111", "1234", "4321", "123456789", "1234567890",
+                 "0987654321", "qwerty123", "qwertyuiop", "asdfghjkl",
+                 "zxcvbnm", "1q2w3e4r", "qazwsx", "abcd1234", "aaaaaa",
+                 "000000", "111111", "123123", "112233", "121212"):
+        seen.setdefault(cand, None)
+    # Trivial mutations of the secret-shaped bases only, to stay bounded.
+    for base in _WEAK_SECRET_BASES:
+        if not any(k in base for k in ("secret", "key", "password", "token",
+                                       "auth", "app", "jwt", "change")):
+            continue
+        for prefix in _WEAK_SECRET_PREFIXES:
+            for suffix in _WEAK_SECRET_SUFFIXES:
+                cand = f"{prefix}{base}{suffix}"
+                if len(cand) <= 64:
+                    seen.setdefault(cand, None)
+                if len(seen) >= _MAX_DICTIONARY:
+                    return tuple(seen)
+    return tuple(seen)[:_MAX_DICTIONARY]
+
+
+_WEAK_SECRETS = _build_weak_dictionary()
+
+
+def weak_secret_dictionary_size() -> int:
+    """Number of bounded offline dictionary candidates checked per token."""
+    return len(_WEAK_SECRETS)
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -92,8 +156,54 @@ def _redacted_claims(payload: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def weak_secret_match(token: str, header: Dict[str, Any]) -> Optional[str]:
-    """Offline dictionary verification for HMAC-signed tokens."""
+def _context_candidates(payload: Optional[Dict[str, Any]],
+                        context: Iterable[str]) -> List[str]:
+    """Derive bounded candidates from issuer/audience/hostname words.
+
+    Signing keys are often the app or tenant name itself (or name+``-secret``),
+    which a fixed dictionary cannot know. Only words already present in the
+    captured token claims or the target hostname are used.
+    """
+    words: List[str] = []
+    raw_values: List[str] = [str(c) for c in (context or ()) if c]
+    if isinstance(payload, dict):
+        for key in ("iss", "aud", "sub", "name", "app", "client_id"):
+            val = payload.get(key)
+            if isinstance(val, str) and val:
+                raw_values.append(val)
+            elif isinstance(val, (list, tuple)):
+                raw_values.extend(str(v) for v in val if isinstance(v, str))
+    for raw in raw_values:
+        host = urlparse(raw).hostname if "://" in raw else ""
+        pieces = [host] if host else []
+        pieces.append(raw)
+        for piece in pieces:
+            for slug in re.findall(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", piece):
+                slug = slug.lower()
+                if 2 <= len(slug) <= 40 and slug not in (
+                        "https", "http", "www", "api", "com", "net", "org",
+                        "io", "example", "local", "localhost"):
+                    words.append(slug)
+                    words.extend(p for p in re.split(r"[-_]", slug) if len(p) >= 3)
+    out: Dict[str, None] = {}
+    for word in words:
+        for cand in (word, f"{word}-secret", f"{word}_secret",
+                     f"{word}-key", f"{word}_key", f"secret-{word}",
+                     f"{word}123", f"{word}-jwt-secret"):
+            out.setdefault(cand, None)
+            if len(out) >= 256:
+                return list(out)
+    return list(out)
+
+
+def weak_secret_match(token: str, header: Dict[str, Any],
+                      payload: Optional[Dict[str, Any]] = None,
+                      context: Iterable[str] = ()) -> Optional[str]:
+    """Offline dictionary verification for HMAC-signed tokens.
+
+    Bounded (fixed dictionary + <=256 context-derived candidates), fully
+    local: no forged token is ever sent to the target by this check.
+    """
     alg = str(header.get("alg") or "").upper()
     digestmod = {"HS256": hashlib.sha256, "HS384": hashlib.sha384,
                  "HS512": hashlib.sha512}.get(alg)
@@ -106,7 +216,11 @@ def weak_secret_match(token: str, header: Dict[str, Any]) -> Optional[str]:
         expected = _b64url_decode(signature)
     except Exception:
         return None
-    for candidate in _WEAK_SECRETS:
+    candidates = list(_WEAK_SECRETS)
+    for cand in _context_candidates(payload, context):
+        if cand not in candidates:
+            candidates.append(cand)
+    for candidate in candidates:
         mac = hmac.new(candidate.encode(), signing_input.encode(), digestmod).digest()
         if hmac.compare_digest(mac, expected):
             return candidate
@@ -251,12 +365,16 @@ class JWTScanner(BaseScanner):
                     f"Captured token from {source} has an empty signature segment.",
                     "LIKELY", alg)
 
-        weak = weak_secret_match(token, header)
+        host = urlparse(url or "").hostname or urlparse(
+            getattr(self._settings, "url", "") or "").hostname or ""
+        weak = weak_secret_match(token, header, payload=payload,
+                                 context=[host] if host else [])
         if weak is not None:
             finding(
                 Severity.CRITICAL, "JWT Signed With Weak Dictionary Secret",
-                "Offline dictionary verification reproduced the token signature; "
-                "anyone can forge tokens with the same well-known secret.",
+                "Offline bounded-dictionary verification reproduced the token "
+                "signature locally (no forged token was sent); anyone can "
+                "forge tokens with the same well-known secret.",
                 "VERIFIED", alg,
                 {"weak_secret_dictionary_entry": weak,
                  "offline_dictionary_size": len(_WEAK_SECRETS)},

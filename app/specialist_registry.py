@@ -168,9 +168,12 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="osint_defense", title="OSINT / social-engineering defense",
         module="app.osint_defense", entry_point="OsintDefenseScanner",
-        input_kind="artifact file or directory (defensive only)",
-        cli_flags=("--osint-defense",),
-        settings_fields=("osint_defense_paths",),
+        input_kind="artifact file or directory (defensive only), "
+                   "or live domain/CT target (authorized, dry-run default)",
+        cli_flags=("--osint-defense", "--live-osint-target",
+                   "--live-ct-endpoint"),
+        settings_fields=("osint_defense_paths", "live_osint_targets",
+                         "live_ct_endpoint"),
         report_field="osint_defense", scanner_names=("osint_defense",),
         aliases=("osint-defense", "phishing-defense", "impersonation"),
     ),
@@ -217,9 +220,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="email_security", title="Email / messaging security",
         module="app.email_security", entry_point="EmailSecurityScanner",
-        input_kind="mail/chat config, DNS records, headers/messages file or directory",
-        cli_flags=("--email-security", "--messaging-security"),
-        settings_fields=("email_security_paths",),
+        input_kind="mail/chat config, DNS records, headers/messages file or "
+                   "directory, or live domain/SMTP target "
+                   "(authorized, dry-run default)",
+        cli_flags=("--email-security", "--messaging-security",
+                   "--live-email-target", "--live-smtp-target"),
+        settings_fields=("email_security_paths", "live_email_targets",
+                         "live_smtp_targets"),
         report_field="email_security", scanner_names=("email_security",),
         aliases=("email-security", "messaging-security", "messaging", "bec", "mail"),
         universal_keys=("email_security", "messaging_security"),

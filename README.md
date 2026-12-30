@@ -550,6 +550,10 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--live-cloud-target` | — | Authorized live cloud anonymous-exposure check target URL (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent) |
 | `--live-mobile-target` | — | Authorized live mobile app-domain URL for app-link verification checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET) |
 | `--live-container-target` | — | Authorized live Docker/kubelet/registry/Kubernetes API base URL for anonymous-exposure checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET) |
+| `--live-email-target` | — | Authorized live domain for email-security DNS/MTA-STS checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute) |
+| `--live-smtp-target` | — | Authorized live SMTP target (`HOST[:PORT]`) for read-only banner/EHLO/STARTTLS checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; never sends mail) |
+| `--live-osint-target` | — | Authorized live domain for OSINT-defense DNS/CT checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute) |
+| `--live-ct-endpoint` | — | Allowlisted CT JSON endpoint base URL for `--live-osint-target` (no query string; domain appended as path segment) |
 
 #### Import, watch, intel, diff & retest
 

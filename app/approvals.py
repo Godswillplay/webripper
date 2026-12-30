@@ -49,6 +49,8 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "live_cloud": "active-probe",
     "live_mobile": "active-probe",
     "live_container_k8s": "active-probe",
+    "live_email_security": "active-probe",
+    "live_osint_defense": "active-probe",
     # Intended or likely mutation of target state.
     "business_logic": "state-changing",
     "stored_xss": "state-changing",

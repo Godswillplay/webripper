@@ -825,6 +825,157 @@ def _wave2_expected(module):
         for cid in ids)
 
 
+def _wave4_email_live_planted():
+    def _run():
+        from app.email_security import analyze_email_security_live
+        from app.live_specialists import LiveCheckContext
+        records = {
+            ("gt.example", "MX"): ["10 dead.gt.example"],
+            ("gt.example", "TXT"): ["v=spf1 +all"],
+            ("_dmarc.gt.example", "TXT"): ["v=DMARC1; p=none"],
+        }
+        ctx = LiveCheckContext(
+            authorized=True,
+            allowlist="gt.example,*.gt.example",
+            execute=True,
+        )
+        return list(analyze_email_security_live(
+            domains=["gt.example"],
+            smtp_targets=["mail.gt.example:25"],
+            ctx=ctx,
+            dns_resolver=lambda n, t, to: list(
+                records.get((n.lower().rstrip("."), t.upper()), [])),
+            smtp_probe=lambda h, p, to: {
+                "banner": "220 mail.gt.example ESMTP Postfix 3.4.0",
+                "ehlo_caps": ["VRFY", "AUTH PLAIN LOGIN"],
+                "starttls_supported": False,
+                "tls_version": "",
+                "cert_error": "",
+                "tls_error": "",
+            },
+        ).findings)
+    return _run
+
+
+def _wave4_email_live_clean():
+    def _run():
+        from app.email_security import analyze_email_security_live
+        from app.live_specialists import LiveCheckContext, LiveResponse
+        records = {
+            ("gt.example", "MX"): ["10 mx.gt.example"],
+            ("mx.gt.example", "A"): ["127.0.0.1"],
+            ("gt.example", "TXT"): ["v=spf1 -all"],
+            ("_dmarc.gt.example", "TXT"): [
+                "v=DMARC1; p=reject; rua=mailto:d@gt.example"],
+            ("_mta-sts.gt.example", "TXT"): ["v=STSv1; id=20261230"],
+            ("_smtp._tls.gt.example", "TXT"): [
+                "v=TLSRPTv1; rua=mailto:t@gt.example"],
+            ("default._domainkey.gt.example", "TXT"): [
+                "v=DKIM1; k=rsa; p=" + "A" * 392],
+        }
+        ctx = LiveCheckContext(
+            authorized=True,
+            allowlist="gt.example,*.gt.example",
+            execute=True,
+        )
+        return list(analyze_email_security_live(
+            domains=["gt.example"],
+            smtp_targets=["mx.gt.example:25"],
+            ctx=ctx,
+            dns_resolver=lambda n, t, to: list(
+                records.get((n.lower().rstrip("."), t.upper()), [])),
+            smtp_probe=lambda h, p, to: {
+                "banner": "220 mx.gt.example ESMTP",
+                "ehlo_caps": ["STARTTLS", "8BITMIME"],
+                "starttls_supported": True,
+                "tls_version": "TLSv1.3",
+                "cert_error": "",
+                "tls_error": "",
+            },
+            transport=lambda m, u, h, to, mb: LiveResponse(
+                status=200,
+                headers={"Content-Type": "text/plain"},
+                body=(b"version: STSv1\nmode: enforce\n"
+                      b"mx: mx.gt.example\nmax_age: 604800\n"),
+                url=u),
+        ).findings)
+    return _run
+
+
+def _wave4_osint_live_planted():
+    def _run():
+        import json as _json
+        from app.live_specialists import LiveCheckContext, LiveResponse
+        from app.osint_defense import analyze_osint_defense_live
+        records = {
+            ("gt.example", "CAA"): [],
+            ("gt.example", "CNAME"): ["stale.gt.example"],
+            ("gt.example", "TXT"): ["v=spf1 +all"],
+            ("_dmarc.gt.example", "TXT"): ["v=DMARC1; p=none"],
+        }
+        ct_body = _json.dumps([
+            {"common_name": "gt-login.example",
+             "name_value": "gt-login.example",
+             "issuer_name": "O=GoodCA"},
+            {"common_name": "admin.gt.example",
+             "name_value": "admin.gt.example\n*.gt.example",
+             "issuer_name": "O=RogueCA"},
+        ]).encode("utf-8")
+        ctx = LiveCheckContext(
+            authorized=True,
+            allowlist="127.0.0.1,gt.example,*.gt.example",
+            execute=True,
+        )
+        return list(analyze_osint_defense_live(
+            domains=["gt.example"],
+            ct_endpoint="http://127.0.0.1:9999/ct",
+            expected_issuers=["GoodCA"],
+            ctx=ctx,
+            dns_resolver=lambda n, t, to: list(
+                records.get((n.lower().rstrip("."), t.upper()), [])),
+            transport=lambda m, u, h, to, mb: LiveResponse(
+                status=200,
+                headers={"Content-Type": "application/json"},
+                body=ct_body, url=u),
+        ).findings)
+    return _run
+
+
+def _wave4_osint_live_clean():
+    def _run():
+        import json as _json
+        from app.live_specialists import LiveCheckContext, LiveResponse
+        from app.osint_defense import analyze_osint_defense_live
+        records = {
+            ("gt.example", "CAA"): ['0 issue "goodca.example"'],
+            ("gt.example", "TXT"): ["v=spf1 -all"],
+            ("_dmarc.gt.example", "TXT"): ["v=DMARC1; p=reject"],
+        }
+        ct_body = _json.dumps([
+            {"common_name": "www.gt.example",
+             "name_value": "www.gt.example\ngt.example",
+             "issuer_name": "O=GoodCA"},
+        ]).encode("utf-8")
+        ctx = LiveCheckContext(
+            authorized=True,
+            allowlist="127.0.0.1,gt.example,*.gt.example",
+            execute=True,
+        )
+        return list(analyze_osint_defense_live(
+            domains=["gt.example"],
+            ct_endpoint="http://127.0.0.1:9999/ct",
+            expected_issuers=["GoodCA"],
+            ctx=ctx,
+            dns_resolver=lambda n, t, to: list(
+                records.get((n.lower().rstrip("."), t.upper()), [])),
+            transport=lambda m, u, h, to, mb: LiveResponse(
+                status=200,
+                headers={"Content-Type": "application/json"},
+                body=ct_body, url=u),
+        ).findings)
+    return _run
+
+
 # ------------------------------------------------------------------- cases
 PLANTED: List[PlantedCase] = [
     PlantedCase("cloud", "aws-posture", _cloud(_CLOUD_BAD), (
@@ -1038,6 +1189,66 @@ PLANTED: List[PlantedCase] = [
             "container_image.rbac_bind_escalate",
             "container_image.rbac_cluster_admin_path",
             "container_image.netpol_metadata_egress"))),
+    PlantedCase("email_security", "live-dns-smtp-mta-sts",
+                _wave4_email_live_planted(), (
+                    ExpectedIssue("live SPF +all",
+                                  check_ids=("email_security.live.dns_spf_permissive",),
+                                  min_severity="HIGH", tier_ceiling="observed"),
+                    ExpectedIssue("live DMARC p=none",
+                                  check_ids=("email_security.live.dns_dmarc_unenforced",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live MX unresolvable",
+                                  check_ids=("email_security.live.dns_mx_unresolvable",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live DKIM missing",
+                                  check_ids=("email_security.live.dns_dkim_missing",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live MTA-STS missing",
+                                  check_ids=("email_security.live.dns_mta_sts_missing",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live TLS-RPT missing",
+                                  check_ids=("email_security.live.dns_tls_rpt_missing",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live SMTP banner version",
+                                  check_ids=("email_security.live.smtp_banner_version",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live SMTP no STARTTLS",
+                                  check_ids=("email_security.live.smtp_no_starttls",),
+                                  min_severity="HIGH", tier_ceiling="observed"),
+                    ExpectedIssue("live SMTP cleartext AUTH",
+                                  check_ids=("email_security.live.smtp_auth_cleartext",),
+                                  min_severity="HIGH", tier_ceiling="observed"),
+                    ExpectedIssue("live SMTP VRFY/EXPN",
+                                  check_ids=("email_security.live.smtp_vrfy_expn_advertised",),
+                                  tier_ceiling="observed"),
+                )),
+    PlantedCase("osint_defense", "live-dns-ct",
+                _wave4_osint_live_planted(), (
+                    ExpectedIssue("live CT lookalike",
+                                  check_ids=("osint_defense.live.ct_lookalike_domain",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live CT sensitive subdomain",
+                                  check_ids=("osint_defense.live.ct_sensitive_subdomain",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live CT wildcard",
+                                  check_ids=("osint_defense.live.ct_wildcard_cert",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live CT unauthorized issuer",
+                                  check_ids=("osint_defense.live.ct_unauthorized_issuer",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live DNS CAA missing",
+                                  check_ids=("osint_defense.live.dns_caa_missing",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live DNS dangling CNAME",
+                                  check_ids=("osint_defense.live.dns_dangling_cname",),
+                                  tier_ceiling="observed"),
+                    ExpectedIssue("live DNS SPF +all",
+                                  check_ids=("osint_defense.live.dns_spf_permissive",),
+                                  min_severity="HIGH", tier_ceiling="observed"),
+                    ExpectedIssue("live DNS DMARC p=none",
+                                  check_ids=("osint_defense.live.dns_dmarc_unenforced",),
+                                  tier_ceiling="observed"),
+                )),
 ]
 
 CLEAN: List[CleanCase] = [
@@ -1065,6 +1276,10 @@ CLEAN: List[CleanCase] = [
     CleanCase("iac", "terraform-hardened", _iac_clean()),
     CleanCase("cloud", "ciem-scoped-readonly", _ciem_clean()),
     CleanCase("container_k8s", "image-hardened", _image_clean()),
+    CleanCase("email_security", "live-dns-smtp-hardened",
+              _wave4_email_live_clean()),
+    CleanCase("osint_defense", "live-dns-ct-hardened",
+              _wave4_osint_live_clean()),
 ]
 
 MODULES = [c.module for c in PLANTED]
@@ -1287,6 +1502,46 @@ def _wave1_traps():
 
 
 TRAPS.extend(_wave1_traps())
+
+
+def _wave4_traps():
+    from app.email_security import analyze_email_security_live
+    from app.live_specialists import LiveCheckContext
+    from app.osint_defense import analyze_osint_defense_live
+
+    def _no_mail_live():
+        records = {
+            ("parked.example", "MX"): ["0 ."],
+            ("parked.example", "TXT"): ["v=spf1 -all"],
+            ("_dmarc.parked.example", "TXT"): ["v=DMARC1; p=none"],
+        }
+        ctx = LiveCheckContext(authorized=True, allowlist="parked.example",
+                               execute=True)
+        return list(analyze_email_security_live(
+            domains=["parked.example"], ctx=ctx,
+            dns_resolver=lambda n, t, to: list(
+                records.get((n.lower().rstrip("."), t.upper()), [])),
+        ).findings)
+
+    def _dry_run_no_findings():
+        ctx = LiveCheckContext(authorized=True, allowlist="parked.example",
+                               execute=False)
+        return list(analyze_osint_defense_live(
+            domains=["parked.example"], ctx=ctx,
+            dns_resolver=lambda n, t, to: ["v=spf1 +all"],
+        ).findings)
+
+    return [
+        TrapCase("email_security", "live-no-mail-domain-null-mx",
+                 _no_mail_live,
+                 note="null MX + SPF -all on live DNS"),
+        TrapCase("osint_defense", "live-dry-run-never-probes",
+                 _dry_run_no_findings,
+                 note="dry-run default produces no live findings"),
+    ]
+
+
+TRAPS.extend(_wave4_traps())
 
 
 def _wave2_traps():

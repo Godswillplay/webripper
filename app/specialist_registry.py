@@ -346,6 +346,19 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                  "reachability", "firewall"),
         universal_keys=("network_infra", "net_infra"),
     ),
+    SpecialistModule(
+        id="detection_soc",
+        title="Detection engineering & SOC posture (coverage, rule quality, alert tuning)",
+        module="app.detection_soc", entry_point="DetectionSocScanner",
+        input_kind="Sigma/YARA/SPL/KQL/JSON/YAML detection rules, alert/disposition "
+                   "exports, log-source inventories, suppression lists and SOC "
+                   "pipeline configs (offline; never connects)",
+        cli_flags=("--detection-soc", "--soc"),
+        settings_fields=("detection_soc_paths",),
+        report_field="detection_soc", scanner_names=("detection_soc",),
+        aliases=("detection-soc", "soc", "siem", "sigma", "detection"),
+        universal_keys=("detection_soc", "soc"),
+    ),
 )
 
 _BY_ID: Dict[str, SpecialistModule] = {m.id: m for m in SPECIALIST_MODULES}

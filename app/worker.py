@@ -1912,6 +1912,14 @@ class RipperWorker(threading.Thread):
                 scanners.append(NetworkInfraScanner(rip_report, cfg))
             except ImportError:
                 pass
+        if (getattr(cfg, "detection_soc_paths", None) or
+                active_set & {"detection_soc", "detection-soc", "soc",
+                              "siem", "sigma", "detection"}):
+            try:
+                from .detection_soc import DetectionSocScanner
+                scanners.append(DetectionSocScanner(rip_report, cfg))
+            except ImportError:
+                pass
         if getattr(cfg, "cloud_ciem_paths", None):
             try:
                 from .cloud_ciem import CloudCiemScanner

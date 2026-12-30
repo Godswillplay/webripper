@@ -401,6 +401,7 @@ class APISecurityScanner(BaseScanner):
         timeout = aiohttp.ClientTimeout(total=min(float(getattr(self._settings, "timeout", 15) or 15), 15.0))
         connector = lab_connector()
         async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,

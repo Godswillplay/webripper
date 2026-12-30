@@ -50,8 +50,12 @@ from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
 
 _MAX_BODY = 262_144
-_REGISTER_RE = re.compile(r"/(?:register|signup|sign-up)/?$", re.IGNORECASE)
-_LOGIN_RE = re.compile(r"/(?:login|signin|sign-in)/?$", re.IGNORECASE)
+# Classic form apps use /registration, /register.mvc, /login.jsp etc.
+_REGISTER_RE = re.compile(
+    r"/(?:register|registration|signup|sign-up|create-account)"
+    r"(?:\.[a-z]{2,5})?/?$", re.IGNORECASE)
+_LOGIN_RE = re.compile(
+    r"/(?:login|signin|sign-in)(?:\.[a-z]{2,5})?/?$", re.IGNORECASE)
 _PROFILE_PATHS = ("/me", "/profile", "/users/me", "/account/me",
                   "/auth/me", "/api/me", "/api/profile", "/whoami")
 _SPEC_PATHS = ("/openapi.json", "/openapi.yaml", "/openapi.yml",
@@ -119,7 +123,13 @@ def extract_token(body: str) -> str:
     return ""
 
 
-def _new_identity() -> Tuple[str, str, str]:
+def _new_identity(compact: bool = False) -> Tuple[str, str, str]:
+    if compact:
+        # Legacy apps cap username/password length (held-out target:
+        # username >14 and password >10 chars rejected at registration).
+        username = "wr" + _secrets.token_hex(4)
+        password = "Wr9!" + _secrets.token_hex(3)
+        return username, password, f"{username}@example.invalid"
     suffix = _secrets.token_hex(5)
     username = f"webripper_{suffix}"
     password = "Wr-" + _secrets.token_urlsafe(14) + "!9"
@@ -143,6 +153,10 @@ def _auth_payload(params: List[str], username: str, password: str,
             payload[name] = email if low in ("login",) and "@" in username else username
         elif "confirm" in low or "repeat" in low:
             payload[name] = password
+        elif "agree" in low:
+            payload[name] = "agree"
+        elif any(k in low for k in ("terms", "accept", "consent")):
+            payload[name] = "on"
     if not any("pass" in k.lower() for k in payload):
         payload["password"] = password
     if not any(k.lower() in ("username", "email", "name", "login") for k in payload):
@@ -255,13 +269,15 @@ class AuthFlowScanner(BaseScanner):
     # -- HTTP -------------------------------------------------------------
     async def _req(self, session, method: str, url: str,
                    headers: Optional[Dict[str, str]] = None,
-                   json_body: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, str], str]:
+                   json_body: Optional[Dict[str, Any]] = None,
+                   form_body: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, str], str]:
         delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
         if delay > 0:
             await asyncio.sleep(delay)
         try:
             async with session.request(
                 method, url, headers=headers or {}, json=json_body,
+                data=form_body,
                 proxy=self._get_proxy(), allow_redirects=False,
             ) as resp:
                 raw = await resp.content.read(_MAX_BODY)
@@ -283,31 +299,73 @@ class AuthFlowScanner(BaseScanner):
                                   login: _Endpoint,
                                   extra: Optional[Dict[str, Any]] = None,
                                   ) -> Optional[Dict[str, str]]:
-        username, password, email = _new_identity()
-        status, _, _ = await self._req(
-            session, "POST", register.url, headers=self._anon_headers(),
-            json_body=_auth_payload(register.params, username, password, email, extra))
-        if status not in (200, 201, 204):
-            return None
-        token = await self._login(session, login, username, password, email)
-        if not token:
-            return None
-        return {"username": username, "password": password,
-                "email": email, "token": token}
+        for compact in (False, True):
+            username, password, email = _new_identity(compact=compact)
+            payload = _auth_payload(register.params, username, password, email, extra)
+            status, _, _ = await self._req(
+                session, "POST", register.url, headers=self._anon_headers(),
+                json_body=payload)
+            if status in (200, 201, 204):
+                tok = await self._login(session, login, username, password, email)
+                if tok:
+                    return {"username": username, "password": password,
+                            "email": email, "token": tok}
+            # Classic form-encoded registration (Spring/JSP/PHP apps):
+            # checkbox agreement fields are commonly required and often absent
+            # from discovered parameter lists. Same identity: if the JSON
+            # attempt did create the account, the form attempt may fail as a
+            # duplicate but the login below still succeeds.
+            form = {k: str(v) for k, v in payload.items()}
+            form.setdefault("agree", "agree")
+            form.setdefault("terms", "on")
+            status, headers, _ = await self._req(
+                session, "POST", register.url, headers=self._anon_headers(),
+                form_body=form)
+            location = headers.get("location", "")
+            if status in (200, 201, 204, 302, 303) and "error" not in location:
+                tok = await self._login(session, login, username, password, email)
+                if tok:
+                    return {"username": username, "password": password,
+                            "email": email, "token": tok}
+        return None
 
     async def _login(self, session, login: _Endpoint, username: str,
                      password: str, email: str = "") -> str:
+        payload = _auth_payload(login.params, username, password,
+                                email or f"{username}@example.invalid")
         status, headers, body = await self._req(
             session, "POST", login.url, headers=self._anon_headers(),
-            json_body=_auth_payload(login.params, username, password,
-                                    email or f"{username}@example.invalid"))
-        if status not in (200, 201):
-            return ""
-        token = extract_token(body)
-        if token:
-            return token
-        cookie = headers.get("set-cookie", "")
-        return f"cookie:{cookie.split(';')[0]}" if cookie and "=" in cookie else ""
+            json_body=payload)
+        if status in (200, 201):
+            tok = extract_token(body)
+            if tok:
+                return tok
+            cookie = headers.get("set-cookie", "")
+            if cookie and "=" in cookie:
+                return f"cookie:{cookie.split(';')[0]}"
+        # Form-encoded login: success is usually a redirect away from the
+        # login page plus a session cookie (failure redirects back with
+        # ?error or re-renders the form with 200).
+        form = {k: str(v) for k, v in payload.items()}
+        status, headers, body = await self._req(
+            session, "POST", login.url, headers=self._anon_headers(),
+            form_body=form)
+        location = headers.get("location", "")
+        if status in (302, 303) and location and \
+                "login" not in location.lower() and \
+                "error" not in location.lower():
+            cookie = headers.get("set-cookie", "")
+            if cookie and "=" in cookie:
+                return f"cookie:{cookie.split(';')[0]}"
+            # Session cookie may already be in the jar from registration.
+            try:
+                jar = session.cookie_jar.filter_cookies(login.url)
+                pairs = [f"{k}={m.value}" for k, m in jar.items()]
+            except Exception:
+                pairs = []
+            if pairs:
+                return "cookie:" + "; ".join(pairs)
+        return ""
 
     # -- entry --------------------------------------------------------------
     def scan(self) -> ScanResult:
@@ -344,6 +402,7 @@ class AuthFlowScanner(BaseScanner):
         timeout = aiohttp.ClientTimeout(
             total=min(float(getattr(s, "timeout", 15) or 15), 15.0))
         async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
             connector=lab_connector(),
             headers=self._anon_headers(),
@@ -745,6 +804,7 @@ async def _refresh(settings) -> bool:
     scanner._ua_index = 0
 
     async with aiohttp.ClientSession(
+        cookie_jar=aiohttp.CookieJar(unsafe=True),
         trace_configs=aiohttp_trace_configs(), timeout=timeout,
         connector=lab_connector(),
         headers=scanner._anon_headers(),

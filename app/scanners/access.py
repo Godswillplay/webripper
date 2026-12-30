@@ -273,6 +273,7 @@ class AccessScanner(BaseScanner):
         timeout = aiohttp.ClientTimeout(total=float(getattr(self._settings, "timeout", 30) or 30))
         connector = lab_connector()
         async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,

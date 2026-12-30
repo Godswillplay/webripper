@@ -302,6 +302,7 @@ class CORSScanner(BaseScanner):
             cap=_MAX_CORS_URLS)
 
         async with aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,

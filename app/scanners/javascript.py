@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 import time
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -228,6 +228,8 @@ class JavaScriptScanner(BaseScanner):
             elif any(lower.endswith(ext) for ext in (".html", ".htm", ".php", ".asp", ".aspx", ".jsp")) or "text/html" in ct:
                 html_files.append(f)
 
+        self._sink_counts: Dict[tuple, int] = {}
+        self._sink_first: Dict[tuple, Finding] = {}
         self._log(f"Scanning {len(js_files)} JavaScript files...")
         seen_libs: set = set()
 
@@ -327,12 +329,34 @@ class JavaScriptScanner(BaseScanner):
         ctx_end = min(len(line), end + 100)
         return line[ctx_start:ctx_end].strip()[:200]
 
+
+    # Cap identical sink findings per (title, file): minified vendored
+    # bundles otherwise emit dozens of duplicate HIGH findings that bury
+    # real results. Occurrence total is kept on the first finding.
+    _MAX_SINK_FINDINGS_PER_FILE = 3
+
+    def _add_capped_sink_finding(self, finding: Finding) -> None:
+        counts = getattr(self, "_sink_counts", None)
+        if counts is None:
+            counts = self._sink_counts = {}
+            self._sink_first = {}
+        key = (finding.title, finding.url, finding.file_path)
+        counts[key] = counts.get(key, 0) + 1
+        first = self._sink_first.get(key)
+        if first is None:
+            self._sink_first[key] = finding
+            finding.metadata["occurrences"] = 1
+            self._add_finding(finding)
+            return
+        first.metadata["occurrences"] = counts[key]
+        if counts[key] <= self._MAX_SINK_FINDINGS_PER_FILE:
+            finding.metadata["occurrences"] = counts[key]
+            self._add_finding(finding)
+
     def _check_xss_sinks(self, line: str, fp: str, url: str, ln: int) -> None:
         for title, pattern, severity, desc, exploit, cwe in _XSS_SINKS:
-            for idx, m in enumerate(pattern.finditer(line)):
-                if idx >= 20:
-                    break
-                self._add_finding(Finding(
+            for m in pattern.finditer(line):
+                self._add_capped_sink_finding(Finding(
                     severity=severity,
                     category="javascript",
                     title=title,
@@ -353,10 +377,8 @@ class JavaScriptScanner(BaseScanner):
 
     def _check_dangerous(self, line: str, fp: str, url: str, ln: int) -> None:
         for title, pattern, severity, desc, exploit, cwe in _DANGEROUS_PATTERNS:
-            for idx, m in enumerate(pattern.finditer(line)):
-                if idx >= 20:
-                    break
-                self._add_finding(Finding(
+            for m in pattern.finditer(line):
+                self._add_capped_sink_finding(Finding(
                     severity=severity,
                     category="javascript",
                     title=title,

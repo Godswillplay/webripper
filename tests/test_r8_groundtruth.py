@@ -27,6 +27,7 @@ EXPECTED_MODULES = {
     "cloud", "mobile", "supply_chain", "network_ad", "container_k8s",
     "crypto_tls", "forensics", "iot_ot", "wireless", "osint_defense",
     "physical", "privacy", "web3", "database", "email_security",
+    "identity_sso", "host_endpoint", "cicd_pipeline", "api_security",
 }
 # Per-module clean-control false-positive budget (measured).
 FP_BUDGET = {m: 0 for m in EXPECTED_MODULES}
@@ -68,7 +69,7 @@ def test_module_clean_control_false_positives(scores, module):
 def test_groundtruth_totals(scores):
     planted = sum(s.planted for s in scores.values())
     found = sum(s.found for s in scores.values())
-    assert planted >= 120
+    assert planted >= 295
     assert found == planted, format_report(scores)
     report = format_report(scores)
     assert "TOTAL" in report and "100%" in report

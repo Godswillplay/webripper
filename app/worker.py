@@ -1055,6 +1055,27 @@ class RipperWorker(threading.Thread):
                     break
         except Exception as exc:
             _notice("email security lane", exc)
+        # Wave 1 lanes: registry-driven section fill (only when empty,
+        # so dedicated blocks above keep their richer shapes).
+        try:
+            from .specialist_registry import SPECIALIST_MODULES
+            for _m in SPECIALIST_MODULES:
+                if getattr(recon, _m.report_field, None):
+                    continue
+                for sr in recon.scan_results:
+                    if str(getattr(sr, "scanner_name", "")).lower() in \
+                            _m.scanner_names:
+                        meta = sr.metadata if isinstance(
+                            sr.metadata, dict) else {}
+                        if meta.get("summary"):
+                            setattr(recon, _m.report_field, {
+                                "summary": meta.get("summary", {}),
+                                "sources": meta.get("sources", []),
+                                "errors": meta.get("errors", []),
+                            })
+                        break
+        except Exception as exc:
+            _notice("wave1 specialist lanes", exc)
         # Scan-plan actuals are first finalized after the scanner phase,
         # but validation / chain verification / external tools send more
         # traffic afterwards.  Re-reconcile against the full ledger so
@@ -1827,6 +1848,37 @@ class RipperWorker(threading.Thread):
             try:
                 from .crypto_tls import CryptoTlsScanner
                 scanners.append(CryptoTlsScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+        # Wave 1 lanes: identity/SSO, host/endpoint, CI/CD, API schema.
+        if (getattr(cfg, "identity_sso_paths", None) or
+                active_set & {"identity_sso", "identity-sso", "sso",
+                              "saml", "scim", "idp"}):
+            try:
+                from .identity_sso import IdentitySsoScanner
+                scanners.append(IdentitySsoScanner(rip_report, cfg))
+            except ImportError:
+                pass
+        if (getattr(cfg, "host_endpoint_paths", None) or
+                active_set & {"host_endpoint", "host-endpoint",
+                              "endpoint", "host", "edr"}):
+            try:
+                from .host_endpoint import HostEndpointScanner
+                scanners.append(HostEndpointScanner(rip_report, cfg))
+            except ImportError:
+                pass
+        if (getattr(cfg, "cicd_pipeline_paths", None) or
+                active_set & {"cicd_pipeline", "cicd-pipeline", "cicd",
+                              "ci-cd", "pipeline", "github-actions"}):
+            try:
+                from .cicd_pipeline import CicdPipelineScanner
+                scanners.append(CicdPipelineScanner(rip_report, cfg))
+            except ImportError:
+                pass
+        if getattr(cfg, "api_security_paths", None):
+            try:
+                from .api_security_lane import ApiSecurityLaneScanner
+                scanners.append(ApiSecurityLaneScanner(rip_report, cfg))
             except ImportError:
                 pass
 

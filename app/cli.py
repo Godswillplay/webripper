@@ -79,6 +79,7 @@ subcommands (run '<subcommand> --help' for details):
   intel feedback-stats   Show false-positive feedback statistics
   intel dismiss <id>     Dismiss a finding pattern locally
   intel verify           Verify local intel DB integrity and freshness (offline)
+  checks list [--lane X] List the check catalog (stable check IDs per lane)
 
 Exit codes:
   0  clean (no CRITICAL/HIGH findings)
@@ -680,7 +681,11 @@ def _validate_root_opts(opts: Any) -> List[str]:
             errors.append(f"--email-security path does not exist: {epath}")
     for _attr, _flag in (("cloud_paths", "--cloud"),
                          ("network_ad_paths", "--network-ad"),
-                         ("crypto_tls_paths", "--crypto-tls")):
+                         ("crypto_tls_paths", "--crypto-tls"),
+                         ("identity_sso_paths", "--identity-sso"),
+                         ("host_endpoint_paths", "--host-endpoint"),
+                         ("cicd_pipeline_paths", "--cicd-pipeline"),
+                         ("api_security_paths", "--api-security-paths")):
         for _path in getattr(opts, _attr, []) or []:
             if not os.path.exists(str(_path)):
                 errors.append(f"{_flag} path does not exist: {_path}")
@@ -842,6 +847,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cloud", "--cloud-posture", dest="cloud_paths", action="append", default=[], metavar="PATH", help="Opt-in provided cloud posture JSON/YAML file or snapshot/IaC directory for offline AWS/Azure/GCP analysis (repeatable; target optional)")
     p.add_argument("--network-ad", "--ad", dest="network_ad_paths", action="append", default=[], metavar="PATH", help="Opt-in provided SMB/LDAP/Kerberos/AD-graph/DNS export file or directory for offline network/AD analysis (repeatable; target optional)")
     p.add_argument("--crypto-tls", "--crypto", dest="crypto_tls_paths", action="append", default=[], metavar="PATH", help="Opt-in provided certificate (PEM/DER), TLS posture JSON, config or source file/directory for offline crypto/TLS analysis (repeatable; target optional)")
+    p.add_argument("--identity-sso", "--sso", dest="identity_sso_paths", action="append", default=[], metavar="PATH", help="Opt-in provided IdP export (Entra/Okta/Google/Keycloak/Auth0), SAML metadata XML, OIDC discovery or SCIM config file or directory for offline identity/SSO analysis (repeatable; target optional)")
+    p.add_argument("--host-endpoint", "--host", dest="host_endpoint_paths", action="append", default=[], metavar="PATH", help="Opt-in provided host/endpoint export (osquery, GPO/Intune/Jamf, EDR policy, sshd/sudoers/sysctl/auditd, service/task listings) file or directory for offline host hardening analysis (repeatable; target optional)")
+    p.add_argument("--cicd-pipeline", "--cicd", dest="cicd_pipeline_paths", action="append", default=[], metavar="PATH", help="Opt-in provided CI/CD pipeline definitions (GitHub Actions/GitLab CI/Jenkins/Azure DevOps) or branch-protection/CODEOWNERS/OIDC-trust exports file or directory for offline pipeline analysis (repeatable; target optional)")
+    p.add_argument("--api-security-paths", "--api-schema", dest="api_security_paths", action="append", default=[], metavar="PATH", help="Opt-in provided API schema (OpenAPI/AsyncAPI/WSDL/gRPC), auth-matrix or API-key/webhook/rate-limit config file or directory for offline API security lane analysis (repeatable; target optional)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -1601,6 +1610,40 @@ def _guarded_subcommand(name: str, fn: Callable[[], int]) -> int:
         return 1
 
 
+def _handle_checks_subcommand(subargs: List[str]) -> int:
+    """Handle `webripper checks list [--lane X]` (check catalog, Wave 0)."""
+    import argparse as _argparse
+
+    class _ChecksParser(_argparse.ArgumentParser):
+        def error(self, message: str):  # CLI convention: errors exit 1
+            self.print_usage(sys.stderr)
+            sys.stderr.write(f"{self.prog}: error: {message}\n")
+            sys.exit(1)
+
+    parser = _ChecksParser(prog="webripper checks")
+    subs = parser.add_subparsers(dest="checks_command",
+                                 parser_class=_ChecksParser)
+    list_parser = subs.add_parser(
+        "list", help="List catalog checks (stable IDs per lane)")
+    list_parser.add_argument(
+        "--lane", default="",
+        help="Only list checks for this specialist lane id")
+    try:
+        opts = parser.parse_args(subargs)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    if opts.checks_command != "list":
+        parser.print_help(sys.stderr)
+        return 1
+    lane = (opts.lane or "").strip().lower()
+    from .check_catalog import format_checks_list, list_checks
+    if lane and not list_checks(lane):
+        print(_red(f"Error: No catalog checks for lane '{lane}'"),
+              file=sys.stderr)
+        return 1
+    print(format_checks_list(lane or None))
+    return 0
+
 def run_cli(args: Optional[List[str]] = None) -> int:
     """
     Run CLI scan. Returns semantic exit code:
@@ -1622,6 +1665,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
         "skills": _handle_skills_subcommand,
         "import": _execute_import,
         "proxy": _execute_proxy,
+        "checks": _handle_checks_subcommand,
     }
     if raw_args and raw_args[0] == "watch":
         from .watch.engine import run_watch_cli
@@ -1745,7 +1789,9 @@ def run_cli(args: Optional[List[str]] = None) -> int:
         if len(_lanes) > 1 or (_lanes and getattr(opts, "whitebox_source_dir", "")):
             return _execute_combined_specialists_only(opts, _lanes)
         if len(_lanes) == 1 and (
-                _lanes[0] in ("cloud", "network_ad", "crypto_tls")
+                _lanes[0] in ("cloud", "network_ad", "crypto_tls",
+                              "identity_sso", "host_endpoint",
+                              "cicd_pipeline", "api_security")
                 or (_lanes[0] == "mobile"
                     and getattr(opts, "live_mobile_targets", None))
                 or (_lanes[0] == "container_k8s"
@@ -2287,6 +2333,9 @@ def _specialist_only_lanes(opts) -> List[str]:
         if module.id == "supply_chain" and not (
                 getattr(opts, "supply_chain_dir", "") or "").strip():
             continue
+        if module.id == "api_security" and not (
+                getattr(opts, "api_security_paths", None)):
+            continue
         lanes.append(module.id)
     return lanes
 
@@ -2314,6 +2363,11 @@ def _specialist_settings(opts) -> RipperSettings:
         cloud_paths=list(getattr(opts, "cloud_paths", []) or []),
         network_ad_paths=list(getattr(opts, "network_ad_paths", []) or []),
         crypto_tls_paths=list(getattr(opts, "crypto_tls_paths", []) or []),
+        identity_sso_paths=list(getattr(opts, "identity_sso_paths", []) or []),
+        host_endpoint_paths=list(getattr(opts, "host_endpoint_paths", []) or []),
+        cicd_pipeline_paths=list(getattr(opts, "cicd_pipeline_paths", []) or []),
+        api_security_paths=list(getattr(opts, "api_security_paths", []) or []),
+        scan_api_security=bool(getattr(opts, "scan_api_security", False)),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False))
         or bool((getattr(opts, "supply_chain_dir", "") or "").strip()),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
@@ -2396,6 +2450,18 @@ def _specialist_scanner(lane_id: str, rip_report, settings):
     if lane_id == "email_security":
         from .email_security import EmailSecurityScanner
         return EmailSecurityScanner(rip_report, settings)
+    if lane_id == "identity_sso":
+        from .identity_sso import IdentitySsoScanner
+        return IdentitySsoScanner(rip_report, settings)
+    if lane_id == "host_endpoint":
+        from .host_endpoint import HostEndpointScanner
+        return HostEndpointScanner(rip_report, settings)
+    if lane_id == "cicd_pipeline":
+        from .cicd_pipeline import CicdPipelineScanner
+        return CicdPipelineScanner(rip_report, settings)
+    if lane_id == "api_security":
+        from .api_security_lane import ApiSecurityLaneScanner
+        return ApiSecurityLaneScanner(rip_report, settings)
     raise ValueError(f"unknown specialist lane: {lane_id}")
 
 
@@ -3528,6 +3594,10 @@ def _scan_target(
         cloud_paths=list(getattr(opts, "cloud_paths", []) or []),
         network_ad_paths=list(getattr(opts, "network_ad_paths", []) or []),
         crypto_tls_paths=list(getattr(opts, "crypto_tls_paths", []) or []),
+        identity_sso_paths=list(getattr(opts, "identity_sso_paths", []) or []),
+        host_endpoint_paths=list(getattr(opts, "host_endpoint_paths", []) or []),
+        cicd_pipeline_paths=list(getattr(opts, "cicd_pipeline_paths", []) or []),
+        api_security_paths=list(getattr(opts, "api_security_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
         supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",

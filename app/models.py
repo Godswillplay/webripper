@@ -293,6 +293,10 @@ class RipperSettings:
     cloud_paths: List[str] = field(default_factory=list)     # Provided cloud posture JSON/YAML or snapshot/IaC dirs (offline)
     network_ad_paths: List[str] = field(default_factory=list)  # Provided SMB/LDAP/Kerberos/AD/DNS exports (offline)
     crypto_tls_paths: List[str] = field(default_factory=list)  # Provided certs/TLS posture/config/source (offline)
+    identity_sso_paths: List[str] = field(default_factory=list)  # Provided IdP/SAML/OIDC/SCIM exports (offline)
+    host_endpoint_paths: List[str] = field(default_factory=list)  # Provided host/EDR posture exports (offline)
+    cicd_pipeline_paths: List[str] = field(default_factory=list)  # Provided pipeline definitions/exports (offline)
+    api_security_paths: List[str] = field(default_factory=list)  # Provided API schema/auth-matrix/config (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -484,6 +488,10 @@ class RipperSettings:
             "cloud_paths": list(self.cloud_paths),
             "network_ad_paths": list(self.network_ad_paths),
             "crypto_tls_paths": list(self.crypto_tls_paths),
+            "identity_sso_paths": list(self.identity_sso_paths),
+            "host_endpoint_paths": list(self.host_endpoint_paths),
+            "cicd_pipeline_paths": list(self.cicd_pipeline_paths),
+            "api_security_paths": list(self.api_security_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,
@@ -1027,6 +1035,10 @@ class ReconReport:
     web3: dict = field(default_factory=dict)           # provided contract/wallet/RPC analysis (observed)
     database: dict = field(default_factory=dict)       # provided database config/scan/log/backup analysis (observed)
     email_security: dict = field(default_factory=dict)  # provided mail/messaging analysis (observed)
+    identity_sso: dict = field(default_factory=dict)  # provided IdP/SSO analysis (observed)
+    host_endpoint: dict = field(default_factory=dict)  # provided host/EDR posture analysis (observed)
+    cicd_pipeline: dict = field(default_factory=dict)  # provided CI/CD pipeline analysis (observed)
+    api_security: dict = field(default_factory=dict)  # provided API schema/matrix analysis (observed/simulated)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1136,6 +1148,10 @@ class ReconReport:
             "web3": self.web3,
             "database": self.database,
             "email_security": self.email_security,
+            "identity_sso": self.identity_sso,
+            "host_endpoint": self.host_endpoint,
+            "cicd_pipeline": self.cicd_pipeline,
+            "api_security": self.api_security,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

@@ -110,6 +110,7 @@ SUBCOMMANDS = [
     "history", "retest", "plan validate", "plan run", "skills list",
     "skills match", "import", "proxy", "watch", "intel update",
     "intel feedback-stats", "intel dismiss", "intel verify",
+    "checks list",
 ]
 
 # Lane -> token that must appear inside a ```bash example block.  The

@@ -970,6 +970,33 @@ def run_universal_lanes(settings: Any,
                 data.get("messaging_security") or {}
             return analyze_email_security(bundle).to_scan_result()
         _run("email_security", _email_security_lane)
+    if data.get("identity_sso") or data.get("sso"):
+        def _identity_lane() -> ScanResult:
+            from .identity_sso import analyze_identity_sso
+            return analyze_identity_sso(
+                data.get("identity_sso") or data.get("sso") or {}
+            ).to_scan_result()
+        _run("identity_sso", _identity_lane)
+    if data.get("host_endpoint") or data.get("host"):
+        def _host_lane() -> ScanResult:
+            from .host_endpoint import analyze_host_endpoint
+            return analyze_host_endpoint(
+                data.get("host_endpoint") or data.get("host") or {}
+            ).to_scan_result()
+        _run("host_endpoint", _host_lane)
+    if data.get("cicd_pipeline") or data.get("cicd"):
+        def _cicd_lane() -> ScanResult:
+            from .cicd_pipeline import analyze_cicd_pipeline
+            return analyze_cicd_pipeline(
+                data.get("cicd_pipeline") or data.get("cicd") or {}
+            ).to_scan_result()
+        _run("cicd_pipeline", _cicd_lane)
+    if data.get("api_security"):
+        def _api_lane() -> ScanResult:
+            from .api_security_lane import analyze_api_security
+            return analyze_api_security(
+                data.get("api_security") or {}).to_scan_result()
+        _run("api_security", _api_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

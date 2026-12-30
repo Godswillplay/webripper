@@ -217,6 +217,53 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         aliases=("email-security", "messaging-security", "messaging", "bec", "mail"),
         universal_keys=("email_security", "messaging_security"),
     ),
+    SpecialistModule(
+        id="identity_sso", title="Identity / SSO (IdP, SAML, OIDC, SCIM, MFA)",
+        module="app.identity_sso", entry_point="IdentitySsoScanner",
+        input_kind="IdP export (Entra/Okta/Google/Keycloak/Auth0), SAML "
+                   "metadata XML, OIDC discovery or SCIM config file/directory",
+        cli_flags=("--identity-sso", "--sso"),
+        settings_fields=("identity_sso_paths",),
+        report_field="identity_sso", scanner_names=("identity_sso",),
+        aliases=("identity-sso", "sso", "saml", "oidc-idp", "scim", "idp"),
+        universal_keys=("identity_sso", "sso"),
+    ),
+    SpecialistModule(
+        id="host_endpoint", title="Host / endpoint hardening & EDR posture",
+        module="app.host_endpoint", entry_point="HostEndpointScanner",
+        input_kind="osquery/GPO/Intune/Jamf/EDR export, sshd/sudoers/sysctl/"
+                   "auditd/service/task listing file or directory",
+        cli_flags=("--host-endpoint", "--host"),
+        settings_fields=("host_endpoint_paths",),
+        report_field="host_endpoint", scanner_names=("host_endpoint",),
+        aliases=("host-endpoint", "endpoint", "host", "edr", "cis-host"),
+        universal_keys=("host_endpoint", "host"),
+    ),
+    SpecialistModule(
+        id="cicd_pipeline", title="CI/CD pipeline & build integrity",
+        module="app.cicd_pipeline", entry_point="CicdPipelineScanner",
+        input_kind="GitHub Actions/GitLab CI/Jenkins/Azure DevOps pipeline "
+                   "definitions, branch-protection/CODEOWNERS/OIDC-trust "
+                   "exports file or directory",
+        cli_flags=("--cicd-pipeline", "--cicd"),
+        settings_fields=("cicd_pipeline_paths",),
+        report_field="cicd_pipeline", scanner_names=("cicd_pipeline",),
+        aliases=("cicd-pipeline", "cicd", "ci-cd", "pipeline",
+                 "github-actions"),
+        universal_keys=("cicd_pipeline", "cicd"),
+    ),
+    SpecialistModule(
+        id="api_security", title="API security (schema, auth matrix, lifecycle)",
+        module="app.api_security_lane", entry_point="ApiSecurityLaneScanner",
+        input_kind="OpenAPI/AsyncAPI/WSDL/gRPC schema, auth-matrix, "
+                   "API-key/webhook/rate-limit config file or directory "
+                   "(provided data; live probing stays in the web scanner)",
+        cli_flags=("--api-security", "--api-security-paths", "--api-schema"),
+        settings_fields=("scan_api_security", "api_security_paths"),
+        report_field="api_security", scanner_names=("api_security",),
+        aliases=("api-security", "api-schema", "openapi"),
+        universal_keys=("api_security",),
+    ),
 )
 
 _BY_ID: Dict[str, SpecialistModule] = {m.id: m for m in SPECIALIST_MODULES}
@@ -317,11 +364,28 @@ def build_specialist_coverage(report: Any = None,
 
     results = list(_value(report, "scan_results") or []) if report else []
     findings_by_name: Dict[str, int] = {}
+    check_ids_by_name: Dict[str, set] = {}
     for sr in results:
         name = str(_value(sr, "scanner_name") or "").strip().lower()
         if name:
+            findings = _value(sr, "findings") or []
             findings_by_name[name] = findings_by_name.get(name, 0) + len(
-                _value(sr, "findings") or [])
+                findings)
+            ids = check_ids_by_name.setdefault(name, set())
+            for f in findings:
+                meta = _value(f, "metadata")
+                if isinstance(meta, dict) and meta.get("check_id"):
+                    ids.add(str(meta["check_id"]))
+    # Check-level coverage (Wave 0 catalog): checks that fired / catalog
+    # total per lane.  Catalog import is lazy + failure-tolerant so the
+    # registry stays dependency-free at import time.
+    try:
+        from .check_catalog import list_checks as _list_checks
+        catalog_by_lane: Dict[str, set] = {}
+        for c in _list_checks():
+            catalog_by_lane.setdefault(c.lane, set()).add(c.id)
+    except Exception:
+        catalog_by_lane = {}
 
     rows: List[Dict[str, Any]] = []
     counts = {"ran": 0, "skipped": 0, "no-input": 0}
@@ -356,6 +420,12 @@ def build_specialist_coverage(report: Any = None,
             "requested": m.id in requested_ids,
             "findings": sum(findings_by_name.get(n, 0)
                             for n in m.scanner_names),
+            "checks_total": len(catalog_by_lane.get(m.id, ())),
+            "checks_fired": len(
+                set().union(*(check_ids_by_name.get(n, set())
+                              for n in m.scanner_names))
+                & catalog_by_lane.get(m.id, set()))
+            if m.scanner_names else 0,
             "cli_flags": list(m.cli_flags),
             "report_field": m.report_field,
         })

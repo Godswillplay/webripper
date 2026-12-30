@@ -627,6 +627,90 @@ def _email(data):
     return lambda: _findings(analyze_email_security(data))
 
 
+
+# ------------------------------------------------------- Wave 1 new lanes
+# Planted/clean/trap fixtures live in the lane test modules (written
+# from the planted issues, asserted by check_id there); the harness
+# reuses them so per-lane GT scores include the new lanes at full
+# planted depth (>=30 each), not a token subset.
+def _identity_planted():
+    from app.identity_sso import analyze_identity_sso
+    from tests.test_wave1_identity_sso import PLANTED
+    return lambda: _findings(analyze_identity_sso(PLANTED))
+
+
+def _identity_clean():
+    from app.identity_sso import analyze_identity_sso
+    from tests.test_wave1_identity_sso import CLEAN
+    return lambda: _findings(analyze_identity_sso(CLEAN))
+
+
+def _host_planted():
+    from app.host_endpoint import analyze_host_endpoint
+    from tests.test_wave1_host_endpoint import PLANTED
+
+    def run():
+        out = []
+        for _cid, data in PLANTED:
+            out += _findings(analyze_host_endpoint(data))
+        return out
+    return run
+
+
+def _host_clean():
+    from app.host_endpoint import analyze_host_endpoint
+    from tests.test_wave1_host_endpoint import CLEAN
+    return lambda: _findings(analyze_host_endpoint(CLEAN))
+
+
+def _cicd_planted():
+    from app.cicd_pipeline import analyze_cicd_pipeline
+    from tests.test_wave1_cicd_pipeline import PLANTED
+
+    def run():
+        out = []
+        for fixture in PLANTED.values():
+            out += _findings(analyze_cicd_pipeline(fixture))
+        return out
+    return run
+
+
+def _cicd_clean():
+    from app.cicd_pipeline import analyze_cicd_pipeline
+    from tests.test_wave1_cicd_pipeline import CLEAN_GH
+    return lambda: _findings(analyze_cicd_pipeline(CLEAN_GH))
+
+
+def _api_planted():
+    from app.api_security_lane import analyze_api_security
+    from tests.test_wave1_api_graph import PLANTED_API
+    return lambda: _findings(analyze_api_security(PLANTED_API))
+
+
+def _api_clean():
+    from app.api_security_lane import analyze_api_security
+    from tests.test_wave1_api_graph import CLEAN_API
+    return lambda: _findings(analyze_api_security(CLEAN_API))
+
+
+def _wave1_expected(module):
+    if module == "identity_sso":
+        from tests.test_wave1_identity_sso import EXPECTED_PLANTED
+        ids = sorted(EXPECTED_PLANTED)
+    elif module == "host_endpoint":
+        from tests.test_wave1_host_endpoint import PLANTED
+        ids = sorted({cid for cid, _ in PLANTED})
+    elif module == "cicd_pipeline":
+        from tests.test_wave1_cicd_pipeline import PLANTED
+        ids = sorted(PLANTED)
+    else:
+        from tests.test_wave1_api_graph import EXPECTED_API_CHECKS
+        ids = sorted(EXPECTED_API_CHECKS)
+    return tuple(
+        ExpectedIssue(cid, check_ids=(cid,), tier_ceiling="simulated")
+        for cid in ids)
+
+
 # ------------------------------------------------------------------- cases
 PLANTED: List[PlantedCase] = [
     PlantedCase("cloud", "aws-posture", _cloud(_CLOUD_BAD), (
@@ -801,6 +885,14 @@ PLANTED: List[PlantedCase] = [
         ("cleartext SMTP AUTH", ("cleartext",)),
         ("VRFY enabled", ("vrfy",)),
     )),
+    PlantedCase("identity_sso", "idp-export", _identity_planted(),
+                _wave1_expected("identity_sso")),
+    PlantedCase("host_endpoint", "host-exports", _host_planted(),
+                _wave1_expected("host_endpoint")),
+    PlantedCase("cicd_pipeline", "pipeline-definitions", _cicd_planted(),
+                _wave1_expected("cicd_pipeline")),
+    PlantedCase("api_security", "schema+matrix", _api_planted(),
+                _wave1_expected("api_security")),
 ]
 
 CLEAN: List[CleanCase] = [
@@ -820,6 +912,10 @@ CLEAN: List[CleanCase] = [
     CleanCase("web3", "contract-hardened", _web3(_WEB3_CLEAN)),
     CleanCase("database", "mysql-hardened", _database(_DATABASE_CLEAN)),
     CleanCase("email_security", "mail-server-hardened", _email(_EMAIL_CLEAN)),
+    CleanCase("identity_sso", "idp-hardened", _identity_clean()),
+    CleanCase("host_endpoint", "host-hardened", _host_clean()),
+    CleanCase("cicd_pipeline", "workflow-hardened", _cicd_clean()),
+    CleanCase("api_security", "api-hardened", _api_clean()),
 ]
 
 MODULES = [c.module for c in PLANTED]
@@ -998,6 +1094,50 @@ TRAPS: List[TrapCase] = [
             "smtpd_tls_auth_only": True}}),
         note="relay trust confined to loopback"),
 ]
+
+# Wave 1 traps, reused from lane test fixtures (each lane >=5 there;
+# harness carries 3 signature traps per new lane).
+def _wave1_traps():
+    from app.cicd_pipeline import analyze_cicd_pipeline
+    from app.host_endpoint import analyze_host_endpoint
+    from app.identity_sso import analyze_identity_sso
+    from tests.test_wave1_cicd_pipeline import TRAPS as CICD_TRAPS
+    from tests.test_wave1_host_endpoint import TRAPS as HOST_TRAPS
+    from tests.test_wave1_identity_sso import TRAPS as ID_TRAPS
+    out = []
+    for name in ("break_glass_monitored", "implicit_disabled_in_docs",
+                 "redirect_exact_match"):
+        data = ID_TRAPS[name]
+        out.append(TrapCase(
+            "identity_sso", name,
+            lambda d=data: _findings(analyze_identity_sso(d)),
+            note="Wave 1 signature trap"))
+    for i, data in enumerate(HOST_TRAPS[:3]):
+        out.append(TrapCase(
+            "host_endpoint", f"host-trap-{i}",
+            lambda d=data: _findings(analyze_host_endpoint(d)),
+            note="Wave 1 signature trap"))
+    for name in ("prt_without_head_checkout", "event_via_env_not_run"):
+        data = CICD_TRAPS[name]
+        out.append(TrapCase(
+            "cicd_pipeline", name,
+            lambda d=data: _findings(analyze_cicd_pipeline(d)),
+            note="Wave 1 signature trap"))
+    # api_security: public-by-design endpoint with rate limit (plan trap)
+    out.append(TrapCase(
+        "api_security", "public-by-design-rate-limited",
+        lambda: _findings(__import__(
+            "app.api_security_lane", fromlist=["x"]).analyze_api_security({
+                "openapi": {"openapi": "3.0.0", "paths": {"/public/status": {
+                    "get": {"security": [], "responses": {"200": {
+                        "description": "ok"}}}}}},
+                "rate_limit": {"enabled": True, "requests_per_minute": 60},
+            })),
+        note="public status endpoint, rate limited"))
+    return out
+
+
+TRAPS.extend(_wave1_traps())
 
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:

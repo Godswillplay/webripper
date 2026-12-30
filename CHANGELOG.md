@@ -6,6 +6,18 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Specialist Wave 0+1: check-catalog registry (965 stable check IDs,
+  `checks list [--lane X]`, check-level coverage in reports),
+  ingest-hardening library (bounded/archive/JSON/YAML/XML parsing),
+  GT harness check-ID matching + trap cases + severity assertions
+  (295/295 planted, 0 clean FP, 0/24 trap FP), and four new/promoted
+  lanes — identity_sso (49 checks), host_endpoint (47),
+  cicd_pipeline (38), api_security promoted to specialist lane (39) —
+  plus reusable graph engine v1 and network_ad ADCS ESC-family +
+  attack-path graph (SPN clean-control FP fixed by scoring).
+  19 specialist lanes total; provided data only, observed/simulated
+  tiers, never VERIFIED from provided data.
+
 - Privacy lane depth (round 11): data-flow/egress analysis (PII fields to
   third-party domains, cleartext egress, hashed-identifier sharing), TCF v2
   and GPP consent-string parsing with stale/malformed/contradiction and

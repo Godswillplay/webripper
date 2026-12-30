@@ -1,6 +1,6 @@
 """Round 8 lane 2: cross-module specialist integration.
 
-The 15 specialist modules (cloud .. email_security) must be described by one
+The 19 specialist modules (cloud .. api_security) must be described by one
 registry and treated consistently by CLI, worker, scan plan and reports:
 every lane has a CLI input, a report field, scan-plan accounting and a
 coverage status (ran / skipped / no-input) in report data.  Multiple
@@ -17,6 +17,7 @@ EXPECTED_IDS = [
     "cloud", "mobile", "supply_chain", "network_ad", "container_k8s",
     "crypto_tls", "forensics", "iot_ot", "wireless", "osint_defense",
     "physical", "privacy", "web3", "database", "email_security",
+    "identity_sso", "host_endpoint", "cicd_pipeline", "api_security",
 ]
 
 
@@ -114,7 +115,7 @@ def test_json_report_includes_all_specialist_fields_and_coverage():
     data = json.loads(generate_json_report(ReconReport(url="https://x.test")))
     for m in SPECIALIST_MODULES:
         assert m.report_field in data, m.report_field
-    assert data["specialist_coverage"]["summary"]["total"] == 15
+    assert data["specialist_coverage"]["summary"]["total"] == 19
 
 
 @pytest.mark.parametrize("flag,filename,content,report_key,scanner", [

@@ -526,12 +526,20 @@ def _handle_list_specialist_lanes(args: Dict[str, Any]) -> str:
              "",
              "-- Provided-data specialist modules (CLI input; report field; "
              "scan-plan family) --"]
+    try:
+        from ..check_catalog import list_checks as _list_checks
+        _catalog_counts = {}
+        for _c in _list_checks():
+            _catalog_counts[_c.lane] = _catalog_counts.get(_c.lane, 0) + 1
+    except Exception:
+        _catalog_counts = {}
     for m in SPECIALIST_MODULES:
         lines.append(
             f"{m.id}: {m.title} | input: {', '.join(m.cli_flags)} "
             f"({m.input_kind}) | report: {m.report_field} | "
             f"family: {get_scanner_family(m.id)} | "
-            f"scanners: {', '.join(m.scanner_names)}")
+            f"scanners: {', '.join(m.scanner_names)} | "
+            f"catalog checks: {_catalog_counts.get(m.id, 0)}")
     lines += ["", "-- Hypothesis dispatch lanes (families; scanners) --"]
     for lane in default_registry().lanes:
         lines.append(

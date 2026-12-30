@@ -1,0 +1,1198 @@
+"""api_security specialist lane (Wave 1 promotion of the web scanner).
+
+Provided-data analysis of API contracts and configuration: OpenAPI /
+AsyncAPI / WSDL / gRPC proto, schema-vs-live endpoint lists (shadow /
+zombie), an auth matrix (role x endpoint, expected vs observed), API
+key lifecycle, webhook signature, rate-limit, GraphQL/gRPC/WebSocket,
+CORS, error-handling, pagination and upload configuration.
+
+Nothing here connects to an API.  Findings are tier ``observed`` (seen
+in provided contract/config), except auth-matrix differentials which
+are tier ``simulated`` (modelled from the supplied matrix).  Provided
+data never earns VERIFIED.  Sample-response exposure reuses
+:func:`app.scanners.api_security.analyze_json_exposure` -- the live
+scanner keeps owning live probing; this lane owns contracts/config.
+Secret-looking values are never copied into evidence or metadata.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .models import Finding, ScanResult, Severity
+from .scanners.api_security import analyze_json_exposure
+
+_MAX_ITEMS = 5000
+_MAX_FILES = 200
+_MAX_FILE_BYTES = 2 * 1024 * 1024
+_METHODS = ("get", "post", "put", "patch", "delete", "head", "options")
+_WRITE_METHODS = {"post", "put", "patch", "delete"}
+_AUTH_PATH = re.compile(
+    r"/(?:auth|login|signin|signup|register|token|oauth|otp|mfa|"
+    r"password[-_/]?(?:reset|forgot)|forgot|verify|callback)(?:/|$)",
+    re.IGNORECASE)
+_SENSITIVE_PATH = re.compile(
+    r"(?:admin|internal|debug|export|billing|payment|invoice|payroll|"
+    r"users?|accounts?|customers?|orders?|settings|config|secrets?|"
+    r"keys?|tokens?|reports?|audit|impersonat)", re.IGNORECASE)
+_PRIVILEGED_FIELDS = {
+    "role", "roles", "isadmin", "admin", "isstaff", "staff",
+    "issuperuser", "superuser", "permissions", "permission",
+    "accountbalance", "balance", "creditlimit", "verified",
+    "isverified", "emailverified", "ownerid", "userid", "tenantid",
+    "organizationid", "orgid", "plan", "subscriptiontier", "discount",
+    "price", "total", "approved", "status",
+}
+# status/price/total are only mass-assignment risks with write semantics
+# on a user-ish resource; handled by caller context below.
+_STRONG_PRIVILEGED = _PRIVILEGED_FIELDS - {"status", "price", "total"}
+_EXPOSURE_FIELD = re.compile(
+    r"(?i)^(password|passwd|pwd|password_?hash|hash|salt|secret|"
+    r"api_?key|private_?key|access_?token|refresh_?token|"
+    r"session_?token|reset_?token|totp_?secret|mfa_?secret|"
+    r"client_?secret|ssn|social_?security|tax_?id|national_?id|"
+    r"passport|credit_?card|card_?number|cvv|cvc|iban|"
+    r"bank_?account|routing_?number|internal_?notes|admin_?notes)$")
+_SECRET_VALUE = re.compile(
+    r"(?i)([\w-]*(?:password|secret|token|api[_-]?key|private[_-]?key|"
+    r"credential)[\w-]*\s*[:=]\s*)(\S+)")
+
+
+def _redact(text: Any, limit: int = 500) -> str:
+    clean = _SECRET_VALUE.sub(
+        lambda m: m.group(1) + "[redacted sha256:"
+        + hashlib.sha256(m.group(2).encode()).hexdigest()[:8]
+        + f" len={len(m.group(2))}]", str(text or ""))
+    return clean[:limit]
+
+
+def _as_list(value: Any) -> List[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return list(value)[:_MAX_ITEMS]
+    return [value]
+
+
+def _dicts(value: Any) -> List[Dict[str, Any]]:
+    return [v for v in _as_list(value) if isinstance(v, dict)]
+
+
+def _first(data: Dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in data and data[key] not in (None, ""):
+            return data[key]
+    return None
+
+
+def _bool(value: Any) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "enabled", "required", "on",
+                   "allow", "allowed"):
+            return True
+        if low in ("false", "0", "no", "disabled", "off", "deny",
+                   "denied", "none"):
+            return False
+    return None
+
+
+def _num(value: Any) -> Optional[float]:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _norm_field(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+
+
+# check_id -> (cwe, owasp api top10)
+_CATALOG: Dict[str, Tuple[str, str]] = {
+    "unauthenticated_sensitive_operation": ("CWE-306", "API2:2023"),
+    "unauthenticated_write_operation": ("CWE-306", "API2:2023"),
+    "bola_differential": ("CWE-639", "API1:2023"),
+    "bfla_differential": ("CWE-862", "API5:2023"),
+    "auth_matrix_anonymous_access": ("CWE-862", "API2:2023"),
+    "mass_assignment_privileged_field": ("CWE-915", "API3:2023"),
+    "excessive_data_exposure_field": ("CWE-213", "API3:2023"),
+    "bulk_pii_exposure": ("CWE-359", "API3:2023"),
+    "no_rate_limit_auth": ("CWE-307", "API4:2023"),
+    "no_rate_limit_expensive": ("CWE-770", "API4:2023"),
+    "api_key_in_url": ("CWE-598", "API2:2023"),
+    "api_key_no_expiry": ("CWE-613", "API2:2023"),
+    "api_key_broad_scope": ("CWE-862", "API5:2023"),
+    "api_key_low_entropy": ("CWE-338", "API2:2023"),
+    "webhook_no_signature": ("CWE-347", "API8:2023"),
+    "webhook_no_timestamp": ("CWE-294", "API8:2023"),
+    "webhook_weak_signature": ("CWE-327", "API8:2023"),
+    "shadow_endpoint": ("CWE-1059", "API9:2023"),
+    "zombie_version": ("CWE-1059", "API9:2023"),
+    "graphql_introspection_enabled": ("CWE-200", "API8:2023"),
+    "graphql_batching_enabled": ("CWE-770", "API4:2023"),
+    "graphql_unbounded_query": ("CWE-770", "API4:2023"),
+    "grpc_reflection_enabled": ("CWE-200", "API8:2023"),
+    "grpc_plaintext": ("CWE-319", "API8:2023"),
+    "grpc_unauthenticated_method": ("CWE-306", "API2:2023"),
+    "websocket_no_auth": ("CWE-306", "API2:2023"),
+    "websocket_origin_not_validated": ("CWE-1385", "API8:2023"),
+    "cors_wildcard_credentials": ("CWE-942", "API8:2023"),
+    "verbose_errors": ("CWE-209", "API8:2023"),
+    "missing_pagination_limit": ("CWE-770", "API4:2023"),
+    "file_upload_unrestricted": ("CWE-434", "API4:2023"),
+    "plaintext_http_server": ("CWE-319", "API8:2023"),
+    "basic_auth_weak": ("CWE-522", "API2:2023"),
+    "asyncapi_unauthenticated_channel": ("CWE-306", "API2:2023"),
+    "wsdl_no_security": ("CWE-306", "API2:2023"),
+    "proto_sensitive_field": ("CWE-213", "API3:2023"),
+    "token_excessive_lifetime": ("CWE-613", "API2:2023"),
+    "jwt_none_algorithm": ("CWE-347", "API2:2023"),
+    "no_request_size_limit": ("CWE-770", "API4:2023"),
+}
+
+
+class _Collector:
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self.findings: List[Finding] = []
+        self._seen = set()
+
+    def add(self, check: str, severity: Severity, title: str,
+            description: str, *, subject: str = "",
+            tier: str = "observed", confidence: str = "LIKELY",
+            remediation: str = "", evidence: str = "") -> None:
+        check_id = f"api_security.{check}"
+        key = (check_id, subject or title)
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        cwe, owasp = _CATALOG.get(check, ("", ""))
+        self.findings.append(Finding(
+            severity=severity, category="api_security", title=title,
+            description=description,
+            evidence=_redact(evidence or f"{subject} ({self.source})"),
+            remediation=remediation, confidence=confidence, tier=tier,
+            metadata={"check_id": check_id, "kind": check_id,
+                      "lane": "api_security", "tier": tier,
+                      "source": self.source, "subject": subject,
+                      "cwe": cwe, "owasp": owasp}))
+
+
+# ---------------------------------------------------------------------------
+# Contract parsing
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _Operation:
+    method: str
+    path: str
+    security: Optional[list]      # None = inherit/absent, [] = explicit none
+    deprecated: bool = False
+    raw: Dict[str, Any] = field(default_factory=dict)
+
+
+def _parse_text(text: str) -> Optional[Any]:
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if stripped.startswith(("{", "[")):
+        try:
+            return json.loads(stripped)
+        except (ValueError, RecursionError):
+            return None
+    try:
+        from .templates.yaml_loader import load_yaml
+        parsed = load_yaml(text)
+        return parsed if isinstance(parsed, (dict, list)) else None
+    except Exception:
+        return None
+
+
+def _schema_properties(schema: Any, depth: int = 0) -> List[Tuple[str, Dict]]:
+    """(field, subschema) pairs, following items/allOf/oneOf/anyOf."""
+    if depth > 6 or not isinstance(schema, dict):
+        return []
+    out: List[Tuple[str, Dict]] = []
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        for name, sub in list(props.items())[:_MAX_ITEMS]:
+            out.append((str(name), sub if isinstance(sub, dict) else {}))
+            out.extend(_schema_properties(sub, depth + 1))
+    for key in ("items", "additionalProperties"):
+        out.extend(_schema_properties(schema.get(key), depth + 1))
+    for key in ("allOf", "oneOf", "anyOf"):
+        for sub in _dicts(schema.get(key)):
+            out.extend(_schema_properties(sub, depth + 1))
+    return out
+
+
+def _content_schemas(container: Any) -> List[Dict[str, Any]]:
+    schemas: List[Dict[str, Any]] = []
+    if not isinstance(container, dict):
+        return schemas
+    content = container.get("content")
+    if isinstance(content, dict):
+        for media in content.values():
+            if isinstance(media, dict) and isinstance(
+                    media.get("schema"), dict):
+                schemas.append(media["schema"])
+    if isinstance(container.get("schema"), dict):
+        schemas.append(container["schema"])
+    return schemas
+
+
+def _operations(spec: Dict[str, Any]) -> List[_Operation]:
+    ops: List[_Operation] = []
+    paths = spec.get("paths")
+    if not isinstance(paths, dict):
+        return ops
+    global_security = spec.get("security")
+    for path, item in list(paths.items())[:_MAX_ITEMS]:
+        if not isinstance(item, dict):
+            continue
+        for method in _METHODS:
+            op = item.get(method)
+            if not isinstance(op, dict):
+                continue
+            if "security" in op:
+                security = op["security"] if isinstance(
+                    op["security"], list) else []
+            elif isinstance(global_security, list):
+                security = global_security
+            else:
+                security = None
+            ops.append(_Operation(
+                method=method, path=str(path), security=security,
+                deprecated=_bool(op.get("deprecated")) is True, raw=op))
+    return ops
+
+
+def _endpoint_key(method: str, path: str) -> Tuple[str, str]:
+    clean = "/" + str(path or "").strip().strip("/")
+    # strip scheme/host and version prefix for schema-vs-live matching
+    clean = re.sub(r"^https?://[^/]+", "", clean)
+    clean = re.sub(r"^/v\d+(?=/|$)", "", clean)
+    segments = []
+    for seg in clean.split("/"):
+        if re.fullmatch(r"\{[^}]+\}|:[A-Za-z_]\w*|\d+|[0-9a-fA-F-]{36}",
+                        seg or ""):
+            segments.append("{}")
+        else:
+            segments.append(seg.lower())
+    return (str(method or "get").lower(), "/".join(segments) or "/")
+
+
+def _live_endpoints(data: Dict[str, Any]) -> List[Tuple[str, str]]:
+    out = []
+    for entry in _as_list(_first(data, "live_endpoints", "live",
+                                 "observed_endpoints")):
+        if isinstance(entry, dict):
+            out.append((str(entry.get("method") or "GET"),
+                        str(_first(entry, "path", "url", "endpoint")
+                            or "")))
+        elif isinstance(entry, str):
+            parts = entry.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].upper() in (
+                    m.upper() for m in _METHODS):
+                out.append((parts[0], parts[1]))
+            else:
+                out.append(("GET", entry))
+    return [(m, p) for m, p in out if p]
+
+
+# ---------------------------------------------------------------------------
+# Check families
+# ---------------------------------------------------------------------------
+
+def _check_openapi(spec: Dict[str, Any], c: _Collector) -> List[_Operation]:
+    ops = _operations(spec)
+    servers = _dicts(spec.get("servers"))
+    plaintext = False
+    for server in servers:
+        url = str(server.get("url") or "")
+        if url.lower().startswith("http://"):
+            plaintext = True
+            c.add("plaintext_http_server", Severity.MEDIUM,
+                  f"API server over plaintext HTTP: {url}",
+                  "The contract advertises an http:// base URL; "
+                  "credentials and data cross the network in clear.",
+                  subject=url,
+                  remediation="Serve the API over HTTPS only and "
+                              "redirect/HSTS the HTTP listener.")
+    schemes = {}
+    components = spec.get("components")
+    if isinstance(components, dict) and isinstance(
+            components.get("securitySchemes"), dict):
+        schemes = components["securitySchemes"]
+    schemes.update(spec.get("securityDefinitions") or {})
+    for name, scheme in list(schemes.items())[:_MAX_ITEMS]:
+        if not isinstance(scheme, dict):
+            continue
+        stype = str(scheme.get("type") or "").lower()
+        if stype == "apikey" and str(scheme.get("in") or "").lower() \
+                == "query":
+            c.add("api_key_in_url", Severity.HIGH,
+                  f"API key in URL query ({name})",
+                  "Keys in URLs leak via logs, proxies, browser "
+                  "history and Referer headers.",
+                  subject=f"scheme:{name}",
+                  remediation="Move API keys to a header "
+                              "(e.g. X-API-Key) over HTTPS.")
+        if stype == "http" and str(scheme.get("scheme") or "").lower() \
+                == "basic" and plaintext:
+            c.add("basic_auth_weak", Severity.MEDIUM,
+                  f"HTTP Basic auth over plaintext ({name})",
+                  "Basic credentials are replayable and here travel "
+                  "over an http:// server.",
+                  subject=f"scheme:{name}",
+                  remediation="Use bearer/OAuth over HTTPS; retire "
+                              "Basic auth.")
+    for op in ops:
+        subject = f"{op.method.upper()} {op.path}"
+        unauthenticated = op.security is not None and len(op.security) == 0
+        # No security anywhere in the contract also means unauthenticated
+        # for sensitive/write ops (absence capped POSSIBLE below).
+        no_security_anywhere = op.security is None and not schemes
+        if (unauthenticated or no_security_anywhere) \
+                and not _AUTH_PATH.search(op.path):
+            confidence = "LIKELY" if unauthenticated else "POSSIBLE"
+            if _SENSITIVE_PATH.search(op.path):
+                c.add("unauthenticated_sensitive_operation",
+                      Severity.HIGH,
+                      f"Unauthenticated sensitive operation: {subject}",
+                      "The contract requires no authentication for a "
+                      "sensitive operation.",
+                      subject=subject, confidence=confidence,
+                      remediation="Require authentication and "
+                                  "per-object/function authorization.")
+            if op.method in _WRITE_METHODS:
+                c.add("unauthenticated_write_operation", Severity.HIGH,
+                      f"Unauthenticated write operation: {subject}",
+                      "A state-changing operation requires no "
+                      "authentication in the contract.",
+                      subject=subject, confidence=confidence,
+                      remediation="Require authentication on every "
+                                  "write operation.")
+        # mass assignment: privileged fields accepted in request bodies
+        request = op.raw.get("requestBody")
+        for schema in _content_schemas(request):
+            for fname, sub in _schema_properties(schema):
+                if _norm_field(fname) in _STRONG_PRIVILEGED \
+                        and _bool(sub.get("readOnly")) is not True:
+                    c.add("mass_assignment_privileged_field",
+                          Severity.HIGH,
+                          f"Mass-assignment field '{fname}' accepted "
+                          f"by {subject}",
+                          "Clients can supply a privileged field the "
+                          "server should own (role/owner/balance class).",
+                          subject=f"{subject}:{fname}",
+                          remediation="Use explicit request DTOs; "
+                                      "server-set privileged fields.")
+        # excessive exposure: sensitive fields in response schemas
+        responses = op.raw.get("responses")
+        if isinstance(responses, dict):
+            for code, response in list(responses.items())[:50]:
+                if not str(code).startswith("2"):
+                    continue
+                for schema in _content_schemas(response):
+                    for fname, _sub in _schema_properties(schema):
+                        if _EXPOSURE_FIELD.match(fname):
+                            c.add("excessive_data_exposure_field",
+                                  Severity.HIGH,
+                                  f"Sensitive field '{fname}' in "
+                                  f"response of {subject}",
+                                  "The response schema serializes a "
+                                  "credential/regulated field to clients.",
+                                  subject=f"{subject}:{fname}",
+                                  remediation="Serialize via allowlist "
+                                              "DTOs; never expose "
+                                              "hashes/secrets/PII.")
+        # pagination: explicit limit parameter without a maximum
+        for param in _dicts(op.raw.get("parameters")):
+            if str(param.get("name") or "").lower() in (
+                    "limit", "page_size", "pagesize", "per_page",
+                    "count", "size"):
+                schema = param.get("schema") \
+                    if isinstance(param.get("schema"), dict) else {}
+                if schema.get("maximum") is None \
+                        and param.get("maximum") is None:
+                    c.add("missing_pagination_limit", Severity.MEDIUM,
+                          f"Unbounded pagination limit on {subject}",
+                          "Clients can request arbitrarily large "
+                          "pages (resource consumption / bulk scrape).",
+                          subject=subject, confidence="POSSIBLE",
+                          remediation="Cap page size server-side "
+                                      "(maximum in schema + enforcement).")
+    return ops
+
+
+def _check_schema_vs_live(data: Dict[str, Any], ops: List[_Operation],
+                          c: _Collector) -> None:
+    schema_ops = list(ops)
+    for entry in _as_list(_first(data, "schema_endpoints",
+                                 "documented_endpoints")):
+        if isinstance(entry, dict):
+            schema_ops.append(_Operation(
+                method=str(entry.get("method") or "GET").lower(),
+                path=str(_first(entry, "path", "url") or ""),
+                security=[]))
+        elif isinstance(entry, str):
+            schema_ops.append(_Operation("get", entry, []))
+    live = _live_endpoints(data)
+    if not live:
+        return
+    schema_keys = {_endpoint_key(op.method, op.path)
+                   for op in schema_ops if op.path}
+    deprecated_keys = {_endpoint_key(op.method, op.path)
+                       for op in schema_ops if op.deprecated}
+    current = str(_first(data, "current_version", "api_version") or "")
+    current_num = None
+    match = re.search(r"v?(\d+)", current)
+    if match:
+        current_num = int(match.group(1))
+    for method, path in live:
+        subject = f"{method.upper()} {path}"
+        key = _endpoint_key(method, path)
+        version = re.search(r"/v(\d+)(?:/|$)", path)
+        if version and current_num is not None \
+                and int(version.group(1)) < current_num:
+            c.add("zombie_version", Severity.MEDIUM,
+                  f"Zombie API version still live: {subject}",
+                  f"Version v{version.group(1)} answers while the "
+                  f"current version is v{current_num}; old versions "
+                  "usually miss current auth/rate-limit fixes.",
+                  subject=subject,
+                  remediation="Decommission old versions or apply "
+                              "current controls and a sunset date.")
+        elif key in deprecated_keys:
+            c.add("zombie_version", Severity.MEDIUM,
+                  f"Deprecated endpoint still live: {subject}",
+                  "The contract marks this operation deprecated but "
+                  "it still answers live.",
+                  subject=subject,
+                  remediation="Remove deprecated operations on the "
+                              "published sunset schedule.")
+        if schema_keys and key not in schema_keys:
+            c.add("shadow_endpoint", Severity.HIGH,
+                  f"Shadow endpoint (live, not in schema): {subject}",
+                  "A live endpoint is absent from the contract, so "
+                  "it escapes contract-driven auth/rate-limit review.",
+                  subject=subject,
+                  remediation="Document it in the contract with "
+                              "controls, or remove it.")
+
+
+def _allowed(value: Any) -> Optional[bool]:
+    if isinstance(value, (int, float)):
+        return 200 <= value < 300
+    text = str(value or "").strip().lower()
+    if text in ("allow", "allowed", "200", "201", "204", "success",
+                "ok", "true"):
+        return True
+    if text in ("deny", "denied", "401", "403", "404", "forbidden",
+                "unauthorized", "false"):
+        return False
+    if text.isdigit():
+        return 200 <= int(text) < 300
+    return None
+
+
+def _check_auth_matrix(data: Dict[str, Any], c: _Collector) -> None:
+    matrix = _first(data, "auth_matrix", "authorization_matrix",
+                    "access_matrix")
+    entries: List[Dict[str, Any]] = []
+    if isinstance(matrix, dict):
+        for role, per_path in list(matrix.items())[:_MAX_ITEMS]:
+            if isinstance(per_path, dict):
+                for path, cell in list(per_path.items())[:_MAX_ITEMS]:
+                    if isinstance(cell, dict):
+                        entries.append({"role": role, "path": path,
+                                        **cell})
+    else:
+        entries = _dicts(matrix)
+    for entry in entries:
+        expected = _allowed(_first(entry, "expected", "expected_result",
+                                   "should"))
+        observed = _allowed(_first(entry, "observed", "observed_result",
+                                   "actual", "result"))
+        if expected is not False or observed is not True:
+            continue
+        role = str(entry.get("role") or entry.get("principal") or "?")
+        method = str(entry.get("method") or "GET").upper()
+        path = str(_first(entry, "path", "endpoint", "url") or "?")
+        subject = f"{role} {method} {path}"
+        kind = str(entry.get("check") or entry.get("type") or "").lower()
+        owner = str(entry.get("object_owner") or "").lower()
+        if role.lower() in ("anonymous", "anon", "unauthenticated",
+                            "none", "public"):
+            check, title = "auth_matrix_anonymous_access", \
+                f"Anonymous access where denial expected: {method} {path}"
+        elif kind == "bola" or owner in ("other", "another", "victim",
+                                         "other_user"):
+            check, title = "bola_differential", \
+                f"BOLA differential: {role} reached another owner's " \
+                f"object at {method} {path}"
+        elif kind == "bfla" or "admin" in path.lower() \
+                or method in ("DELETE", "PUT", "PATCH"):
+            check, title = "bfla_differential", \
+                f"BFLA differential: {role} reached privileged " \
+                f"function {method} {path}"
+        else:
+            check, title = "bfla_differential", \
+                f"Authorization differential: {role} allowed at " \
+                f"{method} {path} where denial was expected"
+        c.add(check, Severity.HIGH, title,
+              "The supplied auth matrix records expected=deny but "
+              "observed=allow (simulated from provided data, not a "
+              "live probe by this lane).",
+              subject=subject, tier="simulated",
+              remediation="Enforce per-object and per-function "
+                          "authorization server-side; retest the "
+                          "matrix cell.")
+
+
+def _check_api_keys(data: Dict[str, Any], c: _Collector) -> None:
+    keys = _dicts(_first(data, "api_keys", "keys", "api_key_lifecycle"))
+    config = data.get("api_key_config")
+    if isinstance(config, dict):
+        keys.append(config)
+    for key in keys:
+        name = str(key.get("name") or key.get("id") or "api-key")
+        transport = str(_first(key, "transport", "location", "in")
+                        or "").lower()
+        if transport in ("query", "url", "query_string", "querystring"):
+            c.add("api_key_in_url", Severity.HIGH,
+                  f"API key transported in URL ({name})",
+                  "Keys in URLs leak via logs/history/Referer.",
+                  subject=f"key:{name}",
+                  remediation="Header transport over HTTPS only.")
+        expiry = _first(key, "expires_at", "expiry", "expires",
+                        "expires_days", "ttl_days", "max_age_days")
+        if "expires_at" in key or "expiry" in key or "expires" in key \
+                or expiry is not None:
+            if expiry is None or str(expiry).lower() in (
+                    "never", "none", "null", ""):
+                c.add("api_key_no_expiry", Severity.MEDIUM,
+                      f"API key with no expiry ({name})",
+                      "Non-expiring keys turn any leak into permanent "
+                      "access.",
+                      subject=f"key:{name}",
+                      remediation="Expire and rotate keys on a "
+                                  "bounded schedule.")
+        scopes = [str(s).lower() for s in _as_list(
+            _first(key, "scopes", "scope", "permissions"))]
+        if any(s in ("*", "all", "admin", "full", "read_write_all")
+               for s in scopes):
+            c.add("api_key_broad_scope", Severity.HIGH,
+                  f"API key with broad scope ({name})",
+                  f"Scopes {scopes[:5]} grant more than a single "
+                  "integration needs.",
+                  subject=f"key:{name}",
+                  remediation="Scope keys to least-privilege "
+                              "resource/action pairs.")
+        length = _num(_first(key, "key_length", "length"))
+        entropy = _num(_first(key, "entropy_bits", "entropy"))
+        if (length is not None and 0 < length < 16) or \
+                (entropy is not None and 0 < entropy < 80):
+            c.add("api_key_low_entropy", Severity.HIGH,
+                  f"Low-entropy API key ({name})",
+                  "Short/low-entropy keys are guessable offline or "
+                  "online without rate limiting.",
+                  subject=f"key:{name}",
+                  remediation="Issue >=128-bit random keys with a "
+                              "recognisable prefix and checksum.")
+
+
+def _check_webhooks(data: Dict[str, Any], c: _Collector) -> None:
+    for hook in _dicts(_first(data, "webhooks", "webhook_config")):
+        name = str(hook.get("name") or hook.get("url") or "webhook")
+        sig = hook.get("signature")
+        if not isinstance(sig, dict):
+            sig = hook if any(k in hook for k in (
+                "signature_enabled", "algorithm", "signing")) else {}
+        enabled = _bool(_first(sig, "enabled", "signature_enabled",
+                               "verify", "verification"))
+        if enabled is False or (sig and enabled is None
+                                and _bool(hook.get("signed")) is False):
+            c.add("webhook_no_signature", Severity.HIGH,
+                  f"Webhook without signature verification ({name})",
+                  "Anyone who learns the URL can forge events.",
+                  subject=f"webhook:{name}",
+                  remediation="Verify an HMAC signature over the raw "
+                              "body with a per-endpoint secret.")
+            continue
+        if not sig:
+            continue
+        tolerance = _first(sig, "timestamp_tolerance_seconds",
+                           "tolerance_seconds", "timestamp_tolerance",
+                           "replay_window_seconds")
+        if _bool(_first(sig, "timestamp_checked",
+                        "timestamp_validation")) is False \
+                or tolerance is None:
+            c.add("webhook_no_timestamp", Severity.MEDIUM,
+                  f"Webhook signature without timestamp/replay "
+                  f"window ({name})",
+                  "Captured signed payloads can be replayed forever.",
+                  subject=f"webhook:{name}",
+                  remediation="Include a signed timestamp and reject "
+                              "outside a short tolerance window.")
+        algorithm = str(sig.get("algorithm") or "").lower()
+        weak = any(w in algorithm for w in ("md5", "sha1", "sha-1"))
+        non_constant = _bool(_first(sig, "constant_time_compare",
+                                    "constant_time")) is False
+        if weak or non_constant:
+            c.add("webhook_weak_signature", Severity.MEDIUM,
+                  f"Weak webhook signature ({name})",
+                  ("Weak hash algorithm. " if weak else "")
+                  + ("Non-constant-time comparison. "
+                     if non_constant else ""),
+                  subject=f"webhook:{name}",
+                  remediation="HMAC-SHA256+ with constant-time "
+                              "comparison.")
+
+
+def _check_rate_limits(data: Dict[str, Any], c: _Collector) -> None:
+    config = _first(data, "rate_limits", "rate_limit",
+                    "rate_limiting", "throttling")
+    if not isinstance(config, dict):
+        return
+    enabled = _bool(_first(config, "enabled", "rate_limiting_enabled"))
+    auth_eps = [str(p) for p in _as_list(_first(
+        config, "auth_endpoints", "authentication_endpoints"))]
+    expensive = [str(p) for p in _as_list(_first(
+        config, "expensive_endpoints", "costly_endpoints"))]
+    per_endpoint = config.get("per_endpoint")
+    if isinstance(per_endpoint, dict):
+        for path, cell in list(per_endpoint.items())[:_MAX_ITEMS]:
+            cell_enabled = _bool(cell.get("enabled")) \
+                if isinstance(cell, dict) else _bool(cell)
+            if cell_enabled is False:
+                if _AUTH_PATH.search(str(path)):
+                    auth_eps.append(str(path))
+                else:
+                    expensive.append(str(path))
+    if enabled is False:
+        if auth_eps:
+            c.add("no_rate_limit_auth", Severity.HIGH,
+                  "No rate limit on authentication endpoints: "
+                  + ", ".join(auth_eps[:5]),
+                  "Unthrottled login/OTP/reset endpoints allow "
+                  "credential stuffing and code guessing.",
+                  subject="rate_limit:auth",
+                  remediation="Per-IP + per-account throttling with "
+                              "429/Retry-After on auth endpoints.")
+        if expensive:
+            c.add("no_rate_limit_expensive", Severity.MEDIUM,
+                  "No rate limit on expensive endpoints: "
+                  + ", ".join(expensive[:5]),
+                  "Export/report/search endpoints without throttling "
+                  "allow resource exhaustion and bulk scraping.",
+                  subject="rate_limit:expensive",
+                  remediation="Bound expensive operations per "
+                              "principal with quotas.")
+        if not auth_eps and not expensive:
+            c.add("no_rate_limit_auth", Severity.MEDIUM,
+                  "Rate limiting disabled in API configuration",
+                  "No throttling is configured for the API.",
+                  subject="rate_limit:global", confidence="POSSIBLE",
+                  remediation="Enable per-principal rate limiting, "
+                              "strictest on auth endpoints.")
+
+
+def _check_platform_configs(data: Dict[str, Any], c: _Collector) -> None:
+    graphql = data.get("graphql")
+    if isinstance(graphql, dict):
+        if _bool(_first(graphql, "introspection_enabled",
+                        "introspection")) is True:
+            c.add("graphql_introspection_enabled", Severity.MEDIUM,
+                  "GraphQL introspection enabled",
+                  "Schema introspection hands attackers the full "
+                  "API map in production.",
+                  subject="graphql",
+                  remediation="Disable introspection in production "
+                              "or gate it to admin roles.")
+        if _bool(_first(graphql, "batching_enabled", "batching",
+                        "allow_batching")) is True:
+            c.add("graphql_batching_enabled", Severity.MEDIUM,
+                  "GraphQL query batching enabled",
+                  "Batching multiplies brute-force/DoS throughput "
+                  "per HTTP request, bypassing per-request limits.",
+                  subject="graphql",
+                  remediation="Disable batching or count batched "
+                              "operations against rate limits.")
+        if ("max_depth" in graphql or "depth_limit" in graphql
+                or "max_complexity" in graphql) and \
+                _first(graphql, "max_depth", "depth_limit") is None \
+                and _first(graphql, "max_complexity",
+                           "complexity_limit") is None:
+            c.add("graphql_unbounded_query", Severity.MEDIUM,
+                  "GraphQL depth/complexity unbounded",
+                  "Deeply nested or high-complexity queries can "
+                  "exhaust resolvers (resource consumption).",
+                  subject="graphql",
+                  remediation="Enforce depth + complexity limits "
+                              "and query timeouts.")
+    grpc = data.get("grpc")
+    if isinstance(grpc, dict):
+        if _bool(_first(grpc, "reflection_enabled", "reflection",
+                        "server_reflection")) is True:
+            c.add("grpc_reflection_enabled", Severity.MEDIUM,
+                  "gRPC server reflection enabled",
+                  "Reflection enumerates every service/method for "
+                  "unauthenticated callers.",
+                  subject="grpc",
+                  remediation="Disable reflection in production.")
+        if _bool(_first(grpc, "tls_enabled", "tls", "ssl")) is False \
+                or _bool(grpc.get("plaintext")) is True:
+            c.add("grpc_plaintext", Severity.HIGH,
+                  "gRPC without TLS (plaintext)",
+                  "RPC payloads and credentials cross in clear.",
+                  subject="grpc",
+                  remediation="Require TLS (mTLS for service-to-"
+                              "service) on gRPC listeners.")
+        for method in _dicts(grpc.get("methods")):
+            if _bool(_first(method, "authenticated", "auth_required",
+                            "authentication")) is False:
+                name = str(method.get("name") or "method")
+                c.add("grpc_unauthenticated_method", Severity.HIGH,
+                      f"Unauthenticated gRPC method: {name}",
+                      "The method requires no caller authentication.",
+                      subject=f"grpc:{name}",
+                      remediation="Authenticate/authorize every RPC "
+                                  "via interceptors.")
+    for ws in _dicts(_first(data, "websockets", "websocket",
+                            "websocket_config")):
+        path = str(ws.get("path") or ws.get("url") or "/ws")
+        if _bool(_first(ws, "auth_required", "authenticated",
+                        "authentication")) is False:
+            c.add("websocket_no_auth", Severity.HIGH,
+                  f"WebSocket without authentication: {path}",
+                  "Unauthenticated socket access bypasses HTTP "
+                  "auth controls on the same data.",
+                  subject=f"ws:{path}",
+                  remediation="Authenticate the upgrade request and "
+                              "authorize subscriptions.")
+        if _bool(_first(ws, "origin_validation", "validate_origin",
+                        "origin_check")) is False:
+            c.add("websocket_origin_not_validated", Severity.MEDIUM,
+                  f"WebSocket origin not validated: {path}",
+                  "Cross-site WebSocket hijacking from any origin.",
+                  subject=f"ws:{path}",
+                  remediation="Validate Origin against an allowlist "
+                              "on upgrade.")
+    cors = data.get("cors")
+    if isinstance(cors, dict):
+        origins = [str(o) for o in _as_list(_first(
+            cors, "allowed_origins", "allow_origins", "origins",
+            "access_control_allow_origin"))]
+        credentials = _bool(_first(
+            cors, "allow_credentials", "credentials",
+            "access_control_allow_credentials")) is True
+        reflect = _bool(_first(cors, "reflect_origin",
+                               "reflects_origin")) is True
+        if credentials and ("*" in origins or reflect):
+            c.add("cors_wildcard_credentials", Severity.HIGH,
+                  "CORS wildcard/reflected origin with credentials",
+                  "Any site can read authenticated API responses "
+                  "cross-origin.",
+                  subject="cors",
+                  remediation="Allowlist exact origins when "
+                              "credentials are allowed; never reflect "
+                              "arbitrary Origin.")
+    errors = _first(data, "error_handling", "errors", "error_config")
+    if isinstance(errors, dict) and (
+            _bool(_first(errors, "verbose_errors", "verbose",
+                         "debug")) is True
+            or _bool(_first(errors, "include_stack_trace",
+                            "stack_traces")) is True):
+        c.add("verbose_errors", Severity.MEDIUM,
+              "Verbose API errors (stack traces / internals)",
+              "Error bodies disclose framework, paths and query "
+              "detail that speed up exploitation.",
+              subject="errors",
+              remediation="Generic error codes + correlation IDs "
+                          "externally; detail in server logs only.")
+    pagination = data.get("pagination")
+    if isinstance(pagination, dict) and (
+            "max_limit" in pagination or "default_limit" in pagination
+            or "max_page_size" in pagination) and \
+            _first(pagination, "max_limit", "max_page_size") is None:
+        c.add("missing_pagination_limit", Severity.MEDIUM,
+              "No maximum pagination limit configured",
+              "Clients can page arbitrarily large result sets.",
+              subject="pagination", confidence="POSSIBLE",
+              remediation="Server-side maximum page size.")
+    upload = _first(data, "file_upload", "uploads", "upload_config")
+    if isinstance(upload, dict):
+        types = [str(t) for t in _as_list(_first(
+            upload, "allowed_content_types", "content_types",
+            "allowed_types"))]
+        extensions = [str(e) for e in _as_list(_first(
+            upload, "extension_allowlist", "allowed_extensions"))]
+        max_size = _first(upload, "max_size_bytes", "max_bytes",
+                          "size_limit_bytes")
+        unrestricted = "*" in types or "*/*" in types or (
+            not types and not extensions)
+        if unrestricted or ("max_size_bytes" in upload
+                            and max_size is None):
+            c.add("file_upload_unrestricted", Severity.HIGH,
+                  "Unrestricted file upload configuration",
+                  "Upload accepts arbitrary types and/or unbounded "
+                  "size (stored-XSS/RCE/DoS surface).",
+                  subject="upload",
+                  remediation="Allowlist types by content sniffing, "
+                              "cap size, store outside webroot with "
+                              "random names.")
+    limits = _first(data, "request_limits", "request_config",
+                    "body_limits")
+    if isinstance(limits, dict) and "max_body_bytes" in limits \
+            and limits.get("max_body_bytes") is None:
+        c.add("no_request_size_limit", Severity.MEDIUM,
+              "No request body size limit",
+              "Unbounded bodies allow memory/resource exhaustion.",
+              subject="request_limits", confidence="POSSIBLE",
+              remediation="Cap body size at the edge and in the app.")
+    auth = _first(data, "auth_config", "authentication", "token_config")
+    jwt = auth.get("jwt") if isinstance(auth, dict) else None
+    if isinstance(jwt, dict):
+        if str(jwt.get("algorithm") or "").lower() in ("none", "null"):
+            c.add("jwt_none_algorithm", Severity.CRITICAL,
+                  "JWT 'none' algorithm accepted/configured",
+                  "Unsigned tokens can be forged by anyone.",
+                  subject="jwt",
+                  remediation="Pin an asymmetric algorithm and reject "
+                              "none/unsigned tokens.")
+        lifetime = _num(_first(jwt, "expires_in_seconds", "ttl_seconds",
+                               "lifetime_seconds"))
+        if lifetime is not None and lifetime > 86400:
+            c.add("token_excessive_lifetime", Severity.MEDIUM,
+                  f"Access token lifetime {int(lifetime)}s (>24h)",
+                  "Long-lived bearer tokens extend any leak's "
+                  "useful life.",
+                  subject="jwt",
+                  remediation="Short access tokens + rotating "
+                              "refresh tokens with reuse detection.")
+
+
+def _check_asyncapi(spec: Dict[str, Any], c: _Collector) -> None:
+    channels = spec.get("channels")
+    if not isinstance(channels, dict):
+        return
+    global_security = spec.get("security")
+    for name, channel in list(channels.items())[:_MAX_ITEMS]:
+        if not isinstance(channel, dict):
+            continue
+        security = channel.get("security", global_security)
+        bindings = channel.get("bindings") or {}
+        unauthenticated = security is not None and len(
+            security if isinstance(security, list) else []) == 0
+        no_security = security is None and not bindings
+        if (unauthenticated or no_security) \
+                and _SENSITIVE_PATH.search(str(name)):
+            c.add("asyncapi_unauthenticated_channel", Severity.HIGH,
+                  f"Unauthenticated sensitive AsyncAPI channel: {name}",
+                  "A sensitive event channel declares no security "
+                  "requirement.",
+                  subject=f"channel:{name}",
+                  confidence="LIKELY" if unauthenticated else "POSSIBLE",
+                  remediation="Require authenticated, authorized "
+                              "publish/subscribe per channel.")
+
+
+def _check_wsdl(text: str, c: _Collector) -> None:
+    low = text.lower()
+    if "ws-security" not in low and "wsp:policy" not in low \
+            and "securitytoken" not in low \
+            and "username token" not in low:
+        c.add("wsdl_no_security", Severity.MEDIUM,
+              "WSDL service without WS-Security policy",
+              "The SOAP contract declares no message-level security "
+              "(no WS-Security/policy), so authentication is at "
+              "best transport-only and often absent.",
+              subject="wsdl", confidence="POSSIBLE",
+              remediation="Add WS-Security (or mTLS + signed "
+                          "messages) and disable XXE in the SOAP "
+                          "parser.")
+
+
+def _check_proto(text: str, c: _Collector) -> None:
+    for match in re.finditer(
+            r"(?im)^\s*(?:repeated\s+|optional\s+)?\w+\s+"
+            r"(password|secret|api_key|private_key|access_token)\s*=\s*\d+",
+            text):
+        c.add("proto_sensitive_field", Severity.MEDIUM,
+              f"Sensitive field '{match.group(1)}' in proto message",
+              "Credential fields in RPC messages tend to be logged "
+              "and echoed; keep secrets out of payloads.",
+              subject=f"proto:{match.group(1)}",
+              confidence="POSSIBLE",
+              remediation="Move credentials to metadata/headers "
+                          "over mTLS; never echo them.")
+
+
+def _check_sample_responses(data: Dict[str, Any], c: _Collector) -> None:
+    for sample in _dicts(_first(data, "sample_responses", "samples",
+                                "example_responses")):
+        body = _first(sample, "body", "response", "payload", "data")
+        path = str(sample.get("path") or sample.get("url") or "sample")
+        if body is None:
+            continue
+        analysis = analyze_json_exposure(body)
+        for fname in analysis["high_fields"] + analysis["internal_fields"]:
+            c.add("excessive_data_exposure_field", Severity.HIGH,
+                  f"Sensitive field '{fname}' in sample response "
+                  f"from {path}",
+                  "Provided sample response exposes unmasked "
+                  "sensitive fields (values redacted here).",
+                  subject=f"{path}:{fname}",
+                  evidence=f"fields={analysis['high_fields'][:10]}")
+        if analysis["bulk_pii_fields"]:
+            c.add("bulk_pii_exposure", Severity.MEDIUM,
+                  f"Bulk PII in list response from {path}",
+                  f"{analysis['record_count']} records expose PII "
+                  f"fields {analysis['bulk_pii_fields']}.",
+                  subject=path,
+                  remediation="Minimise list payloads; paginate and "
+                              "authorize per record.")
+
+
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ApiSecurityAnalysis:
+    findings: List[Finding] = field(default_factory=list)
+    summary: Dict[str, Any] = field(default_factory=dict)
+    errors: List[str] = field(default_factory=list)
+    sources: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"summary": self.summary, "sources": list(self.sources),
+                "errors": list(self.errors),
+                "findings": [f.to_dict() for f in self.findings]}
+
+    def to_scan_result(self, scanner_name: str = "api_security",
+                       ) -> ScanResult:
+        return ScanResult(
+            scanner_name=scanner_name,
+            description="API contract/config security analysis over "
+                        "provided data (OpenAPI/AsyncAPI/WSDL/proto, "
+                        "auth matrix, keys, webhooks; offline)",
+            findings=list(self.findings),
+            metadata={"summary": self.summary,
+                      "sources": list(self.sources),
+                      "errors": list(self.errors),
+                      "tier": "observed"})
+
+
+def _finalise(collector: _Collector, *, operations: int,
+              errors: List[str], sources: List[str],
+              ) -> ApiSecurityAnalysis:
+    order = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
+             Severity.LOW: 3, Severity.INFO: 4}
+    findings = sorted(collector.findings,
+                      key=lambda f: (order.get(f.severity, 9),
+                                     f.metadata.get("check_id", ""),
+                                     f.title))
+    summary = {
+        "findings": len(findings),
+        "operations": operations,
+        "by_severity": dict(Counter(f.severity.value for f in findings)),
+        "by_check": dict(sorted(Counter(
+            f.metadata.get("check_id", "") for f in findings).items())),
+        "by_tier": dict(Counter(f.tier for f in findings)),
+        "sources": list(sources),
+        "tier": "observed",
+    }
+    return ApiSecurityAnalysis(findings=findings, summary=summary,
+                               errors=errors, sources=sources)
+
+
+def analyze_api_security(data: Any, source: str = "") -> ApiSecurityAnalysis:
+    """Analyse one provided API bundle (dict or raw contract text).
+
+    Dict keys (all optional): ``openapi``/``swagger``, ``asyncapi``,
+    ``wsdl`` (text), ``proto`` (text), ``live_endpoints`` +
+    ``current_version``, ``auth_matrix``, ``api_keys``, ``webhooks``,
+    ``rate_limits``, ``graphql``, ``grpc``, ``websockets``, ``cors``,
+    ``error_handling``, ``pagination``, ``file_upload``,
+    ``request_limits``, ``auth_config``, ``sample_responses``.
+    A bare OpenAPI/AsyncAPI document (dict or JSON/YAML text), WSDL
+    XML, or proto text is also accepted directly.
+    """
+    source = source or "provided"
+    collector = _Collector(source)
+    errors: List[str] = []
+    operations = 0
+    try:
+        if isinstance(data, (bytes, bytearray)):
+            data = bytes(data).decode("utf-8", "ignore")
+        if isinstance(data, str):
+            text = data
+            parsed = _parse_text(text)
+            if isinstance(parsed, dict):
+                data = parsed
+            elif "<definitions" in text or "wsdl" in text.lower()[:2000] \
+                    and "<" in text:
+                _check_wsdl(text, collector)
+                return _finalise(collector, operations=0, errors=errors,
+                                 sources=[source])
+            elif "syntax" in text[:200] and "proto" in text[:200] \
+                    or re.search(r"(?m)^\s*service\s+\w+\s*\{", text):
+                _check_proto(text, collector)
+                return _finalise(collector, operations=0, errors=errors,
+                                 sources=[source])
+            else:
+                if text.strip():
+                    errors.append(f"{source}: unrecognised API input")
+                return _finalise(collector, operations=0, errors=errors,
+                                 sources=[source])
+        if not isinstance(data, dict):
+            if data is not None:
+                errors.append(f"{source}: expected an object or "
+                              "contract text")
+            return _finalise(collector, operations=0, errors=errors,
+                             sources=[source])
+        if isinstance(data.get("api_security"), dict):
+            data = data["api_security"]
+        # Bare contract documents.
+        if isinstance(data.get("openapi"), str) \
+                or isinstance(data.get("swagger"), str):
+            bundle: Dict[str, Any] = {"openapi": data}
+        elif "asyncapi" in data and "channels" in data:
+            bundle = {"asyncapi": data}
+        else:
+            bundle = data
+        ops: List[_Operation] = []
+        spec = _first(bundle, "openapi", "swagger", "spec")
+        if isinstance(spec, str):
+            spec = _parse_text(spec)
+        if isinstance(spec, dict):
+            ops = _check_openapi(spec, collector)
+            operations += len(ops)
+        async_spec = bundle.get("asyncapi")
+        if isinstance(async_spec, str):
+            async_spec = _parse_text(async_spec)
+        if isinstance(async_spec, dict):
+            _check_asyncapi(async_spec, collector)
+        wsdl = bundle.get("wsdl")
+        if isinstance(wsdl, str) and wsdl.strip():
+            _check_wsdl(wsdl, collector)
+        elif isinstance(wsdl, dict) and _bool(
+                wsdl.get("ws_security")) is False:
+            _check_wsdl("", collector)
+        proto = _first(bundle, "proto", "protobuf", "grpc_proto")
+        if isinstance(proto, str) and proto.strip():
+            _check_proto(proto, collector)
+        _check_schema_vs_live(bundle, ops, collector)
+        _check_auth_matrix(bundle, collector)
+        _check_api_keys(bundle, collector)
+        _check_webhooks(bundle, collector)
+        _check_rate_limits(bundle, collector)
+        _check_platform_configs(bundle, collector)
+        _check_sample_responses(bundle, collector)
+    except Exception as exc:  # malformed input must never crash the lane
+        errors.append(f"{source}: {type(exc).__name__}: {exc}")
+    return _finalise(collector, operations=operations, errors=errors,
+                     sources=[source])
+
+
+def analyze_api_security_paths(paths: Sequence[str],
+                               ) -> ApiSecurityAnalysis:
+    """Analyse contract/config files (or directories of them)."""
+    files: List[Path] = []
+    errors: List[str] = []
+    suffixes = {".json", ".yaml", ".yml", ".xml", ".wsdl", ".proto",
+                ".txt"}
+    for raw in paths or []:
+        path = Path(str(raw))
+        if path.is_dir():
+            files.extend(sorted(
+                f for f in path.rglob("*")
+                if f.is_file() and f.suffix.lower() in suffixes))
+        elif path.is_file():
+            files.append(path)
+        else:
+            errors.append(f"{raw}: not found")
+    merged = _Collector("paths")
+    operations = 0
+    sources: List[str] = []
+    for file_path in files[:_MAX_FILES]:
+        try:
+            if file_path.stat().st_size > _MAX_FILE_BYTES:
+                errors.append(f"{file_path}: exceeds "
+                              f"{_MAX_FILE_BYTES} bytes, skipped")
+                continue
+            text = file_path.read_text(encoding="utf-8",
+                                       errors="ignore")
+        except OSError as exc:
+            errors.append(f"{file_path}: {exc}")
+            continue
+        analysis = analyze_api_security(text, source=str(file_path))
+        errors.extend(analysis.errors)
+        operations += int(analysis.summary.get("operations", 0) or 0)
+        sources.append(str(file_path))
+        for finding in analysis.findings:
+            key = (finding.metadata.get("check_id"),
+                   finding.metadata.get("subject") or finding.title)
+            if key not in merged._seen:
+                merged._seen.add(key)
+                merged.findings.append(finding)
+    return _finalise(merged, operations=operations, errors=errors,
+                     sources=sources)
+
+
+class ApiSecurityLaneScanner:
+    """Scanner wrapper: reads ``api_security_paths`` from settings.
+
+    Registry/CLI/worker/report wiring is the parent's integration
+    step; this class is the lane entry point it wires to.
+    """
+
+    def __init__(self, report: Any = None, settings: Any = None,
+                 progress_callback: Any = None,
+                 recon: Any = None) -> None:
+        self._report = report
+        self._settings = settings
+        self._callback = progress_callback or (lambda e: None)
+        self._recon = recon
+
+    @property
+    def name(self) -> str:
+        return "api_security"
+
+    @property
+    def description(self) -> str:
+        return ("API contract/config security over provided data "
+                "(OpenAPI/AsyncAPI/WSDL/proto, auth matrix, keys, "
+                "webhooks; offline)")
+
+    def scan(self) -> ScanResult:
+        started = time.time()
+        paths = [str(p) for p in
+                 (getattr(self._settings, "api_security_paths", [])
+                  or [])]
+        if not paths:
+            return ScanResult(scanner_name="api_security",
+                              description=self.description,
+                              scan_time=time.time() - started,
+                              metadata={"enabled": False})
+        analysis = analyze_api_security_paths(paths)
+        result = analysis.to_scan_result(scanner_name="api_security")
+        result.description = self.description
+        result.scan_time = time.time() - started
+        result.metadata["enabled"] = True
+        return result

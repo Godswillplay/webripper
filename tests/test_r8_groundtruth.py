@@ -1,10 +1,10 @@
 """Round 8 lane 3: measured ground truth for the specialist modules.
 
 Thresholds below are the scores measured when this harness landed
-(127/127 planted issues found, 1 clean-control finding).  The one
-clean finding is network_ad's LOW "SPN service accounts present"
-observation on a hardened control that legitimately has a service
-account -- recorded, not hidden.  If a future change drops detection
+(127/127 planted issues found, 1 clean-control finding).  Wave 1
+fixed that clean finding by SPN crackability scoring (gMSA / long
+password / AES-only + young password scores clean), so the budget
+is now 0 for every module at 127/127.  If a future change drops detection
 or adds clean-control noise, this fails with the missed/false-positive
 labels instead of silently drifting.
 
@@ -30,7 +30,8 @@ EXPECTED_MODULES = {
 }
 # Per-module clean-control false-positive budget (measured).
 FP_BUDGET = {m: 0 for m in EXPECTED_MODULES}
-FP_BUDGET["network_ad"] = 1  # LOW SPN-presence observation, see docstring
+# network_ad budget was 1 (LOW SPN-presence); Wave 1 scoring fixed it.
+FP_BUDGET["network_ad"] = 0
 
 
 @pytest.fixture(scope="module")

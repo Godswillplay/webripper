@@ -68,7 +68,7 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="cloud", title="Cloud posture (AWS/Azure/GCP)",
         module="app.cloud", entry_point="CloudScanner",
-        input_kind="posture JSON/YAML file or snapshot/IaC directory, "
+        input_kind="posture JSON/YAML file, snapshot/IaC directory or Terraform plan JSON, "
                    "or live cloud endpoint URL (authorized, dry-run default)",
         cli_flags=("--cloud", "--cloud-posture", "--live-cloud-target"),
         settings_fields=("cloud_paths", "live_cloud_targets"),

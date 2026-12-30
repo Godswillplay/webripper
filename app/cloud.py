@@ -576,6 +576,21 @@ def _analyze_aws_iam_policy(
     if not isinstance(doc, dict):
         return
     statements = _as_list(doc.get("Statement"))
+    # An unconditional explicit Deny of every action on every resource
+    # negates the whole policy (explicit deny wins in IAM evaluation),
+    # so Allow statements in it grant nothing -- flagging them would be
+    # a false positive on a deliberately locked-down policy.
+    for stmt in statements:
+        if not isinstance(stmt, dict):
+            continue
+        if str(stmt.get("Effect", "")).strip().lower() != "deny":
+            continue
+        deny_actions = [a.lower() for a in _as_str_list(stmt.get("Action"))]
+        deny_resources = _as_str_list(stmt.get("Resource"))
+        if any(a in ("*", "*:*") for a in deny_actions) \
+                and _is_wildcard_resource(deny_resources) \
+                and not stmt.get("Condition"):
+            return
     passrole_unscoped = False
     passrole_consumers: List[str] = []
     for idx, stmt in enumerate(statements):

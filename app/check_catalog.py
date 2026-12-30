@@ -1,0 +1,192 @@
+"""Check-catalog registry: every lane check, enumerable and diffable.
+
+Wave 0 foundation (specialist plan section 7.2).  A check definition is
+the stable identity of a detector: id, owning lane, title, typical
+severity, the strongest proof tier it may claim (``tier_ceiling`` --
+proof is a feature, not a limiter, but a provided-data check must not
+claim proof-gated), CWE / benchmark / ATT&CK mapping, remediation, and
+the ground-truth case that exercises it.
+
+Seed definitions for existing checks live in
+:mod:`app.check_catalog_data` (mechanically harvested from the lane
+modules; see that module for method and known gaps).  New lane work
+registers its checks here -- in code for now; the registry is plain
+data so a later wave can diff versions or expose it over MCP/CLI
+without changing callers.  ``format_checks_list`` is the text helper
+the CLI wiring will call.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional
+
+from .check_catalog_data import SEED_CHECKS
+
+SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+TIER_CEILINGS = ("observed", "simulated", "operator-confirmed",
+                 "proof-gated")
+# Strength order for tier-ceiling comparisons (weakest claim first).
+TIER_RANK = {name: i for i, name in enumerate(TIER_CEILINGS)}
+
+_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.\-/]*$")
+_LANE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class CheckDefinition:
+    """One catalogued check. ``severity=""`` means it varies by context."""
+
+    id: str
+    lane: str
+    title: str
+    severity: str = ""
+    tier_ceiling: str = "observed"
+    cwe: str = ""
+    benchmark: str = ""   # e.g. "CIS AWS 1.4", "MASVS-PLATFORM-1"
+    attack: str = ""      # MITRE ATT&CK technique id, e.g. "T1078"
+    remediation: str = ""
+    gt_case: str = ""     # ground-truth case name exercising this check
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not _ID_RE.match(self.id):
+            raise ValueError(f"invalid check id: {self.id!r}")
+        if not isinstance(self.lane, str) or not _LANE_RE.match(self.lane):
+            raise ValueError(f"invalid lane: {self.lane!r}")
+        if not str(self.title or "").strip():
+            raise ValueError(f"check {self.id} needs a title")
+        severity = str(self.severity or "").strip().upper()
+        if severity and severity not in SEVERITIES:
+            raise ValueError(f"invalid severity: {self.severity!r}")
+        object.__setattr__(self, "severity", severity)
+        tier = str(self.tier_ceiling or "").strip().lower()
+        if tier not in TIER_CEILINGS:
+            raise ValueError(f"invalid tier ceiling: {self.tier_ceiling!r}")
+        object.__setattr__(self, "tier_ceiling", tier)
+
+
+class CheckCatalog:
+    """A registry of check definitions, seeded from existing lanes."""
+
+    def __init__(self, seed: bool = True) -> None:
+        self._by_id: Dict[str, CheckDefinition] = {}
+        if seed:
+            for cid, lane, title, severity, cwe, remediation in SEED_CHECKS:
+                self.register(CheckDefinition(
+                    id=cid, lane=lane, title=title, severity=severity,
+                    cwe=cwe, remediation=remediation))
+
+    def register(self, definition: CheckDefinition,
+                 replace: bool = False) -> CheckDefinition:
+        if definition.id in self._by_id and not replace:
+            raise ValueError(f"duplicate check id: {definition.id}")
+        self._by_id[definition.id] = definition
+        return definition
+
+    def get(self, check_id: str) -> Optional[CheckDefinition]:
+        return self._by_id.get(str(check_id or "").strip())
+
+    def list_checks(self, lane: Optional[str] = None
+                    ) -> List[CheckDefinition]:
+        checks = [c for c in self._by_id.values()
+                  if lane is None or c.lane == lane]
+        return sorted(checks, key=lambda c: (c.lane, c.id))
+
+    def lanes(self) -> List[str]:
+        return sorted({c.lane for c in self._by_id.values()})
+
+    def catalog_coverage(self, findings_or_ids: Iterable[Any]
+                         ) -> Dict[str, Any]:
+        """Which catalogued checks appear in ``findings_or_ids``.
+
+        Items may be check-id strings, finding objects (id read from
+        ``metadata`` check_id/kind/crypto_kind or a kind/check_id
+        attribute), or dicts with those keys.  Coverage is check-level
+        accounting: covered/total overall and per lane, plus the ids
+        seen that the catalog does not know (drift signal).
+        """
+        seen = set()
+        for item in findings_or_ids or []:
+            cid = _extract_check_id(item)
+            if cid:
+                seen.add(cid)
+        by_lane: Dict[str, Dict[str, Any]] = {}
+        for lane in self.lanes():
+            lane_checks = self.list_checks(lane=lane)
+            covered = [c.id for c in lane_checks if c.id in seen]
+            by_lane[lane] = {
+                "total": len(lane_checks),
+                "covered": len(covered),
+                "rate": (len(covered) / len(lane_checks)
+                         if lane_checks else 1.0),
+                "missing": [c.id for c in lane_checks if c.id not in seen],
+            }
+        total = len(self._by_id)
+        covered_total = sum(v["covered"] for v in by_lane.values())
+        return {
+            "total": total,
+            "covered": covered_total,
+            "rate": covered_total / total if total else 1.0,
+            "by_lane": by_lane,
+            "unknown_ids": sorted(seen - set(self._by_id)),
+        }
+
+
+def _extract_check_id(item: Any) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        for key in ("check_id", "kind", "crypto_kind"):
+            if item.get(key):
+                return str(item[key]).strip()
+        meta = item.get("metadata")
+        if isinstance(meta, dict):
+            return _extract_check_id(meta)
+        return ""
+    meta = getattr(item, "metadata", None)
+    if isinstance(meta, dict):
+        found = _extract_check_id(meta)
+        if found:
+            return found
+    for attr in ("check_id", "kind"):
+        value = getattr(item, attr, "")
+        if value:
+            return str(value).strip()
+    return ""
+
+
+_DEFAULT = CheckCatalog()
+
+
+def register(definition: CheckDefinition,
+             replace: bool = False) -> CheckDefinition:
+    return _DEFAULT.register(definition, replace=replace)
+
+
+def get(check_id: str) -> Optional[CheckDefinition]:
+    return _DEFAULT.get(check_id)
+
+
+def list_checks(lane: Optional[str] = None) -> List[CheckDefinition]:
+    return _DEFAULT.list_checks(lane=lane)
+
+
+def catalog_coverage(findings_or_ids: Iterable[Any]) -> Dict[str, Any]:
+    return _DEFAULT.catalog_coverage(findings_or_ids)
+
+
+def format_checks_list(lane: Optional[str] = None) -> str:
+    """Plain-text check list for CLI display (parent wires the flag)."""
+    checks = list_checks(lane=lane)
+    scope = lane or "all lanes"
+    if not checks:
+        return f"no checks catalogued for {scope}"
+    lines = [f"{len(checks)} checks ({scope})"]
+    current = None
+    for check in checks:
+        if lane is None and check.lane != current:
+            current = check.lane
+            lines.append(f"[{current}]")
+        severity = check.severity or "-"
+        lines.append(f"  {check.id:<48} {severity:<8} {check.title}")
+    return "\n".join(lines)

@@ -954,8 +954,21 @@ def analyze_email_auth(data: Any, *, domain: str = ""
         mta_values = txt_at("_mta-sts.", "v=stsv1")
         tlsrpt_values = txt_at("_smtp._tls.", "v=tlsrptv1")
 
+        # A no-mail domain (null MX "0 ." plus SPF -all) neither sends
+        # nor receives mail: DMARC enforcement, DKIM, MTA-STS, TLS-RPT
+        # and BIMI absence/enforcement findings do not apply to it.
+        # (SPF +all still fires -- it authorises spoofed sending.)
+        mx_values = [r["value"].strip() for r in recs if r["type"] == "MX"]
+        null_mx = bool(mx_values) and all(
+            v.split()[-1:] == ["."] for v in mx_values)
+        spf_hard_fail = any(
+            re.search(r"(?<!\S)-all(?!\S)", v.lower())
+            for v in spf_values)
+        no_mail = null_mx and spf_hard_fail
+
         p: Dict[str, Any] = {
             "spf_present": bool(spf_values), "spf_lookups": 0,
+            "no_mail_domain": no_mail,
             "dmarc_present": bool(dmarc_values), "dmarc_policy": "",
             "dkim_present": bool(dkim_recs),
             "dkim_selectors": sorted(
@@ -1059,7 +1072,7 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     "+all, authorising any sender.", dom)
 
         # ---- DMARC
-        if inventory and not dmarc_values and \
+        if inventory and not dmarc_values and not no_mail and \
                 (has_mx or extras.get("dmarc_checked") or complete):
             add(Severity.MEDIUM, "dmarc-missing",
                 f"No DMARC record for {dom}",
@@ -1084,7 +1097,7 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     f"DMARC policy missing/invalid for {dom}",
                     "The p= tag is absent or not none/quarantine/reject; "
                     "receivers ignore the record.", dom, evidence)
-            elif dmarc_policy == "none":
+            elif dmarc_policy == "none" and not no_mail:
                 add(Severity.MEDIUM, "dmarc-p-none",
                     f"DMARC p=none (monitor only) for {dom}",
                     "DMARC is published but not enforcing; spoofed mail "
@@ -1142,7 +1155,8 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     "organisational-domain mail.", dom, evidence)
 
         # ---- DKIM
-        if (extras.get("dkim_checked") or inventory) and not dkim_recs:
+        if (extras.get("dkim_checked") or inventory) \
+                and not dkim_recs and not no_mail:
             add(Severity.MEDIUM, "dkim-missing",
                 f"No DKIM selector found for {dom}",
                 "Checked selectors publish no DKIM key; mail cannot be "
@@ -1196,7 +1210,7 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     dom, f"selector={selector}", selector=selector)
 
         # ---- BIMI / MTA-STS / TLS-RPT presence + detail
-        if inventory and not bimi_values and dmarc_values:
+        if inventory and not bimi_values and dmarc_values and not no_mail:
             add(Severity.INFO, "bimi-missing",
                 f"No BIMI record for {dom}",
                 "No brand-indicator record in the provided inventory; "
@@ -1221,7 +1235,7 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     f"for {dom}",
                     "BIMI requires DMARC quarantine/reject at pct=100.",
                     dom)
-        if inventory and not mta_values and has_mx:
+        if inventory and not mta_values and has_mx and not no_mail:
             add(Severity.LOW, "mta-sts-missing",
                 f"No MTA-STS record for {dom}",
                 "Senders get no policy requiring TLS to your MX, "
@@ -1247,7 +1261,7 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     f"MTA-STS max_age is short ({max_age}s) for {dom}",
                     "Short policy lifetimes weaken downgrade protection "
                     "between fetches.", dom, max_age=max_age)
-        if inventory and not tlsrpt_values and has_mx:
+        if inventory and not tlsrpt_values and has_mx and not no_mail:
             add(Severity.LOW, "tls-rpt-missing",
                 f"No TLS-RPT record for {dom}",
                 "No SMTP TLS reporting address in the provided "

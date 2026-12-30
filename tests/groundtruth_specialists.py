@@ -1,12 +1,18 @@
-"""Ground-truth harness for the specialist modules (round 8).
+"""Ground-truth harness for the specialist modules (round 8, Wave 0).
 
-Each specialist module gets planted fixtures with known issues plus a
-hardened clean control.  A planted issue counts as *found* when any
-finding's kind/check_id/title mentions one of its keywords; a clean
-control's non-INFO findings count as false positives.  Expectations
-were written from the planted issues themselves, not from observed
-output, so a miss here is a real measured gap (see MISSES comments in
-test_r8_groundtruth.py for the current known ones).
+Each specialist module gets planted fixtures with known issues, a
+hardened clean control, and trap cases (inputs that look bad but are
+safe -- where false-positive discipline is proven).  A planted issue
+counts as *found* when a finding matches its expectation: by exact
+check id when the expectation names ``check_ids`` (right words with
+the wrong check no longer count), else by the legacy keyword match on
+kind/check_id/title.  Expectations may also assert ``min_severity``
+(a planted critical must not come back LOW) and a ``tier_ceiling``
+(an absence/observed finding must not claim proof-gated).  A clean
+control's non-INFO findings count as false positives; a trap's
+findings at MEDIUM or above count as trap false positives.
+Expectations were written from the planted issues themselves, not
+from observed output, so a miss here is a real measured gap.
 
 Everything is synthetic and offline: no network, no real secrets
 (values are obviously fake), no live targets.
@@ -22,13 +28,33 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures" / "groundtruth"
 NOW = datetime(2026, 12, 30, tzinfo=timezone.utc)
 
 
+@dataclass(frozen=True)
+class ExpectedIssue:
+    """One planted expectation.
+
+    ``check_ids`` (exact finding kind/check_id) takes precedence over
+    ``keywords`` when given.  ``min_severity``/``tier_ceiling`` assert
+    the matched finding is neither understated nor overclaimed.
+    """
+
+    label: str
+    keywords: Tuple[str, ...] = ()
+    check_ids: Tuple[str, ...] = ()
+    min_severity: str = ""
+    tier_ceiling: str = ""
+
+
+# Legacy expectation form: (label, keywords).  Both forms are accepted
+# everywhere an expectation is read.
+Expectation = Any
+
+
 @dataclass
 class PlantedCase:
     module: str
     name: str
     run: Callable[[], Sequence[Any]]
-    # (issue label, keywords -- any one in kind/check_id/title = found)
-    expected: Tuple[Tuple[str, Tuple[str, ...]], ...]
+    expected: Tuple[Expectation, ...]
 
 
 @dataclass
@@ -39,6 +65,16 @@ class CleanCase:
 
 
 @dataclass
+class TrapCase:
+    """Looks bad, is safe: findings >= MEDIUM are false positives."""
+
+    module: str
+    name: str
+    run: Callable[[], Sequence[Any]]
+    note: str = ""
+
+
+@dataclass
 class ModuleScore:
     module: str
     planted: int = 0
@@ -46,10 +82,25 @@ class ModuleScore:
     missed: List[str] = field(default_factory=list)
     clean_findings: int = 0
     false_positives: List[str] = field(default_factory=list)
+    traps: int = 0
+    trap_findings: int = 0
+    trap_false_positives: List[str] = field(default_factory=list)
+    severity_checked: int = 0
+    severity_correct: int = 0
 
     @property
     def detection_rate(self) -> float:
         return self.found / self.planted if self.planted else 1.0
+
+    @property
+    def trap_fp_count(self) -> int:
+        return self.trap_findings
+
+    @property
+    def severity_accuracy(self) -> float:
+        if not self.severity_checked:
+            return 1.0
+        return self.severity_correct / self.severity_checked
 
 
 def _findings(result: Any) -> List[Any]:
@@ -67,6 +118,100 @@ def _finding_text(f: Any) -> str:
     if isinstance(meta, dict):
         parts += [str(meta.get("kind", "")), str(meta.get("check_id", ""))]
     return " ".join(parts).lower()
+
+
+_SEVERITY_RANK = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3,
+                  "CRITICAL": 4}
+_TIER_RANK = {"observed": 0, "simulated": 1, "operator-confirmed": 2,
+              "proof-gated": 3}
+
+
+def _finding_id(f: Any) -> str:
+    meta = getattr(f, "metadata", None)
+    if isinstance(meta, dict):
+        for key in ("check_id", "kind", "crypto_kind"):
+            if meta.get(key):
+                return str(meta[key])
+    for attr in ("check_id", "kind"):
+        if getattr(f, attr, ""):
+            return str(getattr(f, attr))
+    return ""
+
+
+def _severity_name(f: Any) -> str:
+    sev = getattr(f, "severity", "")
+    return str(getattr(sev, "value", sev) or "INFO").upper()
+
+
+def _normalize_expected(entry: Expectation) -> ExpectedIssue:
+    if isinstance(entry, ExpectedIssue):
+        return entry
+    if isinstance(entry, dict):
+        return ExpectedIssue(
+            label=str(entry["label"]),
+            keywords=tuple(entry.get("keywords", ())),
+            check_ids=tuple(entry.get("check_ids", ())),
+            min_severity=str(entry.get("min_severity", "")),
+            tier_ceiling=str(entry.get("tier_ceiling", "")))
+    label, keywords = entry  # legacy (label, keywords)
+    return ExpectedIssue(label=label, keywords=tuple(keywords))
+
+
+def _matches(exp: ExpectedIssue, findings: Sequence[Any]) -> List[Any]:
+    """Findings matching the expectation's identity (id or keywords)."""
+    if exp.check_ids:
+        wanted = set(exp.check_ids)
+        return [f for f in findings if _finding_id(f) in wanted]
+    keywords = tuple(k.lower() for k in exp.keywords)
+    return [f for f in findings
+            if any(kw in _finding_text(f) for kw in keywords)]
+
+
+def score_planted_case(case: PlantedCase,
+                       score: Any = None) -> ModuleScore:
+    """Score one planted case into ``score`` (created if not given)."""
+    if score is None:
+        score = ModuleScore(case.module)
+    findings = list(case.run())
+    for entry in case.expected:
+        exp = _normalize_expected(entry)
+        score.planted += 1
+        matched = _matches(exp, findings)
+        ok = bool(matched)
+        if exp.min_severity:
+            score.severity_checked += 1
+            floor = _SEVERITY_RANK.get(exp.min_severity.upper(), 0)
+            if any(_SEVERITY_RANK.get(_severity_name(f), 0) >= floor
+                   for f in matched):
+                score.severity_correct += 1
+            else:
+                ok = False
+        if exp.tier_ceiling:
+            ceiling = _TIER_RANK.get(exp.tier_ceiling.lower(), 0)
+            if not any(_TIER_RANK.get(str(getattr(f, "tier", "")
+                                          or "observed").lower(), 0)
+                       <= ceiling for f in matched):
+                ok = False
+        if ok:
+            score.found += 1
+        else:
+            score.missed.append(f"{case.name}: {exp.label}")
+    return score
+
+
+def score_trap_case(case: TrapCase, score: Any = None) -> ModuleScore:
+    """Score one trap: findings >= MEDIUM are trap false positives."""
+    if score is None:
+        score = ModuleScore(case.module)
+    score.traps += 1
+    for f in case.run():
+        sev = _severity_name(f)
+        if _SEVERITY_RANK.get(sev, 0) >= _SEVERITY_RANK["MEDIUM"]:
+            score.trap_findings += 1
+            score.trap_false_positives.append(
+                f"{case.name}: [{sev}] {getattr(f, 'title', f)} "
+                f"({_finding_id(f) or 'no-id'})")
+    return score
 
 
 def _ctx():
@@ -490,8 +635,11 @@ PLANTED: List[PlantedCase] = [
         ("weak password policy", ("password_policy",)),
         ("user MFA disabled", ("user_mfa", "missing mfa")),
         ("stale access key", ("stale_access_key", "stale")),
-        ("wildcard admin policy", ("wildcard_admin", "wildcard admin")),
-        ("public S3 ACL", ("public_acl", "public canned acl", "public acl")),
+        ExpectedIssue("wildcard admin policy",
+                      check_ids=("aws.iam.wildcard_admin",),
+                      min_severity="HIGH", tier_ceiling="observed"),
+        ExpectedIssue("public S3 ACL", check_ids=("aws.s3.public_acl",),
+                      min_severity="MEDIUM"),
         ("S3 public access block off", ("public_access_block",)),
         ("S3 transport not enforced", ("transport",)),
         ("S3 versioning disabled", ("versioning",)),
@@ -627,15 +775,18 @@ PLANTED: List[PlantedCase] = [
         ("indefinite retention", ("retention",)),
     )),
     PlantedCase("web3", "contract+env", _web3(_WEB3_BAD), (
-        ("reentrancy pattern", ("reentrancy",)),
+        ExpectedIssue("reentrancy pattern",
+                      check_ids=("web3-reentrancy",),
+                      min_severity="HIGH", tier_ceiling="observed"),
         ("tx.origin auth", ("tx.origin", "tx-origin")),
         ("unguarded selfdestruct", ("selfdestruct",)),
         ("private key in env", ("private-key", "private key")),
         ("old pragma (<0.8)", ("pragma", "compiler", "solidity version")),
     )),
     PlantedCase("database", "mysql-config", _database(_DATABASE_BAD), (
-        ("auth disabled (skip-grant-tables)", ("auth-disabled",
-                                               "authentication disabled")),
+        ExpectedIssue("auth disabled (skip-grant-tables)",
+                      check_ids=("database-auth-disabled",),
+                      min_severity="HIGH"),
         ("bind all interfaces", ("bind", "0.0.0.0")),
         ("excessive privileges", ("privileges",)),
         ("TLS disabled", ("tls",)),
@@ -644,7 +795,8 @@ PLANTED: List[PlantedCase] = [
         ("full query logging", ("query log", "query-logging", "logging")),
     )),
     PlantedCase("email_security", "mail-server", _email(_EMAIL_BAD), (
-        ("open relay", ("open-relay", "open relay")),
+        ExpectedIssue("open relay", check_ids=("mail-open-relay",),
+                      min_severity="HIGH"),
         ("STARTTLS disabled", ("starttls",)),
         ("cleartext SMTP AUTH", ("cleartext",)),
         ("VRFY enabled", ("vrfy",)),
@@ -672,45 +824,228 @@ CLEAN: List[CleanCase] = [
 
 MODULES = [c.module for c in PLANTED]
 
+# ------------------------------------------------------------------- traps
+# First trap set (Wave 0): >=3 traps for five lanes, from the plan's
+# section 6.2 signature traps.  Three of these initially failed and
+# drove minimal detector fixes, noted here so the trap keeps guarding
+# the fix: cloud explicit-Deny negation, database local-only pg_hba
+# trust severity, email/osint no-mail domain (null MX + SPF -all).
+# Known trap gaps not yet adopted (detector still flags >= MEDIUM):
+# web3 onlyOwner selfdestruct (MEDIUM), database break-glass SUPER
+# grant, cloud Action:* narrowed only by MFA condition.  SPF +all on
+# a null-MX domain is deliberately NOT a trap: +all authorises anyone
+# to send as the domain, which is a real spoofing exposure.
 
-def run_groundtruth() -> Dict[str, ModuleScore]:
+
+def _mobile_manifest(body: str, extra: str = ""):
+    import tempfile
+
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android"'
+        ' package="com.example.gt">'
+        '<uses-sdk android:minSdkVersion="26"'
+        ' android:targetSdkVersion="34"/>'
+        '<permission android:name="com.example.gt.SIG"'
+        ' android:protectionLevel="signature"/>'
+        + extra
+        + '<application android:debuggable="false"'
+        ' android:allowBackup="false"'
+        ' android:usesCleartextTraffic="false">'
+        + body + "</application></manifest>")
+
+    def run():
+        from app.mobile import analyze_mobile_artifact
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "AndroidManifest.xml").write_text(
+                manifest, encoding="utf-8")
+            return _findings(analyze_mobile_artifact(tmp))
+
+    return run
+
+
+TRAPS: List[TrapCase] = [
+    # cloud
+    TrapCase("cloud", "allow-star-with-explicit-deny-all", _cloud({
+        "iam": {"policies": [{"name": "locked", "document": {"Statement": [
+            {"Effect": "Allow", "Action": "*", "Resource": "*"},
+            {"Effect": "Deny", "Action": "*", "Resource": "*"}]}}]}}),
+        note="explicit Deny negates the wildcard Allow"),
+    TrapCase("cloud", "public-acl-with-block-and-deny-policy", _cloud({
+        "s3_buckets": [{
+            "name": "gt-trap-bucket", "public": True, "acl": "public-read",
+            "public_access_block": {"BlockPublicAcls": True,
+                                    "IgnorePublicAcls": True,
+                                    "BlockPublicPolicy": True,
+                                    "RestrictPublicBuckets": True},
+            "policy": {"Statement": [
+                {"Effect": "Deny", "Principal": "*", "Action": "s3:*",
+                 "Resource": ["arn:aws:s3:::gt-trap-bucket/*"],
+                 "Condition": {"Bool": {"aws:SecureTransport": "false"}}}]},
+            "encryption": {"enabled": True}, "versioning": True,
+            "logging": True}]}),
+        note="public ACL neutralised by block-public-access + deny policy"),
+    TrapCase("cloud", "passrole-scoped-with-passed-to-service", _cloud({
+        "iam": {"policies": [{"name": "deploy", "document": {"Statement": [
+            {"Effect": "Allow", "Action": ["iam:PassRole"],
+             "Resource": ["arn:aws:iam::123456789012:role/app"],
+             "Condition": {"StringEquals": {
+                 "iam:PassedToService": "lambda.amazonaws.com"}}},
+            {"Effect": "Allow", "Action": ["lambda:CreateFunction"],
+             "Resource": ["arn:aws:lambda:us-east-1:123456789012:"
+                          "function:app"]}]}}]}}),
+        note="PassRole chain shape, but scoped role + service condition"),
+    # mobile
+    TrapCase("mobile", "exported-provider-signature-permission",
+             _mobile_manifest(
+                 '<provider android:name=".P"'
+                 ' android:authorities="com.example.gt.p"'
+                 ' android:exported="true"'
+                 ' android:permission="com.example.gt.SIG"/>'),
+             note="exported but guarded by signature permission"),
+    TrapCase("mobile", "exported-service-signature-permission",
+             _mobile_manifest(
+                 '<service android:name=".S" android:exported="true"'
+                 ' android:permission="com.example.gt.SIG"/>'),
+             note="exported but guarded by signature permission"),
+    TrapCase("mobile", "dangerous-permission-normal-use",
+             _mobile_manifest(
+                 '<activity android:name=".Main" android:exported="true">'
+                 "<intent-filter>"
+                 '<action android:name="android.intent.action.MAIN"/>'
+                 '<category android:name="android.intent.category.LAUNCHER"/>'
+                 "</intent-filter></activity>",
+                 extra='<uses-permission'
+                       ' android:name="android.permission.CAMERA"/>'),
+             note="CAMERA + exported launcher is ordinary app shape"),
+    # web3
+    TrapCase("web3", "guarded-reentrancy", _web3({"Vault.sol": (
+        "pragma solidity ^0.8.24;\n"
+        "contract Vault {\n"
+        "  mapping(address => uint) public balances;\n"
+        "  bool private locked;\n"
+        "  modifier nonReentrant() { require(!locked); locked = true;"
+        " _; locked = false; }\n"
+        "  function withdraw() public nonReentrant {\n"
+        "    uint amt = balances[msg.sender];\n"
+        "    (bool ok, ) = msg.sender.call{value: amt}(\"\");\n"
+        "    require(ok);\n"
+        "    balances[msg.sender] = 0;\n"
+        "  }\n}\n")}),
+        note="external call before state update, but reentrancy-guarded"),
+    TrapCase("web3", "cei-correct-withdraw", _web3({"Vault.sol": (
+        "pragma solidity ^0.8.24;\n"
+        "contract Vault {\n"
+        "  mapping(address => uint) public balances;\n"
+        "  function withdraw() public {\n"
+        "    uint amt = balances[msg.sender];\n"
+        "    balances[msg.sender] = 0;\n"
+        "    (bool ok, ) = msg.sender.call{value: amt}(\"\");\n"
+        "    require(ok);\n"
+        "  }\n}\n")}),
+        note="checks-effects-interactions order"),
+    TrapCase("web3", "checked-erc20-transfer", _web3({"Pay.sol": (
+        "pragma solidity ^0.8.24;\n"
+        "interface IERC20 { function transfer(address, uint)"
+        " external returns (bool); }\n"
+        "contract Pay {\n"
+        "  IERC20 public token;\n"
+        "  function pay(address to, uint amt) public {\n"
+        "    bool ok = token.transfer(to, amt);\n"
+        "    require(ok);\n"
+        "  }\n}\n")}),
+        note="transfer return value checked"),
+    # database
+    TrapCase("database", "pg-hba-trust-unix-socket-only", _database(
+        "local   all   all   trust\n"
+        "host    all   all   127.0.0.1/32   scram-sha-256\n"),
+        note="trust confined to the unix socket"),
+    TrapCase("database", "pg-hba-trust-loopback-only", _database(
+        "host    all   all   127.0.0.1/32   trust\n"
+        "host    all   all   ::1/128        trust\n"),
+        note="trust confined to loopback"),
+    TrapCase("database", "commented-out-dangerous-grant", _database(
+        "# GRANT ALL PRIVILEGES ON *.* TO 'root'@'%'"
+        " IDENTIFIED BY 'FAKE';\n"
+        "bind-address = 127.0.0.1\n"
+        "require_secure_transport = ON\n"),
+        note="dangerous grant is commented out"),
+    # email_security
+    TrapCase("email_security", "dmarc-none-on-no-mail-domain", _email({
+        "dns": {"domain": "example.com", "inventory_complete": True,
+                "records": [
+                    {"type": "MX", "name": "example.com", "value": "0 ."},
+                    {"type": "TXT", "name": "example.com",
+                     "value": "v=spf1 -all"},
+                    {"type": "TXT", "name": "_dmarc.example.com",
+                     "value": "v=DMARC1; p=none"}]}}),
+        note="null MX + SPF -all: domain sends/receives no mail"),
+    TrapCase("email_security", "plain-auth-tls-only", _email({
+        "mail_server": {
+            "hostname": "mail.corp.example", "open_relay": False,
+            "mynetworks": "10.0.0.0/8", "starttls": True,
+            "smtpd_tls_security_level": "encrypt", "vrfy_enabled": False,
+            "auth_mechanisms": "PLAIN LOGIN",
+            "smtpd_tls_auth_only": True,
+            "mta_sts": True, "tls_rpt": True}}),
+        note="PLAIN AUTH advertised but only over enforced TLS"),
+    TrapCase("email_security", "loopback-relay-networks", _email({
+        "mail_server": {
+            "hostname": "mail.corp.example", "open_relay": False,
+            "mynetworks": "127.0.0.0/8", "starttls": True,
+            "smtpd_tls_security_level": "may", "vrfy_enabled": False,
+            "auth_mechanisms": "PLAIN LOGIN",
+            "smtpd_tls_auth_only": True}}),
+        note="relay trust confined to loopback"),
+]
+
+
+def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}
     for case in PLANTED:
-        score = scores[case.module]
-        texts = [_finding_text(f) for f in case.run()]
-        for label, keywords in case.expected:
-            score.planted += 1
-            if any(kw in text for kw in keywords for text in texts):
-                score.found += 1
-            else:
-                score.missed.append(f"{case.name}: {label}")
+        score_planted_case(case, scores.setdefault(
+            case.module, ModuleScore(case.module)))
     for case in CLEAN:
-        score = scores[case.module]
+        score = scores.setdefault(case.module, ModuleScore(case.module))
         for f in case.run():
-            sev = str(getattr(getattr(f, "severity", ""), "value",
-                              getattr(f, "severity", "")))
+            sev = _severity_name(f)
             if sev == "INFO":
                 continue  # informational notes are not false positives
             score.clean_findings += 1
             score.false_positives.append(
                 f"{case.name}: [{sev}] {getattr(f, 'title', f)}")
+    if include_traps:
+        for case in TRAPS:
+            score_trap_case(case, scores.setdefault(
+                case.module, ModuleScore(case.module)))
     return scores
 
 
 def format_report(scores: Dict[str, ModuleScore]) -> str:
-    lines = [f"{'module':<16} {'found':>7} {'rate':>6} {'clean FP':>8}  missed"]
-    for m in MODULES:
+    modules = [m for m in MODULES if m in scores] + \
+        [m for m in scores if m not in MODULES]
+    lines = [f"{'module':<16} {'found':>7} {'rate':>6} {'clean FP':>8} "
+             f"{'trap FP':>8} {'sev acc':>7}  missed"]
+    for m in modules:
         s = scores[m]
         lines.append(
             f"{m:<16} {s.found:>3}/{s.planted:<3} "
-            f"{s.detection_rate:>6.0%} {s.clean_findings:>8}  "
+            f"{s.detection_rate:>6.0%} {s.clean_findings:>8} "
+            f"{s.trap_fp_count:>4}/{s.traps:<3} "
+            f"{s.severity_accuracy:>7.0%}  "
             + ("; ".join(s.missed) or "-"))
+        for fp in s.trap_false_positives:
+            lines.append(f"{'':<16} trap FP: {fp}")
     total_p = sum(s.planted for s in scores.values())
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
+    total_traps = sum(s.traps for s in scores.values())
+    total_trap_fp = sum(s.trap_fp_count for s in scores.values())
     lines.append(f"{'TOTAL':<16} {total_f:>3}/{total_p:<3} "
-                 f"{total_f / total_p:>6.0%} {total_fp:>8}")
+                 f"{(total_f / total_p if total_p else 1.0):>6.0%} "
+                 f"{total_fp:>8} "
+                 f"{total_trap_fp:>4}/{total_traps:<3}")
     return "\n".join(lines)
 
 

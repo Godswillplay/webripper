@@ -936,11 +936,25 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
             method = pg_rule["method"]
             cidr = pg_rule["address"] or ""
             if method == "trust":
-                add(Severity.CRITICAL, "database-trust-authentication",
-                    "PostgreSQL pg_hba trust authentication",
-                    "pg_hba 'trust' lets anyone who can reach the port "
-                    "connect as any user with no password.",
-                    eng="postgresql")
+                # Trust confined to the unix socket / loopback still
+                # lets any local process connect as any user, but it
+                # is not remotely reachable -- LOW, not CRITICAL.
+                local_only = pg_rule["type"] == "local" or cidr in (
+                    "127.0.0.1/32", "::1/128", "localhost")
+                if local_only:
+                    add(Severity.LOW, "database-trust-authentication",
+                        "PostgreSQL pg_hba trust on local socket only",
+                        "pg_hba 'trust' is confined to local/loopback "
+                        "connections; any local process can still "
+                        "connect as any user, so prefer peer/scram "
+                        "even locally.",
+                        eng="postgresql")
+                else:
+                    add(Severity.CRITICAL, "database-trust-authentication",
+                        "PostgreSQL pg_hba trust authentication",
+                        "pg_hba 'trust' lets anyone who can reach the port "
+                        "connect as any user with no password.",
+                        eng="postgresql")
             if method == "password":
                 add(Severity.HIGH, "database-cleartext-auth-method",
                     "PostgreSQL pg_hba cleartext password authentication",

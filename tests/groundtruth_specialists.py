@@ -1143,6 +1143,113 @@ def _network_infra_expected():
     return tuple(
         ExpectedIssue(cid, check_ids=(cid,), tier_ceiling="simulated")
         for cid in CHECK_IDS)
+
+
+def _binary_malware_planted():
+    from app.binary_malware import analyze_binary_malware
+    from tests.test_wave5_binary_malware import (
+        _build_elf64, _build_macho64, _build_pe64, _pseudo_high_entropy,
+    )
+    import struct
+
+    def run():
+        packed = _pseudo_high_entropy(8192)
+        pe_weak = _build_pe64(
+            timestamp=0,
+            dll_characteristics=0,
+            sections=[(b".text", b"\x90" * 128, 0xE0000020)],
+            signed=False,
+            overlay=b"OVERLAY" * 700,
+        )
+        pe_packed = _build_pe64(
+            sections=[
+                (b"UPX1", packed, 0x60000020),
+                (b".text", _pseudo_high_entropy(20480), 0x60000020),
+            ],
+            imports={"KERNEL32.dll": ["GetProcAddress", "LoadLibraryA"]},
+            signed=True,
+        )
+        pe_imports_strings = _build_pe64(
+            imports={
+                "KERNEL32.dll": [
+                    "VirtualAllocEx", "WriteProcessMemory",
+                    "IsDebuggerPresent", "CheckRemoteDebuggerPresent",
+                    "CreateProcessA",
+                ],
+                "URLMON.dll": ["URLDownloadToFileA"],
+                "ADVAPI32.dll": ["CreateServiceA"],
+                "DBGHELP.dll": ["MiniDumpWriteDump"],
+            },
+            sections=[(
+                b".rdata",
+                (
+                    b"powershell.exe -EncodedCommand ZQBjAGgAbwA=\x00"
+                    b"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\x00"
+                    b"http://beacon.malicious-test.invalid/poll\x00"
+                    b"IsDebuggerPresent\x00"
+                ),
+                0x40000040,
+            )],
+            signed=True,
+        )
+        elf_weak = _build_elf64(
+            e_type=2,
+            exec_stack=True,
+            relro="none",
+            canary=False,
+            rwx_segment=True,
+            symbols=("socket", "connect", "dup2", "execve"),
+        )
+        elf_partial = _build_elf64(relro="partial")
+        macho_weak = _build_macho64(
+            flags=0x00020000,
+            signed=False,
+            rwx_segment=True,
+        )
+        bad_pe = b"MZ" + b"\x00" * 58 + struct.pack("<I", 0x900)
+        res = analyze_binary_malware({
+            "invoice.pdf": pe_weak,
+            "packed.exe": pe_packed,
+            "staged.exe": pe_imports_strings,
+            "weak_elf": elf_weak,
+            "partial_elf": elf_partial,
+            "weak_macho": macho_weak,
+            "truncated.exe": bad_pe,
+        })
+        return _findings(res)
+    return run
+
+
+def _binary_malware_clean():
+    from app.binary_malware import analyze_binary_malware
+    from tests.test_wave5_binary_malware import (
+        _build_elf64, _build_macho64, _build_pe64,
+    )
+
+    def run():
+        pe = _build_pe64(
+            imports={"KERNEL32.dll": ["GetLastError", "CloseHandle"]},
+            signed=True,
+        )
+        elf = _build_elf64(
+            e_type=3, exec_stack=False, relro="full", canary=True,
+            rwx_segment=False, needed=("libc.so.6",),
+            symbols=("printf", "__stack_chk_fail"),
+        )
+        macho = _build_macho64(signed=True, rwx_segment=False)
+        return _findings(analyze_binary_malware({
+            "clean_app.exe": pe,
+            "clean_elf": elf,
+            "clean_macho": macho,
+        }))
+    return run
+
+
+def _binary_malware_expected():
+    from app.binary_malware import CHECK_IDS
+    return tuple(
+        ExpectedIssue(cid, check_ids=(cid,), tier_ceiling="observed")
+        for cid in CHECK_IDS)
 def _wave4_email_live_planted():
     def _run():
         from app.email_security import analyze_email_security_live
@@ -1514,6 +1621,8 @@ PLANTED: List[PlantedCase] = [
                 _wave2_expected("iac")),
     PlantedCase("network_infra", "scan+acl+segmentation+graph",
                 _network_infra_planted(), _network_infra_expected()),
+    PlantedCase("binary_malware", "pe+elf+macho+entropy+imports+strings+yara",
+                _binary_malware_planted(), _binary_malware_expected()),
     PlantedCase("cloud", "ciem-effective-permission-graph", _ciem_planted(), (
         ExpectedIssue("effective admin",
                       check_ids=("cloud_ciem.aws_effective_admin",),
@@ -1699,6 +1808,8 @@ CLEAN: List[CleanCase] = [
     CleanCase("iac", "terraform-hardened", _iac_clean()),
     CleanCase("network_infra", "segmented-default-deny",
               _network_infra_clean()),
+    CleanCase("binary_malware", "hardened-signed-pe-elf-macho",
+              _binary_malware_clean()),
     CleanCase("cloud", "ciem-scoped-readonly", _ciem_clean()),
     CleanCase("container_k8s", "image-hardened", _image_clean()),
     CleanCase("sast_whitebox", "source-hardened", _sast_clean()),
@@ -2210,6 +2321,60 @@ def _wave4_privacy_traps():
 
 
 TRAPS.extend(_wave4_privacy_traps())
+
+
+def _wave5_binary_malware_traps():
+    from app.binary_malware import analyze_binary_malware, parse_yara_rules
+    from tests.test_wave5_binary_malware import _build_pe64
+
+    return [
+        TrapCase(
+            "binary_malware", "benign-text-document-no-binary-magic",
+            lambda: _findings(analyze_binary_malware({
+                "readme.txt": b"This is plain release documentation referencing example.com.\n",
+            })),
+            note="plain text with safe domain should not trigger binary findings",
+        ),
+        TrapCase(
+            "binary_malware", "single-dynamic-loader-import-benign",
+            lambda: _findings(analyze_binary_malware({
+                "plugin_host.exe": _build_pe64(
+                    imports={"KERNEL32.dll": ["GetProcAddress", "LoadLibraryA"]},
+                    signed=True,
+                ),
+            })),
+            note="normal plugin host importing LoadLibrary/GetProcAddress alone is safe",
+        ),
+        TrapCase(
+            "binary_malware", "yara-negated-exclusion-matches",
+            lambda: _findings(analyze_binary_malware(
+                {"safe.exe": _build_pe64(
+                    sections=[(b".rdata", b"marker ALLOW_BENCHMARK\x00", 0x40000040)],
+                    signed=True,
+                )},
+                rules=parse_yara_rules(
+                    'rule trap_excl { meta: severity = "HIGH" '
+                    'strings: $a = "marker" $b = "ALLOW_BENCHMARK" '
+                    'condition: $a and not $b }'
+                ),
+            )),
+            note="YARA-like rule with negated allow marker must not fire",
+        ),
+        TrapCase(
+            "binary_malware", "safe-vendor-url-and-small-overlay",
+            lambda: _findings(analyze_binary_malware({
+                "signed_small.exe": _build_pe64(
+                    sections=[(b".rdata", b"https://example.com/docs\x00", 0x40000040)],
+                    signed=True,
+                    overlay=b"sigpad" * 20,
+                ),
+            })),
+            note="safe vendor URL and tiny overlay should stay quiet",
+        ),
+    ]
+
+
+TRAPS.extend(_wave5_binary_malware_traps())
 
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:

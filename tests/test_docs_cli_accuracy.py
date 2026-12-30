@@ -101,7 +101,7 @@ MAJOR_FLAGS = """
 --cloud --mobile-artifact --container-k8s-dir --crypto-tls --forensics
 --iot-ot --wireless --osint-defense --owned-domain --physical --privacy
 --web3 --database --email-security --supply-chain --supply-chain-dir
---network-ad --network-infra --auth-session --graphql --llm --mcp-target --bola
+--network-ad --network-infra --binary-malware --auth-session --graphql --llm --mcp-target --bola
 --source-dir --live-cloud-target --live-mobile-target
 --live-container-target --sbom-format --sbom-out --intel-query
 """.split()
@@ -133,6 +133,7 @@ LANE_EXAMPLE_TOKENS = {
     "supply_chain": "--supply-chain-dir",
     "network_ad": "--network-ad",
     "network_infra": "--network-infra",
+    "binary_malware": "--binary-malware",
     "ai_llm": "--llm",
     "mcp_target": "--mcp-target",
     "auth_session": "--auth-session",

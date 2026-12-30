@@ -303,6 +303,7 @@ class RipperSettings:
     iac_paths: List[str] = field(default_factory=list)           # Provided IaC definitions/state/plans (offline)
     sast_whitebox_paths: List[str] = field(default_factory=list)  # Provided source files/dirs for SAST taint analysis (offline)
     network_infra_paths: List[str] = field(default_factory=list) # Provided network scan/config/ACL exports (offline)
+    binary_malware_paths: List[str] = field(default_factory=list) # Provided binaries / .yar rules for static triage (never executes)
     cloud_ciem_paths: List[str] = field(default_factory=list)    # Provided cloud IAM exports for CIEM graph (offline)
     container_image_paths: List[str] = field(default_factory=list)  # Provided image/OCI/RBAC exports (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
@@ -511,6 +512,7 @@ class RipperSettings:
             "iac_paths": list(self.iac_paths),
             "sast_whitebox_paths": list(self.sast_whitebox_paths),
             "network_infra_paths": list(self.network_infra_paths),
+            "binary_malware_paths": list(self.binary_malware_paths),
             "cloud_ciem_paths": list(self.cloud_ciem_paths),
             "container_image_paths": list(self.container_image_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
@@ -1071,6 +1073,7 @@ class ReconReport:
     iac: dict = field(default_factory=dict)           # provided IaC analysis (observed)
     sast_whitebox: dict = field(default_factory=dict)  # provided-source SAST taint analysis (observed)
     network_infra: dict = field(default_factory=dict) # provided network infra/reachability/segmentation (observed/simulated)
+    binary_malware: dict = field(default_factory=dict) # provided binary/malware static triage (observed, never executed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1188,6 +1191,7 @@ class ReconReport:
             "iac": self.iac,
             "sast_whitebox": self.sast_whitebox,
             "network_infra": self.network_infra,
+            "binary_malware": self.binary_malware,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

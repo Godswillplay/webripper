@@ -1023,6 +1023,13 @@ def run_universal_lanes(settings: Any,
                 data.get("network_infra") or data.get("net_infra") or {}
             ).to_scan_result()
         _run("network_infra", _network_infra_lane)
+    if data.get("binary_malware") or data.get("binary_triage"):
+        def _binary_malware_lane() -> ScanResult:
+            from .binary_malware import analyze_binary_malware
+            return analyze_binary_malware(
+                data.get("binary_malware") or data.get("binary_triage") or {}
+            ).to_scan_result()
+        _run("binary_malware", _binary_malware_lane)
     if data.get("cloud_ciem"):
         def _ciem_lane() -> ScanResult:
             from .cloud_ciem import analyze_cloud_ciem

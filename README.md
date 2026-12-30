@@ -161,7 +161,7 @@ flowchart TD
 | — | `cloud.py` | Cloud Posture | Offline effective-access/exposure analysis of provided AWS/Azure/GCP posture JSON/YAML, snapshot/IaC directories, or Terraform plan JSON (`--cloud`): IAM policy semantics (wildcard-pattern expansion, condition strength, permission boundaries, SCP guardrails, PassRole/impersonation chains), security-group/NSG/firewall world-open rules, S3 Public-Access-Block interplay, KMS/Lambda/Key Vault/Cloud SQL exposure, logging guardrails and secrets in user-data/plan values (redacted, observed tier); authorized live anonymous-exposure checks via `--live-cloud-target` (§21). |
 | — | `mobile.py` | Mobile | Offline static analysis of a provided Android/iOS package, directory, or config file (`--mobile-artifact`); authorized live app-link checks via `--live-mobile-target` (§21). |
 | — | `container_k8s.py` | Container/K8s | Offline audit of provided Dockerfile, image config, compose, and Kubernetes manifests incl. RBAC/NetworkPolicy (`--container-k8s-dir`); authorized live anonymous-exposure checks via `--live-container-target` (§21). |
-| — | `crypto_tls.py` | Crypto/TLS | Offline analysis of provided certificates (PEM/DER), TLS posture JSON, config or source (`--crypto-tls`); also exercised by the `tls` and white-box lanes. |
+| — | `crypto_tls.py` | Crypto/TLS | Offline analysis of provided certificates (PEM/DER), TLS posture JSON, config or source (`--crypto-tls`), incl. batch-GCD shared-prime detection and PQC readiness inventory; authorized live protocol/cipher probing via `--live-crypto-tls-target` (§21); also exercised by the `tls` and white-box lanes. |
 | — | `network_ad.py` | Network/AD | Offline analysis of provided SMB/LDAP/Kerberos/AD-graph/DNS exports (`--network-ad`); also reachable via `--universal-input` (`network_ad`/`ad_graph`/`dns` keys). |
 | — | `identity_sso.py` | Identity/SSO | Offline analysis of provided IdP exports (Entra/Okta/Google/Keycloak/Auth0), SAML metadata, OIDC discovery and SCIM config: SAML signature/encryption/NameID/IdP-initiated/cert-expiry, OIDC implicit/PKCE/redirect/token-lifetime/rotation, MFA + conditional-access gaps, guest/cross-tenant federation, SCIM scope/deprovisioning, standing privileged roles vs PIM, high-privilege consent grants, password/lockout policy; observed tier, secrets redacted (`--identity-sso`). |
 | — | `host_endpoint.py` | Host/Endpoint | Offline analysis of provided osquery/GPO/Intune/Jamf/EDR exports and sshd/sudoers/sysctl/auditd/service/task listings: LSASS/Credential Guard/WDigest, ASR, firewall, SMB/RDP/WinRM exposure config, patch-vs-KEV, local admins, unquoted/writable service + task privesc paths (simulated tier), sudo/SSH/kernel/auditd hardening, macOS SIP/Gatekeeper/TCC, EDR tamper/sensor/exclusions; observed tier (`--host-endpoint`). |
@@ -550,6 +550,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--live-cloud-target` | — | Authorized live cloud anonymous-exposure check target URL (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET, no credentials sent) |
 | `--live-mobile-target` | — | Authorized live mobile app-domain URL for app-link verification checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET) |
 | `--live-container-target` | — | Authorized live Docker/kubelet/registry/Kubernetes API base URL for anonymous-exposure checks (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only GET) |
+| `--live-crypto-tls-target` | — | Authorized live TLS endpoint URL for protocol/cipher/PQC/batch-GCD probing (repeatable; requires --authorized --live-allowlist; dry-run unless --live-execute; read-only TLS handshake) |
 
 #### Import, watch, intel, diff & retest
 
@@ -1005,9 +1006,9 @@ and the agent refuses non-allowlisted controllers.
 
 ### Live specialist checks (cloud / mobile / container)
 
-The cloud, mobile and container/K8s lanes also have authorized live
-modes: `--live-cloud-target <url>`, `--live-mobile-target <url>` and
-`--live-container-target <url>` (all repeatable, target optional — they
+The cloud, mobile, container/K8s and crypto/TLS lanes also have authorized live
+modes: `--live-cloud-target <url>`, `--live-mobile-target <url>`,
+`--live-container-target <url>` and `--live-crypto-tls-target <url>` (all repeatable, target optional — they
 combine with provided-data inputs and with each other). These are
 read-only `GET` checks, so they use the `active-probe` approval class
 instead of `state-changing`, but every other rail is the same:

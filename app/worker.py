@@ -1843,6 +1843,7 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
         if (getattr(cfg, "crypto_tls_paths", None) or
+                getattr(cfg, "live_crypto_tls_targets", None) or
                 active_set & {"crypto_tls", "crypto-tls", "crypto",
                               "tls-posture"}):
             try:

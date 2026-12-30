@@ -380,6 +380,120 @@ def _crypto_clean():
     return out
 
 
+def _crypto_wave4_bad():
+    import json as _json
+    from app.crypto_tls import (
+        analyze_crypto_tls_live,
+        analyze_pqc_readiness,
+        analyze_rsa_batch_gcd,
+    )
+    from app.live_specialists import LiveCheckContext
+
+    fx = FIXTURES.parent / "crypto_tls"
+    shared = _json.loads((fx / "shared_prime_certs.json").read_text(encoding="utf-8"))
+    pqc_vuln = _json.loads((fx / "pqc_posture_vulnerable.json").read_text(encoding="utf-8"))
+    live_fx = _json.loads((fx / "live_probe_fixture.json").read_text(encoding="utf-8"))
+
+    out = []
+    out += analyze_rsa_batch_gcd(shared["certificates"])
+    # Distinct certs reusing an identical RSA modulus
+    dup_n = 1000000190000009021
+    out += analyze_rsa_batch_gcd([
+        {"subject": "CN=dup1.lab.example", "issuer": "CN=CA", "serial": 501,
+         "rsa_modulus": dup_n, "public_key": {"algorithm": "RSA", "bits": 2048}},
+        {"subject": "CN=dup2.lab.example", "issuer": "CN=CA", "serial": 502,
+         "rsa_modulus": dup_n, "public_key": {"algorithm": "RSA", "bits": 2048}},
+    ])
+    _, pqc_findings = analyze_pqc_readiness(
+        certificates=shared["certificates"][:1],
+        tls=pqc_vuln["tls"],
+        emit_findings=True,
+    )
+    out += pqc_findings
+
+    def _prober(host, port, spec, timeout):
+        entry = live_fx["targets"].get(f"https://{host}:{port}", {})
+        kind = spec.get("kind")
+        val = spec.get("value")
+        if kind == "protocol":
+            return dict(entry.get("protocols", {}).get(val, {"accepted": False}))
+        if kind == "cipher":
+            return dict(entry.get("weak_ciphers", {}).get(val, {"accepted": False}))
+        if kind == "metadata":
+            return dict(entry.get("metadata", {}))
+        return {"accepted": False}
+
+    lctx = LiveCheckContext(
+        authorized=True,
+        allowlist="legacy.lab.example,plain.lab.example",
+        execute=True,
+    )
+    out += _findings(analyze_crypto_tls_live(
+        ["https://legacy.lab.example:443", "http://plain.lab.example:80"],
+        ctx=lctx, prober=_prober))
+    return out
+
+
+def _crypto_wave4_traps():
+    from app.crypto_tls import (
+        analyze_crypto_tls_live,
+        analyze_pqc_readiness,
+        analyze_rsa_batch_gcd,
+        analyze_source_crypto,
+    )
+    from app.live_specialists import LiveCheckContext
+
+    dup_cert = {"subject": "CN=same.lab.example", "issuer": "CN=CA",
+                "serial": 77, "rsa_modulus": 1000000190000009021,
+                "public_key": {"algorithm": "RSA", "bits": 2048}}
+
+    def _modern_prober(host, port, spec, timeout):
+        if spec.get("kind") == "protocol" and spec.get("value") == "TLSv1.3":
+            return {"accepted": True,
+                    "cipher": ("TLS_AES_256_GCM_SHA384", "TLSv1.3", 256),
+                    "group": "X25519MLKEM768"}
+        if spec.get("kind") == "metadata":
+            return {"compression": False, "secure_renegotiation": True,
+                    "tls_fallback_scsv": True, "ocsp_stapling": True,
+                    "server_preference": True, "session_tickets": False}
+        return {"accepted": False}
+
+    return [
+        TrapCase("crypto_tls", "batch-gcd-identical-cert-duplicate",
+                 lambda: analyze_rsa_batch_gcd([dup_cert, dict(dup_cert)]),
+                 note="identical cert repeated twice in bundle"),
+        TrapCase("crypto_tls", "batch-gcd-coprime-rsa-moduli",
+                 lambda: analyze_rsa_batch_gcd([
+                     {"subject": "CN=a.lab", "serial": 1, "rsa_modulus": 1000000007 * 1000000009},
+                     {"subject": "CN=b.lab", "serial": 2, "rsa_modulus": 1000000021 * 1000000033},
+                 ]),
+                 note="independent pairwise coprime RSA moduli"),
+        TrapCase("crypto_tls", "pqc-ready-hybrid-mldsa-aes256",
+                 lambda: analyze_pqc_readiness(
+                     certificates=[{"subject": "CN=pqc.lab",
+                                    "public_key": {"algorithm": "ML-DSA-65"},
+                                    "signature_algorithm": "ML-DSA-65"}],
+                     tls={"protocols": ["TLSv1.3"],
+                          "groups": ["X25519MLKEM768"],
+                          "ciphers": ["TLS_AES_256_GCM_SHA384"]},
+                     emit_findings=True)[1],
+                 note="PQC-ready ML-DSA + X25519MLKEM768 + AES-256"),
+        TrapCase("crypto_tls", "live-modern-tls13-hybrid",
+                 lambda: _findings(analyze_crypto_tls_live(
+                     ["https://modern.lab.example"],
+                     ctx=LiveCheckContext(authorized=True,
+                                          allowlist="modern.lab.example",
+                                          execute=True),
+                     prober=_modern_prober)),
+                 note="modern TLS 1.3-only target with hybrid PQC group"),
+        TrapCase("crypto_tls", "md5-checksum-usedforsecurity-false",
+                 lambda: analyze_source_crypto(
+                     "etag = hashlib.md5(body, usedforsecurity=False).hexdigest()\n",
+                     "cache.py"),
+                 note="non-security checksum MD5"),
+    ]
+
+
 # --------------------------------------------------------------- forensics
 _FORENSICS_BAD = {"logs": {
     "auth.log": "\n".join(
@@ -909,6 +1023,38 @@ PLANTED: List[PlantedCase] = [
         ("weak 1024-bit key", ("weak certificate key", "weak key")),
         ("SAN hostname mismatch", ("san does not cover", "san")),
     )),
+    PlantedCase("crypto_tls", "wave4-batch-gcd+pqc+live", _crypto_wave4_bad, (
+        ExpectedIssue("RSA shared prime (batch-GCD)",
+                      check_ids=("cert-rsa-shared-prime",),
+                      min_severity="CRITICAL", tier_ceiling="observed"),
+        ExpectedIssue("RSA duplicate modulus across distinct certs",
+                      check_ids=("cert-rsa-duplicate-modulus",),
+                      min_severity="MEDIUM", tier_ceiling="observed"),
+        ExpectedIssue("PQC quantum-vulnerable TLS KEX",
+                      check_ids=("pqc-quantum-vulnerable-kex",),
+                      tier_ceiling="observed"),
+        ExpectedIssue("PQC quantum-vulnerable cert key",
+                      check_ids=("pqc-quantum-vulnerable-key",),
+                      tier_ceiling="observed"),
+        ExpectedIssue("PQC quantum-vulnerable cert signature",
+                      check_ids=("pqc-quantum-vulnerable-sig",),
+                      tier_ceiling="observed"),
+        ExpectedIssue("PQC symmetric sub-256",
+                      check_ids=("pqc-symmetric-sub256",),
+                      tier_ceiling="observed"),
+        ExpectedIssue("PQC legacy draft hybrid group",
+                      check_ids=("pqc-legacy-draft-hybrid",),
+                      tier_ceiling="observed"),
+        ExpectedIssue("live cleartext HTTP target",
+                      check_ids=("crypto_tls.live.cleartext_target",),
+                      min_severity="HIGH", tier_ceiling="observed"),
+        ExpectedIssue("live client cipher preference",
+                      check_ids=("tls-client-cipher-preference",),
+                      tier_ceiling="observed"),
+        ExpectedIssue("live session tickets enabled",
+                      check_ids=("tls-session-tickets",),
+                      tier_ceiling="observed"),
+    )),
     PlantedCase("forensics", "auth+web logs", _forensics(_FORENSICS_BAD), (
         ("failed-login burst", ("failure-burst", "burst")),
         ("success after failures", ("success-after-failures",
@@ -1336,6 +1482,7 @@ def _wave2_traps():
 
 
 TRAPS.extend(_wave2_traps())
+TRAPS.extend(_crypto_wave4_traps())
 
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:

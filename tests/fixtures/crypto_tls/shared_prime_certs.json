@@ -1,0 +1,43 @@
+{
+  "certificates": [
+    {
+      "subject": "CN=edge-a.lab.example",
+      "issuer": "CN=Lab Intermediate CA",
+      "serial": 20001,
+      "not_before": "2026-06-01T00:00:00Z",
+      "not_after": "2027-06-01T00:00:00Z",
+      "san_dns": ["edge-a.lab.example"],
+      "signature_algorithm": "sha256WithRSAEncryption",
+      "public_key": {"algorithm": "RSA", "bits": 2048, "n": "1000000016000000063"},
+      "is_ca": false,
+      "key_usage": ["digitalSignature", "keyEncipherment"],
+      "ext_key_usage": ["serverAuth"]
+    },
+    {
+      "subject": "CN=edge-b.lab.example",
+      "issuer": "CN=Lab Intermediate CA",
+      "serial": 20002,
+      "not_before": "2026-06-01T00:00:00Z",
+      "not_after": "2027-06-01T00:00:00Z",
+      "san_dns": ["edge-b.lab.example"],
+      "signature_algorithm": "sha256WithRSAEncryption",
+      "public_key": {"algorithm": "RSA", "bits": 2048, "n": "1000000028000000147"},
+      "is_ca": false,
+      "key_usage": ["digitalSignature", "keyEncipherment"],
+      "ext_key_usage": ["serverAuth"]
+    },
+    {
+      "subject": "CN=edge-clean.lab.example",
+      "issuer": "CN=Lab Intermediate CA",
+      "serial": 20003,
+      "not_before": "2026-06-01T00:00:00Z",
+      "not_after": "2027-06-01T00:00:00Z",
+      "san_dns": ["edge-clean.lab.example"],
+      "signature_algorithm": "sha256WithRSAEncryption",
+      "public_key": {"algorithm": "RSA", "bits": 2048, "n": "1000000190000009021"},
+      "is_ca": false,
+      "key_usage": ["digitalSignature", "keyEncipherment"],
+      "ext_key_usage": ["serverAuth"]
+    }
+  ]
+}

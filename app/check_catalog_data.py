@@ -200,8 +200,17 @@ SEED_CHECKS = (
     ('rbac.subject_risk_aggregate', 'container_k8s', 'Subject risk aggregate', 'CRITICAL', 'CWE-862', 'Split duties across subjects and remove the most dangerous capabilities (impersonate, escalate, secrets, exec, wildcard).'),
     ('rbac.system_masters_subject', 'container_k8s', 'System masters subject', 'CRITICAL', 'CWE-862', 'Do not bind system:masters; use scoped roles.'),
     ('rbac.wildcard_permissions', 'container_k8s', 'Wildcard permissions', 'HIGH', 'CWE-862', 'Enumerate explicit verbs, resources, and apiGroups.'),
-    # crypto_tls: 64 checks
+    # crypto_tls: 73 checks (Wave 4 added batch-GCD, PQC inventory, live probe)
     ('cert-ca-eku-restricted', 'crypto_tls', 'EKU on a CA constrains everything below it; server certificates under it will fail path validation.', 'LOW', '', ''),
+    ('cert-rsa-duplicate-modulus', 'crypto_tls', 'Distinct certificates share the exact same RSA modulus/public key.', 'MEDIUM', 'CWE-326', 'Generate a unique key pair per certificate/service and rotate the shared key.'),
+    ('cert-rsa-shared-prime', 'crypto_tls', 'Two distinct RSA certificates share a non-trivial prime factor (batch-GCD).', 'CRITICAL', 'CWE-330', 'Revoke affected certificates immediately and regenerate keys with proper CSPRNG seeding.'),
+    ('crypto_tls.live.cleartext_target', 'crypto_tls', 'Cleartext HTTP target supplied for live TLS probe.', 'HIGH', 'CWE-319', 'Enable HTTPS with TLS 1.2+ (prefer TLS 1.3).'),
+    ('pqc-legacy-draft-hybrid', 'crypto_tls', 'Pre-standard draft hybrid PQC key exchange group configured.', 'LOW', 'CWE-327', 'Migrate to standardized FIPS 203 hybrid group (X25519MLKEM768).'),
+    ('pqc-no-hybrid-kex', 'crypto_tls', 'No post-quantum hybrid TLS key exchange offered.', 'LOW', 'CWE-326', 'Enable hybrid TLS 1.3 key exchange (e.g., X25519MLKEM768).'),
+    ('pqc-quantum-vulnerable-kex', 'crypto_tls', 'Classical TLS key exchange is vulnerable to Harvest-Now-Decrypt-Later.', 'LOW', 'CWE-326', 'Enable hybrid post-quantum key exchange (e.g., X25519MLKEM768).'),
+    ('pqc-quantum-vulnerable-key', 'crypto_tls', 'Classical certificate public key is vulnerable to Shor\'s algorithm.', 'LOW', 'CWE-326', 'Plan migration to NIST FIPS 204 (ML-DSA) or FIPS 205 (SLH-DSA).'),
+    ('pqc-quantum-vulnerable-sig', 'crypto_tls', 'Classical certificate signature algorithm is not post-quantum safe.', 'LOW', 'CWE-326', 'Plan migration to ML-DSA / SLH-DSA / hybrid certificates.'),
+    ('pqc-symmetric-sub256', 'crypto_tls', 'Symmetric cipher below 256-bit post-quantum security margin.', 'LOW', 'CWE-326', 'Upgrade to AES-256-GCM-SHA384 or ChaCha20-Poly1305.'),
     ('cert-ca-no-key-cert-sign', 'crypto_tls', 'An issuer without keyCertSign cannot validly sign the next certificate in the chain.', 'HIGH', '', ''),
     ('cert-eku-any', 'crypto_tls', 'Unrestricted EKU lets the key be abused for code signing/client auth if compromised.', 'MEDIUM', '', ''),
     ('cert-eku-no-server-auth', 'crypto_tls', 'Extended key usage does not permit TLS server authentication, so conforming clients reject it.', 'MEDIUM', '', ''),

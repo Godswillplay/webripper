@@ -1,0 +1,22 @@
+{
+  "certificates": [
+    {
+      "subject": "CN=pqc.lab.example",
+      "issuer": "CN=PQC Root CA",
+      "serial": 30001,
+      "not_before": "2026-06-01T00:00:00Z",
+      "not_after": "2027-06-01T00:00:00Z",
+      "san_dns": ["pqc.lab.example"],
+      "signature_algorithm": "ML-DSA-65",
+      "public_key": {"algorithm": "ML-DSA-65"},
+      "is_ca": false,
+      "key_usage": ["digitalSignature"],
+      "ext_key_usage": ["serverAuth"]
+    }
+  ],
+  "tls": {
+    "protocols": ["TLSv1.3"],
+    "groups": ["X25519MLKEM768"],
+    "ciphers": ["TLS_AES_256_GCM_SHA384"]
+  }
+}

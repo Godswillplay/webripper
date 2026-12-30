@@ -30,7 +30,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "javascript": "passive", "client_discovery": "passive",
     "forms": "passive", "cookies": "passive", "emails": "passive",
     "cves": "passive", "whitebox": "passive", "mobile": "passive", "zap": "passive",
-    "cloud": "passive", "container_k8s": "passive",
+    "cloud": "passive", "container_k8s": "passive", "crypto_tls": "passive",
     # Network requests without intended mutation.
     "crawler": "active-probe", "endpoints": "active-probe",
     "paths": "active-probe", "cors": "active-probe",
@@ -49,6 +49,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     "live_cloud": "active-probe",
     "live_mobile": "active-probe",
     "live_container_k8s": "active-probe",
+    "live_crypto_tls": "active-probe",
     # Intended or likely mutation of target state.
     "business_logic": "state-changing",
     "stored_xss": "state-changing",

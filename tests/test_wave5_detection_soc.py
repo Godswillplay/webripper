@@ -648,7 +648,7 @@ def test_detection_soc_parity_registry_cli_catalog_mcp_universal(tmp_path):
 
     mod = get_specialist("detection_soc")
     assert mod is not None
-    assert len(SPECIALIST_MODULES) == 24
+    assert len(SPECIALIST_MODULES) == 27
 
     parser_flags = {
         opt for action in build_parser()._actions
@@ -663,7 +663,7 @@ def test_detection_soc_parity_registry_cli_catalog_mcp_universal(tmp_path):
 
     mcp_text = _handle_list_specialist_lanes({})
     assert "detection_soc" in mcp_text
-    assert "24" in mcp_text
+    assert "27" in mcp_text
 
     src = tmp_path / "soc.json"
     src.write_text(json.dumps(_planted_structured()), encoding="utf-8")
@@ -679,7 +679,7 @@ def test_detection_soc_parity_registry_cli_catalog_mcp_universal(tmp_path):
     assert cov["detection_soc"]["status"] == "ran"
     assert cov["detection_soc"]["checks_total"] == 28
     assert cov["detection_soc"]["checks_fired"] == 28
-    assert report["specialist_coverage"]["summary"]["total"] == 24
+    assert report["specialist_coverage"]["summary"]["total"] == 27
 
     # Universal input keys
     for key in ("detection_soc", "soc"):

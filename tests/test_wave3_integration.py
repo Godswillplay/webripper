@@ -26,7 +26,7 @@ def test_registry_has_22_lanes_including_sast_whitebox():
                                          get_specialist,
                                          resolve_specialist_name)
 
-    assert len(SPECIALIST_MODULES) == 25  # Wave5 lanes
+    assert len(SPECIALIST_MODULES) == 27  # Wave5 lanes
     sast = get_specialist("sast_whitebox")
     assert sast is not None
     assert sast.module == "app.sast_whitebox"
@@ -81,7 +81,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1378  # Wave5 catalog
+    assert len(list_checks()) == 1431  # Wave5 catalog
 
 
 def test_sast_specialist_only_cli_run(tmp_path):
@@ -98,7 +98,7 @@ def test_sast_specialist_only_cli_run(tmp_path):
     assert cov["sast_whitebox"]["status"] == "ran"
     assert cov["sast_whitebox"]["checks_total"] == 17
     assert cov["sast_whitebox"]["checks_fired"] >= 2
-    assert data["specialist_coverage"]["summary"]["total"] == 24
+    assert data["specialist_coverage"]["summary"]["total"] == 27
     check_ids = {
         f["metadata"]["check_id"]
         for scan in data["scans"] for f in scan["findings"]
@@ -170,7 +170,7 @@ def test_mcp_list_specialist_lanes_includes_wave3():
     text = _handle_list_specialist_lanes({})
     assert "sast_whitebox" in text
     assert "--sast" in text
-    assert "24" in text
+    assert "27" in text
 
 
 def test_universal_sast_key(tmp_path):
@@ -199,10 +199,10 @@ def test_scan_plan_family_and_coverage_accounting():
     cov = build_specialist_coverage(
         report, settings={"sast_whitebox_paths": ["src"]})
     rows = {r["id"]: r for r in cov["modules"]}
-    assert len(rows) == 24
+    assert len(rows) == 27
     assert rows["sast_whitebox"]["status"] == "ran"
     assert rows["sast_whitebox"]["checks_total"] == 17
-    assert cov["summary"]["total"] == 24
+    assert cov["summary"]["total"] == 27
 
 
 def test_groundtruth_wave3_ratchet():
@@ -213,7 +213,7 @@ def test_groundtruth_wave3_ratchet():
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
     total_trap_fp = sum(s.trap_findings for s in scores.values())
-    assert total_p == 563  # Wave5 GT
+    assert total_p == 616  # Wave5 GT
     assert total_f == total_p, {
         m: s.missed for m, s in scores.items() if s.missed}
     assert total_fp == 0

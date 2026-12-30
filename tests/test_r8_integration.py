@@ -23,6 +23,7 @@ EXPECTED_IDS = [
     "network_infra",  # Wave 4
     "detection_soc",  # Wave 5
     "binary_malware",  # Wave 5
+    "backup_resilience", "ai_llm_mcp",  # Wave 5
 ]
 
 
@@ -120,7 +121,7 @@ def test_json_report_includes_all_specialist_fields_and_coverage():
     data = json.loads(generate_json_report(ReconReport(url="https://x.test")))
     for m in SPECIALIST_MODULES:
         assert m.report_field in data, m.report_field
-    assert data["specialist_coverage"]["summary"]["total"] == 24
+    assert data["specialist_coverage"]["summary"]["total"] == 27
 
 
 @pytest.mark.parametrize("flag,filename,content,report_key,scanner", [

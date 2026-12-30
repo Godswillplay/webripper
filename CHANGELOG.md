@@ -6,16 +6,12 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
-- Specialist Wave 5: new `detection_soc` lane (28 checks): offline
-  MITRE ATT&CK coverage mapping, log-source blind spots/drops/
-  retention/lag, rule quality & hygiene (Sigma YAML, YARA, SPL/KQL
-  text, JSON/YAML/JSONL), nested-quantifier regex checks, alert
-  tuning (FP rates, alert storms, dedup bursts, overdue backlog),
-  suppression hygiene, auto-close risk, pipeline heartbeat/VCS/CI
-  validation, cross-lane chain (detection blind spot -> unmonitored
-  exposure). Observed/simulated tiers only; never VERIFIED from
-  provided data. 24 specialist lanes, check catalog 1,322 IDs,
-  GT 510/510 planted, 0 clean FP, 0 trap FP.
+- Specialist Wave 5: forensics EVTX/binary-artifact parsers + Sigma
+  engine subset + cross-source correlation; new `detection_soc`
+  (28 checks), `binary_malware` (31), `backup_resilience` (26) and
+  promoted `ai_llm_mcp` (27) lanes. 27 specialist lanes, check
+  catalog 1,431 IDs, GT 616/616 planted, 0 clean FP, 0 trap FP.
+  Observed/simulated tiers only; never VERIFIED from provided data.
 
 - Specialist Wave 4: new `network_infra` lane (32 checks): offline
   reachability simulation (ordered first-match-wins ACL evaluation,

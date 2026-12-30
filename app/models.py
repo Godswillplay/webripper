@@ -305,6 +305,8 @@ class RipperSettings:
     network_infra_paths: List[str] = field(default_factory=list) # Provided network scan/config/ACL exports (offline)
     detection_soc_paths: List[str] = field(default_factory=list) # Provided detection rules/alerts/SOC configs (offline)
     binary_malware_paths: List[str] = field(default_factory=list) # Provided binaries / .yar rules for static triage (never executes)
+    backup_resilience_paths: List[str] = field(default_factory=list)  # Provided backup/DR/resilience configs (offline)
+    ai_llm_mcp_paths: List[str] = field(default_factory=list)     # Provided AI/LLM/MCP configs/transcripts (offline)
     cloud_ciem_paths: List[str] = field(default_factory=list)    # Provided cloud IAM exports for CIEM graph (offline)
     container_image_paths: List[str] = field(default_factory=list)  # Provided image/OCI/RBAC exports (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
@@ -515,6 +517,8 @@ class RipperSettings:
             "network_infra_paths": list(self.network_infra_paths),
             "detection_soc_paths": list(self.detection_soc_paths),
             "binary_malware_paths": list(self.binary_malware_paths),
+            "backup_resilience_paths": list(self.backup_resilience_paths),
+            "ai_llm_mcp_paths": list(self.ai_llm_mcp_paths),
             "cloud_ciem_paths": list(self.cloud_ciem_paths),
             "container_image_paths": list(self.container_image_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
@@ -1077,6 +1081,8 @@ class ReconReport:
     network_infra: dict = field(default_factory=dict) # provided network infra/reachability/segmentation (observed/simulated)
     detection_soc: dict = field(default_factory=dict) # provided detection rules/alerts/SOC posture (observed/simulated)
     binary_malware: dict = field(default_factory=dict) # provided binary/malware static triage (observed, never executed)
+    backup_resilience: dict = field(default_factory=dict) # provided backup/DR/resilience analysis (observed)
+    ai_llm_mcp: dict = field(default_factory=dict)    # provided AI/LLM/MCP config/transcript analysis (observed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1196,6 +1202,8 @@ class ReconReport:
             "network_infra": self.network_infra,
             "detection_soc": self.detection_soc,
             "binary_malware": self.binary_malware,
+            "backup_resilience": self.backup_resilience,
+            "ai_llm_mcp": self.ai_llm_mcp,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

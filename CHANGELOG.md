@@ -6,6 +6,17 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Database lane depth (round 11): structured my.cnf/postgresql.conf/
+  pg_hba/mongod.conf/redis.conf parsers with effective-value semantics
+  (last-wins overrides, pg_hba first-match shadowing, client sections,
+  unresolved-include absence suppression), unauthenticated-remote combo
+  cross-checks, SHOW GRANTS/role-dump privilege analysis (wildcard
+  scope/host, GRANT/ADMIN OPTION, superuser equivalents), NoSQL
+  injection surface in provided code, connection-string credential/TLS
+  analysis (URI/JDBC/ADO.NET, redacted), backup retention/encryption/
+  restore/staleness cross-checks, and audit-logging config checks.
+  Offline, provided data only, observed tier.
+
 - Adversarial QA (round 10): credential-leak redaction hardening, ANSI/control
   stripping, poisoned-fixture parser bounds, template-regex ReDoS screen, and
   capped archive extraction.

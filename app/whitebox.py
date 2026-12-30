@@ -9,6 +9,12 @@ scanners; without a target the candidate remains explicitly unresolved in
 the reconciliation queue.
 
 No source code is executed and no network request is made by this module.
+
+Wave-3 promotion: the taint-tracking successor lane lives in
+``app.sast_whitebox`` (scanner name ``sast_whitebox``) with a real
+source->sink engine; this module remains the route/guard candidate
+generator feeding dynamic confirmation, and its candidates now carry
+the corresponding ``sast.*`` check_id for catalog integration.
 """
 
 from __future__ import annotations
@@ -72,6 +78,15 @@ _SENSITIVE_ROUTE_RE = re.compile(
     re.IGNORECASE,
 )
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+# Candidate kind -> promoted sast_whitebox check_id (app.sast_whitebox).
+_SAST_CHECK_BY_KIND = {
+    "sql-concat": "sast.sql_injection_taint",
+    "shell-exec": "sast.command_injection_taint",
+    "unsafe-deserialization": "sast.unsafe_deserialization_taint",
+    "ssrf-fetch": "sast.ssrf_taint",
+    "file-path-join": "sast.path_traversal_taint",
+}
 
 
 @dataclass
@@ -157,6 +172,7 @@ class WhiteBoxResult:
                 "candidates": len(self.candidates),
                 "candidates_by_kind": _count_by(c.kind for c in self.candidates),
                 "static_confidence_ceiling": "POSSIBLE",
+                "promoted_lane": "sast_whitebox",
             },
         }
 
@@ -664,6 +680,8 @@ class WhiteBoxScanner(BaseScanner):
                 metadata={
                     "candidate_source": "whitebox",
                     "candidate_kind": candidate.kind,
+                    "check_id": _SAST_CHECK_BY_KIND.get(candidate.kind, ""),
+                    "promoted_lane": "sast_whitebox",
                     "check_family": candidate.check_family,
                     "static_only": True,
                     "requires_dynamic_confirmation": True,
@@ -690,5 +708,6 @@ class WhiteBoxScanner(BaseScanner):
             routes=payload["routes"],
             candidates=payload["candidates"],
             summary=payload["summary"],
+            promoted_lane="sast_whitebox",
             target_url=target_url,
         )

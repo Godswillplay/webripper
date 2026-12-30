@@ -71,7 +71,7 @@ def _default_lanes() -> List[SpecialistLane]:
             "api", "API surface: CORS, GraphQL, contract and exposure checks",
             frozenset({"cors", "graphql"}),
             frozenset({"cors", "graphql", "endpoints", "templates",
-                       "llmapp", "mcptarget", "scenarios", "whitebox",
+                       "llmapp", "mcptarget", "ai_llm_mcp", "scenarios", "whitebox",
                        "api_security"})),
         SpecialistLane(
             "injection", "Server-side injection and request forgery",
@@ -100,7 +100,7 @@ def _default_lanes() -> List[SpecialistLane]:
                        "cloud", "cloud_posture", "cloud_ciem",
                        "container_k8s", "container_image", "iac",
                        "crypto_tls", "network_ad", "network_infra",
-                       "supply_chain",
+                       "backup_resilience", "supply_chain",
                        "database", "forensics", "iot_ot", "wireless",
                        "physical", "web3", "host_endpoint",
                        "cicd_pipeline",

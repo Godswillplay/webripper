@@ -1023,6 +1023,23 @@ def run_universal_lanes(settings: Any,
                 data.get("network_infra") or data.get("net_infra") or {}
             ).to_scan_result()
         _run("network_infra", _network_infra_lane)
+    if data.get("backup_resilience") or data.get("backup") or data.get("dr"):
+        def _backup_lane() -> ScanResult:
+            from .backup_resilience import analyze_backup_resilience
+            payload = (data.get("backup_resilience")
+                       or data.get("backup")
+                       or data.get("dr") or {})
+            return analyze_backup_resilience(payload)
+        _run("backup_resilience", _backup_lane)
+    if (data.get("ai_llm_mcp") or data.get("ai_security")
+            or data.get("mcp_config")):
+        def _ai_llm_mcp_lane() -> ScanResult:
+            from .ai_llm_mcp import analyze_ai_llm_mcp
+            payload = (data.get("ai_llm_mcp")
+                       or data.get("ai_security")
+                       or data.get("mcp_config") or {})
+            return analyze_ai_llm_mcp(payload)
+        _run("ai_llm_mcp", _ai_llm_mcp_lane)
     if data.get("cloud_ciem"):
         def _ciem_lane() -> ScanResult:
             from .cloud_ciem import analyze_cloud_ciem

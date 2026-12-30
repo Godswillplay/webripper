@@ -343,6 +343,38 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                  "reachability", "firewall"),
         universal_keys=("network_infra", "net_infra"),
     ),
+    SpecialistModule(
+        id="backup_resilience",
+        title="Backup & disaster-recovery resilience",
+        module="app.backup_resilience", entry_point="BackupResilienceScanner",
+        input_kind="backup, DR, snapshot, replication, immutability/WORM, "
+                   "encryption, retention, restore-drill, or BCP/RTO/RPO "
+                   "config/export file or directory (offline; never connects)",
+        cli_flags=("--backup-resilience", "--backup"),
+        settings_fields=("backup_resilience_paths",),
+        report_field="backup_resilience", scanner_names=("backup_resilience",),
+        aliases=("backup-resilience", "backup", "dr", "disaster-recovery",
+                 "resilience"),
+        universal_keys=("backup_resilience", "backup", "dr"),
+    ),
+    SpecialistModule(
+        id="ai_llm_mcp",
+        title="AI / LLM / MCP security (prompt injection, RAG, tool poisoning, guardrails)",
+        module="app.ai_llm_mcp", entry_point="AiLlmMcpScanner",
+        input_kind="MCP server/tool JSON, LLM app/agent/RAG config, system "
+                   "prompt, guardrail policy, or AI/SSE transcript file or "
+                   "directory (provided data; offline, never VERIFIED; "
+                   "live probing stays in llmapp/mcptarget)",
+        cli_flags=("--ai-llm-mcp", "--ai-security", "--mcp-config"),
+        settings_fields=("ai_llm_mcp_paths",),
+        report_field="ai_llm_mcp", scanner_names=("ai_llm_mcp",),
+        # "llmapp" / "mcptarget" / "llm" / "mcp" stay bound to the live
+        # active-probe scanners so --scanners llmapp/mcptarget is unhijacked.
+        aliases=("ai-llm-mcp", "ai-security", "ai", "llm-security",
+                 "mcp-config", "mcp-security"),
+        universal_keys=("ai_llm_mcp", "ai_security", "mcp_config"),
+        embedded_in=("llmapp", "mcptarget"),
+    ),
 )
 
 _BY_ID: Dict[str, SpecialistModule] = {m.id: m for m in SPECIALIST_MODULES}

@@ -1926,6 +1926,25 @@ class RipperWorker(threading.Thread):
                 scanners.append(SastWhiteboxScanner(rip_report, cfg))
             except ImportError:
                 pass
+        # Wave 5 lanes: backup_resilience + promoted ai_llm_mcp (offline).
+        if (getattr(cfg, "backup_resilience_paths", None) or
+                active_set & {"backup_resilience", "backup-resilience",
+                              "backup", "dr", "disaster-recovery",
+                              "resilience"}):
+            try:
+                from .backup_resilience import BackupResilienceScanner
+                scanners.append(BackupResilienceScanner(rip_report, cfg))
+            except ImportError:
+                pass
+        if (getattr(cfg, "ai_llm_mcp_paths", None) or
+                active_set & {"ai_llm_mcp", "ai-llm-mcp", "ai-security",
+                              "ai", "llm-security", "mcp-config",
+                              "mcp-security"}):
+            try:
+                from .ai_llm_mcp import AiLlmMcpScanner
+                scanners.append(AiLlmMcpScanner(rip_report, cfg))
+            except ImportError:
+                pass
         if getattr(cfg, "container_image_paths", None):
             try:
                 from .container_image import ContainerImageScanner

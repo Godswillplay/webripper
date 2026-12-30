@@ -991,6 +991,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lease-db", dest="lease_db_path", default="", help="Persist leased objective queue to this SQLite path (resumable)")
     p.add_argument("--lease-seconds", dest="lease_seconds", type=_float_range(0.0, 86400.0, "--lease-seconds", lo_exclusive=True), default=300.0, help="Objective lease duration in seconds (default: 300)")
     p.add_argument("--graphql", action="store_true", help="Enable GraphQL schema and authorization auditor")
+    p.add_argument("--auth-flow", dest="auth_flow", action="store_true", default=None, help="Cold auth-flow bootstrap: discover register/login, register disposable accounts, obtain tokens, run BOLA/SQLi/mass-assignment proofs (requires --authorized; default on when --bola/--api-security/--business-logic/--auth-session is enabled)")
+    p.add_argument("--no-auth-flow", dest="auth_flow", action="store_false", help="Disable cold auth-flow disposable-account bootstrap")
     p.add_argument("--api-security", dest="scan_api_security", action="store_true", help="Enable API security scanner (excessive data exposure / BOPLA, rate-limit absence, login enumeration oracle, login rate-limit and unauthorized password-change checks; active auth probes require --authorized, password change also needs test credentials + state-changing approval)")
     p.add_argument("--jwt", dest="scan_jwt", action="store_true", default=True, help="Enable JWT checks (default: on; alg=none replay needs --authorized)")
     p.add_argument("--no-jwt", dest="scan_jwt", action="store_false", help="Disable JWT checks")
@@ -2525,6 +2527,8 @@ def _specialist_settings(opts) -> RipperSettings:
         cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
         container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_api_security=bool(getattr(opts, "scan_api_security", False)),
+        scan_auth_flow=getattr(opts, "auth_flow", None) is not False,
+        auth_flow_explicit=getattr(opts, "auth_flow", None) is True,
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False))
         or bool((getattr(opts, "supply_chain_dir", "") or "").strip()),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
@@ -3825,6 +3829,8 @@ def _scan_target(
         lease_seconds=max(1.0, float(getattr(opts, "lease_seconds", 300.0) or 300.0)),
         scan_graphql=bool(getattr(opts, "graphql", False)),
         scan_api_security=bool(getattr(opts, "scan_api_security", False)),
+        scan_auth_flow=getattr(opts, "auth_flow", None) is not False,
+        auth_flow_explicit=getattr(opts, "auth_flow", None) is True,
         scan_jwt=bool(getattr(opts, "scan_jwt", True)),
         scan_oauth=bool(getattr(opts, "scan_oauth", True)),
         scan_auth_session=bool(getattr(opts, "scan_auth_session", False)),

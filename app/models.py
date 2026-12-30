@@ -201,6 +201,19 @@ class RipperSettings:
 
     # Auth/session depth scanner (opt-in; active probes require authorized=True)
     scan_auth_session: bool = False
+    # Cold auth-flow bootstrap (disposable accounts; authorized + lane opt-in)
+    scan_auth_flow: bool = True
+    auth_flow_explicit: bool = False   # --auth-flow given: bootstrap without a lane
+    auto_auth_flow: bool = False       # disposable identities were bootstrapped
+    auto_auth_register_url: str = ""
+    auto_auth_login_url: str = ""
+    auto_auth_profile_url: str = ""
+    auto_auth_register_params: List[str] = field(default_factory=list)
+    auto_auth_login_params: List[str] = field(default_factory=list)
+    auto_auth_a_username: str = ""     # disposable creds: never serialized
+    auto_auth_a_password: str = ""
+    auto_auth_b_username: str = ""
+    auto_auth_b_password: str = ""
     auth_login_url: str = ""
     auth_logout_url: str = ""
     auth_reset_url: str = ""
@@ -494,6 +507,8 @@ class RipperSettings:
             "auth_mfa_url": _redact_urlish(self.auth_mfa_url),
             "auth_timing_url": _redact_urlish(self.auth_timing_url),
             "auth_test_username": self.auth_test_username,
+            "scan_auth_flow": self.scan_auth_flow,
+            "auto_auth_flow": self.auto_auth_flow,
             "auth_timing_samples": self.auth_timing_samples,
             "auth_timing_min_delta_ms": self.auth_timing_min_delta_ms,
             "engagement_memory": self.engagement_memory,

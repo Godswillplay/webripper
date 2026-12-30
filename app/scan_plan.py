@@ -61,6 +61,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "mcptarget": "active_vulns",
     # Authorization differential testing
     "bola": "authz",
+    "auth_flow": "authz",
     "auth_session": "authz",
     "access": "authz",
     "business_logic": "authz",

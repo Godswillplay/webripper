@@ -114,6 +114,60 @@ class SQLiValidator(BaseValidator):
             or "sql" in vuln_type
         )
 
+    def _validate_templated_path(self, finding: Finding, target_url: str,
+                                 param: str, meta: Dict[str, Any]) -> Finding:
+        proof = meta.get("proof") if isinstance(meta.get("proof"), dict) else {}
+        req = proof.get("request") if isinstance(proof.get("request"), dict) else {}
+        true_payload = str(req.get("payload_true") or meta.get("payload_true")
+                           or "' OR 1=1--")
+        false_payload = str(req.get("payload_false") or meta.get("payload_false")
+                            or "' OR 1=2--")
+
+        def _probe(value: str):
+            url = re.sub(r"\{[^}]+\}", urllib.parse.quote(value, safe=""),
+                         target_url, count=1)
+            return url, self.send_request(url, method="GET")
+
+        control_url, control = _probe("webripper-nonexistent-zz9")
+        true_url, true_resp = _probe(true_payload)
+        false_url, false_resp = _probe(false_payload)
+        record = (true_resp.status == 200
+                  and (true_resp.body or "").strip().startswith(("{", "[")))
+        if (record and not control.error and not false_resp.error
+                and not (control.status == 200 and control.body == true_resp.body)
+                and not (false_resp.status == 200
+                         and false_resp.body == true_resp.body)
+                and not (control.status == 200 and false_resp.status == 200)):
+            self.package_proof(
+                finding=finding,
+                request_info={
+                    "method": "GET",
+                    "url": true_url,
+                    "parameter": param,
+                    "payload_true": true_payload,
+                    "payload_false": false_payload,
+                    "verification_type": "templated_path_differential",
+                },
+                response_info={
+                    "status_control": control.status,
+                    "status_true": true_resp.status,
+                    "status_false": false_resp.status,
+                    "hash_true": true_resp.body_hash,
+                    "hash_false": false_resp.body_hash,
+                },
+                observed_delta=(
+                    f"Templated-path differential confirmed: synthetic id "
+                    f"HTTP {control.status}, TRUE probe {true_payload!r} "
+                    f"returned a record (HTTP 200), FALSE control "
+                    f"{false_payload!r} HTTP {false_resp.status}."),
+            )
+            return finding
+        finding.confidence = "POSSIBLE"
+        finding.metadata["validation_note"] = (
+            "Templated-path differential (control/true/false) did not "
+            "reproduce a record-returning true condition.")
+        return finding
+
     def validate(self, finding: Finding) -> Finding:
         """Perform differential baseline vs probe verification for SQLi (GET and POST)."""
         meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
@@ -132,6 +186,14 @@ class SQLiValidator(BaseValidator):
         params = parse_qs(parsed.query, keep_blank_values=True)
         if not param and params:
             param = list(params.keys())[0]
+
+        # Templated path parameter (e.g. /users/v1/{username}): the
+        # injectable input is the path segment itself. Replay the
+        # control / true / false differential by substitution.
+        template_match = re.search(r"\{([^}]+)\}", parsed.path or "")
+        if template_match and not params:
+            return self._validate_templated_path(
+                finding, target_url, template_match.group(1), meta)
 
         if not param:
             finding.confidence = "POSSIBLE"

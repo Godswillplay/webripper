@@ -40,7 +40,7 @@ from urllib.parse import quote, urljoin, urlparse
 import aiohttp
 
 from .base import BaseScanner
-from .discovery import iter_discovered
+from .discovery import is_destructive_path, iter_discovered
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
 
@@ -57,11 +57,13 @@ _LOGIN_COLLECTION_RE = re.compile(
     r"(?:login|signin|sign-in)/?$", re.IGNORECASE)
 _USER_NOT_FOUND_MARKERS = (
     "user not found", "no such user", "unknown user", "user does not exist",
-    "account not found", "no account", "not registered", "user_not_found",
+    "username does not exist", "account not found", "no account",
+    "not registered", "user_not_found",
 )
 _WRONG_PASSWORD_MARKERS = (
     "invalid password", "incorrect password", "wrong password",
-    "password is incorrect", "invalid_password",
+    "password is incorrect", "password is not correct",
+    "not correct for the given username", "invalid_password",
 )
 _LOCKOUT_MARKERS = (
     "locked", "too many", "rate limit", "try again later", "throttl",
@@ -232,6 +234,40 @@ def analyze_json_exposure(payload: Any) -> Dict[str, Any]:
     }
 
 
+def _login_succeeded(body: str) -> bool:
+    """True only when a login response actually authenticated.
+
+    Guards against APIs that return HTTP 200 with ``status: fail`` for
+    bad credentials -- status alone must never prove a password change.
+    """
+    try:
+        data = json.loads(body or "{}")
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict):
+        stack = [data]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for key in ("auth_token", "access_token", "token", "jwt",
+                            "id_token", "accessToken"):
+                    if isinstance(cur.get(key), str) and len(cur[key]) >= 8:
+                        return True
+                status = str(cur.get("status", "")).lower()
+                if status in ("success", "ok", "authenticated"):
+                    return True
+                if status in ("fail", "failed", "error", "denied"):
+                    return False
+                stack.extend(v for v in cur.values()
+                             if isinstance(v, (dict, list)))
+            elif isinstance(cur, list):
+                stack.extend(x for x in cur if isinstance(x, (dict, list)))
+    low = (body or "").lower()
+    if any(m in low for m in _USER_NOT_FOUND_MARKERS + _WRONG_PASSWORD_MARKERS):
+        return False
+    return any(m in low for m in ("logged in", "welcome", "dashboard"))
+
+
 def _has_rate_limit_headers(headers: Dict[str, Any]) -> List[str]:
     found: List[str] = []
     for k in headers:
@@ -328,6 +364,8 @@ class APISecurityScanner(BaseScanner):
             path_l = urlparse(u).path.lower()
             if path_l.endswith(_STATIC_EXTS):
                 continue
+            if is_destructive_path(u):
+                continue  # DB-init/reset GET would wipe test accounts
             if u not in seen:
                 seen.add(u)
                 out.append(u)
@@ -655,9 +693,12 @@ class APISecurityScanner(BaseScanner):
         statuses = {k: v[0] for k, v in results.items()}
         if any(s in (0, 429, 503) for s in statuses.values()):
             return  # throttled/unreachable: oracle would be unreliable
-        if statuses["known"] in (200, 201, 302) or all(
+        if (statuses["known"] in (200, 201, 302)
+                and _login_succeeded(results["known"][2])) or all(
                 s == 404 for s in statuses.values()):
             return  # wrong password accepted, or not a login endpoint
+        # HTTP 200 with status=fail is a denial, not acceptance; the
+        # known/unknown body oracle below still applies.
 
         def _norm(body: str, user: str) -> str:
             text = body.replace(user, "<user>").replace(wrong_pw, "<pw>")
@@ -860,7 +901,9 @@ class APISecurityScanner(BaseScanner):
         login_status, _, login_body, _ = await self._auth_req(
             session, "POST", login_url, headers=self._unauth_headers(),
             json_body=self._login_payload(victim, temp_pw))
-        verified = login_status in (200, 201)
+        # Some APIs answer failed logins with HTTP 200 + status=fail;
+        # only a token / explicit success proves the takeover.
+        verified = login_status in (200, 201) and _login_succeeded(login_body)
         restored = await self._restore_password(
             session, template, used_method, victim, victim_pw, temp_pw,
             attacker_headers, login_body)
@@ -955,7 +998,7 @@ class APISecurityScanner(BaseScanner):
         login_url = self._login_url()
         if not login_url:
             return True
-        verify_status, _, _, _ = await self._auth_req(
+        verify_status, _, verify_body, _ = await self._auth_req(
             session, "POST", login_url, headers=self._unauth_headers(),
             json_body=self._login_payload(victim, original_pw))
-        return verify_status in (200, 201)
+        return verify_status in (200, 201) and _login_succeeded(verify_body)

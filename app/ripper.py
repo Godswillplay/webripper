@@ -646,14 +646,17 @@ class WebRipper:
 
     @staticmethod
     def _is_reachable_auth_status(status: int, headers: Any) -> bool:
-        """401/403 from the target itself means reachable, not unreachable.
+        """401/403/404 from the target itself means reachable.
 
         A seeded endpoint like /me answering a clean 401 (or an
         API-shaped 403: JSON body / WWW-Authenticate) is a live
-        surface scanners must still run against. An HTML 403 block
-        page keeps the WAF semantics handled by the fallback.
+        surface scanners must still run against. A 404 likewise proves
+        the origin answered -- the seeded path may simply not exist
+        (e.g. an object title that was never created) while the rest
+        of the API surface is live. An HTML 403 block page keeps the
+        WAF semantics handled by the fallback.
         """
-        if status == 401:
+        if status in (401, 404):
             return True
         if status == 403:
             ct = ""
@@ -681,7 +684,7 @@ class WebRipper:
                 if root_status != 200:
                     self._emit_log(
                         f"Root page returned HTTP {root_status} — "
-                        "target reachable (auth-required surface), continuing")
+                        "target reachable (live surface), continuing")
                 final_url = str(resp.url)
                 if final_url != self._base_url:
                     self._base_url = final_url
@@ -1153,6 +1156,9 @@ class WebRipper:
                 nonlocal active_reserved
                 if self._is_cancelled():
                     return
+                from .scanners.discovery import is_destructive_path
+                if is_destructive_path(page_url):
+                    return  # DB-init/reset GET would wipe test state
                 if not self._is_robot_allowed(page_url):
                     return
                 if not self._is_page_in_scope(page_url):
@@ -1908,6 +1914,9 @@ class WebRipper:
                     (".js", ".mjs", ".cjs", ".css", ".map")) else 1, u)):
             if url in already_downloaded:
                 continue
+            from .scanners.discovery import is_destructive_path
+            if is_destructive_path(url):
+                continue  # never download DB-init/reset routes
             parsed = urlparse(url)
             if self._settings.same_origin_only:
                 if parsed.netloc.lower() != origin_netloc:
@@ -2438,6 +2447,9 @@ class WebRipper:
         if normalized:
             if not self._settings.include_external and is_ad_or_tracker(normalized):
                 return
+            from .scanners.discovery import is_destructive_path
+            if is_destructive_path(normalized):
+                return  # DB-init/reset routes are never crawl targets
             self._discovered.add(normalized)
 
     def _is_cancelled(self) -> bool:

@@ -33,7 +33,7 @@ import aiohttp
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner
-from .discovery import input_params, iter_discovered
+from .discovery import input_params, is_destructive_path, iter_discovered
 from ..models import Finding, ScanResult, Severity
 
 _MAX_ENDPOINTS = 15
@@ -316,6 +316,8 @@ class BusinessLogicScanner(BaseScanner):
                 return
             if _COMPLETION_RE.search(parsed.path):
                 return  # never touch order-completion endpoints
+            if is_destructive_path(u):
+                return
             if not self._is_url_in_scope(u):
                 return
             key = (method.upper(), parsed.path, tuple(sorted(params.keys())))
@@ -461,6 +463,13 @@ class BusinessLogicScanner(BaseScanner):
 
     def _is_profile(self, c: _Candidate) -> bool:
         path = urlparse(c.url).path.lower()
+        # Never mass-assignment-probe credential/account-destruction
+        # routes: a password-change or delete probe can kill the very
+        # test session later scanners depend on.
+        if any(h in path for h in ("password", "delete", "destroy", "deactivate")):
+            return False
+        if any("password" in k.lower() for k in c.params):
+            return False
         return any(h in path for h in _PROFILE_HINTS) and \
             not any(h in path for h in ("login", "logout", "register", "signup"))
 

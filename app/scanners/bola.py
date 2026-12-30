@@ -2034,6 +2034,9 @@ class BOLAScanner(BaseScanner):
             )
             if not cand_u or "${" in cand_u:
                 return
+            from .discovery import is_destructive_path
+            if is_destructive_path(cand_u):
+                return
             if cand_u.startswith("/") and target_url:
                 cand_u = urljoin(target_url, cand_u)
             if not self._is_url_in_scope(cand_u):

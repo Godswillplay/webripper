@@ -164,6 +164,9 @@ class CORSScanner(BaseScanner):
             u = _resolve_candidate(raw_u)
             if not u or not self._is_url_in_scope(u):
                 return
+            from .discovery import is_destructive_path
+            if is_destructive_path(u):
+                return  # CORS probe GET would reset DB-init routes
             nk = _norm_key(u)
             if nk in seen_norm:
                 return

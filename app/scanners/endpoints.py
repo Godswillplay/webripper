@@ -2978,6 +2978,11 @@ class EndpointScanner(BaseScanner):
                 full_u = info.get("full_url", "")
                 if not full_u.startswith(("http://", "https://")):
                     continue
+                # Never fetch DB-init/reset routes: a GET there wipes
+                # test accounts/data the rest of the scan relies on.
+                from .discovery import is_destructive_path
+                if is_destructive_path(full_u):
+                    continue
                 norm_u = full_u.split("#", 1)[0]
                 if norm_u in downloaded_urls or norm_u.rstrip("/") in downloaded_urls:
                     # Preserve safe OPTIONS verb discovery without re-GETting already-downloaded content

@@ -457,6 +457,9 @@ class VulnScanner(BaseScanner):
                         cand = urljoin(self._settings.url, cand)
                     if not _is_in_scope(cand):
                         continue
+                    from .discovery import is_destructive_path
+                    if is_destructive_path(cand):
+                        continue
                     parsed = urlparse(cand)
                     if "{" in parsed.path or "}" in parsed.path:
                         continue
@@ -957,9 +960,14 @@ class VulnScanner(BaseScanner):
             # the validator replays the same differential for VERIFIED.
             denial_markers = ("invalid credentials", "invalid username",
                               "login failed", "authentication failed",
-                              "unauthorized", "access denied")
+                              "unauthorized", "access denied",
+                              "user not found", "username does not exist",
+                              "user does not exist", "no such user",
+                              "password is not correct", "invalid password",
+                              "incorrect password", '"status": "fail"',
+                              '"status":"fail"')
             baseline_denied = (
-                baseline_status in (401, 403)
+                baseline_status in (400, 401, 403)
                 or any(mk in baseline_body.lower() for mk in denial_markers)
             )
             if baseline_denied:
@@ -975,7 +983,7 @@ class VulnScanner(BaseScanner):
                                 mk in t_body.lower() for mk in denial_markers):
                             continue
                         if not re.search(
-                                r'"(?:token|access_token|session|auth)"\s*:'
+                                r'"(?:token|access_token|auth_token|session|auth|jwt)"\s*:'
                                 r'|logged.?in|welcome|dashboard',
                                 t_body, re.IGNORECASE):
                             continue

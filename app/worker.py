@@ -1639,6 +1639,27 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Cold auth-flow bootstrap: disposable accounts + session proofs.
+        # State-changing, so it needs --authorized plus an auth-consuming
+        # lane opt-in (or explicit --auth-flow); runs right after
+        # discovery so downstream lanes inherit the identities.
+        _auth_lane = bool(
+            getattr(cfg, "auth_flow_explicit", False)
+            or getattr(cfg, "scan_bola", False)
+            or getattr(cfg, "scan_api_security", False)
+            or getattr(cfg, "scan_business_logic", False)
+            or getattr(cfg, "scan_auth_session", False)
+            or active_set & {"auth_flow", "bola", "api_security", "api",
+                             "business_logic", "business", "auth_session"}
+        )
+        if getattr(cfg, "scan_auth_flow", True) and \
+                getattr(cfg, "authorized", False) and _auth_lane:
+            try:
+                from .scanners.auth_flow import AuthFlowScanner
+                scanners.append(AuthFlowScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         # New v4.0 scanners
         if cfg.scan_cors:
             try:
@@ -2448,6 +2469,24 @@ class RipperWorker(threading.Thread):
 
             # Mid-scan session validity probe + auto re-auth hook
             self._ensure_auth_valid(cfg)
+            # Disposable-session preservation: if an earlier probe
+            # invalidated/destroyed the auto-bootstrapped identity,
+            # re-authenticate (or re-register) before the next scanner
+            # instead of scanning on a dead session.
+            if scanner_name_low not in ("auth_flow", "endpoints", "paths",
+                                        "client_discovery", "tech", "forms",
+                                        "javascript") and \
+                    getattr(cfg, "auto_auth_flow", False):
+                try:
+                    from .scanners.auth_flow import refresh_auto_session
+                    if not refresh_auto_session(cfg):
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message="Disposable session could not be refreshed; "
+                                    "continuing with current identities.",
+                        ))
+                except Exception:
+                    pass
             scanner._settings = cfg
 
             self._on_progress(ProgressEvent(

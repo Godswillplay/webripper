@@ -534,13 +534,20 @@ def _handle_list_specialist_lanes(args: Dict[str, Any]) -> str:
             _catalog_counts[_c.lane] = _catalog_counts.get(_c.lane, 0) + 1
     except Exception:
         _catalog_counts = {}
+    try:
+        from ..benchmark_mapping import LANE_FRAMEWORKS as _frameworks
+        from ..lane_depth import LANE_DEPTH as _depth
+    except Exception:
+        _frameworks, _depth = {}, {}
     for m in SPECIALIST_MODULES:
         lines.append(
             f"{m.id}: {m.title} | input: {', '.join(m.cli_flags)} "
             f"({m.input_kind}) | report: {m.report_field} | "
             f"family: {get_scanner_family(m.id)} | "
             f"scanners: {', '.join(m.scanner_names)} | "
-            f"catalog checks: {_catalog_counts.get(m.id, 0)}")
+            f"catalog checks: {_catalog_counts.get(m.id, 0)} | "
+            f"depth {_depth[m.id].rating if m.id in _depth else 'unrated'}"
+            f" | frameworks: {'; '.join(_frameworks.get(m.id, ()))}")
     lines += ["", "-- Hypothesis dispatch lanes (families; scanners) --"]
     for lane in default_registry().lanes:
         lines.append(

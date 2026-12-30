@@ -6,31 +6,38 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Specialist Wave 6 (merged): 28 specialist lanes, check catalog
+  1,524 IDs, specialist ground truth 763/763 planted found
+  (760 distinct planted check IDs; 3 deliberate underscore-form
+  repeats), 0 clean FP, 0 trap FP across 91 traps. Observed tier
+  only; never VERIFIED from provided data.
 - Specialist Wave 6 lane 1: new `voip_uc` lane (34 checks: SIP/RTP/SRTP,
   registrar/proxy, SBC, PBX dialplan/toll fraud, voicemail, phone
   provisioning, Teams/Zoom/Webex UC policy, emergency calling,
   recording retention/access; provided data only, never registers or
   calls) and physical facility deepening (28 checks: CCTV/NVR, alarm
   panels, visitor management, tailgating/door controls, elevator/
-  HVAC/BMS, key management). 28 specialist lanes, check catalog 1,493
-  IDs, GT 678/678 planted, 0 clean FP, 0 trap FP. Observed tier only;
-  never VERIFIED from provided data; secrets redacted.
+  HVAC/BMS, key management). Secrets redacted.
 - Specialist Wave 6 (iot_ot + wireless depth): bounded in-memory
   firmware unpacking (zip/tar/cpio listing analysis, squashfs/uImage
   embedded-filesystem scan, update-signature/downgrade posture,
   archive-bomb/zip-slip refusal), OT protocol packs
   (S7/DNP3/BACnet/Modbus/EtherNet-IP/IEC 60870-5-104), and wireless
   pcap/pcapng correlation (handshake/PMKID indicators, deauth flood,
-  rogue-AP timeline). 31 new checks; catalog 1,462 IDs, GT 632/632
-  planted, 0 clean FP, 0 trap FP. Observed tier only; never VERIFIED
-  from provided data.
-- Specialist Wave 6 GT ratchet: thinnest lanes deepened (wireless
-  5->22, web3 9->21, physical 10->26, iot_ot 11->23, network_ad
-  12->24 planted; +17 traps, +5 clean controls). GT 685/685 planted,
-  0 clean FP, 0 trap FP (83 traps). Physical detector now recognises
+  rogue-AP timeline). 31 new checks.
+- Specialist Wave 6 GT ratchet: thinnest lanes deepened (+69 planted:
+  wireless +17, web3 +12, physical +16, iot_ot +12, network_ad +12;
+  +17 traps, +5 clean controls). Physical detector now recognises
   underscore key=value forms (`mifare_classic=true`,
   `osdp_secure_channel=false`, `uid_only_auth=true`).
-
+- Specialist Wave 6 final audit: benchmark/CWE/MITRE ATT&CK mapping for
+  the check catalog (`app/benchmark_mapping.py`; framework families
+  only, no invented clause numbers; CWE 1,451/1,524, ATT&CK 634/1,524,
+  benchmark 1,524/1,524) surfaced in `checks list`, report
+  `specialist_coverage` and MCP `list_specialist_lanes`; per-lane
+  D1-D5 depth ratings with GT scores (`app/lane_depth.py`, README
+  table guard-checked against the GT harness; no lane is D4);
+  stale-claim sweep (spec lane count, live-specialist lane list).
 - Specialist Wave 5: forensics EVTX/binary-artifact parsers + Sigma
   engine subset + cross-source correlation; new `detection_soc`
   (28 checks), `binary_malware` (31), `backup_resilience` (26) and

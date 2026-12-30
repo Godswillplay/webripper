@@ -30,7 +30,7 @@ webripper/
 │   ├── main.py / cli.py             # Bootstrap, CLI parsers, subcommands, wizard
 │   ├── worker.py / ripper.py        # Scan pipeline; stealth Playwright crawler
 │   ├── models.py                    # RipperSettings, Finding, ReconReport, tiers
-│   ├── specialist_registry.py       # Registry of the 19 specialist lanes
+│   ├── specialist_registry.py       # Registry of the 28 specialist lanes
 │   ├── cloud.py, mobile.py, container_k8s.py, crypto_tls.py,
 │   │   forensics.py, iot_ot.py, wireless.py, osint_defense.py,
 │   │   physical.py, privacy.py, web3.py, database.py,
@@ -133,7 +133,7 @@ reproducible; only actual sleeps are jittered.
 - **Python Interpreter**: Python 3.11+
 - **Test Suite**: Pytest suite in `tests/` covering:
   - CLI argument parsing, interactive wizard, and semantic exit codes.
-  - Scanner logic across all 33 scanner modules, the 19 specialist lanes, and external tools.
+  - Scanner logic across all 33 scanner modules, the 28 specialist lanes, and external tools.
   - Correlation engine and 17 attack chain synthesis.
   - SQLite FTS5 intelligence engine search and canary probe validation.
   - Model Context Protocol (MCP) server tools, resources, and error handling.

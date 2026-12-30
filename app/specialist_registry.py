@@ -540,10 +540,28 @@ def build_specialist_coverage(report: Any = None,
     try:
         from .check_catalog import list_checks as _list_checks
         catalog_by_lane: Dict[str, set] = {}
+        mapped_cwe: Dict[str, int] = {}
+        mapped_attack: Dict[str, int] = {}
         for c in _list_checks():
             catalog_by_lane.setdefault(c.lane, set()).add(c.id)
+            if c.cwe:
+                mapped_cwe[c.lane] = mapped_cwe.get(c.lane, 0) + 1
+            if c.attack:
+                mapped_attack[c.lane] = mapped_attack.get(c.lane, 0) + 1
     except Exception:
         catalog_by_lane = {}
+        mapped_cwe = {}
+        mapped_attack = {}
+    # Depth ratings + benchmark frameworks (Wave 6 audit); lazy and
+    # failure-tolerant like the catalog import above.
+    try:
+        from .benchmark_mapping import LANE_FRAMEWORKS, mapping_summary
+        from .lane_depth import LANE_DEPTH
+        benchmark_mapping = mapping_summary()
+    except Exception:
+        LANE_FRAMEWORKS = {}
+        LANE_DEPTH = {}
+        benchmark_mapping = {}
 
     rows: List[Dict[str, Any]] = []
     counts = {"ran": 0, "skipped": 0, "no-input": 0}
@@ -586,8 +604,14 @@ def build_specialist_coverage(report: Any = None,
             if m.scanner_names else 0,
             "cli_flags": list(m.cli_flags),
             "report_field": m.report_field,
+            "depth_rating": (LANE_DEPTH[m.id].rating
+                             if m.id in LANE_DEPTH else "unrated"),
+            "frameworks": list(LANE_FRAMEWORKS.get(m.id, ())),
+            "checks_mapped_cwe": mapped_cwe.get(m.id, 0),
+            "checks_mapped_attack": mapped_attack.get(m.id, 0),
         })
     return {
         "modules": rows,
-        "summary": {**counts, "total": len(rows)},
+        "summary": {**counts, "total": len(rows),
+                    "benchmark_mapping": benchmark_mapping},
     }

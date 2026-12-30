@@ -71,10 +71,15 @@ class CheckCatalog:
     def __init__(self, seed: bool = True) -> None:
         self._by_id: Dict[str, CheckDefinition] = {}
         if seed:
+            # Benchmark/CWE/ATT&CK mapping (Wave 6): seed CWE wins,
+            # missing fields filled by app.benchmark_mapping rules.
+            from .benchmark_mapping import enrich
             for cid, lane, title, severity, cwe, remediation in SEED_CHECKS:
+                mapping = enrich(cid, lane, title, seed_cwe=cwe)
                 self.register(CheckDefinition(
                     id=cid, lane=lane, title=title, severity=severity,
-                    cwe=cwe, remediation=remediation))
+                    cwe=mapping["cwe"], benchmark=mapping["benchmark"],
+                    attack=mapping["attack"], remediation=remediation))
 
     def register(self, definition: CheckDefinition,
                  replace: bool = False) -> CheckDefinition:
@@ -188,5 +193,8 @@ def format_checks_list(lane: Optional[str] = None) -> str:
             current = check.lane
             lines.append(f"[{current}]")
         severity = check.severity or "-"
-        lines.append(f"  {check.id:<48} {severity:<8} {check.title}")
+        mapping = "; ".join(p for p in (check.cwe, check.benchmark,
+                                        check.attack) if p)
+        suffix = f" [{mapping}]" if mapping else ""
+        lines.append(f"  {check.id:<48} {severity:<8} {check.title}{suffix}")
     return "\n".join(lines)

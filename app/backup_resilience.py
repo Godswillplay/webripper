@@ -31,6 +31,7 @@ MAX_FILE_BYTES = 2_000_000
 MAX_LINES = 100_000
 MAX_LINE_CHARS = 8192
 MAX_FLATTEN_NODES = 50_000
+MAX_DEPTH = 64
 MAX_FINDINGS = 1000
 MAX_PER_CHECK = 100
 MAX_WALK_DIRS = 5000
@@ -330,7 +331,10 @@ _TEXT_FLAG_RULES: List[Tuple[str, re.Pattern, str]] = [
 
 
 def _redact(secret: str) -> str:
-    s = str(secret or "")
+    try:
+        s = str(secret or "")
+    except (ValueError, RecursionError):
+        return "<redacted>"
     if len(s) <= 4:
         return "<redacted>"
     return f"<redacted len={len(s)}>"
@@ -339,7 +343,10 @@ def _redact(secret: str) -> str:
 def _is_placeholder(value: Any) -> bool:
     if value is None:
         return True
-    s = str(value).strip()
+    try:
+        s = str(value).strip()
+    except (ValueError, RecursionError):
+        return False
     return bool(_PLACEHOLDER_RE.match(s))
 
 
@@ -369,7 +376,7 @@ def _as_float(value: Any) -> Optional[float]:
         return None
     try:
         return float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -459,9 +466,9 @@ def _check_iam_policy_list(policies: Any, collector: _Collector, source: str) ->
 
 
 def _analyze_dict(obj: Dict[str, Any], collector: _Collector, source: str,
-                  state: Dict[str, int]) -> None:
+                  state: Dict[str, int], _depth: int = 0) -> None:
     state["nodes"] += 1
-    if state["nodes"] > MAX_FLATTEN_NODES:
+    if state["nodes"] > MAX_FLATTEN_NODES or _depth > MAX_DEPTH:
         collector.truncated = True
         return
 
@@ -647,11 +654,11 @@ def _analyze_dict(obj: Dict[str, Any], collector: _Collector, source: str,
     # Recurse into nested dicts/lists
     for _, v in obj.items():
         if isinstance(v, dict):
-            _analyze_dict(v, collector, source, state)
+            _analyze_dict(v, collector, source, state, _depth + 1)
         elif isinstance(v, list):
             for item in v[:200]:
                 if isinstance(item, dict):
-                    _analyze_dict(item, collector, source, state)
+                    _analyze_dict(item, collector, source, state, _depth + 1)
 
 
 def _analyze_text(text: str, collector: _Collector, source: str) -> None:
@@ -755,7 +762,7 @@ def analyze_backup_resilience(data: Any, *, source: str = "") -> ScanResult:
         if source.lower().endswith(".json") or data.lstrip().startswith(("{", "[")):
             try:
                 parsed = _try_parse_json(data)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 errors.append(f"{source or 'input'}: invalid JSON ({exc})")
                 parsed = None
         if isinstance(parsed, dict):

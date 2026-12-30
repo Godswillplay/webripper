@@ -32,6 +32,7 @@ MAX_FILE_BYTES = 2_000_000
 MAX_LINES = 100_000
 MAX_LINE_CHARS = 8192
 MAX_FLATTEN_NODES = 50_000
+MAX_DEPTH = 64
 MAX_FINDINGS = 1000
 MAX_PER_CHECK = 100
 MAX_WALK_DIRS = 5000
@@ -322,7 +323,10 @@ def _norm_key(key: Any) -> str:
 def _is_placeholder(value: Any) -> bool:
     if value is None:
         return True
-    return bool(_PLACEHOLDER_RE.match(str(value).strip()))
+    try:
+        return bool(_PLACEHOLDER_RE.match(str(value).strip()))
+    except (ValueError, RecursionError):
+        return False
 
 
 def _as_bool(value: Any) -> Optional[bool]:
@@ -346,12 +350,15 @@ def _as_float(value: Any) -> Optional[float]:
         return None
     try:
         return float(str(value).strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _redact(secret: Any) -> str:
-    return f"<redacted len={len(str(secret or ''))}>"
+    try:
+        return f"<redacted len={len(str(secret or ''))}>"
+    except (ValueError, RecursionError):
+        return "<redacted>"
 
 
 class _Collector:
@@ -478,7 +485,10 @@ def _evidence(key: str, value: Any) -> str:
     if _norm_key(key) in _SECRET_KEYS or re.search(
             r"(?i)secret|password|passwd|pin", str(key)):
         return f"{key}={_redact(value)}"
-    return f"{key}={value!r}"[:EVIDENCE_CHARS]
+    try:
+        return f"{key}={value!r}"[:EVIDENCE_CHARS]
+    except (ValueError, RecursionError):
+        return f"{key}=<unprintable>"
 
 
 def _check_leaf(key: str, value: Any, collector: _Collector,
@@ -487,7 +497,10 @@ def _check_leaf(key: str, value: Any, collector: _Collector,
     if not nk or isinstance(value, (dict, list)):
         return
     ev = _evidence(key, value)
-    sval = str(value).strip() if value is not None else ""
+    try:
+        sval = str(value).strip() if value is not None else ""
+    except (ValueError, RecursionError):
+        sval = ""
     low = sval.lower()
     bval = _as_bool(value)
 
@@ -590,20 +603,20 @@ def _check_leaf(key: str, value: Any, collector: _Collector,
 
 
 def _walk_dict(obj: Any, collector: _Collector, source: str,
-               state: Dict[str, int]) -> None:
+               state: Dict[str, int], _depth: int = 0) -> None:
     state["nodes"] += 1
-    if state["nodes"] > MAX_FLATTEN_NODES:
+    if state["nodes"] > MAX_FLATTEN_NODES or _depth > MAX_DEPTH:
         collector.truncated = True
         return
     if isinstance(obj, dict):
         for k, v in list(obj.items())[:2000]:
             if isinstance(v, (dict, list)):
-                _walk_dict(v, collector, source, state)
+                _walk_dict(v, collector, source, state, _depth + 1)
             else:
                 _check_leaf(str(k), v, collector, source)
     elif isinstance(obj, list):
         for item in obj[:500]:
-            _walk_dict(item, collector, source, state)
+            _walk_dict(item, collector, source, state, _depth + 1)
 
 
 _KV_RE = re.compile(r"^\s*([A-Za-z][\w.\- ]{0,80}?)\s*[:=]\s*(.+?)\s*$")

@@ -554,13 +554,22 @@ def _correlation_findings(cap: _Capture) -> List[Finding]:
         events.sort()
         worst = 0
         worst_broadcast = 0
-        for i, (ts, _dst, _r) in enumerate(events):
-            window = [e for e in events[i:]
-                      if e[0] - ts <= DEAUTH_FLOOD_WINDOW]
-            worst = max(worst, len(window))
-            worst_broadcast = max(
-                worst_broadcast,
-                sum(1 for e in window if e[1] == "FF:FF:FF:FF:FF:FF"))
+        # Two-pointer sliding window: the naive rescan of events[i:] per
+        # event is quadratic on captures with many deauth frames.
+        j = 0
+        broadcast_in_window = 0
+        for i, (ts, dst, _r) in enumerate(events):
+            if j < i:
+                j = i
+                broadcast_in_window = 0
+            while j < len(events) and events[j][0] - ts <= DEAUTH_FLOOD_WINDOW:
+                if events[j][1] == "FF:FF:FF:FF:FF:FF":
+                    broadcast_in_window += 1
+                j += 1
+            worst = max(worst, j - i)
+            worst_broadcast = max(worst_broadcast, broadcast_in_window)
+            if dst == "FF:FF:FF:FF:FF:FF" and broadcast_in_window:
+                broadcast_in_window -= 1
         if worst >= DEAUTH_FLOOD_COUNT:
             findings.append(_finding(
                 Severity.HIGH, "wifi-pcap-deauth-flood",

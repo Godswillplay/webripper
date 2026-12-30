@@ -312,9 +312,35 @@ def _canonical_header_cookie_issue(f: Any) -> Optional[str]:
             return f"cookie_missing_samesite:{cname}"
         if "broad domain" in title or "domain scope" in title:
             return f"cookie_broad_domain:{cname}"
+        if "samesite=none" in title:
+            return f"cookie_samesite_none:{cname}"
+        if "low-entropy" in title or "low entropy" in title:
+            return f"cookie_low_entropy:{cname}"
+
+    # JWT passive observations repeat per seeded URL for the same token;
+    # collapse per origin + token fingerprint (distinct tokens stay apart).
+    if cat == "jwt":
+        meta = getattr(f, "metadata", None)
+        fp = ""
+        if isinstance(meta, dict):
+            fp = str(meta.get("token_fingerprint", "") or "")
+        if "missing expiry" in title or "no expiry" in title:
+            return f"jwt_missing_expiry:{fp}"
+        if "missing signature" in title:
+            return f"jwt_missing_signature:{fp}"
+        if "alg=none" in title or "alg: none" in title:
+            return f"jwt_alg_none:{fp}"
 
     # Security header & CORS wildcard issues (emitted by headers, cors, zap, etc.)
     if cat in ("headers", "cors", "zap", "tls", "security_headers"):
+        if "cors" in title and "null" in title:
+            return "cors_null_origin"
+        if "cors" in title and "reflect" in title:
+            return "cors_reflects_origin"
+        if "cors" in title and "subdomain" in title:
+            return "cors_trusts_subdomains"
+        if "oversized" in title and "content-security-policy" in title:
+            return "header_oversized_csp"
         is_missing = ("missing" in title) or ("not set" in title) or ("absent" in title)
         if is_missing and ("strict-transport-security" in title or "hsts" in title):
             return "header_missing_hsts"
@@ -679,3 +705,78 @@ def collapse_systemic_scan_results(scan_results: List[Any]) -> int:
         sr.findings = [f for i, f in enumerate(sr.findings) if i not in idxs]
 
     return removed_count
+
+
+# ---------------------------------------------------------------------------
+# BFLA-vs-exposure duplicate removal
+# ---------------------------------------------------------------------------
+
+_EXPOSURE_CATEGORIES = frozenset({
+    "templates", "paths", "api_security", "access", "endpoints",
+})
+_EXPOSURE_TITLE_HINTS = (
+    "metrics", "exposed", "exposure", "unauthenticated", "missing authentication",
+    "openapi", "swagger", "user list", "directory listing",
+)
+
+
+def _origin_path_key(url: str) -> str:
+    parsed = urlparse((url or "").strip())
+    if not parsed.netloc:
+        return ""
+    path = (parsed.path or "/").rstrip("/") or "/"
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path.lower()}"
+
+
+def deduplicate_bfla_exposure_duplicates(scan_results: List[Any]) -> int:
+    """Drop BFLA findings that duplicate an exposure finding on the same URL.
+
+    A bare /metrics (or /users/v1/admin) reachable anonymously is one
+    exposure observation; reporting it again as CRITICAL BFLA inflates
+    severity and double-counts. The exposure finding survives and notes
+    the absorbed duplicate. A BFLA finding with no exposure twin on the
+    same origin+path is untouched.
+    """
+    if not scan_results:
+        return 0
+    exposure_by_key: Dict[str, Any] = {}
+    for sr in scan_results:
+        for f in getattr(sr, "findings", None) or []:
+            cat = str(getattr(f, "category", "") or "").lower()
+            title = str(getattr(f, "title", "") or "").lower()
+            if cat == "bfla" or "bfla" in title or \
+                    "broken function level" in title:
+                continue
+            if cat in _EXPOSURE_CATEGORIES or any(
+                    hint in title for hint in _EXPOSURE_TITLE_HINTS):
+                key = _origin_path_key(str(getattr(f, "url", "") or ""))
+                if key and key not in exposure_by_key:
+                    exposure_by_key[key] = f
+    if not exposure_by_key:
+        return 0
+    removed = 0
+    for sr in scan_results:
+        kept = []
+        for f in getattr(sr, "findings", None) or []:
+            cat = str(getattr(f, "category", "") or "").lower()
+            title = str(getattr(f, "title", "") or "").lower()
+            is_bfla = cat == "bfla" or "broken function level" in title
+            key = _origin_path_key(str(getattr(f, "url", "") or ""))
+            twin = exposure_by_key.get(key) if is_bfla and key else None
+            if twin is not None and twin is not f:
+                removed += 1
+                if isinstance(getattr(twin, "metadata", None), dict):
+                    absorbed = twin.metadata.setdefault(
+                        "also_reported_as", [])
+                    if isinstance(absorbed, list):
+                        absorbed.append({
+                            "category": cat,
+                            "title": str(getattr(f, "title", "") or ""),
+                            "severity": str(getattr(
+                                getattr(f, "severity", None), "value",
+                                getattr(f, "severity", "")) or ""),
+                        })
+                continue
+            kept.append(f)
+        sr.findings = kept
+    return removed

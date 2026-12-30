@@ -6,6 +6,23 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 7 discovery fixes (2026-12-31 varied-target benchmark):
+  cold scans ingest discovered OpenAPI/Swagger specs (bounded common
+  paths + path/template hints, scope-checked, parse-or-ignore) into
+  the endpoint set; JS bundle/lab request extraction covers
+  fetch/axios/XHR/jQuery/Angular-http template literals,
+  concatenation, and JSON/FormData/URLSearchParams bodies with
+  method/params/`content_type` fed to downstream scanners; SQLi
+  gains JSON-body login auth-bypass differential and UNION
+  column-count error oracle with negative controls (scanner stays
+  LIKELY, validator proves); BFLA no longer treats a username
+  segment (`/users/v1/admin`) or bare `/metrics` as CRITICAL and
+  duplicates of exposure findings are absorbed; header/cookie/JWT/
+  CORS noise collapses per origin across seeded URLs and
+  JS-readable CSRF cookies (`csrftoken`/`XSRF-TOKEN`) are exempt
+  from missing-HttpOnly by design. No new flags, modules, or
+  catalog checks.
+
 - Wave 7 dogfood fixes (2026-12-31 self-dogfood): SAST/privacy/
   supply-chain exclude `tests/`/`fixtures/`/`benchmarks/` trees by
   default (`--include-test-fixtures` opts in, tagged `fixture`,

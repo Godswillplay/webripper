@@ -17,7 +17,7 @@ from urllib.parse import urljoin, urlparse
 INPUT_PARAM_SOURCES = frozenset({
     "form", "link_query", "url_query", "url_template", "inferred",
     "captured", "captured_request", "network_capture", "openapi",
-    "fetched", "probe",
+    "fetched", "probe", "js_request",
 })
 
 
@@ -71,6 +71,7 @@ def iter_discovered(recon: Any, target_url: str = "") -> List[Dict[str, Any]]:
                 "link_params": [x for x in (meta.get("link_params") or []) if isinstance(x, dict)],
                 "json_keys": _clean_str_list(meta.get("json_keys")),
                 "allowed_methods": [m.upper() for m in _clean_str_list(meta.get("allowed_methods"))],
+                "content_type": str(meta.get("content_type", "") or "").lower(),
                 "status_code": meta.get("status_code"),
                 "category": category,
             })

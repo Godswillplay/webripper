@@ -659,6 +659,7 @@ class RipperWorker(threading.Thread):
                     from .dedup import (
                         cluster_findings,
                         collapse_systemic_scan_results,
+                        deduplicate_bfla_exposure_duplicates,
                         deduplicate_scan_results,
                         DuplicateRiskScorer,
                     )
@@ -670,6 +671,10 @@ class RipperWorker(threading.Thread):
                     deduplicate_scan_results(recon.scan_results)
                     # Systemic collapse: same header/cookie issue across many URLs -> one finding
                     collapse_systemic_scan_results(recon.scan_results)
+                    # BFLA duplicates of an exposure finding (bare /metrics,
+                    # username segment) are severity inflation, not a
+                    # second finding.
+                    deduplicate_bfla_exposure_duplicates(recon.scan_results)
                     for sr in recon.scan_results:
                         for f in sr.findings:
                             scorer.score_finding(f, tech_stack=recon.technologies)

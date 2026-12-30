@@ -53,6 +53,13 @@ _KNOWN_SQL_ERRORS = [
     "sqlstate[42883]",
     "org.hibernate.exception",
     "system.data.sqlclient.sqlexception",
+    # UNION column-count oracle (strong: only a real UNION parse emits it)
+    "same number of result columns",
+    "same number of columns",
+    "all selects to have the same number",
+    "each union query must have",
+    "different number of columns",
+    "ora-01789",
 ]
 
 # Error signatures that alone are insufficient to confirm SQLi without a boolean differential
@@ -202,6 +209,117 @@ class SQLiValidator(BaseValidator):
             return finding
 
         # -------------------------------------------------------------------
+        # 1b. Auth-bypass differential + scanner-payload replay, each with
+        #     a negative control. JSON/form login SQLi rarely shows a
+        #     boolean length delta (denied vs denied), but a
+        #     comment-terminated OR probe that returns an auth success
+        #     while the false-condition control stays denied is proof.
+        # -------------------------------------------------------------------
+        denial_markers = ("invalid credentials", "invalid username",
+                          "login failed", "authentication failed",
+                          "unauthorized", "access denied")
+
+        def _denied(resp: HTTPResponse) -> bool:
+            return resp.status in (401, 403) or any(
+                mk in (resp.body or "").lower() for mk in denial_markers)
+
+        def _auth_success(resp: HTTPResponse) -> bool:
+            return (
+                resp.status in (200, 201)
+                and not _denied(resp)
+                and bool(re.search(
+                    r'"(?:token|access_token|session|auth)"\s*:'
+                    r'|logged.?in|welcome|dashboard',
+                    resp.body or "", re.IGNORECASE))
+            )
+
+        if _denied(baseline):
+            true_payload = str(meta.get("payload_true") or "' OR 1=1--")
+            false_payload = str(meta.get("payload_false") or "' OR 1=2--")
+            for tp, fp in ((true_payload, false_payload),
+                           ("' OR '1'='1'--", "' OR '1'='2'--")):
+                t_url, t_resp = _send_probe(tp)
+                if t_resp.error or not _auth_success(t_resp):
+                    continue
+                f_url, f_resp = _send_probe(fp)
+                if f_resp.error or not _denied(f_resp):
+                    continue  # control also succeeds: not proof
+                self.package_proof(
+                    finding=finding,
+                    request_info={
+                        "method": req_method,
+                        "url": t_url,
+                        "parameter": param,
+                        "payload_true": tp,
+                        "payload_false": fp,
+                        "content_type": content_type or "query",
+                        "verification_type": "auth_bypass_differential",
+                    },
+                    response_info={
+                        "status_baseline": baseline.status,
+                        "status_true": t_resp.status,
+                        "status_false": f_resp.status,
+                        "hash_true": t_resp.body_hash,
+                        "hash_false": f_resp.body_hash,
+                    },
+                    observed_delta=(
+                        f"Auth-bypass differential confirmed: baseline denied "
+                        f"(HTTP {baseline.status}), TRUE probe {tp!r} returned "
+                        f"auth success (HTTP {t_resp.status}), FALSE control "
+                        f"{fp!r} stayed denied (HTTP {f_resp.status})."
+                    ),
+                )
+                return finding
+
+        # Replay the scanner's own payload: a strong SQL error absent in
+        # both baseline and an escaped-quote negative control is proof.
+        if injected_payload:
+            p_url, p_resp = _send_probe(injected_payload)
+            if not p_resp.error:
+                delta = self.compare_responses(
+                    baseline, p_resp, signatures=_KNOWN_SQL_ERRORS)
+                strong = [sig for sig in delta.signatures_found
+                          if sig.lower() not in _REQUIRE_BOOLEAN_DIFF_ERRORS]
+                if strong:
+                    _c_url, c_resp = _send_probe(f"{orig_val}''")
+                    c_delta = self.compare_responses(
+                        baseline, c_resp, signatures=_KNOWN_SQL_ERRORS)
+                    if not c_delta.signatures_found:
+                        matched = strong[0]
+                        vm = re.search(re.escape(matched), p_resp.body,
+                                       re.IGNORECASE)
+                        verbatim = vm.group(0) if vm else matched
+                        snippet = p_resp.body[:500]
+                        if vm:
+                            snippet = p_resp.body[
+                                max(0, vm.start() - 200):vm.end() + 200]
+                        self.package_proof(
+                            finding=finding,
+                            request_info={
+                                "method": req_method,
+                                "url": p_url,
+                                "parameter": param,
+                                "payload": injected_payload,
+                                "content_type": content_type or "query",
+                                "verification_type": "payload_error_replay",
+                            },
+                            response_info={
+                                "status": p_resp.status,
+                                "body_hash": p_resp.body_hash,
+                                "body_snippet": snippet,
+                                "matched_error": verbatim,
+                                "control_status": c_resp.status,
+                            },
+                            observed_delta=(
+                                f"Scanner payload replay elicited SQL error "
+                                f"'{verbatim}' absent in baseline and in the "
+                                f"escaped-quote negative control."
+                            ),
+                            evidence_quote=verbatim if verbatim in snippet else None,
+                        )
+                        return finding
+
+        # -------------------------------------------------------------------
         # 2. Boolean & Arithmetic Differential Probe (TRUE vs FALSE condition)
         # -------------------------------------------------------------------
         bool_pairs: List[Tuple[str, str]] = [
@@ -283,6 +401,9 @@ class SQLiValidator(BaseValidator):
                 f'{orig_val}"',
                 f"{orig_val}'\"",
                 f"{orig_val}'))",
+                "' UNION SELECT NULL--",
+                "' UNION SELECT NULL,NULL--",
+                "' UNION SELECT NULL,NULL,NULL--",
             ]
             for ep in error_probes:
                 probe_url, probe_resp = _send_probe(ep)

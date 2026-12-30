@@ -95,6 +95,44 @@ _ADMIN_ROUTE_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+# A privileged-sounding segment alone is not a privileged function:
+# /users/v1/admin is the user record whose username is "admin", and a
+# bare /metrics is an exposure observation owned by the template/path
+# lanes. Treating either as CRITICAL BFLA inflates severity and
+# duplicates the real exposure finding.
+_USER_COLLECTION_SEGMENTS = frozenset({
+    "user", "users", "account", "accounts", "member", "members",
+    "profile", "profiles", "customer", "customers",
+})
+_EXPOSURE_ONLY_SEGMENTS = frozenset({
+    "metrics", "health", "healthz", "status", "prometheus",
+})
+_STRONG_ADMIN_SEGMENTS = frozenset({
+    "management", "internal", "system", "staff", "operator", "superuser",
+    "console", "impersonate", "backoffice", "moderator", "actuator",
+    "roles", "permissions",
+})
+
+
+def _bfla_segment_only_reason(path: str) -> str:
+    """Return why a path's admin/metrics segment is not a function, or ''."""
+    segments = [seg.lower() for seg in (path or "").split("/") if seg]
+    if not segments:
+        return ""
+    # Username/identity segment: .../users[/vN]/admin as the final segment
+    # with no stronger admin function segment elsewhere in the path.
+    if segments[-1] == "admin" and not (set(segments[:-1]) & _STRONG_ADMIN_SEGMENTS):
+        prior = [seg for seg in segments[:-1]
+                 if not re.fullmatch(r"v\d+", seg)]
+        if prior and prior[-1] in _USER_COLLECTION_SEGMENTS:
+            return "username_segment"
+    # Bare exposure endpoint: /metrics, /api/metrics, /actuator/metrics
+    # without an admin-function segment (backoffice/metrics stays BFLA).
+    if segments[-1] in _EXPOSURE_ONLY_SEGMENTS and not (
+            set(segments[:-1]) & (_STRONG_ADMIN_SEGMENTS | {"admin"})):
+        return "exposure_segment"
+    return ""
+
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
@@ -479,6 +517,8 @@ def extract_admin_route_candidates(captured_requests_or_urls: List[Any]) -> List
         path = parsed.path.lower()
 
         is_admin = bool(_ADMIN_ROUTE_PATTERNS.search(path) or "/admin/" in path or path.endswith("/admin"))
+        if is_admin and _bfla_segment_only_reason(path):
+            is_admin = False
         if is_admin:
             dedup_key = f"{method}:{parsed.netloc}{parsed.path}"
             if dedup_key not in seen:
@@ -860,6 +900,7 @@ def evaluate_bfla_response(
     resp_b: ReplayResponse,
     resp_anon: ReplayResponse,
     has_identity_b: bool = True,
+    url: str = "",
 ) -> Tuple[bool, str, Confidence, Severity]:
     """
     Evaluate administrative endpoint responses across Identity A (Admin),
@@ -874,16 +915,25 @@ def evaluate_bfla_response(
     if is_login_or_error_response(resp_a, ct_a):
         return False, "BASELINE_ADMIN_DENIAL_OR_ERROR", Confidence.INFO, Severity.INFO
 
+    # Segment-only paths (username "admin", bare /metrics) cap at
+    # MEDIUM/LIKELY: the observation is exposure/enumeration, not proof
+    # of a broken function-level authorization boundary.
+    segment_only = _bfla_segment_only_reason(urlparse(url).path if url else "")
+
     # 2. Check Anonymous access to admin endpoint
     if not resp_anon.error and resp_anon.status == 200 and not is_login_or_error_response(resp_anon, ct_a):
         sim_anon = compute_body_similarity(resp_a.body, resp_anon.body)
         if sim_anon >= 0.70:
+            if segment_only:
+                return True, f"BFLA_SEGMENT_ONLY_{segment_only.upper()}", Confidence.LIKELY, Severity.MEDIUM
             return True, "BFLA_UNAUTHENTICATED_ADMIN_ACCESS", Confidence.VERIFIED, Severity.CRITICAL
 
     # 3. Check Standard User (Identity B) access to admin endpoint
     if has_identity_b and not resp_b.error and resp_b.status == 200 and not is_login_or_error_response(resp_b, ct_a):
         sim_b = compute_body_similarity(resp_a.body, resp_b.body)
         if sim_b >= 0.70:
+            if segment_only:
+                return True, f"BFLA_SEGMENT_ONLY_{segment_only.upper()}", Confidence.LIKELY, Severity.MEDIUM
             return True, "BFLA_ADMIN_ACCESS_BY_STANDARD_USER", Confidence.VERIFIED, Severity.HIGH
         elif sim_b >= 0.50:
             return True, "BFLA_ADMIN_ACCESS_SUSPECTED", Confidence.LIKELY, Severity.MEDIUM
@@ -1446,6 +1496,7 @@ class BOLAScanner(BaseScanner):
             resp_b=resp_b,
             resp_anon=resp_anon,
             has_identity_b=has_id_b,
+            url=url,
         )
 
         if not is_vuln:

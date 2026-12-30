@@ -227,7 +227,27 @@ _INFERRED_PARAM_RULES: Tuple[Tuple[frozenset, Tuple[str, ...]], ...] = (
     (frozenset({"fetch", "proxy", "redirect", "callback"}), ("url",)),
     (frozenset({"search"}), ("q",)),
     (frozenset({"item", "items", "product", "products"}), ("id",)),
+    (frozenset({"login", "signin"}), ("username", "password")),
 )
+
+# Bounded OpenAPI/Swagger spec discovery (cold scans of API targets whose
+# root page links nothing): common spec locations probed same-origin, plus
+# spec URLs already surfaced by path/template findings. A response only
+# counts when it actually parses as a spec, so SPA soft-404 shells and
+# login bounces contribute nothing.
+_SPEC_COMMON_PATHS: Tuple[str, ...] = (
+    "/openapi.json", "/swagger.json", "/v3/api-docs", "/api/openapi.json",
+    "/api/swagger.json", "/swagger/v1/swagger.json", "/openapi.yaml",
+    "/openapi.yml", "/swagger.yaml", "/api-docs", "/api/docs/openapi.json",
+    "/.well-known/openapi.json",
+)
+_SPEC_PATH_HINT = re.compile(
+    r"(?:openapi|swagger|api-docs)(?:\.(?:json|ya?ml))?$|/v3/api-docs$",
+    re.IGNORECASE,
+)
+_MAX_SPEC_URLS = 16
+_MAX_SPEC_BYTES = 1_048_576
+_MAX_SPEC_ENDPOINTS = 200
 
 _RE_SEGMENT_SPLIT = re.compile(r"[/_\-]+")
 _RE_VALID_PARAM_KEY = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_\-.]{0,63}$")
@@ -646,8 +666,23 @@ def _resolve_local_ref(doc: Dict[str, Any], ref: str) -> Any:
     return node
 
 
-def _extract_openapi_endpoints_from_doc(doc: Dict[str, Any], target_netloc: str = "") -> List[Tuple[str, str, List[str]]]:
-    """Extract (path, method, params) tuples from a parsed OpenAPI 3.x / Swagger 2.x dict."""
+def _spec_path_ok(path: str) -> bool:
+    """Reject spec paths that escape the target origin or are not plain paths."""
+    if not path or not path.startswith("/") or path.startswith("//"):
+        return False
+    if any(ch in path for ch in ("\\", " ", "\t", "\n", "\r")) or "://" in path:
+        return False
+    return ".." not in path.split("/")
+
+
+def _extract_openapi_endpoints_from_doc(doc: Dict[str, Any], target_netloc: str = "") -> List[Tuple[str, str, List[str], str]]:
+    """Extract (path, method, params, content_type) from an OpenAPI 3.x / Swagger 2.x dict.
+
+    content_type is "json"/"form" when the operation declares a request
+    body media type, "query" for bodyless operations, "" when unknown --
+    downstream scanners must replay JSON-body operations as JSON, not
+    form data (a form-encoded login probe never reaches a JSON handler).
+    """
     if not isinstance(doc, dict):
         return []
     is_openapi = isinstance(doc.get("openapi"), str)
@@ -696,9 +731,12 @@ def _extract_openapi_endpoints_from_doc(doc: Dict[str, Any], target_netloc: str 
                     names.extend(_collect_schema_props(entry, depth + 1, refs))
         return names
 
-    results: List[Tuple[str, str, List[str]]] = []
+    # Swagger 2.x top-level consumes applies to body operations.
+    doc_consumes = [str(c).lower() for c in (doc.get("consumes") or [])
+                    if isinstance(c, str)] if is_swagger else []
+    results: List[Tuple[str, str, List[str], str]] = []
     for raw_path, path_item in paths.items():
-        if not isinstance(raw_path, str) or not raw_path.startswith("/") or not isinstance(path_item, dict):
+        if not isinstance(raw_path, str) or not _spec_path_ok(raw_path) or not isinstance(path_item, dict):
             continue
         full_path = f"{base_prefix}{raw_path}" if base_prefix and not raw_path.startswith(base_prefix + "/") and raw_path != base_prefix else raw_path
         path_params = path_item.get("parameters") if isinstance(path_item.get("parameters"), list) else []
@@ -723,22 +761,39 @@ def _extract_openapi_endpoints_from_doc(doc: Dict[str, Any], target_netloc: str 
                     for sp_name in _collect_schema_props(p["schema"]):
                         if sp_name not in param_names:
                             param_names.append(sp_name)
+            media_types: List[str] = []
             req_body = op.get("requestBody")
             if isinstance(req_body, dict):
                 if isinstance(req_body.get("$ref"), str):
                     req_body = _resolve_local_ref(doc, req_body["$ref"])
                 content = req_body.get("content") if isinstance(req_body, dict) else None
                 if isinstance(content, dict):
+                    media_types = [str(mt).lower() for mt in content.keys()]
                     for media_obj in content.values():
                         if isinstance(media_obj, dict) and isinstance(media_obj.get("schema"), dict):
                             for sp_name in _collect_schema_props(media_obj["schema"]):
                                 if sp_name not in param_names:
                                     param_names.append(sp_name)
-            results.append((full_path, m.upper(), param_names))
+            if not media_types and isinstance(op.get("consumes"), list):
+                media_types = [str(c).lower() for c in op["consumes"]
+                               if isinstance(c, str)]
+            if not media_types:
+                media_types = list(doc_consumes)
+            if any("json" in mt for mt in media_types):
+                ctype = "json"
+            elif any("form" in mt or "multipart" in mt for mt in media_types):
+                ctype = "form"
+            elif media_types:
+                ctype = ""
+            elif m.upper() in ("GET", "HEAD", "DELETE"):
+                ctype = "query"
+            else:
+                ctype = ""
+            results.append((full_path, m.upper(), param_names, ctype))
     return results
 
 
-def _extract_openapi_endpoints_from_yaml(raw: str, target_netloc: str = "") -> List[Tuple[str, str, List[str]]]:
+def _extract_openapi_endpoints_from_yaml(raw: str, target_netloc: str = "") -> List[Tuple[str, str, List[str], str]]:
     """Minimal stdlib-only YAML OpenAPI/Swagger path extractor (no external PyYAML dependency)."""
     if not re.search(r"^(?:openapi|swagger)\s*:", raw, re.MULTILINE | re.IGNORECASE):
         return []
@@ -762,7 +817,7 @@ def _extract_openapi_endpoints_from_yaml(raw: str, target_netloc: str = "") -> L
     if base_prefix == "/":
         base_prefix = ""
 
-    results: List[Tuple[str, str, List[str]]] = []
+    results: List[Tuple[str, str, List[str], str]] = []
     in_paths = False
     paths_indent = 0
     current_path = ""
@@ -773,8 +828,9 @@ def _extract_openapi_endpoints_from_yaml(raw: str, target_netloc: str = "") -> L
 
     def _flush() -> None:
         nonlocal current_method, current_params
-        if current_path and current_method:
-            results.append((current_path, current_method, list(current_params)))
+        if current_path and current_method and _spec_path_ok(current_path):
+            ctype = "query" if current_method in ("GET", "HEAD", "DELETE") else ""
+            results.append((current_path, current_method, list(current_params), ctype))
         current_method = ""
         current_params = []
 
@@ -817,6 +873,404 @@ def _extract_openapi_endpoints_from_yaml(raw: str, target_netloc: str = "") -> L
 
     _flush()
     return results
+
+
+
+# ---------------------------------------------------------------------------
+# JS-constructed request extraction (fetch/axios/XHR/jQuery/Angular http)
+#
+# Bundles and lab pages build requests in code: template literals,
+# string concatenation, JSON.stringify bodies, FormData appends,
+# URLSearchParams. Plain string-literal extraction misses the method,
+# the parameter names, and the body encoding -- exactly what downstream
+# scanners need to replay the request. This parser is deliberately
+# bounded (call-site count, object keys, block size) and never executes JS.
+# ---------------------------------------------------------------------------
+
+_JS_CALL_START = re.compile(
+    r"(?P<callee>\$\s*\.\s*(?:ajax|getJSON|get|post)"
+    r"|jQuery\s*\.\s*(?:ajax|getJSON|get|post)"
+    r"|(?:this\s*\.\s*)?(?:http|api|client|request)\s*\.\s*(?:get|post|put|patch|delete|head|options)"
+    r"|axios\s*\.\s*(?:get|post|put|patch|delete|head|options|request)"
+    r"|fetch|axios)"
+    r"\s*(?:<[^<>()]{0,80}>)?\s*\(",
+    re.IGNORECASE,
+)
+_JS_XHR_OPEN = re.compile(r"\.\s*open\s*\(", re.IGNORECASE)
+_JS_IDENT = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*$")
+_JS_RESERVED_KEYS = frozenset({
+    "method", "headers", "body", "data", "url", "params", "contenttype",
+    "datatype", "type", "cache", "async", "credentials", "mode", "signal",
+    "redirect", "referrer", "integrity", "keepalive",
+})
+
+
+def _js_balanced(content: str, start: int, limit: int = 8192) -> Tuple[str, int]:
+    """Return (inner_text, end_index) for the bracket at content[start]."""
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    open_ch = content[start]
+    close_ch = pairs.get(open_ch, ")")
+    depth = 0
+    in_str = ""
+    escaped = False
+    end = min(len(content), start + limit)
+    pos = start
+    while pos < end:
+        ch = content[pos]
+        if escaped:
+            escaped = False
+        elif in_str:
+            if ch == "\\":
+                escaped = True
+            elif in_str == "`" and ch == "$" and pos + 1 < end and content[pos + 1] == "{":
+                # Template interpolation: consume balanced ${...}
+                _inner, pos = _js_balanced(content, pos + 1, limit)
+                continue
+            elif ch == in_str:
+                in_str = ""
+        else:
+            if ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return content[start + 1:pos], pos
+            elif ch in pairs and ch != open_ch:
+                _inner, pos = _js_balanced(content, pos, limit)
+                continue
+        pos += 1
+    return content[start + 1:end], end
+
+
+def _js_split_top(expr: str, sep: str = ",") -> List[str]:
+    """Split an expression on top-level separators (string/bracket aware)."""
+    parts: List[str] = []
+    depth = 0
+    in_str = ""
+    escaped = False
+    cur: List[str] = []
+    for i, ch in enumerate(expr):
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if in_str:
+            cur.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = ""
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+            cur.append(ch)
+        elif ch in "({[":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")}]":
+            depth -= 1
+            cur.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur or expr.strip():
+        parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _js_object_entries(block: str) -> List[Tuple[str, str]]:
+    """Top-level (key, value_expr) entries of a JS object literal body."""
+    entries: List[Tuple[str, str]] = []
+    for part in _js_split_top(block):
+        m = re.match(
+            r"""^\s*(?:['"]([A-Za-z_][A-Za-z0-9_\-.]*)['"]|([A-Za-z_$][A-Za-z0-9_$]*))\s*:\s*(.*)$""",
+            part, re.DOTALL,
+        )
+        if m:
+            entries.append((m.group(1) or m.group(2), m.group(3).strip()))
+            continue
+        m2 = re.match(r"^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*$", part)
+        if m2:  # shorthand {username, password}
+            entries.append((m2.group(1), m2.group(1)))
+    return entries[:40]
+
+
+def _js_param_keys(block: str) -> List[str]:
+    keys: List[str] = []
+    for key, _val in _js_object_entries(block):
+        if _RE_VALID_PARAM_KEY.match(key) and key.lower() not in _JS_RESERVED_KEYS \
+                and key not in keys:
+            keys.append(key)
+    return keys[:25]
+
+
+def _js_placeholder(expr: str) -> str:
+    """Map a JS value expression to a {name} path placeholder."""
+    expr = expr.strip()
+    m = re.match(r"encodeURIComponent\s*\(\s*(.+?)\s*\)$", expr, re.DOTALL)
+    if m:
+        expr = m.group(1).strip()
+    m = re.match(r"String\s*\(\s*(.+?)\s*\)$", expr, re.DOTALL)
+    if m:
+        expr = m.group(1).strip()
+    if _JS_IDENT.match(expr):
+        return "{" + expr.split(".")[-1].strip() + "}"
+    return "{id}"
+
+
+def _js_url_from_expr(expr: str) -> str:
+    """Resolve a JS URL expression (literal/template/concat) to a path.
+
+    ``fetch(`/rest/basket/${id}`)`` -> ``/rest/basket/{id}``;
+    ``'/search?q=' + term`` -> ``/search?q={term}``;
+    ``${apiBase}/api/login`` -> ``/api/login`` (leading base variable).
+    Returns "" when the expression is not recognizably a URL path.
+    """
+    expr = (expr or "").strip()
+    if not expr:
+        return ""
+    parts = _js_split_top(expr, "+")
+    out: List[str] = []
+    for part in parts:
+        part = part.strip()
+        if len(part) >= 2 and part[0] in ("'", '"') and part[-1] == part[0]:
+            out.append(part[1:-1])
+        elif len(part) >= 2 and part[0] == "`" and part[-1] == "`":
+            inner = part[1:-1]
+            inner = re.sub(
+                r"\$\{([^{}]+)\}",
+                lambda m: _js_placeholder(m.group(1)),
+                inner,
+            )
+            if "${" in inner:
+                return ""
+            out.append(inner)
+        elif re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*toString\s*\(\s*\)$", part):
+            out.append("{params}")
+        elif _JS_IDENT.match(part) or re.match(
+                r"encodeURIComponent\s*\(.+\)$", part, re.DOTALL):
+            out.append(_js_placeholder(part))
+        else:
+            return ""
+    url = "".join(out)
+    # Leading base-url variable: {apiBase}/api/login -> /api/login
+    m = re.match(r"^\{[A-Za-z_$][A-Za-z0-9_$]*\}(/.*)$", url, re.DOTALL)
+    if m:
+        url = m.group(1)
+    if url.startswith("{"):
+        return ""
+    return url
+
+
+def _js_body_params(
+    expr: str,
+    formdata_vars: Dict[str, List[str]],
+    urlparams_vars: Dict[str, List[str]],
+) -> Tuple[List[str], str]:
+    """(param names, content_type) from a JS request-body expression."""
+    expr = (expr or "").strip()
+    if not expr:
+        return [], ""
+    m = re.match(r"JSON\s*\.\s*stringify\s*\(", expr)
+    if m:
+        inner, _ = _js_balanced(expr, expr.index("(", m.start()))
+        inner = inner.strip()
+        if inner.startswith("{"):
+            block, _ = _js_balanced(inner, 0)
+            return _js_param_keys(block), "json"
+        return [], "json"
+    if expr.startswith("{"):
+        block, _ = _js_balanced(expr, 0)
+        return _js_param_keys(block), "json"
+    m = re.match(r"new\s+FormData\s*\(", expr)
+    if m:
+        return [], "form"
+    m = re.match(r"new\s+URLSearchParams\s*\(", expr)
+    if m:
+        inner, _ = _js_balanced(expr, expr.index("(", m.start()))
+        inner = inner.strip()
+        if inner.startswith("{"):
+            block, _ = _js_balanced(inner, 0)
+            return _js_param_keys(block), "form"
+        return [], "form"
+    if _JS_IDENT.match(expr):
+        name = expr.split(".")[-1].strip()
+        if name in formdata_vars:
+            return list(formdata_vars[name]), "form"
+        if name in urlparams_vars:
+            return list(urlparams_vars[name]), "form"
+    return [], ""
+
+
+def extract_js_requests(content: str) -> List[Dict[str, Any]]:
+    """Extract JS-constructed requests: [{url, method, params, content_type}].
+
+    Covers fetch/axios/Angular-http/jQuery call sites and XHR open+send,
+    with template-literal/concatenated URLs and JSON/FormData/
+    URLSearchParams bodies. Bounded; static analysis only.
+    """
+    if not content:
+        return []
+    formdata_vars: Dict[str, List[str]] = {}
+    for m in re.finditer(
+            r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*append\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_\-.]*)['\"]",
+            content):
+        formdata_vars.setdefault(m.group(1), [])
+        if m.group(2) not in formdata_vars[m.group(1)]:
+            formdata_vars[m.group(1)].append(m.group(2))
+    urlparams_vars: Dict[str, List[str]] = {}
+    for m in re.finditer(
+            r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*new\s+URLSearchParams\s*\(", content):
+        inner, _ = _js_balanced(content, content.index("(", m.start()))
+        inner = inner.strip()
+        if inner.startswith("{"):
+            block, _ = _js_balanced(inner, 0)
+            urlparams_vars[m.group(1)] = _js_param_keys(block)
+
+    results: List[Dict[str, Any]] = []
+
+    def _emit(url_expr: str, method: str, params: List[str], ctype: str) -> None:
+        url = _js_url_from_expr(url_expr)
+        if url.endswith("?{params}") or url.endswith("&{params}"):
+            url = ""  # params ride in a URLSearchParams variable; resolve below
+        if not url:
+            # '/lab/list?' + params.toString() -- params ride in the var
+            m = re.search(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*toString\s*\(",
+                          url_expr)
+            if m and m.group(1) in urlparams_vars:
+                url = _js_url_from_expr(
+                    re.sub(r"\+\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\.\s*toString\s*\(\s*\)\s*$",
+                           "", url_expr.strip()))
+                params = list(urlparams_vars[m.group(1)]) + [
+                    p for p in params if p not in urlparams_vars[m.group(1)]]
+                ctype = ctype or "query"
+            if not url:
+                return
+        results.append({
+            "url": url, "method": (method or "GET").upper(),
+            "params": list(params)[:25], "content_type": ctype,
+        })
+
+    for m in list(_JS_CALL_START.finditer(content))[:400]:
+        callee = re.sub(r"\s+", "", m.group("callee")).lower()
+        open_idx = m.end() - 1
+        args_text, _end = _js_balanced(content, open_idx)
+        args = _js_split_top(args_text)
+        if not args:
+            continue
+        verb_m = re.search(r"\.(get|post|put|patch|delete|head|options)$", callee)
+        method = verb_m.group(1).upper() if verb_m else "GET"
+        params: List[str] = []
+        ctype = ""
+
+        if callee.endswith(".ajax"):
+            # $.ajax({url, method/type, data, contentType})
+            if not args[0].startswith("{"):
+                continue
+            block, _ = _js_balanced(args[0], 0)
+            entries = dict(_js_object_entries(block))
+            url_expr = entries.get("url", "")
+            raw_method = entries.get("method") or entries.get("type") or ""
+            mm = re.search(r"['\"](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]",
+                           raw_method, re.IGNORECASE)
+            if mm:
+                method = mm.group(1).upper()
+            if "data" in entries:
+                params, ctype = _js_body_params(
+                    entries["data"], formdata_vars, urlparams_vars)
+                if ctype == "json":
+                    ctype = "form"  # jQuery serializes objects urlencoded
+            ct_val = entries.get("contentType", "")
+            if "json" in ct_val.lower():
+                ctype = "json"
+            _emit(url_expr, method, params, ctype or ("query" if method == "GET" else "form"))
+            continue
+
+        url_expr = args[0]
+        second = args[1] if len(args) > 1 else ""
+        if callee in ("fetch", "axios") or callee.endswith(".request"):
+            if second.startswith("{"):
+                block, _ = _js_balanced(second, 0)
+                entries = dict(_js_object_entries(block))
+                raw_method = entries.get("method", "")
+                mm = re.search(
+                    r"['\"](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]",
+                    raw_method, re.IGNORECASE)
+                if mm:
+                    method = mm.group(1).upper()
+                if "body" in entries:
+                    params, ctype = _js_body_params(
+                        entries["body"], formdata_vars, urlparams_vars)
+                if "data" in entries and not params:
+                    params, ctype = _js_body_params(
+                        entries["data"], formdata_vars, urlparams_vars)
+                if "params" in entries:
+                    p_params, _ = _js_body_params(
+                        entries["params"], formdata_vars, urlparams_vars)
+                    params = p_params + [p for p in params if p not in p_params]
+                    ctype = ctype or "query"
+                headers_expr = entries.get("headers", "")
+                if "application/json" in headers_expr.lower() and params:
+                    ctype = "json"
+                if "url" in entries and not _js_url_from_expr(url_expr):
+                    url_expr = entries["url"]
+            elif second:
+                params, ctype = _js_body_params(
+                    second, formdata_vars, urlparams_vars)
+        elif callee.endswith((".getjson", ".get")):
+            method = "GET"
+            if second.startswith("{"):
+                block, _ = _js_balanced(second, 0)
+                params = _js_param_keys(block)
+            ctype = "query"
+        elif callee.endswith(".post") and callee.startswith(("$", "jquery")):
+            method = "POST"
+            params, ctype = _js_body_params(second, formdata_vars, urlparams_vars)
+            ctype = "form" if ctype == "json" else (ctype or "form")
+        else:
+            # axios.post(url, {...}) / http.post(url, {...}) / api.get(url, {params})
+            if second.startswith("{"):
+                block, _ = _js_balanced(second, 0)
+                entries = dict(_js_object_entries(block))
+                if method == "GET" and "params" in entries:
+                    params, _ = _js_body_params(
+                        entries["params"], formdata_vars, urlparams_vars)
+                    ctype = "query"
+                elif method != "GET":
+                    params = _js_param_keys(block)
+                    ctype = "json"
+            elif second:
+                params, ctype = _js_body_params(
+                    second, formdata_vars, urlparams_vars)
+        if method == "GET" and not ctype:
+            ctype = "query"
+        _emit(url_expr, method, params, ctype)
+
+    # XHR: open(method, url) ... send(body)
+    for m in list(_JS_XHR_OPEN.finditer(content))[:100]:
+        args_text, end = _js_balanced(content, m.end() - 1)
+        args = _js_split_top(args_text)
+        if len(args) < 2:
+            continue
+        mm = re.search(r"['\"](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]",
+                       args[0], re.IGNORECASE)
+        if not mm:
+            continue
+        method = mm.group(1).upper()
+        params, ctype = [], ("query" if method == "GET" else "")
+        send_m = re.search(r"\.\s*send\s*\(", content[end:end + 1200])
+        if send_m:
+            s_args, _ = _js_balanced(content, end + send_m.end() - 1)
+            if s_args.strip():
+                params, ctype = _js_body_params(
+                    s_args.strip(), formdata_vars, urlparams_vars)
+        _emit(args[1], method, params, ctype)
+
+    return results[:400]
 
 
 # ---------------------------------------------------------------------------
@@ -1055,8 +1509,7 @@ class EndpointScanner(BaseScanner):
             if not path:
                 continue
             if path.startswith(("http://", "https://")):
-                parsed_u = urlparse(path)
-                if any(tp in parsed_u.netloc.lower() for tp in _THIRD_PARTY_DOMAINS):
+                if not self._is_in_scope_url(path):
                     continue
                 record_fn(path, source, method="GET", full_url=path)
             else:
@@ -1067,8 +1520,7 @@ class EndpointScanner(BaseScanner):
             path = self._normalize_network_url(path_raw)
             if path:
                 if path.startswith(("http://", "https://")):
-                    parsed_u = urlparse(path)
-                    if any(tp in parsed_u.netloc.lower() for tp in _THIRD_PARTY_DOMAINS):
+                    if not self._is_in_scope_url(path):
                         continue
                     record_fn(path, source, method=method, full_url=path)
                 else:
@@ -1077,10 +1529,7 @@ class EndpointScanner(BaseScanner):
         # Extract full API URLs
         for m in _RE_FULL_API_URL.finditer(content):
             url = m.group(1).strip()
-            if url:
-                parsed_u = urlparse(url)
-                if any(tp in parsed_u.netloc.lower() for tp in _THIRD_PARTY_DOMAINS):
-                    continue
+            if url and self._is_in_scope_url(url):
                 record_fn(url, source, full_url=url)
 
         # Extract GraphQL operations
@@ -1124,6 +1573,45 @@ class EndpointScanner(BaseScanner):
             path = m.group(1).strip()
             if _looks_like_route_path(path):
                 record_fn(path, source)
+
+        # JS-constructed requests: method + parameter names + body encoding
+        # from fetch/axios/XHR/jQuery/Angular-http call sites (template
+        # literals, concatenation, JSON.stringify/FormData/URLSearchParams).
+        for req in extract_js_requests(content):
+            raw_url = req["url"]
+            if raw_url.startswith(("http://", "https://")):
+                if not self._is_in_scope_url(raw_url):
+                    continue
+                parsed_r = urlparse(raw_url)
+                path_key = parsed_r.path or "/"
+                if parsed_r.query and "{" not in parsed_r.query:
+                    path_key = f"{path_key}?{parsed_r.query}"
+                full_url: Optional[str] = raw_url
+            else:
+                path_key = self._normalize_network_url(raw_url)
+                full_url = None
+                if not path_key:
+                    continue
+            params = list(req["params"])
+            # Placeholder query values (?q={term}) become named params on
+            # the bare path so scanners fuzz q, not a literal "{term}".
+            if "?" in path_key:
+                base_path, _, query = path_key.partition("?")
+                if "{" in query:
+                    for qname in parse_qs(query, keep_blank_values=True):
+                        if qname and qname not in params:
+                            params.append(qname)
+                    path_key = base_path
+                    full_url = None
+            record_fn(
+                path_key,
+                source,
+                method=req["method"],
+                full_url=full_url,
+                params=params or None,
+                param_source="js_request" if params else "",
+                content_type=req["content_type"],
+            )
 
     def _extract_from_html_content(
         self,
@@ -1469,6 +1957,133 @@ class EndpointScanner(BaseScanner):
             emitted.append(f)
         return emitted
 
+    def _spec_candidate_urls(self) -> List[str]:
+        """Bounded, scope-checked spec URLs: recon hints first, then common paths."""
+        target = getattr(self._settings, "url", "") or ""
+        parsed_t = urlparse(target)
+        if parsed_t.scheme.lower() not in ("http", "https") or not parsed_t.netloc:
+            return []
+        candidates: List[str] = []
+        seen: Set[str] = set()
+
+        def _add(raw: str) -> None:
+            if not raw or len(candidates) >= _MAX_SPEC_URLS:
+                return
+            full = urljoin(target, raw) if raw.startswith("/") else raw
+            if not full.startswith(("http://", "https://")):
+                return
+            if not self._is_in_scope_url(full):
+                return
+            norm = full.split("#", 1)[0]
+            if norm not in seen:
+                seen.add(norm)
+                candidates.append(norm)
+
+        # Specs already surfaced by path/template/endpoint findings.
+        recon = getattr(self, "_recon", None)
+        if recon is not None and hasattr(recon, "scan_results"):
+            for sr in recon.scan_results or []:
+                for f in getattr(sr, "findings", []) or []:
+                    if getattr(f, "category", "") not in (
+                            "paths", "templates", "endpoints"):
+                        continue
+                    meta = f.metadata if isinstance(
+                        getattr(f, "metadata", None), dict) else {}
+                    for cand in (getattr(f, "url", "") or "",
+                                 str(meta.get("full_url", "") or ""),
+                                 getattr(f, "title", "") or ""):
+                        if cand and _SPEC_PATH_HINT.search(
+                                urlparse(cand).path or cand):
+                            _add(cand)
+        # Common spec locations, including under a target subpath prefix.
+        prefix = (parsed_t.path or "").rstrip("/")
+        for spec_path in _SPEC_COMMON_PATHS:
+            _add(spec_path)
+        if prefix and prefix != "/":
+            for spec_path in _SPEC_COMMON_PATHS[:6]:
+                _add(prefix + spec_path)
+        return candidates
+
+    async def _fetch_specs_async(
+        self, urls: List[str],
+    ) -> List[Tuple[str, List[Tuple[str, str, List[str], str]]]]:
+        """Fetch candidate specs; keep only bodies that parse as OpenAPI/Swagger."""
+        import aiohttp
+
+        found: List[Tuple[str, List[Tuple[str, str, List[str], str]]]] = []
+        target_netloc = (urlparse(
+            getattr(self._settings, "url", "") or "").netloc or "").lower()
+        timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
+        timeout = aiohttp.ClientTimeout(total=timeout_val)
+        connector = aiohttp.TCPConnector(ssl=False)
+        headers = self._build_headers()
+        proxy = self._get_proxy()
+        delay = self._effective_delay()
+
+        async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
+            timeout=timeout,
+            connector=connector,
+            headers=headers,
+            max_line_size=131072,
+            max_field_size=131072,
+        ) as session:
+            for idx, url in enumerate(urls):
+                if idx > 0 and delay > 0:
+                    await asyncio.sleep(delay)
+                if not self._is_in_scope_url(url):
+                    continue
+                try:
+                    async with session.get(
+                            url, allow_redirects=True, proxy=proxy) as resp:
+                        if resp.status != 200:
+                            continue
+                        if not self._is_in_scope_url(str(resp.url)):
+                            continue
+                        raw = await resp.content.read(_MAX_SPEC_BYTES + 1)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    continue
+                if len(raw) > _MAX_SPEC_BYTES:
+                    continue
+                text = raw.decode("utf-8", errors="ignore")
+                ops: List[Tuple[str, str, List[str], str]] = []
+                stripped = text.lstrip()
+                if stripped.startswith("{"):
+                    try:
+                        doc = json.loads(text)
+                    except (json.JSONDecodeError, ValueError):
+                        doc = None
+                    if isinstance(doc, dict):
+                        ops = _extract_openapi_endpoints_from_doc(
+                            doc, target_netloc)
+                elif "openapi:" in text[:4096] or "swagger:" in text[:4096]:
+                    ops = _extract_openapi_endpoints_from_yaml(
+                        text, target_netloc)
+                if ops:
+                    found.append((url, ops[:_MAX_SPEC_ENDPOINTS]))
+        return found
+
+    def ingest_discovered_specs(
+        self, already_downloaded: Optional[Set[str]] = None,
+    ) -> List[Tuple[str, List[Tuple[str, str, List[str], str]]]]:
+        """Probe bounded spec locations and return parsed spec operations.
+
+        Cold API scans otherwise never see the API surface: the root page
+        links nothing and the spec that maps every route is only flagged
+        as an exposure finding. Soft-404 shells parse as nothing and are
+        ignored; every URL is scope-checked before and after redirects.
+        """
+        urls = [u for u in self._spec_candidate_urls()
+                if u not in (already_downloaded or set())
+                and u.rstrip("/") not in (already_downloaded or set())]
+        if not urls:
+            return []
+        try:
+            return self._run_coro_sync(self._fetch_specs_async(urls))
+        except Exception as exc:
+            self._log(f"OpenAPI spec ingestion error: {exc}")
+            return []
+
     def scan(self) -> ScanResult:
         start = time.time()
 
@@ -1505,6 +2120,7 @@ class EndpointScanner(BaseScanner):
             protocol: str = "",
             grpc_service: str = "",
             grpc_method: str = "",
+            content_type: str = "",
         ) -> None:
             key = _sanitize_endpoint_path(key)
             if not key:
@@ -1529,6 +2145,7 @@ class EndpointScanner(BaseScanner):
                     "protocol": "",
                     "grpc_service": "",
                     "grpc_method": "",
+                    "content_types": {},
                 }
             elif full_url and (not endpoints[key]["full_url"].startswith(("http://", "https://", "ws://", "wss://"))):
                 endpoints[key]["full_url"] = full_url
@@ -1541,6 +2158,11 @@ class EndpointScanner(BaseScanner):
                 entry["grpc_method"] = grpc_method
             if method and method != "UNKNOWN":
                 entry["methods"].add(method)
+            if content_type and method:
+                # Explicit body encoding wins over a guessed/query one.
+                prev = entry["content_types"].get(method, "")
+                if not prev or prev == "query":
+                    entry["content_types"][method] = content_type
             if source:
                 entry["sources"].add(source)
             if params:
@@ -1599,13 +2221,14 @@ class EndpointScanner(BaseScanner):
                     if isinstance(doc, dict):
                         oa_eps = _extract_openapi_endpoints_from_doc(doc, target_netloc)
                         if oa_eps:
-                            for o_path, o_method, o_params in oa_eps:
+                            for o_path, o_method, o_params, o_ctype in oa_eps:
                                 _record_endpoint(
                                     o_path,
                                     source,
                                     method=o_method,
                                     params=o_params,
                                     param_source="openapi",
+                                    content_type=o_ctype,
                                 )
                             continue
                     # Non-OpenAPI JSON API response: extract JSON keys for this endpoint URL
@@ -1628,13 +2251,14 @@ class EndpointScanner(BaseScanner):
                 continue
 
             if kind == "openapi_yaml":
-                for o_path, o_method, o_params in _extract_openapi_endpoints_from_yaml(content, target_netloc):
+                for o_path, o_method, o_params, o_ctype in _extract_openapi_endpoints_from_yaml(content, target_netloc):
                     _record_endpoint(
                         o_path,
                         source,
                         method=o_method,
                         params=o_params,
                         param_source="openapi",
+                        content_type=o_ctype,
                     )
                 continue
 
@@ -1736,6 +2360,36 @@ class EndpointScanner(BaseScanner):
                     param_source=cap_src if cap_params else "",
                     allowed_methods=allow_verbs or None,
                 )
+
+        # Ingest discovered OpenAPI/Swagger specs into the endpoint set so
+        # downstream scanners see the API surface on cold scans (bounded,
+        # scope-checked; only bodies that parse as specs count).
+        discovered_specs: List[str] = []
+        spec_endpoint_count = 0
+        if self._fetch_discovered_enabled or self._probe_common_paths_enabled:
+            downloaded = {
+                (getattr(fr, "url", "") or "").split("#", 1)[0]
+                for fr in all_files if getattr(fr, "url", "")
+            }
+            for spec_url, spec_ops in self.ingest_discovered_specs(downloaded):
+                discovered_specs.append(spec_url)
+                spec_source = f"openapi:discovered:{urlparse(spec_url).path}"
+                for o_path, o_method, o_params, o_ctype in spec_ops:
+                    if spec_endpoint_count >= _MAX_SPEC_ENDPOINTS:
+                        break
+                    spec_endpoint_count += 1
+                    _record_endpoint(
+                        o_path,
+                        spec_source,
+                        method=o_method,
+                        params=o_params,
+                        param_source="openapi",
+                        content_type=o_ctype,
+                    )
+            if discovered_specs:
+                self._log(
+                    f"Ingested {spec_endpoint_count} endpoints from "
+                    f"{len(discovered_specs)} discovered OpenAPI spec(s)")
 
         # Optional bounded common-path probe (disabled by default so offline callers never hit the network)
         if self._probe_common_paths_enabled:
@@ -1984,6 +2638,9 @@ class EndpointScanner(BaseScanner):
                     ep_meta["json_keys"] = json_keys_list
                 if allowed_methods_list:
                     ep_meta["allowed_methods"] = allowed_methods_list
+                method_ctype = (info.get("content_types") or {}).get(method, "")
+                if method_ctype:
+                    ep_meta["content_type"] = method_ctype
 
                 self._add_finding(Finding(
                     severity=Severity.INFO,
@@ -2022,4 +2679,6 @@ class EndpointScanner(BaseScanner):
             endpoints_by_protocol=by_protocol,
             base_urls=sorted(base_urls),
             graphql_operations=sorted(graphql_ops),
+            discovered_specs=discovered_specs,
+            spec_endpoints_ingested=spec_endpoint_count,
         )

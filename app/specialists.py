@@ -65,9 +65,11 @@ def _default_lanes() -> List[SpecialistLane]:
         SpecialistLane(
             "auth", "Authentication, session and object-level authorization",
             frozenset({"auth-forms", "header-trust", "idor",
-                       "credential-reuse", "authenticated-authz"}),
+                       "credential-reuse", "authenticated-authz",
+                       "counterfactual-authz"}),
             frozenset({"bola", "forms", "jwt", "oauth", "cookies", "access",
-                       "auth_session", "chain_executor"})),
+                       "auth_session", "chain_executor",
+                       "counterfactual"})),
         SpecialistLane(
             "api", "API surface: CORS, GraphQL, contract and exposure checks",
             frozenset({"cors", "graphql"}),

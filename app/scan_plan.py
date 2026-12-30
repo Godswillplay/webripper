@@ -90,6 +90,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "live_evasion": "active_vulns",
     "live_cleanup": "active_vulns",
     "chain_executor": "authz",
+    "counterfactual": "authz",
     # Non-scanner traffic sources recorded in the exchange ledger
     "crawler": "discovery",
     "validator": "other",
@@ -281,6 +282,11 @@ def _estimate_scanner_requests(
 
     if name == "mcptarget":
         return 8 if prof == "aggressive" else 4
+
+    if name == "counterfactual":
+        if not getattr(settings, "counterfactual_execute", False):
+            return 0  # dry-run pricing sends zero requests
+        return max(0, int(getattr(settings, "counterfactual_budget", 24) or 0))
 
     if name == "bola":
         api_surface = max(1, surface["captured_requests"] + surface["parameterized_urls"])

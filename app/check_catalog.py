@@ -80,6 +80,30 @@ class CheckCatalog:
                     id=cid, lane=lane, title=title, severity=severity,
                     cwe=mapping["cwe"], benchmark=mapping["benchmark"],
                     attack=mapping["attack"], remediation=remediation))
+            # Flagship counterfactual lane: canary proofs may claim
+            # proof-gated; the no-canary shape leak is capped observed.
+            for cid, title, severity, tier, gt in (
+                ("counterfactual.stranger_private_canary_leak",
+                 "Private canary object readable by stranger identity "
+                 "(twin-calibrated counterfactual proof)",
+                 "HIGH", "proof-gated", "counterfactual-vulnerable-twin"),
+                ("counterfactual.anonymous_private_canary_leak",
+                 "Private canary object readable anonymously "
+                 "(twin-calibrated counterfactual proof)",
+                 "CRITICAL", "proof-gated", "counterfactual-anon-twin"),
+                ("counterfactual.private_shape_leak",
+                 "Private object shape readable by unauthorized identity "
+                 "(no canary; likelihood only)",
+                 "HIGH", "observed", "counterfactual-shape-leak"),
+            ):
+                self.register(CheckDefinition(
+                    id=cid, lane="counterfactual", title=title,
+                    severity=severity, tier_ceiling=tier, cwe="CWE-639",
+                    benchmark="OWASP API1:2023 BOLA", attack="T1078",
+                    remediation="Enforce object-level authorization on "
+                                "every request against the authenticated "
+                                "principal's ownership/sharing.",
+                    gt_case=gt))
 
     def register(self, definition: CheckDefinition,
                  replace: bool = False) -> CheckDefinition:

@@ -170,6 +170,8 @@ def authz_kind(finding: Finding) -> str:
     validator = str(proof.get("validator") or "").lower()
     title = str(getattr(finding, "title", "") or "").lower()
     cls = _classification(finding)
+    if validator == "counterfactual_authz":
+        return "counterfactual"
     if validator and validator not in (
             "access_forwarding_header", "access_path_normalization",
             "bola"):
@@ -456,6 +458,91 @@ def _replay_dual(finding: Finding, settings: Any,
                    sender, "bola_dual_identity", **extra)
 
 
+def _replay_counterfactual(finding: Finding, settings: Any,
+                           sender: _Sender) -> Tuple[str, str, Dict[str, Any]]:
+    """Replay a counterfactual experiment's recorded probe sequence.
+
+    The canary value is never stored in a report, so replay re-runs the
+    exact actor/object probes (owner control, unauthorized test,
+    deleted negative twin) and judges shape: still-present only when
+    the unauthorized actor again receives an owner-shaped body the
+    deleted twin does not share; fixed only when the owner control
+    passes and the unauthorized actor is now denied; else
+    inconclusive -- never fixed on a different check.
+    """
+    proof = _proof(finding)
+    replay = proof.get("replay") if isinstance(proof.get("replay"), list) else []
+    actor = str(proof.get("actor", "") or "")
+    if not replay or not actor:
+        return _result("inconclusive", "no_replayable_proof_shape",
+                       sender, "counterfactual_authz")
+    headers_a = _identity_headers(settings, "A")
+    headers_b = _identity_headers(settings, "B")
+    by_actor = {"owner": headers_a, "stranger": headers_b, "anon": {}}
+    # Labels in the spec are operator-chosen; map by recorded cell:
+    # positive-control probe = owner, test probe for this actor =
+    # stranger/anonymous by elimination.
+    bodies: Dict[str, Tuple[int, str]] = {}
+    for probe in replay:
+        if not isinstance(probe, dict):
+            continue
+        url = str(probe.get("url", "") or "")
+        if not url:
+            continue
+        cell = str(probe.get("cell", "") or "")
+        who = str(probe.get("actor", "") or "")
+        if cell == "positive-control":
+            headers, key = headers_a, "owner"
+        elif cell == "negative-twin":
+            headers, key = {}, "deleted"
+        elif who == actor:
+            headers = {} if actor in ("anon", "anonymous") else headers_b
+            key = "test"
+        else:
+            continue
+        if key in bodies:
+            continue
+        if key == "owner" and not headers:
+            return _result("inconclusive", "identity_unavailable",
+                           sender, "counterfactual_authz",
+                           note="supply identity A to replay the owner control")
+        if key == "test" and actor not in ("anon", "anonymous") \
+                and not headers:
+            return _result("inconclusive", "identity_unavailable",
+                           sender, "counterfactual_authz",
+                           note="supply identity B to replay the stranger test")
+        status, body, error = sender.send(url, headers=headers)
+        guard = _transport_guard(sender, "counterfactual_authz",
+                                 [(status, error)])
+        if guard:
+            return guard
+        bodies[key] = (status, body)
+    if "owner" not in bodies or "test" not in bodies:
+        return _result("inconclusive", "no_replayable_proof_shape",
+                       sender, "counterfactual_authz")
+    owner_status, owner_body = bodies["owner"]
+    test_status, test_body = bodies["test"]
+    extra = {"owner_status": owner_status, "test_status": test_status,
+             "actor": actor}
+    if owner_status != 200 or _looks_denied(owner_status, owner_body):
+        return _result("inconclusive", "baseline_identity_a_failed",
+                       sender, "counterfactual_authz", **extra)
+    if test_status in (401, 403, 404) or _looks_denied(test_status, test_body):
+        return _result("fixed", "counterfactual_denied_on_replay",
+                       sender, "counterfactual_authz", **extra)
+    if test_status == 200 and test_body.strip():
+        deleted_body = bodies.get("deleted", (0, ""))[1]
+        fields = lambda b: set(re.findall(r'"([A-Za-z_]\w*)"\s*:', b))
+        similar = bool(fields(test_body) & fields(owner_body)) and \
+            test_body != deleted_body
+        if similar:
+            return _result("still-present",
+                           "counterfactual_reproduced_on_replay",
+                           sender, "counterfactual_authz", **extra)
+    return _result("inconclusive", "replay_response_ambiguous",
+                   sender, "counterfactual_authz", **extra)
+
+
 def replay_authz_finding(finding: Finding, settings: Any,
                          ) -> Optional[Tuple[str, str, Dict[str, Any]]]:
     """Replay an authz finding's original proof; None if not authz."""
@@ -471,6 +558,8 @@ def replay_authz_finding(finding: Finding, settings: Any,
         return _replay_adjacent(finding, settings, sender)
     if kind == "dual_identity":
         return _replay_dual(finding, settings, sender)
+    if kind == "counterfactual":
+        return _replay_counterfactual(finding, settings, sender)
     # access_other (e.g. SSRF canary): the original proof method is a
     # local canary listener, not a plain differential -- never call
     # it fixed from a different check.
@@ -487,7 +576,8 @@ class AuthzValidator(BaseValidator):
 
     def can_validate(self, finding: Finding) -> bool:
         return authz_kind(finding) in ("header_trust", "path_normalization",
-                                       "adjacent_idor", "dual_identity")
+                                       "adjacent_idor", "dual_identity",
+                                       "counterfactual")
 
     def validate(self, finding: Finding) -> Finding:
         outcome = replay_authz_finding(finding, self.settings)

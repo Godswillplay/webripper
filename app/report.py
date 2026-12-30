@@ -1405,6 +1405,53 @@ def _render_hypothesis_section_html(report: ReconReport) -> str:
     out += "</tbody></table>\n</section>\n"
     return out
 
+def _render_counterfactual_section_html(report: ReconReport) -> str:
+    """Render twin-calibrated counterfactual experiments incl. negatives."""
+    data = _as_dict(getattr(report, "counterfactual_experiments", None))
+    experiments = [e for e in _as_list(data.get("experiments"))
+                   if isinstance(e, dict)]
+    if not experiments:
+        return ""
+    summary = _as_dict(data.get("summary"))
+    out = (
+        '<section id="counterfactual">\n'
+        '<h2>Counterfactual Authorization Experiments</h2>\n'
+        '<p class="section-note">Ground truth manufactured from a '
+        'disposable identity universe (owner/stranger/anonymous x private '
+        'twin/shared/public/deleted canary objects); the cheapest decisive '
+        'adaptive probe tree was priced over patched/bypass/invalid-'
+        'session/soft-404 hypotheses and executed behind rails. '
+        'Confirmed requires an exact canary leak with owner positive '
+        'control and deleted negative twin calibrated; refuted requires '
+        'the stranger positive control too, so an expired session never '
+        'reads as patched. Shared/public trap cells cannot become '
+        'findings.</p>\n'
+        f"<p>Experiments: {_esc(summary.get('experiments', len(experiments)))}; "
+        f"requests sent: {_esc(summary.get('requests_sent', 0))} / budget "
+        f"{_esc(summary.get('budget', ''))}; outcomes: "
+        f"{_esc(summary.get('outcomes', {}))}.</p>\n"
+        '<table class="wide-table"><thead><tr><th>Experiment</th>'
+        '<th>Outcome</th><th>Tier</th><th>Leaked to</th><th>Requests</th>'
+        '<th>Priced expected / worst / full matrix</th><th>Controls</th>'
+        '<th>Reason</th></tr></thead><tbody>\n')
+    for exp in experiments[:50]:
+        plan = _as_dict(exp.get("plan"))
+        out += (
+            f"<tr><td class='mono'>{_esc(exp.get('name', ''))}<br>"
+            f"{_esc(exp.get('experiment_id', ''))}</td>"
+            f"<td>{_esc(exp.get('outcome', ''))}</td>"
+            f"<td>{_esc(exp.get('tier', ''))}</td>"
+            f"<td>{_esc(_join_clean(exp.get('leaked_to')))}</td>"
+            f"<td>{_esc(exp.get('requests_sent', 0))}</td>"
+            f"<td>{_esc(plan.get('expected_requests', ''))} / "
+            f"{_esc(plan.get('worst_case_requests', ''))} / "
+            f"{_esc(plan.get('full_matrix_requests', ''))}</td>"
+            f"<td>{_esc(_join_clean(exp.get('controls_satisfied'), '; '))}</td>"
+            f"<td>{_esc(exp.get('reason', ''))}</td></tr>\n")
+    out += "</tbody></table>\n</section>\n"
+    return out
+
+
 def _render_candidate_queue_html(report: ReconReport) -> str:
     """Render candidate reconciliation queue and white-box summary."""
     queue = _as_dict(getattr(report, "candidate_queue", None))
@@ -1939,6 +1986,7 @@ def _generate_html_report(report: ReconReport) -> str:
     html += _render_trend_html(executive["trend"])
     html += _render_findings_summary_html(findings_summary)
     html += _render_hypothesis_section_html(report)
+    html += _render_counterfactual_section_html(report)
     html += _render_orchestration_html(report)
     html += _render_candidate_queue_html(report)
     html += _render_universal_html(report)
@@ -2475,6 +2523,7 @@ def _generate_json_report(report: ReconReport) -> str:
         "exchange_ledger": raw.get("exchange_ledger", {}),
         "coverage_ledger": raw.get("coverage_ledger", {}),
         "hypothesis_ledger": raw.get("hypothesis_ledger", {}),
+        "counterfactual_experiments": raw.get("counterfactual_experiments", {}),
         "candidate_queue": raw.get("candidate_queue", {}),
         "whitebox": raw.get("whitebox", {}),
         "engagement": raw.get("engagement", getattr(report, "engagement", {})),

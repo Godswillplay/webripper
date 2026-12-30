@@ -727,6 +727,51 @@ class RipperWorker(threading.Thread):
                         message=f"Chain executor notice: {exc}",
                         phase="Chain Executor"))
 
+            # Phase 2.95: Twin-calibrated counterfactual authorization
+            # experiments (opt-in, dry-run default): manufactured ground
+            # truth over a disposable identity universe, cheapest
+            # decisive adaptive probe tree behind rails.
+            if getattr(self.settings, "counterfactual", False) or \
+                    "counterfactual" in {
+                        str(s).strip().lower() for s in
+                        (getattr(self.settings, "active_scanners", []) or [])}:
+                try:
+                    from .counterfactual import (
+                        add_counterfactual_hypotheses,
+                        counterfactual_scan_result, run_counterfactual)
+                    with ledger_context(
+                            getattr(self, "_traffic_ledger", None),
+                            "counterfactual"):
+                        cf_result = run_counterfactual(
+                            recon, self.settings,
+                            approval_gate=self._approval_gate)
+                    recon.scan_results.append(
+                        counterfactual_scan_result(cf_result))
+                    recon.counterfactual_experiments = {
+                        k: v for k, v in cf_result.items()
+                        if k != "findings"}
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=(
+                            "Counterfactual experiments: "
+                            f"{cf_result['summary'].get('outcomes', {})} "
+                            f"({cf_result['summary'].get('requests_sent', 0)} "
+                            "requests)"),
+                        phase="Counterfactual"))
+                    planner = getattr(self, "_planner", None)
+                    if planner is not None and planner.enabled:
+                        add_counterfactual_hypotheses(planner, cf_result)
+                        planner.ingest(recon, recon.rip_report,
+                                       effective_url)
+                        planner.resolve(
+                            recon, getattr(self, "_traffic_ledger", None))
+                        recon.hypothesis_ledger = planner.ledger.to_dict()
+                except Exception as exc:
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=f"Counterfactual notice: {exc}",
+                        phase="Counterfactual"))
+
             # Phase 3: Detect and run external tools
             if self.settings.use_external_tools and self.settings.profile != "quick":
                 self._run_external_tools(recon)
@@ -959,6 +1004,25 @@ class RipperWorker(threading.Thread):
         try:
             matrix = build_outcome_matrix(recon, ledger, matrix)
             self._outcome_matrix = matrix
+            _cf_outcomes = {"confirmed": "finding",
+                            "refuted": "tested-clean",
+                            "inconclusive": "inconclusive",
+                            "denied": "inconclusive",
+                            "planned": "skipped"}
+            for _exp in (getattr(recon, "counterfactual_experiments", {})
+                         or {}).get("experiments") or []:
+                _spec = _exp.get("spec") or {}
+                _primary = next(
+                    (o for o in _spec.get("objects") or []
+                     if o.get("label") == _spec.get("primary_object")), None)
+                if _primary and _exp.get("outcome") in _cf_outcomes:
+                    matrix.record(
+                        _primary.get("url", ""), "counterfactual-authz",
+                        _cf_outcomes[_exp["outcome"]],
+                        reason=str(_exp.get("reason", ""))[:256],
+                        exchange_ids=[o.get("exchange_id", "")
+                                      for o in _exp.get("observations") or []
+                                      if o.get("exchange_id")])
         except Exception as exc:
             _notice("coverage matrix", exc)
         if planner is not None and planner.enabled:

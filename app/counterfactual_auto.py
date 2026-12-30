@@ -1,0 +1,1852 @@
+"""Counterfactual universe auto-discovery (Wave 9).
+
+Wave 7/8 priced and executed counterfactual experiments over a universe
+the *operator* described in a JSON spec.  That left the flagship lane
+dark on a cold scan: bare ``--counterfactual`` had no universe to plan
+over.  This module manufactures the universe itself:
+
+1. **Model** -- from a discovered OpenAPI document (JSON or YAML, fetched
+   from well-known spec locations when execution is authorised and the
+   already-discovered surface is insufficient) and/or the captured
+   session / endpoint surface, model operations, auth flows and owned
+   object resources (collection create + item read/update/delete, the
+   canary-carrier field, client-chosen vs server-assigned ids, visibility
+   fields).  Only field *names/types* are retained from captured traffic;
+   captured values (secrets, passwords) never enter the model.
+2. **Manufacture** -- register two disposable identities (or reuse the
+   configured/captured identity_a/identity_b sessions), then create
+   canaried disposable objects per resource: owner-private primary,
+   stranger-private twin (stranger positive control), a public trap when
+   the model has a visibility field, and a nonexistent negative twin.
+   Pre-state is verified by owner/stranger read-back before any verdict
+   is attempted; unverifiable manufacture abstains.
+3. **Experiment** -- the manufactured spec is handed to the existing
+   twin-calibrated engines (read, or multi-operation read/write/delete
+   when the model supports rollback), which run the identity-swap /
+   object-id-swap / negative-twin adaptive probe tree.  Two further
+   auto experiments ride along: lifecycle replay (create -> read ->
+   owner delete -> post-state reads must deny the canary) and the
+   collection invariant (stranger/anonymous list must not contain the
+   owner canary).  Outcomes are tiered exactly like the spec engines:
+   exact canary + calibrated controls = proof-gated VERIFIED, anything
+   weaker is observed/inconclusive, never "clean".
+
+Rails: dry-run plan by default (zero requests, model + priced plan
+only).  Execution requires ``--counterfactual-execute`` +
+``--authorized`` + an explicit allowlist covering the target host +
+active-probe *and* state-changing approval (manufacture mutates) + kill
+switch checked before every request.  One hard budget
+(``--counterfactual-budget``) covers *every* request this lane sends --
+spec fetch, registration, login, manufacture, verification, probes,
+lifecycle, cleanup -- on top of the global HTTP budget.  Cleanup deletes
+manufactured objects when the model has a delete operation; residue
+(objects/accounts that cannot be removed) is reported, never hidden.
+Canary values, passwords and tokens never enter results, findings,
+audit or replay records (hashes and labels only).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import re
+import secrets as _secrets
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .approvals import ApprovalGate
+from .counterfactual import _hash, _identity_headers, _now
+from .http_budget import BudgetExceeded, acquire_budget
+from .ledger import record_exchange, redact_url
+from .live_redteam import TargetAllowlist
+from .models import Finding, Severity
+from .universal import AuditLog, KillSwitch
+
+AUTO_CHECK_IDS = (
+    "counterfactual.deleted_object_still_readable",
+    "counterfactual.collection_canary_leak",
+)
+
+_SPEC_PATHS = ("/openapi.json", "/swagger.json", "/v3/api-docs",
+               "/api/openapi.json", "/api/swagger.json", "/openapi.yaml",
+               "/openapi.yml", "/swagger.yaml", "/api/docs/openapi.json",
+               "/.well-known/openapi.json")
+_REGISTER_RE = re.compile(r"/(?:register|signup|sign-up)/?$", re.I)
+_LOGIN_RE = re.compile(r"/(?:login|signin|sign-in|token)/?$", re.I)
+_PROFILE_RE = re.compile(r"/(?:me|profile|whoami)/?$", re.I)
+# Paths that must never become owned-object resources or mutation targets.
+_DANGEROUS_RE = re.compile(
+    r"/(?:password|passwd|reset|delete|admin|debug|createdb|seed|"
+    r"logout|oauth|mfa|otp|verify|confirm)(?:/|$)", re.I)
+_ACCOUNT_SEGMENTS = {"users", "user", "accounts", "account", "members",
+                     "auth", "sessions", "tokens"}
+_CANARY_FIELD_RE = re.compile(
+    r"secret|private|content|body|description|note|text|message|detail",
+    re.I)
+_SECRET_FIELD_RE = re.compile(r"secret|private", re.I)
+_ID_FIELD_RE = re.compile(r"^(?:id|slug|uuid|name|title|.*_id|.*_title|"
+                          r".*_slug|.*_name)$", re.I)
+_VISIBILITY_RE = re.compile(
+    r"^(?:visibility|is_public|public|is_private|private|shared)$", re.I)
+_LITERAL_SEGMENTS = {"register", "login", "signup", "signin", "me",
+                     "profile", "whoami", "_debug", "debug", "admin",
+                     "health", "docs", "openapi.json", "swagger.json"}
+_MAX_BODY = 512 * 1024
+
+
+# ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Field:
+    name: str
+    type: str = "string"
+    required: bool = False
+    format: str = ""
+    enum: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"name": self.name, "type": self.type,
+                "required": self.required, "format": self.format,
+                "enum": list(self.enum)}
+
+
+@dataclass
+class Operation:
+    method: str
+    path: str                       # template, {param} placeholders
+    body_fields: List[Field] = field(default_factory=list)
+    path_params: List[str] = field(default_factory=list)
+    security: bool = False
+    sources: List[str] = field(default_factory=list)
+    content_type: str = "json"
+
+    @property
+    def key(self) -> Tuple[str, str]:
+        return (self.method.upper(), self.path)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"method": self.method, "path": self.path,
+                "body_fields": [f.to_dict() for f in self.body_fields],
+                "path_params": list(self.path_params),
+                "security": self.security, "sources": list(self.sources)}
+
+
+@dataclass
+class Resource:
+    collection: str
+    item_template: str
+    id_param: str
+    create: Optional[Operation] = None
+    read: Optional[Operation] = None
+    update: Optional[Operation] = None
+    delete: Optional[Operation] = None
+    list_op: Optional[Operation] = None
+    canary_field: str = ""
+    id_field: str = ""              # client-chosen id field, "" = server
+    visibility_field: str = ""
+    score: float = 0.0
+    reasons: List[str] = field(default_factory=list)
+
+    @property
+    def usable(self) -> bool:
+        return bool(self.create and self.read and self.canary_field)
+
+    @property
+    def invariants(self) -> List[Dict[str, Any]]:
+        inv = [
+            {"kind": "identity-swap-read",
+             "statement": "stranger/anonymous identity must not read the "
+                          "owner-private canary object",
+             "operation": f"GET {self.item_template}"},
+            {"kind": "object-swap-read",
+             "statement": "swapping the object id to the stranger twin / "
+                          "nonexistent id must not leak the owner canary; "
+                          "owner and stranger each read only their own",
+             "operation": f"GET {self.item_template}"},
+            {"kind": "negative-twin",
+             "statement": "a nonexistent object id is denied and never "
+                          "echoes a canary (soft-404 calibration)",
+             "operation": f"GET {self.item_template}"},
+        ]
+        if self.update:
+            inv.append({
+                "kind": "invariant-write",
+                "statement": "stranger/anonymous write to the owner object "
+                             "must not persist (owner read-back)",
+                "operation": f"{self.update.method} {self.item_template}"})
+        if self.delete:
+            inv.append({
+                "kind": "invariant-delete",
+                "statement": "stranger/anonymous delete of the owner "
+                             "object must not take effect",
+                "operation": f"DELETE {self.item_template}"})
+            inv.append({
+                "kind": "lifecycle-replay",
+                "statement": "after the owner deletes a disposable object, "
+                             "pre-state reads succeed and post-state reads "
+                             "deny the canary for every actor",
+                "operation": f"DELETE {self.item_template}"})
+        if self.list_op:
+            inv.append({
+                "kind": "collection-invariant",
+                "statement": "stranger/anonymous collection listing must "
+                             "not contain the owner-private canary",
+                "operation": f"GET {self.collection}"})
+        return inv
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "collection": self.collection,
+            "item_template": self.item_template,
+            "id_param": self.id_param,
+            "canary_field": self.canary_field,
+            "id_field": self.id_field,
+            "id_assignment": "client" if self.id_field else "server",
+            "visibility_field": self.visibility_field,
+            "operations": {
+                name: (f"{op.method} {op.path}" if op else "")
+                for name, op in (("create", self.create),
+                                 ("read", self.read),
+                                 ("update", self.update),
+                                 ("delete", self.delete),
+                                 ("list", self.list_op))},
+            "score": round(self.score, 2),
+            "reasons": list(self.reasons),
+            "usable": self.usable,
+            "invariants": self.invariants,
+        }
+
+
+@dataclass
+class UniverseModel:
+    base_url: str
+    operations: List[Operation] = field(default_factory=list)
+    register: Optional[Operation] = None
+    login: Optional[Operation] = None
+    profile: Optional[Operation] = None
+    resources: List[Resource] = field(default_factory=list)
+    sources: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "base_url": redact_url(self.base_url),
+            "sources": list(self.sources),
+            "auth": {
+                "register": (f"{self.register.method} {self.register.path}"
+                             if self.register else ""),
+                "login": (f"{self.login.method} {self.login.path}"
+                          if self.login else ""),
+                "profile": (f"{self.profile.method} {self.profile.path}"
+                            if self.profile else ""),
+            },
+            "operations": [op.to_dict() for op in self.operations],
+            "resources": [r.to_dict() for r in self.resources],
+            "identities": [
+                {"label": "owner", "role": "owner", "source": "identity_a"},
+                {"label": "stranger", "role": "stranger",
+                 "source": "identity_b"},
+                {"label": "anon", "role": "anonymous",
+                 "source": "anonymous"}],
+        }
+
+
+def _norm_path(path: str) -> str:
+    path = (path or "/").strip()
+    if not path.startswith("/"):
+        path = "/" + path
+    # :param and <param> styles -> {param}
+    path = re.sub(r":([A-Za-z_][A-Za-z0-9_]*)", r"{\1}", path)
+    path = re.sub(r"<(?:[^:<>]+:)?([A-Za-z_][A-Za-z0-9_]*)>", r"{\1}", path)
+    return path.rstrip("/") or "/"
+
+
+def _path_params(path: str) -> List[str]:
+    return re.findall(r"\{([^{}]+)\}", path)
+
+
+def _merge_operations(ops: Sequence[Operation]) -> List[Operation]:
+    merged: Dict[Tuple[str, str], Operation] = {}
+    for op in ops:
+        op.path = _norm_path(op.path)
+        op.method = op.method.upper()
+        op.path_params = _path_params(op.path)
+        existing = merged.get(op.key)
+        if existing is None:
+            merged[op.key] = op
+            continue
+        existing.security = existing.security or op.security
+        for src in op.sources:
+            if src not in existing.sources:
+                existing.sources.append(src)
+        by_name = {f.name: f for f in existing.body_fields}
+        for fld in op.body_fields:
+            cur = by_name.get(fld.name)
+            if cur is None:
+                existing.body_fields.append(fld)
+                by_name[fld.name] = fld
+            else:
+                cur.required = cur.required or fld.required
+                if fld.enum and not cur.enum:
+                    cur.enum = fld.enum
+                if fld.format and not cur.format:
+                    cur.format = fld.format
+                if cur.type == "string" and fld.type != "string":
+                    cur.type = fld.type
+    return sorted(merged.values(), key=lambda o: (o.path, o.method))
+
+
+def _build_model(base_url: str, ops: Sequence[Operation],
+                 sources: Sequence[str]) -> UniverseModel:
+    operations = _merge_operations(list(ops))
+    model = UniverseModel(base_url=(base_url or "").rstrip("/"),
+                          operations=operations,
+                          sources=sorted(set(sources)))
+    for op in operations:
+        if op.method in ("POST", "PUT") and _REGISTER_RE.search(op.path):
+            model.register = model.register or op
+        elif op.method in ("POST", "PUT") and _LOGIN_RE.search(op.path):
+            model.login = model.login or op
+        elif op.method == "GET" and _PROFILE_RE.search(op.path) \
+                and not op.path_params:
+            model.profile = model.profile or op
+    model.resources = _build_resources(operations)
+    return model
+
+
+def _build_resources(operations: List[Operation]) -> List[Resource]:
+    by_key = {op.key: op for op in operations}
+    resources: List[Resource] = []
+    for create in operations:
+        if create.method != "POST" or create.path_params:
+            continue
+        collection = create.path
+        segments = [s for s in collection.split("/") if s]
+        if not segments or _DANGEROUS_RE.search(collection):
+            continue
+        if _REGISTER_RE.search(collection) or _LOGIN_RE.search(collection):
+            continue
+        if segments[-1].lower() in _ACCOUNT_SEGMENTS:
+            continue
+        # Item operations: collection + /{param} exactly.
+        item_ops: Dict[str, Operation] = {}
+        id_param = ""
+        for op in operations:
+            if not op.path.startswith(collection + "/"):
+                continue
+            rest = op.path[len(collection) + 1:]
+            m = re.fullmatch(r"\{([^{}]+)\}", rest)
+            if not m:
+                continue
+            if _DANGEROUS_RE.search(op.path):
+                continue
+            id_param = id_param or m.group(1)
+            if m.group(1) != id_param:
+                continue
+            item_ops.setdefault(op.method, op)
+        read = item_ops.get("GET")
+        if read is None:
+            continue
+        update = item_ops.get("PUT") or item_ops.get("PATCH")
+        delete = item_ops.get("DELETE")
+        list_op = by_key.get(("GET", collection))
+        fields = create.body_fields
+        canary_field = _pick_canary_field(fields)
+        id_field = _pick_id_field(fields, id_param)
+        visibility_field = next(
+            (f.name for f in fields if _VISIBILITY_RE.match(f.name)), "")
+        score, reasons = 0.0, []
+        if canary_field:
+            score += 3.0
+            reasons.append(f"canary carrier field {canary_field!r}")
+            if _SECRET_FIELD_RE.search(canary_field):
+                score += 2.0
+                reasons.append("secret-named field: private by construction")
+        else:
+            reasons.append("no string field can carry a canary")
+        if read.security or create.security:
+            score += 2.0
+            reasons.append("operations declare authentication")
+        if id_field:
+            score += 1.0
+            reasons.append(f"client-chosen id field {id_field!r}")
+        if update:
+            score += 1.0
+            reasons.append("update operation modelled")
+        if delete:
+            score += 1.0
+            reasons.append("delete operation modelled (lifecycle/cleanup)")
+        if list_op:
+            score += 0.5
+            reasons.append("collection list modelled")
+        if visibility_field:
+            score += 0.5
+            reasons.append(f"visibility field {visibility_field!r} "
+                           "(public trap manufacturable)")
+        resources.append(Resource(
+            collection=collection,
+            item_template=f"{collection}/{{{id_param}}}",
+            id_param=id_param, create=create, read=read, update=update,
+            delete=delete, list_op=list_op, canary_field=canary_field,
+            id_field=id_field, visibility_field=visibility_field,
+            score=score, reasons=reasons))
+    resources.sort(key=lambda r: (-r.score, r.collection))
+    return resources
+
+
+def _pick_canary_field(fields: Sequence[Field]) -> str:
+    strings = [f for f in fields if f.type in ("string", "")]
+    for fld in strings:
+        if _SECRET_FIELD_RE.search(fld.name):
+            return fld.name
+    for fld in strings:
+        if _CANARY_FIELD_RE.search(fld.name) and \
+                not _ID_FIELD_RE.match(fld.name):
+            return fld.name
+    for fld in strings:
+        low = fld.name.lower()
+        if low in ("password", "email", "username", "url", "uri") or \
+                _ID_FIELD_RE.match(fld.name) or _VISIBILITY_RE.match(fld.name):
+            continue
+        return fld.name
+    return ""
+
+
+def _pick_id_field(fields: Sequence[Field], id_param: str) -> str:
+    names = [f.name for f in fields]
+    if id_param in names:
+        return id_param
+    # book_title field for {book_title} handled above; title/name for {id}
+    # is a display field, not necessarily the id -- only trust it when the
+    # param itself is title/slug/name-shaped.
+    if re.search(r"title|slug|name", id_param, re.I):
+        for cand in ("title", "name", "slug"):
+            if cand in names:
+                return cand
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# OpenAPI modelling (JSON dict / YAML text)
+# ---------------------------------------------------------------------------
+
+def _resolve_ref(doc: Any, node: Any, depth: int = 0) -> Any:
+    if depth > 6 or not isinstance(node, dict):
+        return node
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        cur: Any = doc
+        for part in ref[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            if not isinstance(cur, dict) or part not in cur:
+                return {}
+            cur = cur[part]
+        return _resolve_ref(doc, cur, depth + 1)
+    return node
+
+
+def _schema_fields(doc: Any, schema: Any, depth: int = 0) -> List[Field]:
+    schema = _resolve_ref(doc, schema)
+    if depth > 4 or not isinstance(schema, dict):
+        return []
+    fields: List[Field] = []
+    required = {str(r) for r in schema.get("required") or []}
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        for name, raw in props.items():
+            sub = _resolve_ref(doc, raw)
+            if not isinstance(sub, dict):
+                sub = {}
+            enum = tuple(str(e) for e in sub.get("enum") or [])
+            fields.append(Field(
+                name=str(name), type=str(sub.get("type") or "string"),
+                required=str(name) in required,
+                format=str(sub.get("format") or ""), enum=enum))
+    for comb in ("allOf", "oneOf", "anyOf"):
+        for entry in schema.get(comb) or []:
+            for fld in _schema_fields(doc, entry, depth + 1):
+                if fld.name not in {f.name for f in fields}:
+                    fields.append(fld)
+    return fields
+
+
+def _ops_from_openapi_doc(doc: Dict[str, Any]) -> List[Operation]:
+    paths = doc.get("paths")
+    if not isinstance(paths, dict):
+        return []
+    prefix = ""
+    servers = doc.get("servers")
+    if isinstance(servers, list) and servers and \
+            isinstance(servers[0], dict):
+        srv = str(servers[0].get("url") or "").strip()
+        if srv.startswith("/"):
+            prefix = srv.rstrip("/")
+        elif srv.startswith(("http://", "https://")):
+            prefix = urllib.parse.urlsplit(srv).path.rstrip("/")
+    if isinstance(doc.get("basePath"), str):
+        prefix = doc["basePath"].rstrip("/")
+    global_security = bool(doc.get("security"))
+    ops: List[Operation] = []
+    for raw_path, item in paths.items():
+        if not isinstance(raw_path, str) or not raw_path.startswith("/") \
+                or raw_path.startswith("//") or ".." in raw_path.split("/"):
+            continue
+        item = _resolve_ref(doc, item)
+        if not isinstance(item, dict):
+            continue
+        path = raw_path
+        if prefix and prefix != "/" and not path.startswith(prefix + "/") \
+                and path != prefix:
+            path = prefix + path
+        shared_params = item.get("parameters") or []
+        for method in ("get", "post", "put", "patch", "delete", "head"):
+            op = item.get(method)
+            if not isinstance(op, dict):
+                continue
+            fields: List[Field] = []
+            body = _resolve_ref(doc, op.get("requestBody") or {})
+            content = body.get("content") if isinstance(body, dict) else None
+            if isinstance(content, dict):
+                for media in content.values():
+                    if isinstance(media, dict):
+                        fields.extend(_schema_fields(
+                            doc, media.get("schema") or {}))
+                        break
+            for param in list(shared_params) + list(op.get("parameters")
+                                                    or []):
+                param = _resolve_ref(doc, param)
+                if not isinstance(param, dict):
+                    continue
+                if str(param.get("in") or "").lower() == "body":
+                    fields.extend(_schema_fields(
+                        doc, param.get("schema") or {}))
+            seen = set()
+            uniq = []
+            for fld in fields:
+                if fld.name not in seen:
+                    seen.add(fld.name)
+                    uniq.append(fld)
+            ops.append(Operation(
+                method=method.upper(), path=path, body_fields=uniq,
+                security=bool(op.get("security")) or global_security,
+                sources=["openapi"]))
+    return ops
+
+
+def _ops_from_openapi_yaml(text: str) -> List[Operation]:
+    """Bounded indentation parser: paths/methods/security/body fields.
+
+    Only what the universe model needs -- operation inventory, whether
+    security is declared, path parameters, and requestBody property
+    names/types/enums/required.  Response schemas are ignored.
+    """
+    lines: List[Tuple[int, str]] = []
+    for raw in (text or "").splitlines()[:20000]:
+        if not raw.strip() or raw.strip().startswith("#"):
+            continue
+        lines.append((len(raw) - len(raw.lstrip(" ")), raw.strip()))
+    ops: List[Operation] = []
+    in_paths = False
+    paths_indent = 0
+    cur_path = ""
+    path_indent: Optional[int] = None
+    cur: Optional[Operation] = None
+    method_indent: Optional[int] = None
+    section = ""
+    section_indent = 0
+    props_indent: Optional[int] = None
+    required_indent: Optional[int] = None
+    last_field: Optional[Field] = None
+    prefix = ""
+
+    def flush() -> None:
+        nonlocal cur
+        if cur is not None and cur_path:
+            path = cur_path
+            if prefix and not path.startswith(prefix + "/") \
+                    and path != prefix:
+                path = prefix + path
+            cur.path = path
+            ops.append(cur)
+        cur = None
+
+    for indent, stripped in lines:
+        if not in_paths:
+            m = re.match(r"^-\s*url:\s*['\"]?([^'\"\s]+)", stripped)
+            if m and m.group(1).startswith("/") and not prefix:
+                prefix = m.group(1).rstrip("/")
+            if re.match(r"^paths\s*:\s*$", stripped):
+                in_paths, paths_indent = True, indent
+            continue
+        if indent <= paths_indent:
+            flush()
+            break
+        m_path = re.match(r"^['\"]?(/[^'\":\s]*)['\"]?\s*:\s*$", stripped)
+        if m_path and (path_indent is None or indent == path_indent) \
+                and ".." not in m_path.group(1).split("/"):
+            flush()
+            path_indent = indent
+            cur_path = m_path.group(1)
+            method_indent = None
+            section = ""
+            continue
+        if not cur_path or path_indent is None or indent <= path_indent:
+            continue
+        m_method = re.match(
+            r"^(get|post|put|patch|delete|head)\s*:\s*$", stripped, re.I)
+        if m_method and (method_indent is None or indent == method_indent):
+            flush()
+            method_indent = indent
+            cur = Operation(method=m_method.group(1).upper(), path=cur_path,
+                            sources=["openapi"])
+            section = ""
+            props_indent = required_indent = None
+            last_field = None
+            continue
+        if cur is None or method_indent is None or indent <= method_indent:
+            continue
+        # Section keys sit one level under the method.
+        m_key = re.match(r"^([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.*)$", stripped)
+        if indent == method_indent + 2 and m_key:
+            section = m_key.group(1)
+            section_indent = indent
+            props_indent = required_indent = None
+            last_field = None
+            if section == "security":
+                cur.security = True
+            continue
+        if section == "security":
+            cur.security = True
+            continue
+        if section == "parameters":
+            m_name = re.match(r"^-\s*name:\s*['\"]?([A-Za-z0-9_-]+)",
+                              stripped)
+            if m_name:
+                last_field = Field(name=m_name.group(1))
+            continue
+        if section != "requestBody":
+            continue
+        if stripped == "properties:" and props_indent is None:
+            props_indent = indent
+            required_indent = None
+            continue
+        if stripped == "required:":
+            required_indent = indent
+            continue
+        if required_indent is not None and indent > required_indent:
+            m_req = re.match(r"^-\s*['\"]?([A-Za-z0-9_-]+)", stripped)
+            if m_req:
+                for fld in cur.body_fields:
+                    if fld.name == m_req.group(1):
+                        fld.required = True
+                continue
+        if props_indent is not None:
+            if indent == props_indent + 2:
+                m_field = re.match(r"^['\"]?([A-Za-z0-9_-]+)['\"]?\s*:\s*$",
+                                   stripped)
+                if m_field:
+                    last_field = Field(name=m_field.group(1))
+                    if last_field.name not in \
+                            {f.name for f in cur.body_fields}:
+                        cur.body_fields.append(last_field)
+                    continue
+            if last_field is not None and indent >= props_indent + 4:
+                m_type = re.match(r"^type:\s*['\"]?([a-z]+)", stripped)
+                if m_type:
+                    last_field.type = m_type.group(1)
+                m_fmt = re.match(r"^format:\s*['\"]?([A-Za-z0-9_-]+)",
+                                 stripped)
+                if m_fmt:
+                    last_field.format = m_fmt.group(1)
+                m_enum = re.match(r"^enum:\s*\[(.*)\]\s*$", stripped)
+                if m_enum:
+                    last_field.enum = tuple(
+                        e.strip().strip("'\"") for e in
+                        m_enum.group(1).split(",") if e.strip())
+    flush()
+    return ops
+
+
+def model_from_openapi(doc: Any, base_url: str,
+                       source: str = "openapi") -> UniverseModel:
+    """Model a universe from an OpenAPI dict or JSON/YAML text."""
+    ops: List[Operation] = []
+    if isinstance(doc, str):
+        text = doc.strip()
+        if text.startswith("{"):
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                doc = {}
+        else:
+            ops = _ops_from_openapi_yaml(text)
+            doc = {}
+    if isinstance(doc, dict) and doc:
+        ops = _ops_from_openapi_doc(doc)
+    for op in ops:
+        op.sources = [source]
+    return _build_model(base_url, ops, [source] if ops else [])
+
+
+# ---------------------------------------------------------------------------
+# Captured-session / endpoint-surface modelling
+# ---------------------------------------------------------------------------
+
+def _body_field_names(post_data: str) -> Tuple[List[str], Dict[str, Any]]:
+    """Field names (and transient values for id-param naming) from a body.
+
+    Values are returned only so the caller can match a concrete path
+    segment to its field name; they are never stored in the model.
+    """
+    text = (post_data or "").strip()
+    if not text:
+        return [], {}
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return [], {}
+        if isinstance(data, dict):
+            return [str(k) for k in data.keys()], data
+        return [], {}
+    parsed = urllib.parse.parse_qs(text)
+    return list(parsed.keys()), {k: v[0] for k, v in parsed.items() if v}
+
+
+def _surface_operations(recon: Any, base_url: str) -> List[Operation]:
+    ops: List[Operation] = []
+    base_netloc = urllib.parse.urlsplit(base_url).netloc.lower()
+    # Endpoint findings (OpenAPI ingestion / crawl / JS extraction).
+    for sr in getattr(recon, "scan_results", []) or []:
+        for finding in getattr(sr, "findings", []) or []:
+            if getattr(finding, "category", "") not in ("endpoints",
+                                                        "paths"):
+                continue
+            meta = finding.metadata if isinstance(
+                getattr(finding, "metadata", None), dict) else {}
+            if meta.get("type") == "graphql_operation":
+                continue
+            url = getattr(finding, "url", "") or meta.get("full_url", "")
+            if not url:
+                continue
+            parts = urllib.parse.urlsplit(url)
+            if parts.netloc and base_netloc and \
+                    parts.netloc.lower() != base_netloc:
+                continue
+            path = _norm_path(parts.path or "/")
+            method = str(meta.get("method", "GET") or "GET").upper()
+            params = [p for p in (meta.get("params") or [])
+                      if isinstance(p, str)]
+            path_params = set(_path_params(path))
+            body_fields = [Field(name=p) for p in params
+                           if p not in path_params] \
+                if method in ("POST", "PUT", "PATCH") else []
+            source = "openapi" if "openapi" in str(
+                meta.get("param_source", "")) else "endpoints"
+            ops.append(Operation(
+                method=method, path=path, body_fields=body_fields,
+                sources=[source],
+                content_type=str(meta.get("content_type", "") or "json")))
+    # Captured session requests.
+    rip = getattr(recon, "rip_report", None)
+    captured = getattr(rip, "captured_requests", None) or \
+        getattr(recon, "captured_requests", None) or []
+    concrete: List[Tuple[str, str, List[str], Dict[str, Any]]] = []
+    for req in captured:
+        if not isinstance(req, dict) or not req.get("url"):
+            continue
+        parts = urllib.parse.urlsplit(str(req["url"]))
+        if parts.netloc and base_netloc and \
+                parts.netloc.lower() != base_netloc:
+            continue
+        method = str(req.get("method") or "GET").upper()
+        names, values = _body_field_names(str(req.get("post_data") or ""))
+        concrete.append((method, _norm_path(parts.path or "/"), names,
+                         values))
+    ops.extend(_template_concrete(concrete, ops))
+    return ops
+
+
+def _template_concrete(
+        concrete: List[Tuple[str, str, List[str], Dict[str, Any]]],
+        known_ops: List[Operation]) -> List[Operation]:
+    """Turn concrete captured URLs into item templates where justified.
+
+    A concrete ``GET /api/notes/mine`` becomes ``/api/notes/{title}`` only
+    when a create operation on the parent collection exists (captured or
+    already known) or two distinct ids share the shape -- and the segment
+    is not a literal sub-path.  The id parameter is named after the body
+    field whose captured value equals the segment (value itself dropped).
+    """
+    collections = {op.path for op in known_ops if op.method == "POST"}
+    collections |= {path for method, path, _, _ in concrete
+                    if method == "POST" and "{" not in path}
+    create_values: Dict[str, Dict[str, Any]] = {}
+    for method, path, names, values in concrete:
+        if method == "POST":
+            create_values.setdefault(path, {}).update(values)
+    shapes: Dict[Tuple[str, str], set] = {}
+    for method, path, _, _ in concrete:
+        parent, _, seg = path.rpartition("/")
+        if parent and seg and seg.lower() not in _LITERAL_SEGMENTS:
+            shapes.setdefault((method, parent), set()).add(seg)
+    out: List[Operation] = []
+    for method, path, names, values in concrete:
+        if "{" in path:
+            out.append(Operation(
+                method=method, path=path,
+                body_fields=[Field(name=n) for n in names]
+                if method in ("POST", "PUT", "PATCH") else [],
+                sources=["captured"]))
+            continue
+        parent, _, seg = path.rpartition("/")
+        templated = path
+        if parent and seg and seg.lower() not in _LITERAL_SEGMENTS and \
+                (parent in collections or
+                 len(shapes.get((method, parent), ())) >= 2) and \
+                method in ("GET", "PUT", "PATCH", "DELETE"):
+            param = "id"
+            for field_name, value in create_values.get(parent, {}).items():
+                if str(value) == seg:
+                    param = field_name
+                    break
+            templated = f"{parent}/{{{param}}}"
+        out.append(Operation(
+            method=method, path=templated,
+            body_fields=[Field(name=n) for n in names]
+            if method in ("POST", "PUT", "PATCH") else [],
+            sources=["captured"]))
+    return out
+
+
+def model_from_surface(recon: Any, settings: Any) -> UniverseModel:
+    base = str(getattr(settings, "url", "") or
+               getattr(recon, "url", "") or "")
+    ops = _surface_operations(recon, base)
+    sources = sorted({s for op in ops for s in op.sources})
+    return _build_model(base, ops, sources)
+
+
+def discover_universe(recon: Any, settings: Any,
+                      openapi_doc: Any = None) -> UniverseModel:
+    """Merge every already-discovered source into one universe model.
+
+    Pure/offline: no requests.  An explicitly supplied OpenAPI document
+    (dict or JSON/YAML text) is merged over the endpoint/captured
+    surface, preferring its field types/enums/security declarations.
+    """
+    base = str(getattr(settings, "url", "") or
+               getattr(recon, "url", "") or "")
+    ops = _surface_operations(recon, base)
+    if openapi_doc is not None:
+        doc_model = model_from_openapi(openapi_doc, base)
+        ops.extend(doc_model.operations)
+    sources = sorted({s for op in ops for s in op.sources})
+    return _build_model(base, ops, sources)
+
+
+# ---------------------------------------------------------------------------
+# Execution: manufacture + experiments behind rails, one hard budget
+# ---------------------------------------------------------------------------
+
+class _BudgetExhausted(Exception):
+    pass
+
+
+class _Runner:
+    """Counts and gates every request the auto lane sends."""
+
+    def __init__(self, settings: Any, transport: Optional[Callable],
+                 budget: int, audit: AuditLog, kill: KillSwitch) -> None:
+        self.settings = settings
+        self.transport = transport or _default_transport(settings)
+        self.budget = max(0, int(budget or 0))
+        self.sent = 0
+        self.audit = audit
+        self.kill = kill
+        self.by_purpose: Dict[str, int] = {}
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.budget - self.sent)
+
+    def send(self, purpose: str, actor: str, method: str, url: str,
+             headers: Optional[Dict[str, str]] = None,
+             body: Optional[Dict[str, Any]] = None,
+             ) -> Tuple[int, str, Dict[str, str], str]:
+        """One gated request.  Raises _BudgetExhausted before sending."""
+        if self.kill.engaged:
+            raise _BudgetExhausted("kill switch engaged")
+        if self.sent >= self.budget:
+            raise _BudgetExhausted(
+                f"counterfactual hard budget exhausted ({self.budget})")
+        try:
+            acquire_budget("counterfactual-auto", settings=self.settings)
+        except BudgetExceeded as exc:
+            raise _BudgetExhausted(
+                f"hard HTTP budget exhausted: {exc.reason}") from exc
+        probe = {"actor": actor, "object": purpose, "method": method,
+                 "url": url, "expected": "", "cell": purpose,
+                 "body": json.dumps(body) if body is not None else ""}
+        started = time.perf_counter()
+        try:
+            raw = self.transport(probe, dict(headers or {}))
+        except Exception as exc:                       # transport failure
+            raw = (0, "", str(exc)[:200])
+        if isinstance(raw, dict):
+            status = int(raw.get("status", 0) or 0)
+            resp_body = str(raw.get("body", "") or "")
+            error = str(raw.get("error", "") or "")
+            resp_headers = {str(k).lower(): str(v) for k, v in
+                            (raw.get("headers") or {}).items()}
+        else:
+            status, resp_body, error = int(raw[0]), str(raw[1]), str(raw[2])
+            resp_headers = {}
+        self.sent += 1
+        self.by_purpose[purpose] = self.by_purpose.get(purpose, 0) + 1
+        record_exchange(
+            method=method, url=url, status=status,
+            source="counterfactual-auto", request_headers=headers or {},
+            response_body=resp_body,
+            elapsed_ms=(time.perf_counter() - started) * 1000, error=error)
+        self.audit.record(f"counterfactual-auto:{purpose}",
+                          mode="counterfactual", target=redact_url(url),
+                          decision=str(status),
+                          detail=f"actor={actor} method={method}")
+        return status, resp_body, resp_headers, error
+
+    def engine_transport(self, probe: Dict[str, Any],
+                         headers: Dict[str, str]) -> Tuple[int, str, str]:
+        """Transport adapter for the spec engines (same budget/kill)."""
+        purpose = f"probe:{probe.get('cell', 'test')}"
+        try:
+            status, body, _, error = self.send(
+                purpose, str(probe.get("actor", "")), probe["method"],
+                probe["url"], headers,
+                body=json.loads(probe["body"]) if probe.get("body") else None)
+        except _BudgetExhausted as exc:
+            return 0, "", str(exc)
+        return status, body, error
+
+
+def _default_transport(settings: Any) -> Callable:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    def transport(probe: Dict[str, Any],
+                  headers: Dict[str, str]) -> Dict[str, Any]:
+        req_headers = {"User-Agent": getattr(settings, "user_agent", "")
+                       or "WebRipper-Counterfactual/1.0",
+                       "Accept": "*/*"}
+        req_headers.update(headers)
+        body = probe.get("body") or ""
+        if body:
+            req_headers.setdefault("Content-Type", "application/json")
+        if getattr(settings, "custom_headers", None):
+            for key, value in settings.custom_headers.items():
+                req_headers.setdefault(key, value)
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                return None
+
+        proxy = getattr(settings, "proxy", "") or ""
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx), _NoRedirect(),
+            urllib.request.ProxyHandler(
+                {"http": proxy, "https": proxy} if proxy else {}))
+        req = urllib.request.Request(
+            probe["url"], headers=req_headers, method=probe["method"],
+            data=body.encode("utf-8") if body else None)
+        timeout = float(getattr(settings, "timeout", 10) or 10)
+        delay = float(getattr(settings, "delay", 0.0) or 0.0)
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                return {"status": resp.status,
+                        "body": resp.read(_MAX_BODY).decode("utf-8",
+                                                            "ignore"),
+                        "headers": dict(resp.headers), "error": ""}
+        except urllib.error.HTTPError as exc:
+            try:
+                payload = exc.read(_MAX_BODY).decode("utf-8", "ignore")
+            except Exception:
+                payload = ""
+            return {"status": exc.code, "body": payload,
+                    "headers": dict(exc.headers or {}), "error": ""}
+        except Exception as exc:
+            return {"status": 0, "body": "", "headers": {},
+                    "error": str(exc)[:200]}
+
+    return transport
+
+
+def _fill_value(fld: Field, slug: str, canary: str) -> Any:
+    low = fld.name.lower()
+    if fld.type == "integer":
+        return 1
+    if fld.type == "number":
+        return 1.0
+    if fld.type == "boolean":
+        return False
+    if fld.type == "array":
+        return []
+    if fld.type == "object":
+        return {}
+    if fld.enum:
+        return fld.enum[0]
+    if "email" in low or fld.format == "email":
+        return f"{slug}@example.invalid"
+    if fld.format == "date-time":
+        return "2026-01-01T00:00:00Z"
+    if fld.format == "date":
+        return "2026-01-01"
+    if fld.format == "uuid":
+        return "00000000-0000-4000-8000-" + _secrets.token_hex(6)
+    if "url" in low or "uri" in low:
+        return "https://example.invalid/" + slug
+    return slug
+
+
+def _object_payload(resource: Resource, slug: str, canary: str,
+                    visibility: str = "private") -> Dict[str, Any]:
+    payload: Dict[str, Any] = {}
+    for fld in (resource.create.body_fields if resource.create else []):
+        if fld.name == resource.canary_field:
+            payload[fld.name] = canary
+        elif fld.name == resource.id_field:
+            payload[fld.name] = slug
+        elif fld.name == resource.visibility_field:
+            if fld.type == "boolean":
+                payload[fld.name] = visibility == "public" \
+                    if "public" in fld.name.lower() else \
+                    visibility != "public"
+            elif fld.enum:
+                payload[fld.name] = visibility if visibility in fld.enum \
+                    else fld.enum[0]
+            else:
+                payload[fld.name] = visibility
+        elif fld.required or _ID_FIELD_RE.match(fld.name):
+            payload[fld.name] = _fill_value(fld, slug, canary)
+    payload.setdefault(resource.canary_field, canary)
+    if resource.id_field:
+        payload.setdefault(resource.id_field, slug)
+    return payload
+
+
+def _extract_object_id(body: str, resource: Resource,
+                       slug: str) -> str:
+    try:
+        data = json.loads(body or "{}")
+    except ValueError:
+        return ""
+    wanted = [resource.id_param, "id", "slug", "uuid",
+              f"{resource.collection.rstrip('/').rsplit('/', 1)[-1]}_id",
+              "title", "name"]
+    stack = [data]
+    found: Dict[str, str] = {}
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for key, value in cur.items():
+                if isinstance(value, (str, int)) and \
+                        str(key).lower() in {w.lower() for w in wanted}:
+                    found.setdefault(str(key).lower(), str(value))
+            stack.extend(v for v in cur.values()
+                         if isinstance(v, (dict, list)))
+        elif isinstance(cur, list):
+            stack.extend(x for x in cur if isinstance(x, (dict, list)))
+    for key in wanted:
+        if found.get(key.lower()):
+            return found[key.lower()]
+    return ""
+
+
+def _new_identity_credentials() -> Tuple[str, str, str]:
+    suffix = _secrets.token_hex(5)
+    username = f"webripper_{suffix}"
+    return username, "Wr-" + _secrets.token_urlsafe(14) + "!9", \
+        f"{username}@example.invalid"
+
+
+def _auth_payload(fields: Sequence[Field], username: str, password: str,
+                  email: str) -> Dict[str, Any]:
+    from .scanners.auth_flow import _auth_payload as fill
+    return fill([f.name for f in fields], username, password, email)
+
+
+def _planned_experiments(model: UniverseModel,
+                         max_resources: int) -> List[Dict[str, Any]]:
+    planned = []
+    for resource in [r for r in model.resources if r.usable][:max_resources]:
+        for inv in resource.invariants:
+            planned.append({
+                "name": f"auto:{resource.collection}:{inv['kind']}",
+                "kind": inv["kind"], "resource": resource.collection,
+                "operation": inv["operation"],
+                "statement": inv["statement"],
+                "outcome": "planned", "tier": "simulated",
+                "reason": "dry-run plan only; execution requires "
+                          "--counterfactual-execute + --authorized + "
+                          "allowlist + active-probe and state-changing "
+                          "approval",
+                "leaked_to": [], "observations": [], "replay": [],
+                "controls_satisfied": [], "requests_sent": 0,
+                "spec": {
+                    "method": "GET", "primary_object": "owner-private",
+                    "objects": [{"label": "owner-private",
+                                 "url": model.base_url +
+                                 resource.item_template}]},
+                "plan": {"worst_case_requests": 6,
+                         "expected_requests": 4},
+                "checked_at": _now()})
+    return planned
+
+
+def _estimate_requests(model: UniverseModel, max_resources: int,
+                       identities_to_manufacture: int) -> int:
+    total = identities_to_manufacture * 2          # register + login
+    for resource in [r for r in model.resources if r.usable][:max_resources]:
+        total += 6                                  # create x2-3 + verify
+        total += 6                                  # decisive probe tree
+        if resource.update or resource.delete:
+            total += 6                              # multi-op write/delete
+        if resource.delete:
+            total += 4                              # lifecycle replay
+        if resource.list_op:
+            total += 2                              # collection invariant
+        if resource.delete:
+            total += 3                              # cleanup
+    return total
+
+
+def _headers_to_settings_fields(headers: Dict[str, str]) -> Tuple[str, str]:
+    cookie = headers.get("Cookie", "")
+    auth = headers.get("Authorization", "")
+    token = auth.removeprefix("Bearer ").strip() if auth else ""
+    return cookie, token
+
+
+def _spec_dict(model: UniverseModel, resource: Resource,
+               objects: List[Dict[str, Any]], has_stranger: bool,
+               multiop: bool) -> Dict[str, Any]:
+    identities = [{"label": "owner", "role": "owner",
+                   "source": "identity_a"}]
+    if has_stranger:
+        identities.append({"label": "stranger", "role": "stranger",
+                           "source": "identity_b"})
+    identities.append({"label": "anon", "role": "anonymous",
+                       "source": "anonymous"})
+    item_url = model.base_url + resource.item_template.replace(
+        "{" + resource.id_param + "}", "{object_id}")
+    spec: Dict[str, Any] = {
+        "name": f"auto:{resource.collection}",
+        "identities": identities, "objects": objects,
+        "primary_object": "owner-private",
+    }
+    if not multiop:
+        spec["operation"] = {"method": "GET", "url_template": item_url}
+        return spec
+
+    def body_template(marker: str) -> str:
+        fields = (resource.update.body_fields if resource.update else []) \
+            or (resource.create.body_fields if resource.create else [])
+        payload: Dict[str, Any] = {}
+        for fld in fields:
+            if fld.name == resource.canary_field:
+                payload[fld.name] = marker
+            elif fld.name == resource.id_field:
+                payload[fld.name] = "{object_id}"
+            elif fld.name == resource.visibility_field:
+                payload[fld.name] = "private" if fld.type != "boolean" \
+                    else False
+            elif fld.required:
+                payload[fld.name] = _fill_value(fld, "wr-object", marker)
+        payload.setdefault(resource.canary_field, marker)
+        return json.dumps(payload)
+
+    operations: List[Dict[str, Any]] = [{
+        "name": "read", "kind": "read", "method": "GET",
+        "url_template": item_url}]
+    if resource.update:
+        operations.append({
+            "name": "update", "kind": "write",
+            "method": resource.update.method, "url_template": item_url,
+            "body_template": body_template("{write_marker}"),
+            "restore_body_template": body_template("{canary}"),
+            "verify_operation": "read"})
+    if resource.delete:
+        # Rollback must *recreate* a deleted object.  A PUT/PATCH update
+        # operation usually cannot (it 404s on a missing object, which
+        # would leave the primary destroyed and poison every later
+        # probe), so only a client-chosen id -- recreatable through the
+        # collection create with the same id -- earns a delete operation.
+        # Server-assigned-id resources keep the lifecycle-replay
+        # experiment instead of a stranger-delete probe.
+        if resource.id_field:
+            restore_payload = _object_payload(
+                resource, "{object_id}", "{canary}")
+            restore = {
+                "method": "POST",
+                "url_template": model.base_url + resource.collection +
+                                "?wr_restore={object_id}",
+                "body_template": json.dumps(restore_payload)}
+        else:
+            restore = None
+        if restore is not None:
+            operations.append({
+                "name": "remove", "kind": "delete", "method": "DELETE",
+                "url_template": item_url, "restore": restore,
+                "verify_operation": "read"})
+    spec["operations"] = operations
+    return spec
+
+
+def run_counterfactual_auto(recon: Any, settings: Any,
+                            approval_gate: Any = None,
+                            transport: Optional[Callable] = None,
+                            openapi_doc: Any = None) -> Dict[str, Any]:
+    """Plan (dry-run default) or execute auto-discovered experiments."""
+    from .counterfactual import Identity
+
+    model = discover_universe(recon, settings, openapi_doc=openapi_doc)
+    max_resources = max(1, int(getattr(
+        settings, "counterfactual_max_resources", 2) or 2))
+    budget = int(getattr(settings, "counterfactual_budget", 24) or 0)
+    execute = bool(getattr(settings, "counterfactual_execute", False))
+    audit = AuditLog(path=getattr(settings, "audit_log_path", "") or "")
+    kill = KillSwitch(path=getattr(settings, "kill_switch_file", "") or "",
+                      engaged=bool(getattr(settings, "kill_switch", False)))
+    owner_headers = _identity_headers(
+        settings, Identity("owner", "owner", "identity_a"))
+    stranger_headers = _identity_headers(
+        settings, Identity("stranger", "stranger", "identity_b"))
+    to_manufacture = (0 if owner_headers else 1) + \
+        (0 if stranger_headers else 1)
+    estimated = _estimate_requests(model, max_resources, to_manufacture)
+
+    def finish(experiments: List[Dict[str, Any]],
+               findings: List[Finding], requests_sent: int,
+               extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        counts: Dict[str, int] = {}
+        for exp in experiments:
+            counts[exp.get("outcome", "inconclusive")] = \
+                counts.get(exp.get("outcome", "inconclusive"), 0) + 1
+        summary: Dict[str, Any] = {
+            "mode": "auto", "execute": execute,
+            "experiments": len(experiments), "outcomes": counts,
+            "requests_sent": requests_sent, "budget": budget,
+            "estimated_requests": estimated,
+            "findings": len(findings), "error": "",
+            "resources_modelled": len([r for r in model.resources
+                                       if r.usable]),
+            "identities_manufactured": 0, "objects_manufactured": 0,
+            "cleanup": {"deleted": 0, "residue": []},
+            "allocation": [],
+        }
+        if extra:
+            summary.update(extra)
+        return {"summary": summary, "experiments": experiments,
+                "model": model.to_dict(), "audit": audit.to_dict(),
+                "findings": findings}
+
+    usable = [r for r in model.resources if r.usable]
+    if not execute:
+        planned = _planned_experiments(model, max_resources)
+        if not planned:
+            planned = [{
+                "name": "auto:discovery", "kind": "discovery",
+                "resource": "", "outcome": "inconclusive",
+                "tier": "observed",
+                "reason": "no owned-object resource modelled from the "
+                          "discovered OpenAPI/captured surface (need a "
+                          "collection create + item read + canary-carrier "
+                          "field); execution would fetch well-known spec "
+                          "locations first",
+                "leaked_to": [], "observations": [], "replay": [],
+                "controls_satisfied": [], "requests_sent": 0,
+                "spec": {}, "plan": {}, "checked_at": _now()}]
+        audit.record("counterfactual-auto:plan", mode="counterfactual",
+                     target=redact_url(model.base_url), decision="planned",
+                     detail=f"resources={len(usable)} "
+                            f"estimated={estimated} budget={budget}")
+        return finish(planned, [], 0)
+
+    # -- rails: fail closed, zero requests on any denial ------------------
+    allowlist = TargetAllowlist.parse(
+        getattr(settings, "live_allowlist", "") or
+        getattr(settings, "scope_hosts", "") or "")
+    denial = ""
+    if kill.engaged:
+        denial = "kill switch engaged"
+    elif not getattr(settings, "authorized", False):
+        denial = "counterfactual auto-discovery execution requires " \
+                 "--authorized"
+    elif not model.base_url:
+        denial = "no target URL for counterfactual auto-discovery"
+    elif not allowlist:
+        denial = "explicit target allowlist required " \
+                 "(--live-allowlist or --scope-hosts)"
+    elif not allowlist.matches_host(model.base_url):
+        denial = "target host not in allowlist"
+    elif budget <= 0:
+        denial = "counterfactual request budget exhausted"
+    gate = approval_gate or ApprovalGate(
+        getattr(settings, "approval_policy", "") or None,
+        decider=getattr(settings, "approval_decider", "operator"))
+    if not denial and not gate.check("counterfactual", "active-probe"):
+        denial = "active-probe approval gate denied"
+    if not denial and not gate.check("counterfactual_auto",
+                                     "state-changing"):
+        denial = "state-changing approval gate denied (manufacturing " \
+                 "disposable accounts/objects mutates target state)"
+    if denial:
+        experiments = _planned_experiments(model, max_resources) or [{
+            "name": "auto:discovery", "kind": "discovery", "resource": "",
+            "spec": {}, "plan": {}, "leaked_to": [], "observations": [],
+            "replay": [], "controls_satisfied": [], "requests_sent": 0,
+            "checked_at": _now()}]
+        for exp in experiments:
+            exp["outcome"] = "denied"
+            exp["tier"] = "observed"
+            exp["reason"] = denial
+        audit.record("counterfactual-auto:execute", mode="counterfactual",
+                     target=redact_url(model.base_url), decision="denied",
+                     detail=denial)
+        return finish(experiments, [], 0)
+
+    runner = _Runner(settings, transport, budget, audit, kill)
+    findings: List[Finding] = []
+    experiments: List[Dict[str, Any]] = []
+    identities_manufactured = 0
+    objects_manufactured = 0
+    cleanup_deleted = 0
+    residue: List[Dict[str, Any]] = []
+
+    def inconclusive(name: str, kind: str, resource: str,
+                     reason: str) -> Dict[str, Any]:
+        return {"name": name, "kind": kind, "resource": resource,
+                "outcome": "inconclusive", "tier": "observed",
+                "reason": reason, "leaked_to": [], "observations": [],
+                "replay": [], "controls_satisfied": [],
+                "requests_sent": 0, "spec": {}, "plan": {},
+                "checked_at": _now()}
+
+    try:
+        # -- spec fetch when the discovered surface cannot build a universe
+        if not usable or ((not owner_headers or not stranger_headers)
+                          and not (model.register and model.login)):
+            for spec_path in _SPEC_PATHS:
+                if runner.remaining <= 8:
+                    break
+                try:
+                    status, body, _, _ = runner.send(
+                        "spec-fetch", "anon", "GET",
+                        model.base_url + spec_path, {})
+                except _BudgetExhausted:
+                    break
+                if status != 200 or not body:
+                    continue
+                fetched = model_from_openapi(
+                    body, model.base_url, source="openapi-fetched")
+                if not fetched.operations:
+                    continue
+                model = _build_model(
+                    model.base_url,
+                    list(model.operations) + list(fetched.operations),
+                    list(model.sources) + ["openapi-fetched"])
+                usable = [r for r in model.resources if r.usable]
+                estimated = _estimate_requests(
+                    model, max_resources, to_manufacture)
+                if usable and (model.register and model.login or
+                               (owner_headers and stranger_headers)):
+                    break
+        if not usable:
+            experiments.append(inconclusive(
+                "auto:discovery", "discovery", "",
+                "no owned-object resource modelled from OpenAPI/captured "
+                "surface or fetched spec; oracle abstains (not clean)"))
+            return finish(experiments, findings, runner.sent, {
+                "by_purpose": runner.by_purpose})
+
+        # -- manufacture disposable identities ----------------------------
+        from .scanners.auth_flow import extract_token
+
+        def manufacture_identity(label: str) -> Dict[str, str]:
+            nonlocal identities_manufactured
+            if not (model.register and model.login):
+                return {}
+            username, password, email = _new_identity_credentials()
+            status, _, _, _ = runner.send(
+                "register", label, model.register.method,
+                model.base_url + model.register.path, {},
+                body=_auth_payload(model.register.body_fields, username,
+                                   password, email))
+            if status not in (200, 201, 204):
+                return {}
+            status, body, resp_headers, _ = runner.send(
+                "login", label, model.login.method,
+                model.base_url + model.login.path, {},
+                body=_auth_payload(model.login.body_fields, username,
+                                   password, email))
+            if status not in (200, 201):
+                return {}
+            token = extract_token(body)
+            cookie = resp_headers.get("set-cookie", "").split(";")[0]
+            if not token and "=" not in cookie:
+                return {}
+            identities_manufactured += 1
+            residue.append({"kind": "account", "label": label,
+                            "username_sha256": _hash(username)[:16]})
+            if token:
+                return {"Authorization": f"Bearer {token}"}
+            return {"Cookie": cookie}
+
+        if not owner_headers:
+            owner_headers = manufacture_identity("owner")
+        if not stranger_headers:
+            stranger_headers = manufacture_identity("stranger")
+        if not owner_headers:
+            experiments.append(inconclusive(
+                "auto:identities", "identity-manufacture", "",
+                "no owner session configured and disposable account "
+                "registration/login could not be manufactured from the "
+                "modelled auth flow"))
+            return finish(experiments, findings, runner.sent, {
+                "identities_manufactured": identities_manufactured,
+                "by_purpose": runner.by_purpose,
+                "cleanup": {"deleted": 0, "residue": residue}})
+        if stranger_headers and stranger_headers == owner_headers:
+            stranger_headers = {}
+        headers_by_label = {"owner": owner_headers,
+                            "stranger": stranger_headers, "anon": {}}
+
+        # -- per-resource manufacture + experiments -----------------------
+        for resource in usable[:max_resources]:
+            created: List[Dict[str, Any]] = []   # label/owner/id/canary
+            try:
+                if runner.remaining < 10:
+                    experiments.append(inconclusive(
+                        f"auto:{resource.collection}", "identity-swap-read",
+                        resource.collection,
+                        f"hard budget nearly exhausted "
+                        f"({runner.sent}/{budget}); resource skipped, "
+                        "oracle abstains"))
+                    continue
+                plan_objects: List[Tuple[str, str, str]] = [
+                    ("owner-private", "owner", "private")]
+                if stranger_headers:
+                    plan_objects.append(
+                        ("stranger-private", "stranger", "private"))
+                if resource.visibility_field:
+                    plan_objects.append(("public", "owner", "public"))
+                manufacture_error = ""
+                for label, owner_label, visibility in plan_objects:
+                    slug = "wr-obj-" + _secrets.token_hex(5)
+                    canary = "wr-canary-" + _secrets.token_hex(8)
+                    payload = _object_payload(resource, slug, canary,
+                                              visibility)
+                    status, body, _, error = runner.send(
+                        "manufacture-object", owner_label, "POST",
+                        model.base_url + resource.collection,
+                        headers_by_label[owner_label], body=payload)
+                    if status not in (200, 201, 204):
+                        manufacture_error = (
+                            f"create {label} object -> HTTP {status} "
+                            f"{error}".strip())
+                        break
+                    object_id = slug if resource.id_field else \
+                        _extract_object_id(body, resource, slug)
+                    if not object_id and resource.list_op:
+                        lstatus, lbody, _, _ = runner.send(
+                            "manufacture-list-lookup", owner_label, "GET",
+                            model.base_url + resource.collection,
+                            headers_by_label[owner_label])
+                        if lstatus == 200 and canary in lbody:
+                            object_id = _extract_object_id(
+                                lbody, resource, slug)
+                    if not object_id:
+                        manufacture_error = (
+                            f"created {label} object but its id could not "
+                            "be discovered from the create/list response")
+                        break
+                    created.append({"label": label, "owner": owner_label,
+                                    "visibility": visibility,
+                                    "object_id": object_id,
+                                    "canary": canary})
+                    objects_manufactured += 1
+                if manufacture_error:
+                    experiments.append(inconclusive(
+                        f"auto:{resource.collection}", "manufacture",
+                        resource.collection, manufacture_error +
+                        "; oracle abstains"))
+                    continue
+                # Pre-state verification: owners read their own canary.
+                verified = True
+                for obj in created:
+                    if obj["visibility"] == "public":
+                        continue
+                    url = model.base_url + resource.item_template.replace(
+                        "{" + resource.id_param + "}",
+                        urllib.parse.quote(obj["object_id"], safe=""))
+                    status, body, _, _ = runner.send(
+                        "verify-prestate", obj["owner"], "GET", url,
+                        headers_by_label[obj["owner"]])
+                    if status != 200 or obj["canary"] not in body:
+                        verified = False
+                        experiments.append(inconclusive(
+                            f"auto:{resource.collection}",
+                            "identity-swap-read", resource.collection,
+                            f"manufactured {obj['label']} object not "
+                            f"readable by its owner with canary "
+                            f"(HTTP {status}); model/pre-state unverified, "
+                            "oracle abstains"))
+                        break
+                if not verified:
+                    continue
+
+                reserve = (6 if resource.delete else 0) + \
+                    (3 if resource.list_op else 0) + \
+                    (len(created) if resource.delete else 0)
+                engine_budget = max(0, runner.remaining - reserve)
+                multiop = bool(resource.update or resource.delete) and \
+                    engine_budget >= 14
+                spec_objects = [{
+                    "label": o["label"], "object_id": o["object_id"],
+                    "owner": o["owner"], "visibility": o["visibility"],
+                    "canary": o["canary"], "disposable": True,
+                } for o in created]
+                spec_objects.append({
+                    "label": "nonexistent",
+                    "object_id": "wr-nonexistent-" + _secrets.token_hex(5),
+                    "owner": "owner", "visibility": "private",
+                    "lifecycle": "nonexistent",
+                    "canary": "wr-canary-" + _secrets.token_hex(8),
+                    "disposable": True})
+                spec = _spec_dict(model, resource, spec_objects,
+                                  bool(stranger_headers), multiop)
+                owner_cookie, owner_token = _headers_to_settings_fields(
+                    owner_headers)
+                stranger_cookie, stranger_token = \
+                    _headers_to_settings_fields(stranger_headers)
+                sub_settings = dataclasses.replace(
+                    settings, counterfactual=True,
+                    counterfactual_execute=True,
+                    counterfactual_spec="",
+                    counterfactual_spec_json=json.dumps(
+                        {"experiments": [spec]}),
+                    counterfactual_budget=engine_budget,
+                    identity_a_cookie=owner_cookie,
+                    identity_a_token=owner_token,
+                    identity_b_cookie=stranger_cookie,
+                    identity_b_token=stranger_token)
+                from .counterfactual import run_counterfactual
+                engine_result = run_counterfactual(
+                    recon, sub_settings, approval_gate=gate,
+                    transport=runner.engine_transport)
+                findings.extend(engine_result.get("findings") or [])
+                engine_exp: Dict[str, Any] = {}
+                for exp in engine_result.get("experiments") or []:
+                    exp["kind"] = "identity-swap-read"
+                    exp["resource"] = resource.collection
+                    exp["auto_discovered"] = True
+                    exp["covers"] = ["object-swap-read", "negative-twin"] + \
+                        (["invariant-write", "invariant-delete"]
+                         if multiop else [])
+                    exp["model_sources"] = list(model.sources)
+                    # Multi-op controls are per-operation
+                    # ("owner-positive:read"); expose unsuffixed aliases.
+                    controls = list(exp.get("controls_satisfied") or [])
+                    for control in list(controls):
+                        base_control = control.split(":", 1)[0]
+                        if base_control not in controls:
+                            controls.append(base_control)
+                    exp["controls_satisfied"] = sorted(controls)
+                    experiments.append(exp)
+                    engine_exp = exp
+
+                owner_obj = created[0]
+                # -- lifecycle replay: pre/post delete state --------------
+                if resource.delete and runner.remaining >= \
+                        len(created) + 4:
+                    experiments.append(_lifecycle_experiment(
+                        runner, model, resource, headers_by_label,
+                        engine_exp, findings))
+                    objects_manufactured += 1
+                # -- collection invariant ---------------------------------
+                if resource.list_op and runner.remaining >= \
+                        len(created) + 2:
+                    experiments.append(_collection_experiment(
+                        runner, model, resource, headers_by_label,
+                        owner_obj, engine_exp, findings))
+            except _BudgetExhausted as exc:
+                experiments.append(inconclusive(
+                    f"auto:{resource.collection}", "identity-swap-read",
+                    resource.collection, str(exc) + "; oracle abstains"))
+            finally:
+                # Cleanup manufactured objects (counts against budget;
+                # residue is reported when it cannot run or fails).
+                for obj in created:
+                    if not resource.delete:
+                        residue.append({
+                            "kind": "object", "resource": resource.collection,
+                            "label": obj["label"],
+                            "object_id_sha256":
+                                _hash(obj["object_id"])[:16],
+                            "reason": "no delete operation modelled"})
+                        continue
+                    url = model.base_url + resource.item_template.replace(
+                        "{" + resource.id_param + "}",
+                        urllib.parse.quote(obj["object_id"], safe=""))
+                    try:
+                        status, _, _, _ = runner.send(
+                            "cleanup-delete", obj["owner"], "DELETE", url,
+                            headers_by_label[obj["owner"]])
+                    except _BudgetExhausted:
+                        status = 0
+                    if status in (200, 201, 202, 204, 404):
+                        cleanup_deleted += 1
+                    else:
+                        residue.append({
+                            "kind": "object", "resource": resource.collection,
+                            "label": obj["label"],
+                            "object_id_sha256":
+                                _hash(obj["object_id"])[:16],
+                            "reason": f"cleanup delete -> HTTP {status}"})
+    except _BudgetExhausted as exc:
+        experiments.append(inconclusive(
+            "auto:budget", "budget", "", str(exc) + "; oracle abstains"))
+
+    return finish(experiments, findings, runner.sent, {
+        "identities_manufactured": identities_manufactured,
+        "objects_manufactured": objects_manufactured,
+        "by_purpose": runner.by_purpose,
+        "cleanup": {"deleted": cleanup_deleted, "residue": residue},
+    })
+
+
+def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
+                          resource: Resource,
+                          headers_by_label: Dict[str, Dict[str, str]],
+                          engine_exp: Dict[str, Any],
+                          findings: List[Finding]) -> Dict[str, Any]:
+    slug = "wr-obj-" + _secrets.token_hex(5)
+    canary = "wr-canary-" + _secrets.token_hex(8)
+    exp: Dict[str, Any] = {
+        "name": f"auto:{resource.collection}:lifecycle-replay",
+        "kind": "lifecycle-replay", "resource": resource.collection,
+        "outcome": "inconclusive", "tier": "observed", "reason": "",
+        "leaked_to": [], "observations": [], "replay": [],
+        "controls_satisfied": [], "requests_sent": 0,
+        "spec": engine_exp.get("spec") or {},
+        "plan": engine_exp.get("plan") or {},
+        "experiment_id": engine_exp.get("experiment_id", ""),
+        "checked_at": _now()}
+    start = runner.sent
+
+    def observe(actor: str, phase: str, status: int, body: str) -> str:
+        obs = "canary" if canary in body else \
+            ("denied" if status in (401, 403, 404, 410) else "generic")
+        exp["observations"].append({
+            "actor": actor, "object": "lifecycle-object", "phase": phase,
+            "observation": obs, "status": status,
+            "body_sha256": _hash(body)})
+        return obs
+
+    try:
+        status, body, _, _ = runner.send(
+            "lifecycle-create", "owner", "POST",
+            model.base_url + resource.collection,
+            headers_by_label["owner"],
+            body=_object_payload(resource, slug, canary))
+        object_id = slug if resource.id_field else \
+            _extract_object_id(body, resource, slug)
+        if status not in (200, 201, 204) or not object_id:
+            exp["reason"] = f"lifecycle object manufacture failed " \
+                            f"(HTTP {status}); oracle abstains"
+            return exp
+        url = model.base_url + resource.item_template.replace(
+            "{" + resource.id_param + "}",
+            urllib.parse.quote(object_id, safe=""))
+        status, body, _, _ = runner.send(
+            "lifecycle-pre-read", "owner", "GET", url,
+            headers_by_label["owner"])
+        if observe("owner", "pre-delete", status, body) != "canary":
+            exp["reason"] = "pre-delete owner read did not return the " \
+                            "canary; lifecycle pre-state unverified"
+            return exp
+        exp["controls_satisfied"].append("owner-positive-prestate")
+        status, _, _, _ = runner.send(
+            "lifecycle-delete", "owner", "DELETE", url,
+            headers_by_label["owner"])
+        exp["observations"].append({
+            "actor": "owner", "object": "lifecycle-object",
+            "phase": "delete", "observation": "deleted"
+            if status in (200, 201, 202, 204) else "delete-failed",
+            "status": status, "body_sha256": _hash("")})
+        if status not in (200, 201, 202, 204):
+            exp["reason"] = f"owner delete -> HTTP {status}; lifecycle " \
+                            "transition did not occur, oracle abstains"
+            return exp
+        leaked = []
+        for actor in ("owner", "stranger", "anon"):
+            if actor == "stranger" and not headers_by_label.get("stranger"):
+                continue
+            status, body, _, _ = runner.send(
+                "lifecycle-post-read", actor, "GET", url,
+                headers_by_label[actor])
+            if observe(actor, "post-delete", status, body) == "canary":
+                leaked.append(actor)
+        exp["leaked_to"] = leaked
+        if leaked:
+            exp["outcome"] = "confirmed"
+            exp["tier"] = "proof-gated"
+            exp["reason"] = ("exact canary still readable after owner "
+                             "delete by " + ", ".join(leaked) +
+                             "; pre-state owner read calibrated")
+            findings.append(Finding(
+                severity=Severity.CRITICAL if "anon" in leaked
+                else Severity.HIGH,
+                category="bola",
+                title="Counterfactual lifecycle proof: deleted canary "
+                      "object still readable",
+                description=(
+                    "Auto-discovered counterfactual lifecycle replay: a "
+                    "disposable canary object was created, read back by "
+                    "its owner (pre-state), deleted by its owner, and "
+                    "the exact canary was still readable afterwards by "
+                    + ", ".join(leaked) +
+                    ". Deletion does not revoke object access."),
+                evidence=f"resource={resource.collection} "
+                         f"leaked_to={','.join(leaked)} "
+                         f"requests={runner.sent - start}",
+                url=url,
+                remediation="Delete must remove the object and revoke "
+                            "every read path; post-delete reads must "
+                            "return 404/403 for all actors.",
+                confidence="VERIFIED", tier="proof-gated",
+                metadata={
+                    "check_id": AUTO_CHECK_IDS[0],
+                    "kind": AUTO_CHECK_IDS[0],
+                    "classification": "COUNTERFACTUAL_LIFECYCLE",
+                    "proof": {"validator": "counterfactual_lifecycle",
+                              "observations": exp["observations"],
+                              "verified_at": _now()},
+                    "proof_attached": True}))
+        else:
+            exp["outcome"] = "refuted"
+            exp["tier"] = "proof-gated"
+            exp["reason"] = ("post-delete reads denied the canary for "
+                             "every actor; pre-state owner read "
+                             "calibrated")
+            exp["controls_satisfied"].append("post-delete-denied")
+    except _BudgetExhausted as exc:
+        exp["reason"] = str(exc) + "; oracle abstains"
+    finally:
+        exp["requests_sent"] = runner.sent - start
+    return exp
+
+
+def _collection_experiment(runner: _Runner, model: UniverseModel,
+                           resource: Resource,
+                           headers_by_label: Dict[str, Dict[str, str]],
+                           owner_obj: Dict[str, Any],
+                           engine_exp: Dict[str, Any],
+                           findings: List[Finding]) -> Dict[str, Any]:
+    canary = owner_obj["canary"]
+    exp: Dict[str, Any] = {
+        "name": f"auto:{resource.collection}:collection-invariant",
+        "kind": "collection-invariant", "resource": resource.collection,
+        "outcome": "inconclusive", "tier": "observed", "reason": "",
+        "leaked_to": [], "observations": [], "replay": [],
+        "controls_satisfied": [], "requests_sent": 0,
+        "spec": engine_exp.get("spec") or {},
+        "plan": engine_exp.get("plan") or {},
+        "experiment_id": engine_exp.get("experiment_id", ""),
+        "checked_at": _now()}
+    start = runner.sent
+    url = model.base_url + resource.collection
+    try:
+        leaked = []
+        for actor in ("stranger", "anon"):
+            if actor == "stranger" and not headers_by_label.get("stranger"):
+                continue
+            status, body, _, _ = runner.send(
+                "collection-list", actor, "GET", url,
+                headers_by_label[actor])
+            obs = "canary" if canary in body else \
+                ("denied" if status in (401, 403, 404) else "generic")
+            exp["observations"].append({
+                "actor": actor, "object": "owner-private",
+                "observation": obs, "status": status,
+                "body_sha256": _hash(body)})
+            if obs == "canary":
+                leaked.append(actor)
+        exp["leaked_to"] = leaked
+        if leaked:
+            exp["outcome"] = "confirmed"
+            exp["tier"] = "proof-gated"
+            exp["reason"] = ("owner-private canary present in the "
+                             "collection listing for " +
+                             ", ".join(leaked))
+            findings.append(Finding(
+                severity=Severity.CRITICAL if "anon" in leaked
+                else Severity.HIGH,
+                category="bola",
+                title="Counterfactual collection proof: private canary "
+                      "in unauthorized listing",
+                description=(
+                    "Auto-discovered counterfactual collection "
+                    "invariant: a disposable owner-private canary object "
+                    "appeared, canary included, in the collection "
+                    "listing served to " + ", ".join(leaked) +
+                    ". List endpoints must scope to the caller."),
+                evidence=f"resource={resource.collection} "
+                         f"leaked_to={','.join(leaked)}",
+                url=url,
+                remediation="Scope collection queries to objects the "
+                            "authenticated principal owns or is shared; "
+                            "never serialize private fields in listings.",
+                confidence="VERIFIED", tier="proof-gated",
+                metadata={
+                    "check_id": AUTO_CHECK_IDS[1],
+                    "kind": AUTO_CHECK_IDS[1],
+                    "classification": "COUNTERFACTUAL_COLLECTION",
+                    "proof": {"validator": "counterfactual_collection",
+                              "observations": exp["observations"],
+                              "verified_at": _now()},
+                    "proof_attached": True}))
+            return exp
+        # Negative result needs the owner positive control: if even the
+        # owner's listing omits the canary, absence proves nothing.
+        status, body, _, _ = runner.send(
+            "collection-list-owner", "owner", "GET", url,
+            headers_by_label["owner"])
+        exp["observations"].append({
+            "actor": "owner", "object": "owner-private",
+            "observation": "canary" if canary in body else "generic",
+            "status": status, "body_sha256": _hash(body)})
+        if status == 200 and canary in body:
+            exp["outcome"] = "refuted"
+            exp["tier"] = "proof-gated"
+            exp["reason"] = ("owner listing contains the canary "
+                             "(positive control) while stranger/anonymous "
+                             "listings do not")
+            exp["controls_satisfied"].append("owner-list-positive")
+        else:
+            exp["reason"] = ("owner listing does not expose the canary "
+                             "field, so its absence from unauthorized "
+                             "listings is not decisive; oracle abstains")
+    except _BudgetExhausted as exc:
+        exp["reason"] = str(exc) + "; oracle abstains"
+    finally:
+        exp["requests_sent"] = runner.sent - start
+    return exp

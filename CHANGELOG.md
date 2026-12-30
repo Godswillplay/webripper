@@ -6,6 +6,33 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 9 counterfactual auto-discovery (`app/counterfactual_auto.py`):
+  bare `--counterfactual` no longer needs a hand-written universe spec.
+  Operations/auth/owned-object resources are modelled from the
+  discovered OpenAPI document (JSON/YAML; well-known spec locations
+  fetched only under execution rails when the surface is insufficient)
+  and/or the captured session/endpoint surface (field names/types only,
+  captured values never retained); disposable identities are registered
+  (or configured sessions reused) and canaried
+  owner-private/stranger-twin/public-trap/nonexistent objects
+  manufactured with pre-state read-back verification; identity-swap,
+  object-id-swap and negative-twin experiments run through the priced
+  twin-calibrated engines (multi-operation when rollback is
+  manufacturable), plus lifecycle pre/post-delete replay
+  (`counterfactual.deleted_object_still_readable`) and the collection
+  invariant (`counterfactual.collection_canary_leak`) -- catalog
+  1566 -> 1568, counterfactual lane 7 -> 9 checks. Dry-run plan by
+  default (zero requests); execution needs `--counterfactual-execute` +
+  `--authorized` + allowlist + active-probe and state-changing
+  approval, one hard `--counterfactual-budget` covers spec fetch,
+  registration, manufacture, probes, lifecycle and cleanup, residue
+  reported. New flags `--no-counterfactual-auto`,
+  `--counterfactual-max-resources`; MCP `counterfactual_auto` /
+  `counterfactual_max_resources`, and MCP bare `counterfactual` now
+  auto-discovers instead of being refused. Planner hypotheses and the
+  HTML report carry the auto-discovered model. Proof: cold local VAmPI
+  (empty surface) BOLA confirmed proof-gated VERIFIED in 16 requests
+  total; patched VAmPI refuted proof-gated in 17, zero findings.
 - Wave 8 PyGoat lab flow: browser-less JS form execution model
   (`app/scanners/js_forms.py`) joins HTML form/input inventory with
   handler code -- mutated body objects, `FormData(form)`,

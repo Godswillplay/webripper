@@ -1413,6 +1413,43 @@ def _render_counterfactual_section_html(report: ReconReport) -> str:
     if not experiments:
         return ""
     summary = _as_dict(data.get("summary"))
+    model = _as_dict(data.get("model"))
+    auto_html = ""
+    if model:
+        resources = [r for r in _as_list(model.get("resources"))
+                     if isinstance(r, dict)]
+        cleanup = _as_dict(summary.get("cleanup"))
+        auth = _as_dict(model.get("auth"))
+        auto_html = (
+            '<p class="section-note">Universe auto-discovered from '
+            f"{_esc(_join_clean(model.get('sources')) or 'surface')} "
+            f"(register={_esc(auth.get('register', ''))}, "
+            f"login={_esc(auth.get('login', ''))}); identities "
+            f"manufactured: {_esc(summary.get('identities_manufactured', 0))}"
+            f", objects manufactured: "
+            f"{_esc(summary.get('objects_manufactured', 0))}, cleanup "
+            f"deleted: {_esc(cleanup.get('deleted', 0))}, residue: "
+            f"{_esc(len(_as_list(cleanup.get('residue'))))} item(s).</p>\n"
+            '<table class="wide-table"><thead><tr><th>Modelled resource'
+            '</th><th>Item</th><th>Canary field</th><th>Id</th>'
+            '<th>Operations</th><th>Invariants</th></tr></thead>'
+            '<tbody>\n')
+        for res in resources[:20]:
+            ops = _as_dict(res.get("operations"))
+            invariants = [i.get("kind", "")
+                          for i in _as_list(res.get("invariants"))
+                          if isinstance(i, dict)]
+            id_cell = _esc(res.get("id_assignment", ""))
+            if res.get("id_field"):
+                id_cell += f" ({_esc(res.get('id_field', ''))})"
+            auto_html += (
+                f"<tr><td class='mono'>{_esc(res.get('collection', ''))}</td>"
+                f"<td class='mono'>{_esc(res.get('item_template', ''))}</td>"
+                f"<td>{_esc(res.get('canary_field', ''))}</td>"
+                f"<td>{id_cell}</td>"
+                f"<td class='mono'>{_esc(_join_clean([v for v in ops.values() if v], '; '))}</td>"
+                f"<td>{_esc(_join_clean(invariants, '; '))}</td></tr>\n")
+        auto_html += "</tbody></table>\n"
     out = (
         '<section id="counterfactual">\n'
         '<h2>Counterfactual Authorization Experiments</h2>\n'
@@ -1430,6 +1467,7 @@ def _render_counterfactual_section_html(report: ReconReport) -> str:
         f"requests sent: {_esc(summary.get('requests_sent', 0))} / budget "
         f"{_esc(summary.get('budget', ''))}; outcomes: "
         f"{_esc(summary.get('outcomes', {}))}.</p>\n"
+        + auto_html +
         '<table class="wide-table"><thead><tr><th>Experiment</th>'
         '<th>Outcome</th><th>Tier</th><th>Leaked to</th><th>Requests</th>'
         '<th>Priced expected / worst / full matrix</th><th>Controls</th>'

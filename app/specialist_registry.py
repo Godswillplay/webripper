@@ -435,18 +435,27 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         input_kind="disposable identity-universe JSON spec "
                    "(owner/stranger/anonymous sessions by source, "
                    "private-twin/shared/public/deleted canary objects; "
-                   "never credentials); dry-run plan by default, "
+                   "never credentials), or no spec: the universe is "
+                   "auto-discovered from the target OpenAPI spec / "
+                   "captured session and disposable accounts/objects "
+                   "are manufactured canaried; dry-run plan by default, "
                    "execution needs --counterfactual-execute + "
-                   "--authorized + allowlist + active-probe approval "
-                   "(read GET/HEAD; multi-operation write/delete only "
-                   "on disposable objects with verified rollback; "
-                   "hard budget, kill switch, audit)",
+                   "--authorized + allowlist + active-probe and "
+                   "state-changing approval (multi-operation "
+                   "write/delete only on disposable objects with "
+                   "verified rollback; one hard budget covers spec "
+                   "fetch, manufacture, probes and cleanup; kill "
+                   "switch, audit)",
         cli_flags=("--counterfactual", "--counterfactual-execute",
                    "--counterfactual-spec", "--counterfactual-budget",
-                   "--no-counterfactual-severity-probe"),
+                   "--no-counterfactual-severity-probe",
+                   "--no-counterfactual-auto",
+                   "--counterfactual-max-resources"),
         settings_fields=("counterfactual", "counterfactual_execute",
                          "counterfactual_spec",
-                         "counterfactual_spec_json"),
+                         "counterfactual_spec_json",
+                         "counterfactual_auto",
+                         "counterfactual_max_resources"),
         report_field="counterfactual_experiments",
         scanner_names=("counterfactual",),
         aliases=("counterfactual-authz",),

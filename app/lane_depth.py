@@ -138,7 +138,9 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "never registers, calls or probes live SIP."),
     _d("counterfactual", "D3", 9, 10, ("differential", "live"),
        "Twin-calibrated counterfactual authorization experiments: "
-       "manufactured expected access matrix per operation kind "
+       "universe auto-discovered from OpenAPI/captured surface and "
+       "manufactured canaried (or operator spec), manufactured "
+       "expected access matrix per operation kind "
        "(read/write/delete) over a disposable identity universe, "
        "exact decision-tree probe pricing with shared session "
        "calibration and measured request economy vs baselines, "

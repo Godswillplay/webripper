@@ -103,7 +103,7 @@ def _default_lanes() -> List[SpecialistLane]:
                        "detection_soc",
                        "supply_chain",
                        "binary_malware", "supply_chain",
-                       "backup_resilience", "supply_chain",
+                       "backup_resilience", "voip_uc", "supply_chain",
                        "database", "forensics", "iot_ot", "wireless",
                        "physical", "web3", "host_endpoint",
                        "cicd_pipeline",

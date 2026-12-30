@@ -3,8 +3,10 @@
 Everything here analyses configuration exports and inventories the
 operator already has -- badge/access-control controller config, USB
 device policy exports (GPO/registry text, udev, USBGuard), BIOS/UEFI
-setup exports, disk-encryption status text (BitLocker/LUKS/FileVault)
-and endpoint physical-security policy.  Nothing is probed: no device
+setup exports, disk-encryption status text (BitLocker/LUKS/FileVault),
+endpoint physical-security policy, and (Wave 6) facility exports:
+CCTV/NVR, alarm panels, visitor management, tailgating/door controls,
+elevator/HVAC/BMS interfaces and physical key management.  Nothing is probed: no device
 is contacted, no reader/controller/endpoint is interacted with, and
 no credential is tried.  Findings are tiered ``observed`` -- they are
 observations from provided data and are never dressed up as VERIFIED
@@ -44,7 +46,8 @@ EVIDENCE_CHARS = 400
 TIER = "observed"
 CATEGORY = "physical"
 
-AREAS = ("access-control", "usb", "bios-uefi", "disk-encryption", "endpoint")
+AREAS = ("access-control", "usb", "bios-uefi", "disk-encryption", "endpoint",
+         "cctv", "alarm", "visitor", "tailgating", "bms", "key-management")
 
 _REMEDIATION = {
     "access-control": "Move readers to OSDP Secure Channel with modern "
@@ -63,7 +66,59 @@ _REMEDIATION = {
     "endpoint": "Enforce a short screen-lock timeout with password on "
                 "resume, disable auto-login and guest/blank-password "
                 "logon, and lock down kiosk escape paths.",
+    "cctv": "Change camera/NVR default credentials, require authenticated "
+            "encrypted streams (RTSPS/HTTPS), keep CCTV off public "
+            "networks, retain footage per policy, and enable recording, "
+            "tamper detection and storage encryption.",
+    "alarm": "Change alarm panel codes from defaults, keep central "
+             "monitoring on dual communication paths, clear permanent "
+             "zone bypasses, and enable alarm audit logging.",
+    "visitor": "Verify visitor identity, expire visitor badges, require "
+               "host approval and escorts in restricted areas.",
+    "tailgating": "Install anti-tailgating controls (turnstiles/mantra"
+                  "ps/detection), lock doors outside staffed hours, and "
+                  "revoke badges immediately on termination.",
+    "bms": "Change BMS/HVAC/elevator default credentials, use "
+           "authenticated encrypted protocols (e.g. BACnet/SC), segment "
+           "building systems off corporate/internet networks, and "
+           "restrict elevator access to authorised floors.",
+    "key-management": "Maintain a master-key inventory, restrict and "
+                      "audit master-key copies, keep key cabinets locked "
+                      "with access logging, and rekey after termination "
+                      "or key loss.",
 }
+
+# Wave 6 facility check ids (catalog lane: physical).
+FACILITY_CHECK_IDS = (
+    "physical-cctv-default-credentials",
+    "physical-cctv-cleartext-stream",
+    "physical-cctv-no-auth",
+    "physical-cctv-public-exposure",
+    "physical-cctv-retention-too-short",
+    "physical-cctv-recording-disabled",
+    "physical-cctv-tamper-detection-disabled",
+    "physical-cctv-encryption-disabled",
+    "physical-alarm-panel-default-code",
+    "physical-alarm-monitoring-disabled",
+    "physical-alarm-single-communication-path",
+    "physical-alarm-zone-bypassed",
+    "physical-alarm-audit-log-disabled",
+    "physical-visitor-no-id-verification",
+    "physical-visitor-badge-no-expiry",
+    "physical-visitor-escort-not-required",
+    "physical-visitor-approval-disabled",
+    "physical-tailgating-controls-absent",
+    "physical-door-unlocked-schedule",
+    "physical-stale-badge-access",
+    "physical-bms-default-credentials",
+    "physical-bms-cleartext-protocol",
+    "physical-bms-network-exposure",
+    "physical-elevator-access-unrestricted",
+    "physical-key-inventory-missing",
+    "physical-master-key-uncontrolled",
+    "physical-key-cabinet-unlocked",
+    "physical-lock-not-rekeyed",
+)
 
 
 # --------------------------------------------------------------------------
@@ -77,7 +132,8 @@ _PASSWORD_KV_RE = re.compile(
     r"token|api[_-]?key)[\"']?)(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 _PIN_KV_RE = re.compile(
     r"(?i)([\"']?(?:pin|facility[_ -]?code|card[_ -]?(?:number|no|id)|"
-    r"badge[_ -]?(?:number|no|id))[\"']?)"
+    r"badge[_ -]?(?:number|no|id)|alarm[_ -]?(?:panel[_ -]?)?code|"
+    r"panel[_ -]?code|master[_ -]?code|key[_ -]?cabinet[_ -]?code)[\"']?)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)")
 
 
@@ -168,7 +224,7 @@ def _finding(sev: Severity, area: str, kind: str, title: str,
              confidence: str = "LIKELY", source: str = "",
              line_no: int = 0, **meta: Any) -> Finding:
     metadata: Dict[str, Any] = {"tier": TIER, "mode_lane": CATEGORY,
-                                "kind": kind, "area": area,
+                                "kind": kind, "check_id": kind, "area": area,
                                 "source": source, "line": line_no}
     metadata.update(meta)
     return Finding(severity=sev, category=CATEGORY, title=title,
@@ -889,6 +945,390 @@ def _endpoint_lines(lines: List[Line]) -> List[Finding]:
 
 
 # --------------------------------------------------------------------------
+# Facility deepening (Wave 6): CCTV/NVR, alarm, visitor, tailgating/door
+# controls, elevator/HVAC/BMS, key management.  Explicit-value detectors
+# only: a partial facility export invents no absence findings, and
+# negated values (disabled/false/none/restricted) never fire.
+# --------------------------------------------------------------------------
+
+_ON_WORDS_F = r"(?:enabled|on|true|yes|allowed|exposed|unrestricted)"
+_OFF_WORDS_F = (r"(?:disabled|off|false|no|none|absent|missing|never|"
+                r"not required|not configured)")
+
+
+def _fac_on(line: str, pattern: str) -> bool:
+    # The on/off word must be the value (after = / : / is, or a bare
+    # trailing word), never part of the key name itself -- otherwise
+    # "bms_internet_exposed = false" would match "exposed" as the value.
+    return bool(re.search(
+        rf"(?i){pattern}[\w-]*\s*(?:[:=]|is)\s*{_ON_WORDS_F}\b", line)
+        or re.search(rf"(?i){pattern}\s+{_ON_WORDS_F}\b", line))
+
+
+def _fac_off(line: str, pattern: str) -> bool:
+    return bool(re.search(
+        rf"(?i){pattern}[\w-]*\s*(?:[:=]|is)\s*{_OFF_WORDS_F}\b", line)
+        or re.search(rf"(?i){pattern}\s+{_OFF_WORDS_F}\b", line))
+
+
+def _fac_value(line: str) -> str:
+    return _value_after(line).strip(",;").strip().lower()
+
+
+def _fac_token(line: str) -> str:
+    value = _value_after(line).strip(",;").strip()
+    return value.split()[0].strip(",;\"'").lower() if value.split() else ""
+
+
+def _default_secret_line(line: str, context: str) -> bool:
+    if not re.search(rf"(?i){context}", line):
+        return False
+    if re.search(r"(?i)default\s+(?:password|credential|code|pin)", line) \
+            and not _negated(line):
+        return True
+    if not re.search(r"(?i)password|passwd|credential|code|pin", line):
+        return False
+    return _fac_token(line) in _DEFAULT_PASSWORDS
+
+
+def analyze_cctv(data: Any, *, source: str = "provided") -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _cctv_lines(lines)
+
+
+def _cctv_lines(lines: List[Line]) -> List[Finding]:
+    area = "cctv"
+    findings: List[Finding] = []
+    ctx = r"(?:cctv|camera|nvr|dvr|video[_ -]?surveillance)"
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if _default_secret_line(line, ctx):
+            add(Severity.HIGH, "physical-cctv-default-credentials",
+                "CCTV/NVR default credentials",
+                "The provided CCTV/NVR config indicates default camera/"
+                "recorder credentials (redacted in evidence), a common "
+                "route to full surveillance access.")
+        if re.search(r"(?i)\brtsp://", line) or (
+                re.search(rf"(?i){ctx}", line)
+                and re.search(r"(?i)(?:stream|protocol)\s*[:=]\s*"
+                              r"(?:rtsp|http)\b(?!s)", line)):
+            add(Severity.MEDIUM, "physical-cctv-cleartext-stream",
+                "CCTV stream over cleartext RTSP/HTTP",
+                "Camera streams use cleartext RTSP/HTTP, so footage and "
+                "any stream credentials can be intercepted on the path.")
+        if _fac_on(line, rf"{ctx}[\w.\[\]-]*?(?:anonymous|unauthenticated|"
+                         r"no[-_ ]?auth)") or _fac_off(
+                line, rf"{ctx}[\w.\[\]-]*?(?:auth|authentication|login)"):
+            add(Severity.HIGH, "physical-cctv-no-auth",
+                "CCTV/NVR viewing without authentication",
+                "Anonymous/unauthenticated viewing is enabled (or camera "
+                "authentication is disabled) in the provided config.")
+        if _fac_on(line, rf"{ctx}[\w.\[\]-]*?(?:public|internet)") or (
+                re.search(rf"(?i){ctx}", line)
+                and re.search(r"(?i)exposed\s+to\s+(?:the\s+)?internet|"
+                              r"port[-_ ]?forward", line)
+                and not _negated(line)):
+            add(Severity.CRITICAL, "physical-cctv-public-exposure",
+                "CCTV/NVR exposed to public network/internet",
+                "Cameras or the recorder are publicly/internet exposed "
+                "in the provided config, inviting unauthenticated "
+                "surveillance access and device takeover.")
+        if re.search(rf"(?i){ctx}", line) and re.search(
+                r"(?i)retention", line):
+            m = re.search(r"[:=]\s*(\d+(?:\.\d+)?)", line)
+            if m and float(m.group(1)) < 14:
+                add(Severity.MEDIUM, "physical-cctv-retention-too-short",
+                    "CCTV footage retention under 14 days",
+                    "Footage retention is under 14 days in the provided "
+                    "config, likely too short for incident investigation.",
+                    retention_days=float(m.group(1)))
+        if _fac_off(line, rf"{ctx}[\w.\[\]-]*?recording"):
+            add(Severity.HIGH, "physical-cctv-recording-disabled",
+                "CCTV recording disabled",
+                "Recording is disabled in the provided CCTV config, so "
+                "incidents will have no footage.")
+        if _fac_off(line, rf"{ctx}[\w.\[\]-]*?tamper"):
+            add(Severity.MEDIUM, "physical-cctv-tamper-detection-disabled",
+                "CCTV tamper detection disabled",
+                "Camera tamper detection is disabled, so covering or "
+                "moving a camera raises no alarm.")
+        if _fac_off(line, rf"{ctx}[\w.\[\]-]*?encryption") or _fac_off(
+                line, r"footage[\w.\[\]-]*?encryption"):
+            add(Severity.MEDIUM, "physical-cctv-encryption-disabled",
+                "CCTV footage/storage encryption disabled",
+                "Footage or recorder storage encryption is disabled, "
+                "exposing recordings if media is removed.")
+    return _dedupe(findings)
+
+
+def analyze_alarm(data: Any, *, source: str = "provided") -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _alarm_lines(lines)
+
+
+def _alarm_lines(lines: List[Line]) -> List[Finding]:
+    area = "alarm"
+    findings: List[Finding] = []
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if _default_secret_line(line, r"(?:alarm|intrusion)[\w.\[\]-]*?"
+                                      r"(?:panel)?") and re.search(
+                r"(?i)alarm|intrusion", line):
+            add(Severity.HIGH, "physical-alarm-panel-default-code",
+                "Alarm panel default code",
+                "The provided alarm config indicates a default/trivial "
+                "panel code (redacted in evidence).")
+        if _fac_off(line, r"(?:alarm|intrusion)[\w.\[\]-]*?monitoring") \
+                or _fac_off(line, r"central[\w.\[\]-]*?monitoring"):
+            add(Severity.HIGH, "physical-alarm-monitoring-disabled",
+                "Alarm central monitoring disabled",
+                "Central-station monitoring is disabled, so alarm "
+                "events reach no responder.")
+        if re.search(r"(?i)alarm", line) and re.search(
+                r"(?i)communicator|communication|signalling|signaling|"
+                r"paths?\b", line) and re.search(
+                r"(?i)single|pstn[_ -]?only|one[_ -]?path|no[_ -]?backup",
+                _fac_value(line)):
+            add(Severity.MEDIUM,
+                "physical-alarm-single-communication-path",
+                "Alarm signalling on a single communication path",
+                "Alarm signalling relies on one path (e.g. PSTN only) "
+                "with no backup, so cutting it silences the alarm.")
+        if re.search(r"(?i)alarm", line) and re.search(
+                r"(?i)zones?[_ -]?bypass|bypassed[_ -]?zones?", line):
+            value = _fac_value(line)
+            if value and value not in ("none", "0", "false", "no",
+                                       "disabled", "empty"):
+                add(Severity.MEDIUM, "physical-alarm-zone-bypassed",
+                    "Alarm zone(s) bypassed",
+                    "Alarm zone(s) are bypassed in the provided config, "
+                    "leaving that area unprotected.")
+        if _fac_off(line, r"(?:alarm|intrusion)[\w.\[\]-]*?"
+                          r"(?:audit|event[_ -]?log|logging)"):
+            add(Severity.LOW, "physical-alarm-audit-log-disabled",
+                "Alarm audit/event logging disabled",
+                "Alarm audit/event logging is disabled, removing the "
+                "record of arm/disarm and alarm events.")
+    return _dedupe(findings)
+
+
+def analyze_visitor_management(data: Any, *, source: str = "provided"
+                               ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _visitor_lines(lines)
+
+
+def _visitor_lines(lines: List[Line]) -> List[Finding]:
+    area = "visitor"
+    findings: List[Finding] = []
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if _fac_off(line, r"visitor[\w.\[\]-]*?"
+                          r"(?:id|identity)[\w.\[\]-]*?verification") \
+                or _fac_off(line, r"visitor[\w.\[\]-]*?id[_ -]?required"):
+            add(Severity.MEDIUM, "physical-visitor-no-id-verification",
+                "Visitor ID verification not required",
+                "Visitors are admitted without identity verification "
+                "in the provided visitor-management config.")
+        if re.search(r"(?i)visitor", line) and re.search(
+                r"(?i)badge|pass", line) and re.search(
+                r"(?i)expir", line):
+            value = _fac_value(line)
+            if value in ("never", "none", "indefinite", "no expiry",
+                         "no_expiry", "false", "disabled"):
+                add(Severity.MEDIUM, "physical-visitor-badge-no-expiry",
+                    "Visitor badges do not expire",
+                    "Visitor badges/passes have no expiry in the "
+                    "provided config, so they remain usable indefinitely.")
+        if _fac_off(line, r"visitor[\w.\[\]-]*?escort"):
+            add(Severity.MEDIUM, "physical-visitor-escort-not-required",
+                "Visitor escort not required",
+                "Visitors may move unescorted in the provided config, "
+                "including potentially restricted areas.")
+        if _fac_off(line, r"visitor[\w.\[\]-]*?approval") or _fac_off(
+                line, r"visitor[\w.\[\]-]*?pre[-_ ]?registration"):
+            add(Severity.MEDIUM, "physical-visitor-approval-disabled",
+                "Visitor approval/pre-registration disabled",
+                "Visitor host approval or pre-registration is disabled, "
+                "so unannounced visitors can be admitted without a "
+                "sponsor check.")
+    return _dedupe(findings)
+
+
+def analyze_tailgating_controls(data: Any, *, source: str = "provided"
+                                ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _tailgating_lines(lines)
+
+
+def _tailgating_lines(lines: List[Line]) -> List[Finding]:
+    area = "tailgating"
+    findings: List[Finding] = []
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if re.search(r"(?i)tailgating", line) and (
+                re.search(r"[:=]\s*(?:absent|none|disabled|false|off|"
+                          r"not installed|not present)\b", line.lower())
+                or re.search(r"(?i)\bno\s+(?:anti[-_ ]?)?tailgating\s+"
+                             r"controls?\b", line)):
+            add(Severity.MEDIUM, "physical-tailgating-controls-absent",
+                "Anti-tailgating controls absent",
+                "The provided facility config states anti-tailgating "
+                "controls are absent/disabled, so following an "
+                "authorised person through a door is undetected.")
+        if re.search(r"(?i)doors?|lobby|entrance", line) and re.search(
+                r"(?i)unlocked", line):
+            value = _fac_value(line)
+            if value in ("24/7", "24x7", "always", "true", "yes",
+                         "unlocked", "permanently") or re.search(
+                    r"(?i)unlocked\s*(?:[:=]|is)\s*(?:true|yes|always)",
+                    line):
+                add(Severity.HIGH, "physical-door-unlocked-schedule",
+                    "Doors unlocked on an unrestricted schedule",
+                    "Doors are unlocked 24/7/always in the provided "
+                    "config, removing access control at those entries.")
+        if re.search(r"(?i)terminated|stale|former[_ -]?employee|"
+                     r"leavers?", line) and re.search(
+                r"(?i)badge|access|credential", line):
+            value = _fac_value(line)
+            num = re.match(r"(\d+(?:\.\d+)?)", value)
+            if (num and float(num.group(1)) > 0) or value in (
+                    "true", "yes", "active", "enabled"):
+                add(Severity.HIGH, "physical-stale-badge-access",
+                    "Stale/terminated-user badges still active",
+                    "Badges/access for terminated or stale users remain "
+                    "active in the provided export.")
+        if _fac_on(line, r"(?:badges?|access)[\w.\[\]-]*?not[_ -]?revoked"):
+            add(Severity.HIGH, "physical-stale-badge-access",
+                "Badges/access not revoked",
+                "The provided export states badges/access were not "
+                "revoked (e.g. on termination).")
+    return _dedupe(findings)
+
+
+def analyze_bms_elevator(data: Any, *, source: str = "provided"
+                         ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _bms_lines(lines)
+
+
+def _bms_lines(lines: List[Line]) -> List[Finding]:
+    area = "bms"
+    findings: List[Finding] = []
+    ctx = r"(?:bms|hvac|building[_ -]?automation|building[_ -]?management)"
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if _default_secret_line(line, ctx):
+            add(Severity.HIGH, "physical-bms-default-credentials",
+                "BMS/HVAC default credentials",
+                "The provided BMS/HVAC config indicates default "
+                "credentials (redacted in evidence).")
+        if re.search(rf"(?i){ctx}|bacnet|modbus", line) and re.search(
+                r"(?i)unauthenticated|cleartext|no[_ -]?auth|"
+                r"unencrypted[_ -]?protocol", line) \
+                and not _negated(line):
+            add(Severity.MEDIUM, "physical-bms-cleartext-protocol",
+                "BMS/HVAC protocol unauthenticated/cleartext",
+                "Building-system protocol traffic is unauthenticated/"
+                "cleartext (e.g. BACnet/IP or Modbus without security), "
+                "allowing spoofed control commands on its network.")
+        if _fac_on(line, rf"{ctx}[\w.\[\]-]*?(?:internet|public)") or (
+                re.search(rf"(?i){ctx}", line) and (
+                    re.search(r"(?i)flat[_ -]?network|corporate[_ -]?lan|"
+                              r"unsegmented", _fac_value(line))
+                    or _fac_off(line, rf"{ctx}[\w.\[\]-]*?segmentation"))):
+            add(Severity.HIGH, "physical-bms-network-exposure",
+                "BMS/HVAC exposed or unsegmented on network",
+                "Building systems are internet/public exposed or sit "
+                "unsegmented on the corporate network in the provided "
+                "config, bridging IT compromise to physical plant.")
+        if re.search(r"(?i)elevator|lift", line) and (
+                _fac_value(line) in ("unrestricted", "all_floors",
+                                     "all floors", "no_badge", "open")
+                or _fac_off(line, r"(?:elevator|lift)[\w.\[\]-]*?"
+                                  r"access[_ -]?control")):
+            add(Severity.MEDIUM, "physical-elevator-access-unrestricted",
+                "Elevator floor access unrestricted",
+                "Elevator access to floors (including restricted ones) "
+                "is unrestricted in the provided config.")
+    return _dedupe(findings)
+
+
+def analyze_key_management(data: Any, *, source: str = "provided"
+                           ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _key_lines(lines)
+
+
+def _key_lines(lines: List[Line]) -> List[Finding]:
+    area = "key-management"
+    findings: List[Finding] = []
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if re.search(r"(?i)key", line) and re.search(
+                r"(?i)inventory|register|tracking", line):
+            value = _fac_value(line)
+            if value in ("missing", "none", "absent", "false", "no",
+                         "disabled", "not maintained", "untracked"):
+                add(Severity.MEDIUM, "physical-key-inventory-missing",
+                    "Physical key inventory missing/untracked",
+                    "Master/physical keys are not inventoried or tracked "
+                    "in the provided config, so lost copies are unknown.")
+        if re.search(r"(?i)master[_ -]?keys?", line) and re.search(
+                r"(?i)copies|copying|issuance|issued|distribution", line):
+            value = _fac_value(line)
+            if value in ("unrestricted", "unlimited", "uncontrolled",
+                         "true", "yes", "allowed"):
+                add(Severity.HIGH, "physical-master-key-uncontrolled",
+                    "Master-key copies/issuance uncontrolled",
+                    "Master-key copying or issuance is unrestricted in "
+                    "the provided config.")
+        if _fac_off(line, r"key[-_ ]?cabinet[\w.\[\]-]*?(?<![a-z])locked") \
+                or _fac_on(line, r"key[-_ ]?cabinet[\w.\[\]-]*?unlocked"):
+            add(Severity.HIGH, "physical-key-cabinet-unlocked",
+                "Key cabinet unlocked",
+                "The key cabinet is unlocked in the provided config, "
+                "giving access to stored master keys.")
+        if _fac_off(line, r"(?:locks?[\w.\[\]-]*?)?rekey") or _fac_on(
+                line, r"locks?[\w.\[\]-]*?not[_ -]?rekeyed"):
+            add(Severity.MEDIUM, "physical-lock-not-rekeyed",
+                "Locks not rekeyed after termination/loss",
+                "Locks are not rekeyed after termination or key loss "
+                "in the provided config, so retained keys still work.")
+    return _dedupe(findings)
+
+
+def _facility_lines(lines: List[Line]) -> List[Finding]:
+    return (_cctv_lines(lines) + _alarm_lines(lines) +
+            _visitor_lines(lines) + _tailgating_lines(lines) +
+            _bms_lines(lines) + _key_lines(lines))
+
+
+# --------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------
 
@@ -916,9 +1356,11 @@ class PhysicalResult:
     def to_scan_result(self) -> ScanResult:
         return ScanResult(
             scanner_name="physical",
-            description="Physical/hardware analysis of provided "
-                        "access-control, USB, BIOS/UEFI, disk-encryption "
-                        "and endpoint exports (observed tier, offline)",
+            description="Physical/hardware/facility analysis of provided "
+                        "access-control, USB, BIOS/UEFI, disk-encryption, "
+                        "endpoint, CCTV/NVR, alarm, visitor, tailgating, "
+                        "BMS/elevator and key-management exports "
+                        "(observed tier, offline)",
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
@@ -935,6 +1377,12 @@ _AREA_MARKERS = {
     "disk-encryption": r"bitlocker|luks|filevault|disk[_ -]?encryption|"
                        r"protection status",
     "endpoint": r"endpoint|screen[-_ ]?lock|auto[-_ ]?log|kiosk",
+    "cctv": r"cctv|camera|nvr|dvr",
+    "alarm": r"alarm|intrusion",
+    "visitor": r"visitor",
+    "tailgating": r"tailgating",
+    "bms": r"bms|hvac|bacnet|elevator",
+    "key-management": r"master[_ -]?key|key[_ -]?cabinet|rekey",
 }
 
 
@@ -967,7 +1415,7 @@ def _analyze_lines(lines: List[Line], sources: List[str],
                    errors: List[str]) -> PhysicalResult:
     findings = (_access_control_lines(lines) + _usb_lines(lines) +
                 _bios_lines(lines) + _disk_lines(lines) +
-                _endpoint_lines(lines))
+                _endpoint_lines(lines) + _facility_lines(lines))
     return _finalize(findings, lines, sources, errors)
 
 
@@ -1051,8 +1499,10 @@ class PhysicalScanner:
 
     @property
     def description(self) -> str:
-        return ("Physical/hardware analysis of provided access-control, "
-                "USB, BIOS/UEFI, disk-encryption and endpoint exports "
+        return ("Physical/hardware/facility analysis of provided "
+                "access-control, USB, BIOS/UEFI, disk-encryption, "
+                "endpoint, CCTV/NVR, alarm, visitor, tailgating, "
+                "BMS/elevator and key-management exports "
                 "(observed tier, offline)")
 
     def scan(self) -> ScanResult:

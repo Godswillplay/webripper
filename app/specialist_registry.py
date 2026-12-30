@@ -192,7 +192,10 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="physical", title="Physical / hardware security",
         module="app.physical", entry_point="PhysicalScanner",
-        input_kind="badge/USB/BIOS/disk-encryption/endpoint export file or directory",
+        input_kind="badge/USB/BIOS/disk-encryption/endpoint export file or directory; "
+                   "Wave 6 facility depth: CCTV/NVR, alarm panels, visitor "
+                   "management, tailgating/door controls, elevator/HVAC/BMS, "
+                   "key management",
         cli_flags=("--physical",),
         settings_fields=("physical_paths",),
         report_field="physical", scanner_names=("physical",),
@@ -403,6 +406,21 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                  "mcp-config", "mcp-security"),
         universal_keys=("ai_llm_mcp", "ai_security", "mcp_config"),
         embedded_in=("llmapp", "mcptarget"),
+    ),
+    SpecialistModule(
+        id="voip_uc",
+        title="VoIP / UC (SIP/RTP/SRTP, registrar/SBC, PBX, Teams/Zoom/Webex)",
+        module="app.voip_uc", entry_point="VoipUcScanner",
+        input_kind="SIP/RTP/SRTP, registrar/proxy, SBC, PBX dialplan, "
+                   "voicemail, phone-provisioning or UC (Teams/Zoom/Webex) "
+                   "config/export file or directory (provided data only; "
+                   "offline, never VERIFIED, never registers or calls)",
+        cli_flags=("--voip-uc", "--voip"),
+        settings_fields=("voip_uc_paths",),
+        report_field="voip_uc", scanner_names=("voip_uc",),
+        aliases=("voip-uc", "voip", "sip", "uc", "pbx", "sbc",
+                 "unified-communications"),
+        universal_keys=("voip_uc", "voip", "sip"),
     ),
 )
 

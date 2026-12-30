@@ -307,6 +307,7 @@ class RipperSettings:
     binary_malware_paths: List[str] = field(default_factory=list) # Provided binaries / .yar rules for static triage (never executes)
     backup_resilience_paths: List[str] = field(default_factory=list)  # Provided backup/DR/resilience configs (offline)
     ai_llm_mcp_paths: List[str] = field(default_factory=list)     # Provided AI/LLM/MCP configs/transcripts (offline)
+    voip_uc_paths: List[str] = field(default_factory=list)        # Provided VoIP/UC SIP/SBC/PBX/UC configs (offline)
     cloud_ciem_paths: List[str] = field(default_factory=list)    # Provided cloud IAM exports for CIEM graph (offline)
     container_image_paths: List[str] = field(default_factory=list)  # Provided image/OCI/RBAC exports (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
@@ -519,6 +520,7 @@ class RipperSettings:
             "binary_malware_paths": list(self.binary_malware_paths),
             "backup_resilience_paths": list(self.backup_resilience_paths),
             "ai_llm_mcp_paths": list(self.ai_llm_mcp_paths),
+            "voip_uc_paths": list(self.voip_uc_paths),
             "cloud_ciem_paths": list(self.cloud_ciem_paths),
             "container_image_paths": list(self.container_image_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
@@ -1083,6 +1085,7 @@ class ReconReport:
     binary_malware: dict = field(default_factory=dict) # provided binary/malware static triage (observed, never executed)
     backup_resilience: dict = field(default_factory=dict) # provided backup/DR/resilience analysis (observed)
     ai_llm_mcp: dict = field(default_factory=dict)    # provided AI/LLM/MCP config/transcript analysis (observed)
+    voip_uc: dict = field(default_factory=dict)       # provided VoIP/UC SIP/SBC/PBX/UC analysis (observed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1204,6 +1207,7 @@ class ReconReport:
             "binary_malware": self.binary_malware,
             "backup_resilience": self.backup_resilience,
             "ai_llm_mcp": self.ai_llm_mcp,
+            "voip_uc": self.voip_uc,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

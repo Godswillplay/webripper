@@ -1054,6 +1054,13 @@ def run_universal_lanes(settings: Any,
                        or data.get("mcp_config") or {})
             return analyze_ai_llm_mcp(payload)
         _run("ai_llm_mcp", _ai_llm_mcp_lane)
+    if data.get("voip_uc") or data.get("voip") or data.get("sip"):
+        def _voip_lane() -> ScanResult:
+            from .voip_uc import analyze_voip_uc
+            payload = (data.get("voip_uc") or data.get("voip")
+                       or data.get("sip") or {})
+            return analyze_voip_uc(payload)
+        _run("voip_uc", _voip_lane)
     if data.get("cloud_ciem"):
         def _ciem_lane() -> ScanResult:
             from .cloud_ciem import analyze_cloud_ciem

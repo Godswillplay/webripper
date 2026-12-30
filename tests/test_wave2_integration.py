@@ -16,7 +16,7 @@ WAVE2 = ["saas_posture", "iac"]
 def test_registry_has_22_lanes_including_wave2():
     from app.specialist_registry import SPECIALIST_MODULES, get_specialist
 
-    assert len(SPECIALIST_MODULES) == 27  # Wave5 lanes
+    assert len(SPECIALIST_MODULES) == 28  # Wave6 lanes
     for lane in WAVE2:
         assert get_specialist(lane) is not None
     cloud = get_specialist("cloud")
@@ -92,7 +92,7 @@ def test_wave2_specialist_only_cli_runs(tmp_path):
         cov = {r["id"]: r
                for r in data["specialist_coverage"]["modules"]}
         assert cov[report_key]["status"] == "ran", (flag, cov[report_key])
-        assert data["specialist_coverage"]["summary"]["total"] == 27
+        assert data["specialist_coverage"]["summary"]["total"] == 28
 
 
 def test_wave2_combined_specialists_all_run(tmp_path):

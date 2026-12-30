@@ -3070,6 +3070,100 @@ def _wave5_traps():
 TRAPS.extend(_wave5_binary_malware_traps())
 TRAPS.extend(_wave5_traps())
 
+# ---------------------------------------------------------------- Wave 6
+def _wave6_gt():
+    from app.physical import FACILITY_CHECK_IDS, analyze_physical
+    from app.voip_uc import CHECK_IDS as VOIP_CHECK_IDS
+    from app.voip_uc import analyze_voip_uc
+    from tests.test_wave6_voip_physical import (
+        CLEAN_FACILITY, CLEAN_VOIP, PLANTED_FACILITY, PLANTED_VOIP)
+
+    planted = [
+        PlantedCase(
+            "voip_uc", "sip-sbc-pbx-uc-export",
+            lambda: _findings(analyze_voip_uc(
+                PLANTED_VOIP, source="voip-planted.json")),
+            tuple(ExpectedIssue(cid, check_ids=(cid,),
+                                tier_ceiling="observed")
+                  for cid in VOIP_CHECK_IDS)),
+        PlantedCase(
+            "physical", "facility-cctv-alarm-visitor-bms-keys",
+            lambda: _findings(analyze_physical(PLANTED_FACILITY)),
+            tuple(ExpectedIssue(cid, check_ids=(cid,),
+                                tier_ceiling="observed")
+                  for cid in FACILITY_CHECK_IDS)),
+    ]
+    clean = [
+        CleanCase("voip_uc", "hardened-sip-uc",
+                  lambda: _findings(analyze_voip_uc(
+                      CLEAN_VOIP, source="voip-clean.json"))),
+        CleanCase("physical", "facility-hardened",
+                  lambda: _findings(analyze_physical(CLEAN_FACILITY))),
+    ]
+    traps = [
+        TrapCase(
+            "voip_uc", "commented-flags-env-secret-loopback-provisioning",
+            lambda: _findings(analyze_voip_uc(
+                "# transport=udp\n; allowguest=yes\ntransport=tls\n"
+                "allowguest=no\ninternational_dialing=disabled\n"
+                "secret=${SIP_SECRET}\n"
+                "provisioning_url=http://127.0.0.1/phones.xml\n"
+                "exten => _1XX,1,Dial(SIP/${EXTEN})\n",
+                source="sip.conf")),
+            note="commented rules, env placeholder, loopback HTTP, "
+                 "internal-only dialplan"),
+        TrapCase(
+            "voip_uc", "partial-voip-export-no-absence-claims",
+            lambda: _findings(analyze_voip_uc(
+                {"transport": "tls", "srtp_enabled": True})),
+            note="partial export must not invent emergency/recording "
+                 "absence findings"),
+        TrapCase(
+            "voip_uc", "restricted-uc-and-strong-srtp-suite",
+            lambda: _findings(analyze_voip_uc({
+                "srtp_cipher_suite": "AES_CM_256_HMAC_SHA1_80",
+                "digest_algorithm": "SHA-256",
+                "international_dialing": "restricted",
+                "external_sharing": "restricted",
+                "recording_access": "restricted",
+            })),
+            note="SHA1 in SRTP suite name and restricted values are safe"),
+        TrapCase(
+            "physical", "facility-negated-values",
+            lambda: _findings(analyze_physical(
+                "cctv_public_access = disabled\n"
+                "cctv_internet_exposure = false\n"
+                "alarm_zones_bypassed = none\n"
+                "visitor_escort_required = true\n"
+                "bms_internet_exposed = false\n"
+                "master_key_copies = restricted\n"
+                "key_cabinet_unlocked = false\n"
+                "cctv_retention_days = 30\n")),
+            note="negated/restricted facility values must stay quiet"),
+        TrapCase(
+            "physical", "facility-partial-export-no-absence-claims",
+            lambda: _findings(analyze_physical(
+                "cctv_retention_days = 30\n")),
+            note="partial facility export invents no absence findings"),
+        TrapCase(
+            "physical", "facility-good-values-scary-words",
+            lambda: _findings(analyze_physical(
+                "visitor_badge_expiry_hours = 12\n"
+                "elevator_floor_access = badge_restricted\n"
+                "alarm_communicator_paths = dual_cellular_ip\n"
+                "terminated_employee_badges_active = 0\n")),
+            note="expiry hours, badge-restricted floors, dual paths and "
+                 "zero stale badges are safe"),
+    ]
+    return planted, clean, traps
+
+
+_W6_PLANTED, _W6_CLEAN, _W6_TRAPS = _wave6_gt()
+PLANTED.extend(_W6_PLANTED)
+CLEAN.extend(_W6_CLEAN)
+TRAPS.extend(_W6_TRAPS)
+MODULES = [c.module for c in PLANTED]
+
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""

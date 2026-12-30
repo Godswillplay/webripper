@@ -6,6 +6,16 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Specialist Wave 6 lane 1: new `voip_uc` lane (34 checks: SIP/RTP/SRTP,
+  registrar/proxy, SBC, PBX dialplan/toll fraud, voicemail, phone
+  provisioning, Teams/Zoom/Webex UC policy, emergency calling,
+  recording retention/access; provided data only, never registers or
+  calls) and physical facility deepening (28 checks: CCTV/NVR, alarm
+  panels, visitor management, tailgating/door controls, elevator/
+  HVAC/BMS, key management). 28 specialist lanes, check catalog 1,493
+  IDs, GT 678/678 planted, 0 clean FP, 0 trap FP. Observed tier only;
+  never VERIFIED from provided data; secrets redacted.
+
 - Specialist Wave 5: forensics EVTX/binary-artifact parsers + Sigma
   engine subset + cross-source correlation; new `detection_soc`
   (28 checks), `binary_malware` (31), `backup_resilience` (26) and

@@ -16,7 +16,7 @@ def test_registry_has_25_lanes_including_wave5():
         resolve_specialist_name,
     )
 
-    assert len(SPECIALIST_MODULES) == 27
+    assert len(SPECIALIST_MODULES) == 28
     backup = get_specialist("backup_resilience")
     assert backup is not None
     assert backup.module == "app.backup_resilience"
@@ -54,7 +54,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 1431  # Wave5 merged catalog
+    assert len(list_checks()) == 1493  # Wave6 merged catalog
 
 
 def test_wave5_combined_specialists_cli(tmp_path):
@@ -80,7 +80,7 @@ def test_wave5_combined_specialists_cli(tmp_path):
     assert cov["backup_resilience"] == "ran"
     assert cov["ai_llm_mcp"] == "ran"
     assert data["backup_resilience"] and data["ai_llm_mcp"]
-    assert data["specialist_coverage"]["summary"]["total"] == 27
+    assert data["specialist_coverage"]["summary"]["total"] == 28
 
 
 def test_wave5_missing_paths_rejected(tmp_path):
@@ -96,7 +96,7 @@ def test_mcp_list_specialist_lanes_includes_wave5():
     text = _handle_list_specialist_lanes({})
     assert "backup_resilience" in text
     assert "ai_llm_mcp" in text
-    assert "27" in text
+    assert "28" in text
 
 
 def test_groundtruth_wave5_ratchet():

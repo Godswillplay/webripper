@@ -725,6 +725,7 @@ def _validate_root_opts(opts: Any) -> List[str]:
                          ("binary_malware_paths", "--binary-malware"),
                          ("backup_resilience_paths", "--backup-resilience"),
                          ("ai_llm_mcp_paths", "--ai-llm-mcp"),
+                         ("voip_uc_paths", "--voip-uc"),
                          ("cloud_ciem_paths", "--cloud-ciem"),
                          ("container_image_paths", "--container-image"),
                          ("sast_whitebox_paths", "--sast")):
@@ -893,7 +894,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wireless", dest="wireless_paths", action="append", default=[], metavar="PATH", help="Opt-in provided Wi-Fi survey/config, Bluetooth/BLE listing, or Zigbee/Z-Wave config file or directory for offline wireless/RF analysis (repeatable; target optional)")
     p.add_argument("--osint-defense", dest="osint_defense_paths", action="append", default=[], metavar="PATH", help="Opt-in provided artifact file or directory for offline social-engineering/OSINT defense analysis: phishing-kit indicators, domain lookalikes, email-auth depth, exposure (repeatable; target optional; defensive only)")
     p.add_argument("--owned-domain", dest="osint_owned_domains", action="append", default=[], metavar="DOMAIN", help="Owned domain for --osint-defense lookalike/impersonation scoring (repeatable, comma-separated allowed)")
-    p.add_argument("--physical", dest="physical_paths", action="append", default=[], metavar="PATH", help="Opt-in provided physical/hardware export file or directory for offline analysis (badge/access-control, USB policy, BIOS/UEFI, disk encryption, endpoint; repeatable; target optional)")
+    p.add_argument("--physical", dest="physical_paths", action="append", default=[], metavar="PATH", help="Opt-in provided physical/hardware/facility export file or directory for offline analysis (badge/access-control, USB policy, BIOS/UEFI, disk encryption, endpoint, CCTV/NVR, alarm panels, visitor management, tailgating/door controls, elevator/HVAC/BMS, key management; repeatable; target optional)")
     p.add_argument("--privacy", dest="privacy_paths", action="append", default=[], metavar="PATH", help="Opt-in provided dataset/page/cookie/retention/privacy-policy file or directory for offline privacy/compliance analysis (PII masked, cookies/consent, retention, GDPR/CCPA surface; repeatable; target optional)")
     p.add_argument("--web3", "--blockchain", dest="web3_paths", action="append", default=[], metavar="PATH", help="Opt-in provided smart-contract source, wallet/key config or node RPC config file or directory for offline blockchain/Web3 analysis (repeatable; target optional; no chain interaction)")
     p.add_argument("--database", dest="database_paths", action="append", default=[], metavar="PATH", help="Opt-in provided database config/scan/query-log/backup file or directory for offline analysis (MySQL/Postgres/Mongo/Redis/Elasticsearch/Cassandra posture, exposed DB indicators, query logs, backup exposure; repeatable; target optional; never connects to a DB)")
@@ -913,6 +914,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--binary-malware", "--binary-triage", dest="binary_malware_paths", action="append", default=[], metavar="PATH", help="Opt-in provided binary file, directory, or custom .yar/.yara rule file for offline static triage (PE/ELF/Mach-O headers, strings, entropy, imports, YARA-like own rules; never executes, never VERIFIED; repeatable; target optional)")
     p.add_argument("--backup-resilience", "--backup", dest="backup_resilience_paths", action="append", default=[], metavar="PATH", help="Opt-in provided backup/DR/snapshot/replication/immutability/BCP config or export file/directory for offline resilience analysis (repeatable; target optional; never connects)")
     p.add_argument("--ai-llm-mcp", "--ai-security", "--mcp-config", dest="ai_llm_mcp_paths", action="append", default=[], metavar="PATH", help="Opt-in provided MCP server/tool JSON, LLM/RAG/guardrail config, or AI/SSE transcript file/directory for offline AI/LLM/MCP analysis (repeatable; target optional; never VERIFIED; live probing stays in --llm/--mcp-target)")
+    p.add_argument("--voip-uc", "--voip", dest="voip_uc_paths", action="append", default=[], metavar="PATH", help="Opt-in provided VoIP/UC config or export file/directory for offline analysis (SIP/RTP/SRTP, registrar/proxy, SBC, PBX dialplan, voicemail, phone provisioning, Teams/Zoom/Webex policy; repeatable; target optional; never connects, registers or calls)")
     p.add_argument("--cloud-ciem", dest="cloud_ciem_paths", action="append", default=[], metavar="PATH", help="Opt-in provided cloud IAM export file or directory for offline CIEM effective-permission and privilege-escalation graph analysis (repeatable; target optional)")
     p.add_argument("--container-image", dest="container_image_paths", action="append", default=[], metavar="PATH", help="Opt-in provided container image config/OCI layout/layer listing or K8s RBAC export file or directory for offline image/SBOM and RBAC path-graph analysis (repeatable; target optional)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
@@ -1865,7 +1867,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
                               "cicd_pipeline", "api_security",
                               "saas_posture", "iac", "sast_whitebox",
                               "network_infra", "detection_soc", "binary_malware",
-                              "backup_resilience", "ai_llm_mcp")
+                              "backup_resilience", "ai_llm_mcp", "voip_uc")
                 or (_lanes[0] == "container_k8s"
                     and getattr(opts, "container_image_paths", None))
                 or (_lanes[0] == "mobile"
@@ -2462,6 +2464,7 @@ def _specialist_settings(opts) -> RipperSettings:
         backup_resilience_paths=list(
             getattr(opts, "backup_resilience_paths", []) or []),
         ai_llm_mcp_paths=list(getattr(opts, "ai_llm_mcp_paths", []) or []),
+        voip_uc_paths=list(getattr(opts, "voip_uc_paths", []) or []),
         cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
         container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_api_security=bool(getattr(opts, "scan_api_security", False)),
@@ -2593,6 +2596,9 @@ def _specialist_scanner(lane_id: str, rip_report, settings):
     if lane_id == "ai_llm_mcp":
         from .ai_llm_mcp import AiLlmMcpScanner
         return AiLlmMcpScanner(rip_report, settings)
+    if lane_id == "voip_uc":
+        from .voip_uc import VoipUcScanner
+        return VoipUcScanner(rip_report, settings)
     raise ValueError(f"unknown specialist lane: {lane_id}")
 
 
@@ -3766,6 +3772,7 @@ def _scan_target(
         backup_resilience_paths=list(
             getattr(opts, "backup_resilience_paths", []) or []),
         ai_llm_mcp_paths=list(getattr(opts, "ai_llm_mcp_paths", []) or []),
+        voip_uc_paths=list(getattr(opts, "voip_uc_paths", []) or []),
         cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
         container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),

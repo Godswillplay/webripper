@@ -34,6 +34,7 @@ EXPECTED_MODULES = {
     "detection_soc",  # Wave 5
     "binary_malware",  # Wave 5
     "backup_resilience", "ai_llm_mcp",  # Wave 5
+    "voip_uc",  # Wave 6
 }
 # Per-module clean-control false-positive budget (measured).
 FP_BUDGET = {m: 0 for m in EXPECTED_MODULES}

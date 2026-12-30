@@ -1961,6 +1961,15 @@ class RipperWorker(threading.Thread):
                 scanners.append(AiLlmMcpScanner(rip_report, cfg))
             except ImportError:
                 pass
+        # Wave 6 lane: voip_uc (provided data only, offline).
+        if (getattr(cfg, "voip_uc_paths", None) or
+                active_set & {"voip_uc", "voip-uc", "voip", "sip", "uc",
+                              "pbx", "sbc", "unified-communications"}):
+            try:
+                from .voip_uc import VoipUcScanner
+                scanners.append(VoipUcScanner(rip_report, cfg))
+            except ImportError:
+                pass
         if getattr(cfg, "container_image_paths", None):
             try:
                 from .container_image import ContainerImageScanner

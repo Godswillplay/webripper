@@ -2,8 +2,12 @@
 
 Everything here analyses artifacts the operator already has -- provided
 datasets/records/exports, saved page HTML, cookie inventories and
-``Set-Cookie`` headers, consent/CMP configuration, retention policy or
-config text, privacy-policy text and endpoint/link inventories.
+``Set-Cookie`` headers, consent/CMP configuration (including TCF/GPP consent strings and
+consent-mode settings), retention schedules and the log/backup config
+they claim to describe, privacy-policy text, endpoint/link and
+tracker-SDK inventories, HAR-style request records, DSAR/export
+manifests and datasets whose quasi-identifier combinations may
+re-identify people.
 Nothing is fetched or probed and no third party is contacted.
 
 Findings are tiered ``observed`` and capped below ``VERIFIED``:
@@ -25,6 +29,9 @@ masked shape (e.g. card last-4) are reported.
 
 from __future__ import annotations
 
+import base64
+import csv
+import io
 import json
 import os
 import re
@@ -149,7 +156,9 @@ _LABEL_VALUE_RE = re.compile(
     r"passport(?:[_ ]?(?:number|no|id))?|diagnosis|medical[_ ]?condition|"
     r"cvv|cvc|card[_ ]?security[_ ]?code|ssn|social[_ ]?security(?:[_ ]?number)?|"
     r"aadhaar|national[_ ]?insurance(?:[_ ]?number)?|latitude|longitude|"
-    r"fingerprint[_ ]?template|face[_ ]?embedding|biometric[_ ]?template)"
+    r"fingerprint[_ ]?template|face[_ ]?embedding|biometric[_ ]?template|"
+    r"tc[_ ]?string|tcf[_ ]?string|gpp[_ ]?string|euconsent-v2|"
+    r"consent[_ ]?string)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"']+(?: [^\s,;\"']+){0,5})")
 _COOKIE_VALUE_RE = re.compile(
     r"(?i)\b(set-cookie|cookie)(\s*:\s*)([A-Za-z0-9_\-\.]+)=([^;\s]+)")
@@ -172,6 +181,10 @@ def _mask_digits(value: str, keep: int = 4) -> str:
 def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
     """Mask every personal-data shape this lane detects, then bound."""
     text = str(value or "")[:65536]
+    text = re.sub(
+        r"(?i)([?&](?:user_)?(?:email|phone|ssn|dob|date_of_birth|name|"
+        r"address|card|passport|aadhaar|diagnosis)=)[^&\s\"']+",
+        r"\1[redacted]", text)
     text = _COOKIE_VALUE_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}=[redacted]", text)
     text = _LABEL_VALUE_RE.sub(
@@ -1580,6 +1593,1152 @@ def analyze_privacy_surface(data: Any, *, source: str = "provided"
 
 
 # --------------------------------------------------------------------------
+# Data-flow / egress: PII fields leaving to third-party destinations
+# --------------------------------------------------------------------------
+
+# Field-name aliases -> canonical field.  Exact-token matching only, so
+# lookalikes such as email_template_id / email_domain never match.
+_EGRESS_FIELDS = {
+    "email": "email", "user_email": "email", "email_address": "email",
+    "contact_email": "email", "customer_email": "email",
+    "phone": "phone", "phone_number": "phone", "mobile": "phone",
+    "mobile_number": "phone", "msisdn": "phone", "telephone": "phone",
+    "ssn": "ssn", "social_security_number": "ssn",
+    "date_of_birth": "date_of_birth", "dob": "date_of_birth",
+    "birth_date": "date_of_birth",
+    "full_name": "full_name", "first_name": "first_name",
+    "last_name": "last_name", "customer_name": "full_name",
+    "home_address": "address", "street_address": "address",
+    "postal_address": "address", "mailing_address": "address",
+    "latitude": "precise_location", "longitude": "precise_location",
+    "precise_latitude": "precise_location",
+    "precise_longitude": "precise_location", "lat": "precise_location",
+    "lng": "precise_location", "lon": "precise_location",
+    "gps_coordinates": "precise_location",
+    "diagnosis": "health", "health_condition": "health",
+    "medical_condition": "health", "health_data": "health",
+    "passport_number": "passport", "aadhaar": "aadhaar",
+    "national_insurance": "national_insurance", "iban": "iban",
+    "card_number": "payment_card", "payment_card": "payment_card",
+    "credit_card": "payment_card",
+    "ip_address": "ip_address", "user_ip": "ip_address",
+    "client_ip": "ip_address",
+    "device_id": "device_identifier", "advertising_id": "device_identifier",
+    "idfa": "device_identifier", "gaid": "device_identifier",
+    "aaid": "device_identifier",
+    "username": "username", "user_name": "username",
+}
+_EGRESS_SENSITIVE = {"ssn", "date_of_birth", "precise_location", "health",
+                     "passport", "aadhaar", "national_insurance", "iban",
+                     "payment_card", "address"}
+_URL_RE = re.compile(r"(https?)://([\w.\-]+)(?::\d+)?([^\s\"'<>]*)", re.I)
+_TRANSFER_RE = re.compile(
+    r"(?i)\b(?:send|sends|sent|share|shares|shared|post|upload|export|"
+    r"transmit|forward|sync|push)\b")
+
+
+def _egress_fields_in_line(line: str) -> set:
+    fields = set()
+    # URL query parameter names.
+    for m in _URL_RE.finditer(line):
+        query = m.group(3).split("?", 1)[-1] if "?" in m.group(3) else ""
+        for pair in query.split("&"):
+            name = pair.split("=", 1)[0].strip().lower()
+            if name in _EGRESS_FIELDS:
+                fields.add(_EGRESS_FIELDS[name])
+    # Explicit field/payload lists: fields=email,ssn / payload = [...]
+    for m in re.finditer(
+            r"(?i)[\w.\-]*(?:fields|payload|params|parameters)\s*[:=]\s*"
+            r"\[?([A-Za-z0-9_,\s\-]+)", line):
+        for token in re.split(r"[,\s]+", m.group(1).strip().lower()):
+            if token in _EGRESS_FIELDS:
+                fields.add(_EGRESS_FIELDS[token])
+    # JSON-ish body keys on a request line.
+    if _URL_RE.search(line):
+        for m in re.finditer(r"[\"']([a-z_]+)[\"']\s*:", line.lower()):
+            if m.group(1) in _EGRESS_FIELDS:
+                fields.add(_EGRESS_FIELDS[m.group(1)])
+        # Prose transfer: "send email and phone to https://..." --
+        # the field must sit near the transfer verb, so "share via
+        # email" next to a social link does not count.
+        for m in _TRANSFER_RE.finditer(line):
+            # Direct-object shape only: "send email and phone to ..."
+            window = line[m.end():m.end() + 80].lower()
+            obj = re.match(
+                r"\s+(?:the\s+|your\s+)?"
+                r"((?:user\s+|customer\s+)?[a-z_]+s?"
+                r"(?:\s*(?:,|and|&)\s*(?:user\s+|customer\s+)?"
+                r"[a-z_]+s?)*)\s+(?:to|with|via)\b", window)
+            if obj:
+                for token in re.findall(r"[a-z_]+", obj.group(1)):
+                    token = token.rstrip("s") if token not in \
+                        _EGRESS_FIELDS else token
+                    if token in _EGRESS_FIELDS:
+                        fields.add(_EGRESS_FIELDS[token])
+    return fields
+
+
+def _destination_class(host: str, line: str, site: str) -> Tuple[str, str]:
+    """Return (class, vendor): third-party / first-party / unknown."""
+    host = host.lower()
+    for domain, vendor in _TRACKER_DOMAINS.items():
+        if host == domain or host.endswith("." + domain):
+            return "third-party", vendor
+    if site and (host == site or host.endswith("." + site)):
+        return "first-party", ""
+    if site:
+        return "third-party", ""
+    if re.search(r"(?i)webhook|analytics|partner|third[- ]party|"
+                 r"tracking|pixel|\bads\b|advertis", line):
+        return "third-party", ""
+    return "unknown", ""
+
+
+def _egress_lines(lines: List[Line]) -> List[Finding]:
+    area = "pii"
+    findings: List[Finding] = []
+    site = _site_domain(lines)
+    # destination -> [fields, vendor, first (src, no, line)]
+    third_party: Dict[str, list] = {}
+    cleartext: Dict[str, list] = {}
+
+    def record(table, host, fields, vendor, src, no, line):
+        entry = table.setdefault(host, [set(), vendor, (src, no, line)])
+        entry[0].update(fields)
+        entry[1] = entry[1] or vendor
+
+    endpoint_dests = []   # labelled endpoint/webhook destinations
+    orphan_fields = []    # payload-field lines with no URL of their own
+    for src, no, line in lines:
+        urls = list(_URL_RE.finditer(line))
+        fields = _egress_fields_in_line(line)
+        if not urls:
+            if fields and re.search(
+                    r"(?i)[\w.\-]*(?:fields|payload|params)\s*[:=]", line):
+                orphan_fields.append((fields, src, no, line))
+            continue
+        for m in urls:
+            scheme, host = m.group(1).lower(), m.group(2).lower()
+            if not fields and re.search(
+                    r"(?i)[\w.\-]*(?:endpoint|webhook|destination|"
+                    r"ingest)[\w.\-]*\s*[:=]", line):
+                endpoint_dests.append((host, line, src, no))
+            if not fields:
+                continue
+            cls, vendor = _destination_class(host, line, site)
+            if cls == "third-party":
+                record(third_party, host, fields, vendor, src, no, line)
+            if scheme == "http" and cls != "unknown":
+                record(cleartext, host, fields, vendor, src, no, line)
+    # Pair a labelled endpoint with a separate payload-fields line,
+    # only when exactly one field-less endpoint candidate exists --
+    # with several, which one receives the payload is unknowable.
+    candidates = [(h, l, s_, n) for h, l, s_, n in endpoint_dests
+                  if _destination_class(h, l, site)[0] == "third-party"]
+    for host, line, src, no in (candidates if len(candidates) == 1
+                                else []):
+        cls, vendor = _destination_class(host, line, site)
+        if cls != "third-party":
+            continue
+        for fields, fsrc, fno, fline in orphan_fields:
+            record(third_party, host, fields, vendor, fsrc, fno, fline)
+
+    for host, (fields, vendor, (src, no, line)) in sorted(
+            third_party.items()):
+        sensitive = bool(fields & _EGRESS_SENSITIVE)
+        findings.append(_finding(
+            Severity.HIGH if sensitive else Severity.MEDIUM, area,
+            "privacy-pii-egress-third-party",
+            f"Personal data sent to third party {host}",
+            f"The provided data shows personal-data fields ("
+            f"{', '.join(sorted(fields))}) flowing to {host}"
+            f"{' (' + vendor + ')' if vendor else ''}, outside the "
+            "first party; each such flow needs a lawful basis, a "
+            "processor/sharing agreement and disclosure. Field names "
+            "and destination only -- values are masked.",
+            evidence=line, source=src, line_no=no,
+            destination_domain=host, vendor=vendor,
+            fields=sorted(fields)))
+    for host, (fields, vendor, (src, no, line)) in sorted(
+            cleartext.items()):
+        findings.append(_finding(
+            Severity.HIGH, area, "privacy-pii-egress-cleartext",
+            f"Personal data sent over cleartext HTTP to {host}",
+            f"Personal-data fields ({', '.join(sorted(fields))}) are "
+            f"sent to {host} over plaintext HTTP in the provided "
+            "data, exposed to any network observer.",
+            evidence=line, source=src, line_no=no,
+            destination_domain=host, vendor=vendor,
+            fields=sorted(fields)))
+    # Hashed identifiers shared for matching are still personal data.
+    for src, no, line in lines:
+        if re.search(r"(?i)(?:hashed[_ ]?(?:email|phone|identifier)|"
+                     r"(?:email|phone)[_ ]?hash)", line) and re.search(
+                r"(?i)shar|sent|send|upload|match|meta|google|"
+                r"third[- ]party|partner|advertis", line):
+            findings.append(_finding(
+                Severity.MEDIUM, area, "privacy-hashed-identifier-shared",
+                "Hashed identifier shared with a third party",
+                "A hashed email/phone identifier is shared for "
+                "matching in the provided data; hashing is "
+                "pseudonymisation, not anonymisation -- the value "
+                "remains personal data and needs a lawful basis "
+                "and disclosure.",
+                evidence=line, source=src, line_no=no))
+            break
+    return _dedupe(findings)
+
+
+def analyze_egress(data: Any, *, source: str = "provided") -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _egress_lines(lines)
+
+
+# --------------------------------------------------------------------------
+# Consent signals: TCF v2 / GPP string parsing, consent-mode checks
+# --------------------------------------------------------------------------
+
+class _BitReader:
+    def __init__(self, data: bytes):
+        self._data = data
+        self._pos = 0
+
+    def read(self, width: int) -> int:
+        value = 0
+        for _ in range(width):
+            byte_idx, bit_idx = divmod(self._pos, 8)
+            if byte_idx >= len(self._data):
+                raise ValueError("truncated")
+            value = (value << 1) | ((self._data[byte_idx] >> (7 - bit_idx))
+                                     & 1)
+            self._pos += 1
+        return value
+
+    def read_letters(self) -> str:
+        return "".join(chr(65 + self.read(6)) for _ in range(2))
+
+
+def _b64url_decode(text: str) -> Optional[bytes]:
+    if not re.fullmatch(r"[A-Za-z0-9_\-]+", text or ""):
+        return None
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (ValueError, Exception):  # binascii.Error is a ValueError
+        return None
+
+
+def _tcf_vendor_count(reader: _BitReader) -> int:
+    max_vendor = reader.read(16)
+    if max_vendor > 10000:
+        raise ValueError("vendor id out of range")
+    if reader.read(1) == 0:                    # bitfield encoding
+        return sum(reader.read(1) for _ in range(max_vendor))
+    count = 0                                  # range encoding
+    for _ in range(reader.read(12)):
+        is_range = reader.read(1)
+        start = reader.read(16)
+        end = reader.read(16) if is_range else start
+        if end < start or end > 10000:
+            raise ValueError("vendor range out of bounds")
+        count += end - start + 1
+    return count
+
+
+def parse_tcf_string(value: str) -> Optional[Dict[str, Any]]:
+    """Decode an IAB TCF v2 core segment.  None if malformed.
+
+    Only structural fields are returned; the raw string is never
+    stored in a finding.
+    """
+    text = str(value or "").strip().split(".")[0]
+    raw = _b64url_decode(text)
+    if raw is None or len(raw) < 20:
+        return None
+    reader = _BitReader(raw)
+    try:
+        version = reader.read(6)
+        if version != 2:
+            return None
+        created_ds = reader.read(36)
+        reader.read(36)                        # last updated
+        cmp_id = reader.read(12)
+        reader.read(12)                        # cmp version
+        reader.read(6)                         # consent screen
+        language = reader.read_letters()
+        vendor_list_version = reader.read(12)
+        reader.read(6)                         # tcf policy version
+        is_service_specific = reader.read(1)
+        reader.read(1)                         # non-standard stacks
+        reader.read(12)                        # special feature opt-ins
+        purposes = [i + 1 for i in range(24) if reader.read(1)]
+        reader.read(24)                        # purposes LI transparency
+        reader.read(1)                         # purpose one treatment
+        publisher_cc = reader.read_letters()
+        vendors = _tcf_vendor_count(reader)    # vendor consent
+        _tcf_vendor_count(reader)              # vendor legitimate interest
+    except ValueError:
+        return None
+    created_epoch = created_ds / 10.0
+    if not 1_514_764_800 <= created_epoch <= 4_102_444_800:  # 2018..2100
+        return None
+    return {
+        "version": version, "cmp_id": cmp_id,
+        "consent_language": language, "publisher_cc": publisher_cc,
+        "vendor_list_version": vendor_list_version,
+        "is_service_specific": bool(is_service_specific),
+        "purposes_consented": purposes, "vendors_consented": vendors,
+        "created_days_ago": int((time.time() - created_epoch) // 86400),
+    }
+
+
+def parse_gpp_string(value: str) -> Optional[Dict[str, Any]]:
+    """Structurally parse an IAB GPP string (header + sections)."""
+    text = str(value or "").strip()
+    sections = text.split("~")
+    if len(sections) < 2 or len(sections) > 64:
+        return None
+    if any(not re.fullmatch(r"[A-Za-z0-9_\-]+", s) for s in sections):
+        return None
+    raw = _b64url_decode(sections[0])
+    if raw is None or len(raw) < 2:
+        return None
+    reader = _BitReader(raw)
+    try:
+        if reader.read(6) != 3:                # GPP header type
+            return None
+        version = reader.read(6)
+    except ValueError:
+        return None
+    if version < 1:
+        return None
+    return {"version": version, "sections": len(sections)}
+
+
+_TC_LABEL_RE = re.compile(
+    r"(?i)\b(euconsent-v2|tc[_ ]?string|tcf[_ ]?string)\b\s*[:=]\s*"
+    r"([A-Za-z0-9_\-\.]+)")
+_GPP_LABEL_RE = re.compile(
+    r"(?i)\bgpp[_ ]?string\b\s*[:=]\s*([A-Za-z0-9_\-~\.]+)")
+_TRACKER_PRESENT_RE = re.compile(
+    r"(?i)google-analytics\.com|googletagmanager\.com|doubleclick\.net|"
+    r"connect\.facebook\.net|static\.hotjar\.com|clarity\.ms|"
+    r"analytics\.tiktok\.com|set-cookie\s*:\s*_(?:ga|fbp|hjid|ttp)\b")
+
+
+def _consent_signal_lines(lines: List[Line]) -> List[Finding]:
+    area = "cookies"
+    findings: List[Finding] = []
+    doc = _doc(lines)
+    trackers_present = bool(_TRACKER_PRESENT_RE.search(doc))
+
+    seen = set()
+    for src, no, line in lines:
+        for m in _TC_LABEL_RE.finditer(line):
+            value = m.group(2).rstrip(".;,")
+            if value in seen:
+                continue
+            seen.add(value)
+            parsed = parse_tcf_string(value)
+            if parsed is None:
+                findings.append(_finding(
+                    Severity.MEDIUM, area, "privacy-tcf-string-invalid",
+                    "Malformed TCF consent string",
+                    "A labelled TCF/euconsent-v2 string in the "
+                    "provided data does not decode as a TCF v2 core "
+                    "segment, so downstream vendors cannot honour "
+                    "the consent signal it claims to carry (raw "
+                    "string not stored).",
+                    evidence=line, source=src, line_no=no))
+                continue
+            if parsed["created_days_ago"] > LONG_COOKIE_DAYS:
+                findings.append(_finding(
+                    Severity.MEDIUM, area, "privacy-tcf-consent-stale",
+                    "TCF consent string older than 13 months",
+                    f"The provided TCF consent string was created "
+                    f"{parsed['created_days_ago']} days ago, beyond "
+                    "the ~13-month consent-refresh ceiling in "
+                    "CNIL/ICO guidance (raw string not stored).",
+                    evidence=line, source=src, line_no=no,
+                    created_days_ago=parsed["created_days_ago"],
+                    cmp_id=parsed["cmp_id"]))
+            if trackers_present and 1 not in parsed["purposes_consented"]:
+                findings.append(_finding(
+                    Severity.HIGH, area,
+                    "privacy-consent-signal-contradiction",
+                    "Trackers present but TCF purpose 1 not consented",
+                    "The provided data loads tracking code while "
+                    "the TCF consent string records no consent for "
+                    "purpose 1 (store/access information on a "
+                    "device); the signal and the behaviour "
+                    "contradict each other (raw string not stored).",
+                    evidence=line, source=src, line_no=no,
+                    purposes_consented=parsed["purposes_consented"],
+                    vendors_consented=parsed["vendors_consented"]))
+        for m in _GPP_LABEL_RE.finditer(line):
+            value = m.group(1).rstrip(".;,")
+            if value in seen:
+                continue
+            seen.add(value)
+            if parse_gpp_string(value) is None:
+                findings.append(_finding(
+                    Severity.MEDIUM, area, "privacy-gpp-string-invalid",
+                    "Malformed GPP consent string",
+                    "A labelled GPP string in the provided data "
+                    "does not parse as a GPP header plus sections, "
+                    "so opt-out signals it claims to carry cannot "
+                    "be honoured downstream (raw string not stored).",
+                    evidence=line, source=src, line_no=no))
+        if re.search(r"(?i)consent['\"]?\s*,\s*['\"]update['\"][^)]*"
+                     r"['\"]granted['\"]|consent[_ ]?update\s*[:=]\s*"
+                     r"granted", line) and re.search(
+                r"(?i)on page load|automatically|auto[- ]?grant|"
+                r"without (?:user )?interaction|no user interaction",
+                line):
+            findings.append(_finding(
+                Severity.HIGH, area, "privacy-consent-auto-granted",
+                "Consent auto-granted without user interaction",
+                "Consent is updated to granted automatically on "
+                "page load in the provided data, with no user "
+                "interaction -- that is not consent.",
+                evidence=line, source=src, line_no=no))
+
+    # Consent Mode v2 completeness, only where EEA/UK targeting is
+    # signalled (the v2 parameters are mandatory there).
+    if re.search(r"(?i)consent['\"]?\s*,\s*['\"]default['\"]|"
+                 r"consent[_ ]?mode|consent[_ ]?default", doc) and \
+            re.search(r"(?i)target[_ ]?regions?[^.\n]*(?:eea|\buk\b|\beu\b)"
+                      r"|eea\s*(?:and|,|/)\s*uk|gdpr[_ ]?region", doc):
+        missing = [p for p in ("ad_user_data", "ad_personalization")
+                   if p not in doc]
+        if missing:
+            src, no, line = next(
+                ((s, n, t) for s, n, t in lines
+                 if "consent" in t.lower()), ("provided", 0, ""))
+            findings.append(_finding(
+                Severity.MEDIUM, area,
+                "privacy-consent-mode-v2-incomplete",
+                "Consent Mode v2 parameters missing for EEA/UK",
+                "EEA/UK targeting is signalled and a consent-mode "
+                "default is set, but the v2 parameters "
+                + ", ".join(missing) + " are absent from the "
+                "provided data; a partial export may explain the "
+                "absence.",
+                evidence=line, confidence="POSSIBLE",
+                source=src, line_no=no, missing_fields=missing))
+    return _dedupe(findings)
+
+
+def analyze_consent_signals(data: Any, *, source: str = "provided"
+                            ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _consent_signal_lines(lines)
+
+
+# --------------------------------------------------------------------------
+# Tracker SDK inventory in mobile / web artifacts
+# --------------------------------------------------------------------------
+
+# (pattern, vendor, category) -- dependency coordinates / package names,
+# not mere mentions, so script tags are not double-counted here.
+_TRACKER_SDKS = (
+    (r"com\.facebook\.android|facebook-android-sdk|FBSDKCoreKit", "Meta", "ads"),
+    (r"com\.appsflyer|AppsFlyerLib", "AppsFlyer", "attribution"),
+    (r"com\.adjust\.sdk|pod\s+['\"]Adjust['\"]", "Adjust", "attribution"),
+    (r"io\.branch|BranchSDK", "Branch", "attribution"),
+    (r"com\.amplitude|@amplitude/|pod\s+['\"]Amplitude['\"]", "Amplitude", "analytics"),
+    (r"com\.mixpanel|mixpanel-browser|pod\s+['\"]Mixpanel['\"]", "Mixpanel", "analytics"),
+    (r"com\.segment\.analytics|@segment/analytics", "Segment", "analytics"),
+    (r"firebase-analytics|@react-native-firebase/analytics|FirebaseAnalytics", "Google", "analytics"),
+    (r"play-services-ads|GoogleMobileAds|Google-Mobile-Ads-SDK", "Google Ads", "ads"),
+    (r"com\.onesignal|OneSignalSDK|@onesignal/", "OneSignal", "engagement"),
+    (r"com\.klaviyo", "Klaviyo", "engagement"),
+    (r"com\.hotjar|@hotjar/browser", "Hotjar", "analytics"),
+    (r"com\.fullstory|@fullstory/browser", "FullStory", "analytics"),
+    (r"com\.microsoft\.clarity|@microsoft/clarity", "Microsoft Clarity", "analytics"),
+    (r"com\.tiktok|TikTokBusinessSDK", "TikTok", "ads"),
+    (r"com\.snapchat|SnapKit", "Snap", "ads"),
+    (r"com\.pinterest|PinterestSDK", "Pinterest", "ads"),
+    (r"com\.criteo", "Criteo", "ads"),
+    (r"com\.applovin", "AppLovin", "ads"),
+    (r"com\.ironsource", "ironSource", "ads"),
+    (r"com\.unity3d\.ads", "Unity Ads", "ads"),
+    (r"com\.vungle", "Vungle", "ads"),
+    (r"com\.chartboost", "Chartboost", "ads"),
+    (r"com\.inmobi", "InMobi", "ads"),
+    (r"com\.braze|Appboy", "Braze", "engagement"),
+    (r"com\.iterable", "Iterable", "engagement"),
+    (r"com\.intercom", "Intercom", "engagement"),
+    (r"com\.heap|@heap/", "Heap", "analytics"),
+    (r"com\.logrocket|[\"']logrocket[\"']\s*:", "LogRocket", "analytics"),
+    (r"com\.snowplowanalytics|@snowplow/", "Snowplow", "analytics"),
+    (r"org\.matomo|@matomo/", "Matomo", "analytics"),
+    (r"com\.yandex\.metrica", "Yandex", "analytics"),
+)
+_SDK_DEV_ONLY_RE = re.compile(
+    r"(?i)testImplementation|androidTest|debugImplementation|"
+    r"devDependencies|dev_dependencies|testCompile|jest|mock")
+_SDK_GATE_RE = re.compile(
+    r"(?i)consent_required_before_sdk|sdk[^.\n]*consent|"
+    r"consent[^.\n]*(?:before|gate)[^.\n]*sdk|"
+    r"app_tracking_transparency|NSUserTrackingUsageDescription|"
+    r"att_prompt|tracking_transparency|consent[_ ]?gate")
+_SENSITIVE_PERMISSION_RE = re.compile(
+    r"ACCESS_FINE_LOCATION|ACCESS_BACKGROUND_LOCATION|READ_CONTACTS|"
+    r"RECORD_AUDIO|BODY_SENSORS|READ_SMS|READ_CALL_LOG")
+
+
+def _tracker_sdk_lines(lines: List[Line]) -> List[Finding]:
+    area = "cookies"
+    findings: List[Finding] = []
+    doc = _doc(lines)
+    inventory: Dict[str, Tuple[str, str, int, str]] = {}
+    for src, no, line in lines:
+        if _SDK_DEV_ONLY_RE.search(line):
+            continue
+        for pattern, vendor, category in _TRACKER_SDKS:
+            if vendor not in inventory and re.search(pattern, line):
+                inventory[vendor] = (category, src, no, line)
+    for vendor, (category, src, no, line) in sorted(inventory.items()):
+        findings.append(_finding(
+            Severity.LOW, area, "privacy-tracker-sdk-inventory",
+            f"Tracker SDK present: {vendor}",
+            f"The provided artifact bundles the {vendor} "
+            f"({category}) SDK; it collects device/usage data "
+            "under that vendor's terms and must be disclosed, "
+            "consent-gated where required, and covered by a "
+            "processor/sharing agreement.",
+            evidence=line, source=src, line_no=no,
+            vendor=vendor, sdk_category=category))
+    if inventory and not _SDK_GATE_RE.search(doc):
+        src, no, line = next(iter(inventory.values()))[1:]
+        findings.append(_finding(
+            Severity.HIGH, area, "privacy-tracker-sdk-no-consent-gate",
+            "Tracker SDKs with no consent gate in provided data",
+            "Tracker SDKs (" + ", ".join(sorted(inventory)) + ") "
+            "are bundled with no consent-before-init, CMP or App "
+            "Tracking Transparency signal in the provided data; a "
+            "partial artifact may explain the absence.",
+            evidence=line, confidence="POSSIBLE",
+            source=src, line_no=no, vendors=sorted(inventory)))
+    ad_id_lines = [
+        (src, no, line) for src, no, line in lines
+        if "permission.AD_ID" in line or re.search(
+            r"(?i)(?:advertising[_ ]?id|idfa|gaid|aaid)[\w.\-]*"
+            r"(?:collection|collect|access)?\s*[:=]\s*"
+            r"(?:enabled|true|yes|on)\b", line)]
+    if ad_id_lines:
+        src, no, line = ad_id_lines[0]
+        findings.append(_finding(
+            Severity.MEDIUM, area, "privacy-ad-id-collection",
+            "Advertising ID collection enabled",
+            "The provided artifact declares advertising-ID "
+            "(AD_ID/IDFA/GAID) access or collection; ad IDs are "
+            "personal data, need consent/ATT where required, and "
+            "must be resettable and disclosed.",
+            evidence=line, source=src, line_no=no))
+    ad_vendors = sorted(v for v, (c, *_rest) in inventory.items()
+                        if c in ("ads", "attribution"))
+    perm = next(((src, no, line) for src, no, line in lines
+                 if _SENSITIVE_PERMISSION_RE.search(line)), None)
+    if ad_vendors and perm:
+        src, no, line = perm
+        findings.append(_finding(
+            Severity.MEDIUM, area,
+            "privacy-sdk-sensitive-permission-combo",
+            "Sensitive permission alongside ad/attribution SDKs",
+            "The artifact requests a sensitive permission "
+            "(location/contacts/microphone/sensors/SMS) while "
+            "bundling ad/attribution SDKs ("
+            + ", ".join(ad_vendors) + "); verify the permission "
+            "data cannot reach those SDKs.",
+            evidence=line, source=src, line_no=no, vendors=ad_vendors))
+    return _dedupe(findings)
+
+
+def analyze_tracker_sdks(data: Any, *, source: str = "provided"
+                         ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _tracker_sdk_lines(lines)
+
+
+# --------------------------------------------------------------------------
+# Retention schedule cross-check vs actual log/backup config
+# --------------------------------------------------------------------------
+
+_RETENTION_CATEGORIES = (
+    ("logs", r"(?:^|[\s_])logs?(?:[\s_:]|$)|log[_ ]?group|cloudwatch"),
+    ("backups", r"(?:^|[\s_])backups?(?:[\s_:]|$)"),
+    ("account", r"account|user[_ ]?data|personal[_ ]?data|customer[_ ]?data"),
+    ("analytics", r"analytics"),
+    ("support", r"support[_ ]?tickets?"),
+)
+_UNIT_DAYS = {"day": 1, "month": 30, "year": 365, "yr": 365}
+
+
+def _period_days(value: float, unit: str) -> int:
+    return int(round(value * _UNIT_DAYS.get(unit.rstrip("s"), 1)))
+
+
+def _retention_category(text: str) -> str:
+    for category, pattern in _RETENTION_CATEGORIES:
+        if re.search(rf"(?i){pattern}", text):
+            return category
+    return ""
+
+
+def _retention_schedule_lines(lines: List[Line]) -> List[Finding]:
+    area = "retention"
+    findings: List[Finding] = []
+    stated: Dict[str, Tuple[int, str, int, str]] = {}
+    actual: Dict[str, Tuple[int, str, int, str]] = {}
+    erasure_stated: Optional[int] = None
+    explicit_schedule = False
+
+    for src, no, line in lines:
+        low = line.lower()
+        if re.search(r"(?i)retention[_ ]?schedule|schedule\s*:", line):
+            explicit_schedule = True
+        # Stated erasure SLA (key or prose).
+        m = re.search(r"(?i)(?:erasure|deletion)[\w.\-]*(?:period|sla|"
+                      r"within)[\w.\-]*\s*[:=]?\s*(\d+)(?:\s*days?)?\b", line) \
+            or re.search(r"(?i)(?:hard[- ]?delete|erase|delete)[^,;]*?"
+                         r"within\s+(\d+)\s*days?\b", line)
+        if m:
+            erasure_stated = int(m.group(1))
+        is_stated_line = bool(re.search(
+            r"(?i)retention[_ ]?schedule|retention[_ ]?policy|"
+            r"^\s*retention\s*:|stated|privacy[_ ]?policy", line)) or \
+            bool(re.search(r"(?i)\b(?:logs?|backups?|account data|"
+                           r"personal data|analytics data)\b[^,;]*?"
+                           r"\b(?:retained|kept|expire|expires|deleted|"
+                           r"erased)\b[^,;]*?\d+\s*(?:days?|months?|"
+                           r"years?)", line))
+        if is_stated_line:
+            # Drop the schedule label itself, then skip config
+            # assignments and erasure-SLA segments: neither states a
+            # retention period for a data category.
+            body = re.sub(r"(?i)^\s*(?:retention[_ ]?schedule|"
+                          r"retention[_ ]?policy|retention)\s*[:=]\s*",
+                          "", line)
+            for segment in re.split(r"[,;]", body):
+                key_match = re.match(r"\s*([\w.\-]+)\s*[:=]", segment)
+                if (key_match and ("_" in key_match.group(1)
+                                   or "." in key_match.group(1))) or \
+                        re.search(r"(?i)hard[- ]?delete|erasure|"
+                                  r"deletion|erased\s+within", segment):
+                    continue
+                category = _retention_category(segment)
+                m = re.search(r"(\d+(?:\.\d+)?)\s*(days?|months?|years?)",
+                              segment)
+                if category and m and category not in stated:
+                    stated[category] = (
+                        _period_days(float(m.group(1)), m.group(2)),
+                        src, no, line)
+            continue
+        # Actual config: key = number [unit], unit may be in the key.
+        m = re.search(
+            r"(?i)([\w.\-]*(?:retention|expiry|expire|lifecycle|"
+            r"rotation)[\w.\-]*)\s*[:=]\s*(\d+(?:\.\d+)?)\s*"
+            r"(days?|months?|years?)?\b", line)
+        if not m:
+            continue
+        key, value, unit = m.group(1).lower(), float(m.group(2)), m.group(3)
+        if not unit:
+            suffix = re.search(r"_(days?|months?|years?)$", key)
+            unit = suffix.group(1) if suffix else "days"
+        category = _retention_category(key)
+        if not category:
+            continue
+        days = _period_days(value, unit)
+        if days == 0:
+            # 0 means "never expire" for cloud log groups; elsewhere
+            # it is ambiguous (immediate deletion) and left alone.
+            if re.search(r"log[_ ]?group|cloudwatch", key):
+                days = 36500
+            else:
+                continue
+        if category not in actual or days > actual[category][0]:
+            actual[category] = (days, src, no, line)
+
+    for category, (actual_days, src, no, line) in sorted(actual.items()):
+        if category in stated:
+            stated_days = stated[category][0]
+            if actual_days > stated_days:
+                findings.append(_finding(
+                    Severity.HIGH if actual_days >= 2 * stated_days
+                    else Severity.MEDIUM, area,
+                    "privacy-retention-schedule-mismatch",
+                    f"Actual {category} retention exceeds the "
+                    "stated schedule",
+                    f"The stated retention schedule promises "
+                    f"{stated_days} days for {category}, but the "
+                    f"provided config keeps them "
+                    f"{'indefinitely' if actual_days >= 36500 else str(actual_days) + ' days'}"
+                    "; the published schedule and the system "
+                    "disagree.",
+                    evidence=line, source=src, line_no=no,
+                    element=category, stated_days=stated_days,
+                    actual_days=actual_days))
+        elif explicit_schedule and len(stated) >= 2:
+            findings.append(_finding(
+                Severity.MEDIUM, area, "privacy-retention-schedule-gap",
+                f"No {category} entry in the stated retention schedule",
+                f"The provided config retains {category} for "
+                f"{actual_days} days, but the stated retention "
+                "schedule has no entry for that category; a "
+                "partial schedule may explain the absence.",
+                evidence=line, confidence="POSSIBLE",
+                source=src, line_no=no, element=category,
+                actual_days=actual_days))
+    if erasure_stated and "backups" in actual:
+        backup_days, src, no, line = actual["backups"]
+        doc = _doc(lines)
+        if backup_days > max(2 * erasure_stated, erasure_stated + 30) \
+                and not re.search(
+                    r"(?i)backup[^.\n]*(?:erasure|purge|delete)"
+                    r"[^.\n]*(?:restore|immediately)|crypto[- ]?shred",
+                    doc):
+            findings.append(_finding(
+                Severity.MEDIUM, area, "privacy-erasure-backup-lag",
+                "Erased data survives long past the erasure period "
+                "in backups",
+                f"Erasure is promised within {erasure_stated} "
+                f"days, but backups are kept {backup_days} days "
+                "with no backup-erasure-on-restore signal, so "
+                "erased personal data remains recoverable far "
+                "past the promised period.",
+                evidence=line, source=src, line_no=no,
+                element="backups", stated_days=erasure_stated,
+                actual_days=backup_days))
+    return _dedupe(findings)
+
+
+def analyze_retention_schedule(data: Any, *, source: str = "provided"
+                               ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _retention_schedule_lines(lines)
+
+
+# --------------------------------------------------------------------------
+# DSAR / export artifact completeness
+# --------------------------------------------------------------------------
+
+_DSAR_CATEGORIES = (
+    ("location", r"precise\s+(?:geo)?location|location\s+data|\bgps\b",
+     r"location|geo|gps"),
+    ("communications", r"private\s+messages|messages|communications|"
+     r"message\s+content", r"messages|communications|inbox|chats"),
+    ("health", r"health\s+(?:data|information|records?)|medical",
+     r"health|medical"),
+    ("payments", r"payment\s+(?:history|data)|billing|transactions|"
+     r"order\s+history", r"payments|billing|transactions|orders|invoices"),
+    ("profile", r"account\s+profile|profile\s+data",
+     r"profile|account"),
+    ("usage", r"usage\s+(?:analytics|data)|activity\s+data",
+     r"usage|activity|analytics"),
+    ("devices", r"device\s+data|device\s+identifiers",
+     r"devices|sessions"),
+    ("support", r"support\s+(?:tickets?|history)",
+     r"support|tickets"),
+    ("search", r"search\s+history", r"search"),
+    ("media", r"photos|uploaded\s+media|media\s+uploads",
+     r"media|photos|uploads"),
+)
+
+
+def _dsar_lines(lines: List[Line]) -> List[Finding]:
+    area = "rights"
+    findings: List[Finding] = []
+    doc = _doc(lines)
+
+    manifest_entries: List[str] = []
+    manifest_at: Optional[Line] = None
+    for src, no, line in lines:
+        m = re.search(r"(?i)(?:dsar|data[_ ]?export|export|subject[_ ]?"
+                      r"access)[\w.\-]*manifest\s*[:=]\s*(.+)$", line)
+        if m:
+            manifest_entries.extend(
+                e.strip().lower() for e in re.split(r"[,;]", m.group(1))
+                if e.strip())
+            manifest_at = manifest_at or (src, no, line)
+        m = re.match(r"(?i)[\w.\-]*(?:export|dsar)[\w.\-]*"
+                     r"\.(?:files?|entries|sections)\[\d+\]\s*=\s*(\S+)",
+                     line.strip())
+        if m:
+            manifest_entries.append(m.group(1).strip("\"'").lower())
+            manifest_at = manifest_at or (src, no, line)
+    # Continuation lines of a manifest (indented file lists).
+    if manifest_at:
+        start = next(i for i, (s, n, _t) in enumerate(lines)
+                     if (s, n) == manifest_at[:2])
+        for _s, _n, line in lines[start + 1:start + 4]:
+            if re.fullmatch(r"\s*[\w.\-/]+(?:\.(?:json|csv|xml|txt|pdf))"
+                            r"(?:\s*,\s*[\w.\-/]+"
+                            r"(?:\.(?:json|csv|xml|txt|pdf)))*,?\s*",
+                            line):
+                manifest_entries.extend(
+                    e.strip().lower()
+                    for e in re.split(r"[,;]", line) if e.strip())
+            else:
+                break
+
+    if manifest_at and len(manifest_entries) >= 2:
+        entries_text = " ".join(manifest_entries)
+        src, no, line = manifest_at
+        for category, collected_re, entry_re in _DSAR_CATEGORIES:
+            if re.search(rf"(?i){collected_re}", doc) and \
+                    not re.search(rf"(?i){entry_re}", entries_text):
+                findings.append(_finding(
+                    Severity.MEDIUM, area,
+                    "privacy-dsar-export-incomplete",
+                    f"DSAR export missing {category} data",
+                    f"The provided data says {category} data is "
+                    f"collected, but the DSAR/export manifest "
+                    f"({', '.join(manifest_entries[:8])}) has no "
+                    f"{category} section; a partial manifest may "
+                    "explain the absence.",
+                    evidence=line, confidence="POSSIBLE",
+                    source=src, line_no=no, element=category))
+
+    for src, no, line in lines:
+        def add(sev, kind, title, desc, conf="LIKELY", **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, confidence=conf,
+                                     source=src, line_no=no, **meta))
+
+        if re.search(r"(?i)export[_ ]?format\s*[:=][^.\n]*"
+                     r"\b(?:pdf|image|paper|scanned)\b", line) and \
+                not re.search(r"(?i)json|csv|xml|machine[- ]readable",
+                              line):
+            add(Severity.MEDIUM,
+                "privacy-dsar-export-not-machine-readable",
+                "DSAR export is not machine-readable",
+                "The export format is PDF/image/paper only in the "
+                "provided data; portability requires a structured, "
+                "commonly used, machine-readable format.")
+        if re.search(r"(?i)export[^.\n]*(?:download|link|url)", line) \
+                and re.search(r"(?i)public\s*=\s*true|expires\s*=\s*never|"
+                              r"no\s+expiry|unauthenticated|"
+                              r"no\s+authentication|anyone\s+with\s+"
+                              r"the\s+link", line):
+            add(Severity.HIGH, "privacy-dsar-export-link-unprotected",
+                "DSAR export download link is unprotected",
+                "The export download link is public / never "
+                "expires / unauthenticated in the provided data; "
+                "an export is a complete copy of a person's data "
+                "and its link must expire and require auth.")
+        m = re.search(r"(?i)(?:dsar|data[_ ]?subject|privacy[_ ]?request)"
+                      r"[\w.\-]*(?:response|fulfil\w*|sla)[\w.\-]*"
+                      r"\s*[:=]\s*(\d+)\s*(days?)?\b", line)
+        if m and int(m.group(1)) > 45:
+            add(Severity.HIGH if int(m.group(1)) > 90 else Severity.MEDIUM,
+                "privacy-dsar-response-period-excessive",
+                "DSAR response period exceeds statutory window",
+                f"DSAR responses take {m.group(1)} days in the "
+                "provided data, beyond the 45-day CCPA window "
+                "(and GDPR's one month plus a reasoned extension).",
+                response_days=int(m.group(1)))
+        if re.search(r"(?i)export[^.\n]*other[_ ]users|"
+                     r"other[_ ]users?[^.\n]*\bin\s+(?:the\s+)?export|"
+                     r"includes?\s+other\s+(?:users|people)'?\s+data",
+                     line):
+            add(Severity.HIGH, "privacy-dsar-export-third-party-data",
+                "DSAR export includes other people's data",
+                "The export includes other users' data in the "
+                "provided data, disclosing third parties' "
+                "personal data to the requester.")
+    return _dedupe(findings)
+
+
+def analyze_dsar_export(data: Any, *, source: str = "provided"
+                        ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _dsar_lines(lines)
+
+
+# --------------------------------------------------------------------------
+# Re-identification risk: quasi-identifier equivalence classes
+# --------------------------------------------------------------------------
+
+_QI_FIELDS = {
+    "zip_code", "zip", "postal_code", "zip_prefix", "postcode",
+    "age", "age_band", "birth_year", "year_of_birth", "date_of_birth",
+    "gender", "sex", "city", "town", "region", "state", "country",
+    "occupation", "job_title", "employer", "education",
+    "marital_status", "household_size", "income_band",
+    "admission_date", "discharge_date", "visit_date", "device_model",
+}
+_SENSITIVE_FIELDS = {
+    "diagnosis", "condition", "health_condition", "disease",
+    "treatment", "medication", "salary", "income", "hiv_status",
+    "disability", "religion", "sexual_orientation", "political_party",
+}
+MAX_REID_ROWS = 5000
+MIN_REID_ROWS = 10
+K_THRESHOLD = 5
+
+
+def _norm_field(name: str) -> str:
+    return re.sub(r"[\s\-]+", "_", str(name).strip().lower())
+
+
+def _csv_datasets(lines: List[Line]):
+    """Yield (source, header, rows) for CSV blocks in the lines."""
+    idx = 0
+    while idx < len(lines):
+        src, _no, line = lines[idx]
+        if "," in line:
+            try:
+                header = [_norm_field(h) for h in
+                          next(csv.reader(io.StringIO(line)))]
+            except (csv.Error, StopIteration):
+                header = []
+            known = [h for h in header
+                     if h in _QI_FIELDS or h in _SENSITIVE_FIELDS]
+            if len(header) >= 2 and len(known) >= 2 and \
+                    all(re.fullmatch(r"[a-z][a-z0-9_]*", h) for h in header):
+                rows = []
+                j = idx + 1
+                while j < len(lines) and len(rows) < MAX_REID_ROWS:
+                    text = lines[j][2]
+                    if "," not in text:
+                        break
+                    try:
+                        row = next(csv.reader(io.StringIO(text)))
+                    except (csv.Error, StopIteration):
+                        break
+                    if len(row) != len(header):
+                        break
+                    rows.append([c.strip() for c in row])
+                    j += 1
+                if rows:
+                    yield src, header, rows
+                    idx = j
+                    continue
+        idx += 1
+
+
+def _structured_datasets(lines: List[Line]):
+    """Yield (source, header, rows) for flattened record lists."""
+    groups: Dict[str, Dict[int, Dict[str, str]]] = {}
+    sources: Dict[str, str] = {}
+    pattern = re.compile(r"^(.+?)\[(\d+)\]\.([A-Za-z_][\w]*)\s*=\s*(.*)$")
+    for src, _no, line in lines:
+        m = pattern.match(line.strip())
+        if not m:
+            continue
+        prefix, index, field_name, value = (
+            m.group(1), int(m.group(2)), _norm_field(m.group(3)),
+            m.group(4).strip())
+        if index >= MAX_REID_ROWS:
+            continue
+        groups.setdefault(prefix, {}).setdefault(index, {})[field_name] \
+            = value
+        sources[prefix] = src
+    for prefix, records in groups.items():
+        if len(records) < MIN_REID_ROWS:
+            continue
+        header = sorted({f for rec in records.values() for f in rec})
+        rows = [[rec.get(h, "") for h in header]
+                for _i, rec in sorted(records.items())]
+        yield sources[prefix], header, rows
+
+
+def _reidentification_lines(lines: List[Line]) -> List[Finding]:
+    area = "pii"
+    findings: List[Finding] = []
+    doc = _doc(lines)
+    claims_anonymised = bool(re.search(
+        r"(?i)\banonymi[sz]ed\b|\bde-?identified\b", doc)) and \
+        not re.search(r"(?i)not\s+anonymi[sz]ed|never\s+anonymi[sz]e|"
+                      r"anonymi[sz]ation\s*[:=]\s*(?:disabled|off|never)",
+                      doc)
+    datasets = list(_csv_datasets(lines)) + \
+        list(_structured_datasets(lines))
+    for src, header, rows in datasets[:20]:
+        qi = [h for h in header if h in _QI_FIELDS]
+        if len(qi) < 2 or len(rows) < MIN_REID_ROWS:
+            continue
+        qi_idx = [header.index(h) for h in qi]
+        classes: Counter = Counter(
+            tuple(row[i] for i in qi_idx) for row in rows)
+        k = min(classes.values())
+        unique_records = sum(1 for c in classes.values() if c == 1)
+        evidence = (f"dataset in {src}: {len(rows)} records, "
+                    f"quasi-identifiers {', '.join(qi)}, smallest "
+                    f"equivalence class k={k} (values not stored)")
+        if k < K_THRESHOLD:
+            findings.append(_finding(
+                Severity.HIGH if k == 1 and
+                unique_records >= len(rows) / 2 else Severity.MEDIUM,
+                area, "privacy-reidentification-risk",
+                "Re-identification risk from quasi-identifier "
+                "combinations",
+                f"Grouping {len(rows)} provided records by "
+                f"{', '.join(qi)} gives a smallest equivalence "
+                f"class of k={k} ({unique_records} record(s) are "
+                "unique on that combination); people in small "
+                "classes can be singled out by anyone who knows "
+                "those attributes. Generalise (age bands, "
+                "truncated postcodes) or suppress small classes. "
+                "Counts only -- no values are reported.",
+                evidence=evidence, source=src, k=k,
+                records=len(rows), unique_records=unique_records,
+                quasi_identifiers=qi))
+            if claims_anonymised:
+                findings.append(_finding(
+                    Severity.HIGH, area,
+                    "privacy-anonymisation-ineffective",
+                    "Dataset claimed anonymised is re-identifiable",
+                    "The provided data describes the dataset as "
+                    "anonymised/de-identified, yet quasi-identifier "
+                    f"combinations ({', '.join(qi)}) still single "
+                    f"out records (k={k}); it remains personal "
+                    "data. Counts only -- no values are reported.",
+                    evidence=evidence, source=src, k=k,
+                    records=len(rows), quasi_identifiers=qi))
+        else:
+            # l-diversity check: a large class sharing one sensitive
+            # value discloses that value for every member.
+            sensitive = [h for h in header if h in _SENSITIVE_FIELDS]
+            for field_name in sensitive:
+                s_idx = header.index(field_name)
+                if len({row[s_idx] for row in rows}) < 2:
+                    continue
+                by_class: Dict[tuple, set] = {}
+                sizes: Counter = Counter()
+                for row in rows:
+                    key = tuple(row[i] for i in qi_idx)
+                    by_class.setdefault(key, set()).add(row[s_idx])
+                    sizes[key] += 1
+                homogeneous = [sizes[key] for key, values
+                               in by_class.items() if len(values) == 1]
+                if homogeneous:
+                    findings.append(_finding(
+                        Severity.MEDIUM, area,
+                        "privacy-reidentification-homogeneity",
+                        "Homogeneous equivalence class discloses "
+                        "sensitive attribute",
+                        f"An equivalence class of "
+                        f"{max(homogeneous)} records (grouped by "
+                        f"{', '.join(qi)}) shares a single "
+                        f"{field_name} value, so class membership "
+                        "alone discloses it even though k>="
+                        f"{K_THRESHOLD}. Counts only -- no values "
+                        "are reported.",
+                        evidence=evidence, source=src, k=k,
+                        records=len(rows), quasi_identifiers=qi,
+                        sensitive_field=field_name,
+                        class_size=max(homogeneous)))
+                    break
+    return _dedupe(findings)
+
+
+def analyze_reidentification(data: Any, *, source: str = "provided"
+                             ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _reidentification_lines(lines)
+
+
+# --------------------------------------------------------------------------
+# Sensitive inference / profiling categories
+# --------------------------------------------------------------------------
+
+_INFERENCE_CONTEXT_RE = re.compile(
+    r"(?i)infer|predict|propensity|audience[_ ]?segment|segment\s*[:=]|"
+    r"lookalike|profil|scored|derived[_ ]?attribute")
+_INFERENCE_CATEGORIES = (
+    ("health", Severity.HIGH,
+     r"pregnan|health(?![_ ]?(?:food|fitness|club))|diabetes|"
+     r"disability|medical|fertility|depression|illness"),
+    ("political opinions", Severity.HIGH,
+     r"political|voter|party[_ ]?affiliation"),
+    ("religious beliefs", Severity.HIGH,
+     r"religion|religious|muslim|christian|jewish|hindu|atheist"),
+    ("sexual orientation", Severity.HIGH,
+     r"sexual[_ ]?orientation|lgbt|gay|lesbian|bisexual"),
+    ("racial/ethnic origin", Severity.HIGH,
+     r"\brace\b|ethnicity|ethnic"),
+    ("financial vulnerability", Severity.MEDIUM,
+     r"financial[_ ]?(?:distress|vulnerability)|bankruptcy|"
+     r"payday|in[_ ]?debt|low[_ ]?income"),
+    ("union membership", Severity.HIGH, r"union[_ ]?member"),
+)
+_PROTECTED_RE = (r"race|ethnic|age|gender|sex|religion|disability|"
+                 r"sexual[_ ]?orientation|national[_ ]?origin")
+_OPPORTUNITY_RE = r"housing|employment|credit|jobs?|insurance|lending"
+
+
+def _sensitive_inference_lines(lines: List[Line]) -> List[Finding]:
+    area = "rights"
+    findings: List[Finding] = []
+    seen_categories = set()
+    for src, no, line in lines:
+        negated = bool(re.search(
+            r"(?i)do\s+not\s+infer|never\s+infer|not\s+infer|"
+            r"no\s+inference|disabled|opted\s+out", line))
+
+        def add(sev, kind, title, desc, **meta):
+            findings.append(_finding(sev, area, kind, title, desc,
+                                     evidence=line, source=src,
+                                     line_no=no, **meta))
+
+        if not negated and _INFERENCE_CONTEXT_RE.search(line):
+            for label, sev, pattern in _INFERENCE_CATEGORIES:
+                if label not in seen_categories and \
+                        re.search(rf"(?i){pattern}", line):
+                    seen_categories.add(label)
+                    add(sev, "privacy-sensitive-inference",
+                        f"Inferred sensitive category: {label}",
+                        f"The provided data infers or segments "
+                        f"people by {label}; inferred special-"
+                        "category data is still special-category "
+                        "data and needs an explicit-consent-grade "
+                        "lawful basis, transparency and objection "
+                        "rights.", element=label)
+        if not negated and re.search(
+                r"(?i)emotion[_ ]?(?:recognition|detection)|"
+                r"affect[_ ]?recognition|"
+                r"biometric[_ ]?categori[sz]ation", line):
+            add(Severity.HIGH, "privacy-emotion-recognition",
+                "Emotion recognition / biometric categorisation",
+                "Emotion recognition or biometric categorisation "
+                "is present in the provided data; it is prohibited "
+                "in workplace/education contexts under the EU AI "
+                "Act and highly sensitive elsewhere.")
+        if re.search(rf"(?i)(?:exclude|target|segment|filter)", line) \
+                and re.search(rf"(?i){_OPPORTUNITY_RE}", line) \
+                and re.search(rf"(?i){_PROTECTED_RE}", line):
+            add(Severity.HIGH, "privacy-discriminatory-targeting",
+                "Protected-class targeting in housing/employment/"
+                "credit context",
+                "Ad/audience targeting or exclusion by a "
+                "protected characteristic is signalled for "
+                "housing, employment, credit or similar "
+                "opportunities in the provided data -- a classic "
+                "discrimination pattern.")
+        if not negated and re.search(
+                r"(?i)inferred[_ ]?age[_ ]?under[_ ]?1[68]|"
+                r"inferred[_ ]?minor|predicted[_ ]?age[^.\n]*under|"
+                r"segment[^.\n]*(?:children|teens|minors)"
+                r"[^.\n]*(?:ad|target)", line):
+            add(Severity.HIGH, "privacy-inferred-minor-targeting",
+                "Inferred minors targeted",
+                "The provided data infers that users are minors "
+                "and targets them; children's data needs "
+                "parental consent and must not be profiled for "
+                "advertising.")
+    return _dedupe(findings)
+
+
+def analyze_sensitive_inference(data: Any, *, source: str = "provided"
+                                ) -> List[Finding]:
+    lines, _ = _to_lines(data, source)
+    return _sensitive_inference_lines(lines)
+
+
+
+# --------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------
 
@@ -1608,8 +2767,10 @@ class PrivacyResult:
         return ScanResult(
             scanner_name="privacy",
             description="Privacy/compliance analysis of provided "
-                        "datasets, pages, cookies/consent, retention "
-                        "and GDPR/CCPA surface (observed tier, offline, "
+                        "datasets, pages, cookies/consent signals, "
+                        "retention schedules, egress/data-flow, tracker "
+                        "SDKs, DSAR exports, re-identification risk and "
+                        "GDPR/CCPA surface (observed tier, offline, "
                         "PII masked)",
             findings=list(self.findings),
             metadata={"summary": self.summary,
@@ -1656,7 +2817,12 @@ def _finalize(findings: List[Finding], lines: List[Line],
 def _analyze_lines(lines: List[Line], sources: List[str],
                    errors: List[str]) -> PrivacyResult:
     findings = (_pii_lines(lines) + _cookie_lines(lines) +
-                _retention_lines(lines) + _rights_lines(lines))
+                _retention_lines(lines) + _rights_lines(lines) +
+                _egress_lines(lines) + _consent_signal_lines(lines) +
+                _tracker_sdk_lines(lines) +
+                _retention_schedule_lines(lines) + _dsar_lines(lines) +
+                _reidentification_lines(lines) +
+                _sensitive_inference_lines(lines))
     return _finalize(findings, lines, sources, errors)
 
 
@@ -1742,8 +2908,10 @@ class PrivacyScanner:
     @property
     def description(self) -> str:
         return ("Privacy/compliance analysis of provided datasets, "
-                "pages, cookies/consent, retention and GDPR/CCPA "
-                "surface (observed tier, offline, PII masked)")
+                "pages, cookies/consent signals, retention schedules, "
+                "egress/data-flow, tracker SDKs, DSAR exports, "
+                "re-identification risk and GDPR/CCPA surface "
+                "(observed tier, offline, PII masked)")
 
     def scan(self) -> ScanResult:
         start = time.time()

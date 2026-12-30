@@ -129,6 +129,9 @@ class RipperWorker(threading.Thread):
         self._shared_origin_dedup = False
         self._origin_passive_done: dict = {}
         self._origin_passive_skipped: dict = {}
+        self._perf_cache = None
+        self._last_auth_probe_at: float = 0.0
+        self._skill_packs_cache: dict = {}
         self._graph_store = None
         self._lease_store = None
 
@@ -217,6 +220,13 @@ class RipperWorker(threading.Thread):
                 getattr(self.settings, "url", "")
                 and targets
                 and self.settings.url not in targets)
+            # Seeded request economy: shared crawl/surface/candidate
+            # caches across same-origin seeded URLs (opt-out flag).
+            self._perf_cache = None
+            if self._shared_origin_dedup and getattr(
+                    self.settings, "seeded_perf_cache", True):
+                from .perf_cache import SeededPerfCache
+                self._perf_cache = SeededPerfCache()
             if not targets:
                 targets = [self.settings.url] if self.settings.url else []
             elif self.settings.url and self.settings.url not in targets:
@@ -315,6 +325,23 @@ class RipperWorker(threading.Thread):
                     message=f"Specialist orchestrator notice: {exc}"))
 
             for i, target_url in enumerate(targets):
+                if i > 0:
+                    exhausted = self._http_budget.exhausted() \
+                        if getattr(self, "_http_budget", None) else ""
+                    if exhausted:
+                        if self._perf_cache is not None:
+                            self._perf_cache.stats[
+                                "budget_early_terminations"] += 1
+                        self._on_progress(ProgressEvent(
+                            event_type=EventType.LOG,
+                            message=(
+                                f"Hard budget {exhausted}: stopping "
+                                f"before seeded target {i + 1}/"
+                                f"{len(targets)} ({target_url}); "
+                                f"finalizing partial report"),
+                            phase="Budget",
+                        ))
+                        break
                 if self._is_cancelled:
                     self._mark_session_status("interrupted")
                     self._emit_cancelled()
@@ -338,7 +365,7 @@ class RipperWorker(threading.Thread):
                 if self._auth_manager and self._auth_manager.active:
                     try:
                         self._auth_manager.active.apply_to_settings(target_settings)
-                        self._ensure_auth_valid(target_settings)
+                        self._ensure_auth_valid(target_settings, force=True)
                     except Exception as auth_err:
                         self._on_progress(ProgressEvent(
                             event_type=EventType.LOG,
@@ -425,14 +452,69 @@ class RipperWorker(threading.Thread):
                             if prev_results:
                                 recon.scan_results.extend(prev_results)
 
-                    if not resumed_surface:
+                    # Seeded shared crawl: reuse the first crawl of this
+                    # origin+auth; a seeded URL outside that surface gets
+                    # a depth-1 mini-crawl merged into it, not a full
+                    # origin re-crawl per seeded URL.
+                    shared_surface = False
+                    mini_surface_key = None
+                    crawl_delta = None  # (pages, downloaded, failed, size)
+                    crawl_settings = target_settings
+                    perf = getattr(self, "_perf_cache", None)
+                    if perf is not None and not resumed_surface:
+                        from .perf_cache import auth_fingerprint, origin_of
+                        crawl_key = (origin_of(target_url),
+                                     auth_fingerprint(target_settings))
+                        cached_surface = perf.crawl_surfaces.get(crawl_key)
+                        if cached_surface is not None:
+                            surface_urls = {
+                                (getattr(f, "url", "") or "").split("#")[0]
+                                for f in cached_surface.files or []}
+                            surface_urls.update(
+                                (p or "").split("#")[0]
+                                for p in cached_surface.pages or [])
+                            seeded_norm = target_url.split("#")[0]
+                            if seeded_norm in surface_urls or \
+                                    seeded_norm.rstrip("/") in {
+                                        u.rstrip("/")
+                                        for u in surface_urls}:
+                                rip_report = self._surface_copy(
+                                    cached_surface, target_url)
+                                shared_surface = True
+                                crawl_delta = (0, 0, 0, 0)
+                                perf.stats["crawl_reused"] += 1
+                                self._on_progress(ProgressEvent(
+                                    event_type=EventType.LOG,
+                                    message=(
+                                        "Seeded cache: reusing shared "
+                                        f"crawl surface for {target_url} "
+                                        f"({len(rip_report.files)} files)"),
+                                ))
+                            else:
+                                mini_surface_key = crawl_key
+                                import copy as _copy
+                                crawl_settings = _copy.deepcopy(
+                                    target_settings)
+                                crawl_settings.depth = 1
+                                crawl_settings.dynamic_capture = False
+                                crawl_settings._perf_known_urls = \
+                                    set(surface_urls)
+                                perf.stats["crawl_mini"] += 1
+                                self._on_progress(ProgressEvent(
+                                    event_type=EventType.LOG,
+                                    message=(
+                                        "Seeded cache: mini-crawl of new "
+                                        f"seeded URL {target_url} into "
+                                        "shared surface"),
+                                ))
+                    if not resumed_surface and not shared_surface:
                         with self._lock:
                             if self._is_cancelled:
                                 self._mark_session_status("interrupted")
                                 self._emit_cancelled()
                                 return
                             self._ripper = WebRipper(
-                                settings=target_settings,
+                                settings=crawl_settings,
                                 progress_callback=self._on_progress,
                             )
                             if self._is_cancelled:
@@ -467,6 +549,47 @@ class RipperWorker(threading.Thread):
                                     event_type=EventType.LOG,
                                     message=f"Session persist notice: {sess_err}",
                                 ))
+
+                    # Record/merge the shared crawl surface for later
+                    # seeded URLs of this origin+auth. Unreachable or
+                    # blocked surfaces are never cached (a later seeded
+                    # URL may still be reachable).
+                    if perf is not None and rip_report is not None and \
+                            not shared_surface and not resumed_surface:
+                        from .perf_cache import auth_fingerprint, origin_of
+                        crawl_key = mini_surface_key or (
+                            origin_of(target_url),
+                            auth_fingerprint(target_settings))
+                        reachable_surface = (
+                            not getattr(rip_report, "unreachable", False)
+                            and (rip_report.pages_crawled > 0
+                                 or rip_report.files))
+                        crawl_delta = (
+                            rip_report.pages_crawled,
+                            rip_report.total_downloaded,
+                            rip_report.total_failed,
+                            rip_report.total_size)
+                        if mini_surface_key is not None:
+                            cached_surface = perf.crawl_surfaces.get(
+                                mini_surface_key)
+                            if cached_surface is not None and \
+                                    reachable_surface:
+                                self._merge_into_surface(
+                                    cached_surface, rip_report)
+                                cached_surface.pages_crawled += \
+                                    crawl_delta[0]
+                                cached_surface.total_downloaded += \
+                                    crawl_delta[1]
+                                cached_surface.total_failed += \
+                                    crawl_delta[2]
+                                cached_surface.total_size += \
+                                    crawl_delta[3]
+                                rip_report = self._surface_copy(
+                                    cached_surface, target_url)
+                        elif reachable_surface:
+                            perf.crawl_surfaces[crawl_key] = \
+                                self._surface_copy(rip_report, target_url)
+                            perf.stats["crawl_full"] += 1
 
                     if self._is_cancelled:
                         self._mark_session_status("interrupted")
@@ -510,14 +633,32 @@ class RipperWorker(threading.Thread):
                     if recon.rip_report is None:
                         recon.rip_report = rip_report
                     elif rip_report:
-                        recon.rip_report.files.extend(rip_report.files)
-                        recon.rip_report.captured_requests.extend(rip_report.captured_requests)
-                        recon.rip_report.pages.extend(rip_report.pages)
-                        recon.rip_report.errors.extend(rip_report.errors)
-                        recon.rip_report.pages_crawled += rip_report.pages_crawled
-                        recon.rip_report.total_downloaded += rip_report.total_downloaded
-                        recon.rip_report.total_failed += rip_report.total_failed
-                        recon.rip_report.total_size += rip_report.total_size
+                        if perf is not None:
+                            # Shared surface: merge only what is new so
+                            # counts/files do not multiply per seeded URL.
+                            self._merge_into_surface(
+                                recon.rip_report, rip_report)
+                            recon.rip_report.errors.extend(
+                                e for e in rip_report.errors
+                                if e not in recon.rip_report.errors)
+                            if crawl_delta is not None:
+                                recon.rip_report.pages_crawled += \
+                                    crawl_delta[0]
+                                recon.rip_report.total_downloaded += \
+                                    crawl_delta[1]
+                                recon.rip_report.total_failed += \
+                                    crawl_delta[2]
+                                recon.rip_report.total_size += \
+                                    crawl_delta[3]
+                        else:
+                            recon.rip_report.files.extend(rip_report.files)
+                            recon.rip_report.captured_requests.extend(rip_report.captured_requests)
+                            recon.rip_report.pages.extend(rip_report.pages)
+                            recon.rip_report.errors.extend(rip_report.errors)
+                            recon.rip_report.pages_crawled += rip_report.pages_crawled
+                            recon.rip_report.total_downloaded += rip_report.total_downloaded
+                            recon.rip_report.total_failed += rip_report.total_failed
+                            recon.rip_report.total_size += rip_report.total_size
 
                     if target_unreachable and self._imported_surface is not None \
                             and self._imported_surface.exchanges:
@@ -992,6 +1133,55 @@ class RipperWorker(threading.Thread):
                     pass
                 self._loop = None
 
+    @staticmethod
+    def _surface_copy(surface: RipReport, url: str) -> RipReport:
+        """Copy of a shared crawl surface retargeted at a seeded URL."""
+        return RipReport(
+            url=url,
+            start_time=surface.start_time,
+            end_time=surface.end_time,
+            settings=dict(surface.settings or {}),
+            files=list(surface.files or []),
+            total_downloaded=surface.total_downloaded,
+            total_failed=surface.total_failed,
+            total_size=surface.total_size,
+            pages_crawled=surface.pages_crawled,
+            pages=list(surface.pages or []),
+            errors=list(surface.errors or []),
+            captured_requests=list(surface.captured_requests or []),
+            unreachable=False,
+        )
+
+    @staticmethod
+    def _merge_into_surface(surface: RipReport,
+                            extra: RipReport) -> None:
+        """Merge a mini-crawl into the shared surface, deduped by URL."""
+        known_files = {(getattr(f, "url", ""), getattr(f, "status", 0))
+                       for f in surface.files or []}
+        for f in extra.files or []:
+            key = (getattr(f, "url", ""), getattr(f, "status", 0))
+            if key not in known_files:
+                known_files.add(key)
+                surface.files.append(f)
+        known_pages = set(surface.pages or [])
+        for page in extra.pages or []:
+            if page not in known_pages:
+                known_pages.add(page)
+                surface.pages.append(page)
+        known_captured = {
+            (str(r.get("method", "GET")), str(r.get("url", "")))
+            if isinstance(r, dict) else
+            (str(getattr(r, "method", "GET")), str(getattr(r, "url", "")))
+            for r in surface.captured_requests or []}
+        for req in extra.captured_requests or []:
+            key = (str(req.get("method", "GET")), str(req.get("url", ""))) \
+                if isinstance(req, dict) else \
+                (str(getattr(req, "method", "GET")),
+                 str(getattr(req, "url", "")))
+            if key not in known_captured:
+                known_captured.add(key)
+                surface.captured_requests.append(req)
+
     def _finalize_ledgers(self, recon: ReconReport) -> None:
         """Bind findings to recorded exchanges and build coverage outcomes.
 
@@ -1066,6 +1256,14 @@ class RipperWorker(threading.Thread):
                 recon.hypothesis_ledger = planner.ledger.to_dict()
             except Exception as exc:
                 _notice("hypothesis ledger", exc)
+        try:
+            perf = getattr(self, "_perf_cache", None)
+            if perf is not None:
+                recon.seeded_perf = perf.to_dict()
+            elif getattr(self, "_shared_origin_dedup", False):
+                recon.seeded_perf = {"enabled": False}
+        except Exception as exc:
+            _notice("seeded perf", exc)
         try:
             budget = getattr(self, "_http_budget", None)
             if budget is not None:
@@ -1455,13 +1653,27 @@ class RipperWorker(threading.Thread):
                 message=f"Auth context initialization notice: {exc}",
             ))
 
-    def _ensure_auth_valid(self, target_settings: RipperSettings) -> None:
-        """Probe active auth context and re-apply refreshed credentials if re-authenticated."""
+    def _ensure_auth_valid(self, target_settings: RipperSettings,
+                           force: bool = False) -> None:
+        """Probe active auth context and re-apply refreshed credentials if re-authenticated.
+
+        Scanner-loop probes are throttled to one per 10s (a probe per
+        scanner per seeded URL is pure request waste); the per-target
+        probe is forced so session death between seeded URLs is caught.
+        """
         if not self._auth_manager or not self._auth_manager.active:
             return
         active = self._auth_manager.active
         if not active.probe_url:
             return
+        import time as _time
+        now = _time.monotonic()
+        if not force and now - getattr(
+                self, "_last_auth_probe_at", 0.0) < 10.0:
+            if getattr(self, "_perf_cache", None) is not None:
+                self._perf_cache.stats["auth_probe_skipped"] += 1
+            return
+        self._last_auth_probe_at = now
         with ledger_context(getattr(self, "_traffic_ledger", None), "auth"):
             is_valid, reauthed = self._auth_manager.ensure_valid(
                 active.name,
@@ -1538,7 +1750,10 @@ class RipperWorker(threading.Thread):
                 match_skill_packs,
             )
             effective_dir = packs_dir or get_default_skill_packs_dir()
-            packs = load_skill_packs(effective_dir)
+            packs = self._skill_packs_cache.get(effective_dir)
+            if packs is None:
+                packs = load_skill_packs(effective_dir)
+                self._skill_packs_cache[effective_dir] = packs
             matches = match_skill_packs(
                 packs,
                 rip_report,
@@ -1578,6 +1793,12 @@ class RipperWorker(threading.Thread):
         scanners = []
         cfg = settings or self.settings
         profile = cfg.profile
+        if getattr(self, "_perf_cache", None) is None and \
+                getattr(self, "_shared_origin_dedup", False) and \
+                getattr(cfg, "seeded_perf_cache", True):
+            from .perf_cache import SeededPerfCache
+            self._perf_cache = SeededPerfCache()
+        perf = getattr(self, "_perf_cache", None)
         active_set = {s.strip().lower() for s in getattr(cfg, "active_scanners", []) if s.strip()}
 
         parsed_target = urlparse(cfg.url)
@@ -2388,6 +2609,49 @@ class RipperWorker(threading.Thread):
                 ))
                 continue
             scanner._recon = recon
+            scanner._perf_cache = perf
+            # Seeded memoization: identical (origin, path-shape, surface,
+            # auth) scanner inputs already ran for a previous seeded URL.
+            memo_key = None
+            if perf is not None:
+                memo_key = perf.scanner_memo_key(
+                    scanner.name, cfg, rip_report, recon)
+                if perf.scanner_seen(memo_key):
+                    perf.note_scanner_skipped(scanner.name)
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=(
+                            f"Seeded cache: skipping {scanner.name} "
+                            f"(identical surface already scanned for a "
+                            f"previous seeded URL)"),
+                    ))
+                    if planner.enabled:
+                        planner.skip_scanner(
+                            scanner_name_low,
+                            "seeded cache: identical surface already "
+                            "scanned")
+                    continue
+            # Hard-budget early termination: once the global cap is
+            # spent, network scanners cannot send anything; skip them
+            # outright instead of grinding through per-request denials.
+            # Surface/offline scanners still run (they cost no requests).
+            budget = getattr(self, "_http_budget", None)
+            if budget is not None:
+                from .perf_cache import NETWORK_SCANNERS
+                exhausted = budget.exhausted()
+                if exhausted and scanner_name_low in NETWORK_SCANNERS:
+                    if perf is not None:
+                        perf.stats["budget_early_terminations"] += 1
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=(
+                            f"Hard budget {exhausted}: skipping "
+                            f"{scanner.name}"),
+                        phase="Budget",
+                    ))
+                    if planner.enabled:
+                        planner.skip_scanner(scanner_name_low, exhausted)
+                    continue
             self._pause_event.wait()
             if self._is_cancelled:
                 self._mark_session_status("interrupted")
@@ -2494,9 +2758,21 @@ class RipperWorker(threading.Thread):
                 message=f"Running {scanner.name} scanner",
                 phase=f"Scanning: {scanner.name}",
             ))
+            cand_snapshot = perf.snapshot_all_candidates() \
+                if perf is not None else None
+            denied_before = budget.requests_denied \
+                if budget is not None else 0
             try:
                 with ledger_context(getattr(self, "_traffic_ledger", None), scanner.name):
                     result = scanner.scan()
+                if perf is not None:
+                    if budget is not None and \
+                            budget.requests_denied > denied_before:
+                        # Budget denied some probes: candidates may not
+                        # all have been tested, so do not memoize them.
+                        perf.rollback_all_candidates(cand_snapshot)
+                    else:
+                        perf.mark_scanner(memo_key)
                 # Tag findings with active auth context name if present
                 auth_ctx_name = (
                     self._auth_manager.active_name
@@ -2547,6 +2823,8 @@ class RipperWorker(threading.Thread):
                             message=f"Session checkpoint notice ({scanner.name}): {sess_err}",
                         ))
             except Exception as exc:
+                if perf is not None and cand_snapshot is not None:
+                    perf.rollback_all_candidates(cand_snapshot)
                 if orchestrator is not None and orchestrator.enabled:
                     try:
                         orchestrator.fail_scanner_objectives(
@@ -2579,6 +2857,10 @@ class RipperWorker(threading.Thread):
                     collect_stored_probes_from_results,
                 )
                 stored_probes = collect_stored_probes_from_results(recon.scan_results)
+                if perf is not None and stored_probes:
+                    stored_probes, _ = perf.filter_candidates(
+                        "stored_xss", stored_probes,
+                        key=lambda p: str(p.get("canary") or ""))
                 if stored_probes and getattr(self, "_approval_gate", None) is not None \
                         and not self._approval_gate.check("stored_xss"):
                     self._on_progress(ProgressEvent(

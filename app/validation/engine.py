@@ -110,6 +110,12 @@ class ValidationEngine:
 
         candidates_evaluated = 0
         verified_count = 0
+        # Identical findings (same validator/title/url/evidence/param/
+        # payload, e.g. repeated per seeded URL) validate once; the
+        # verdict + proof metadata are copied to the duplicates instead
+        # of re-sending the same proof requests.
+        validated_cache: Dict[tuple, tuple] = {}
+        validation_cache_hits = 0
 
         for sr in recon.scan_results:
             for finding in sr.findings:
@@ -121,9 +127,31 @@ class ValidationEngine:
 
                 if matching_validator:
                     candidates_evaluated += 1
+                    cache_key = (
+                        matching_validator.name, finding.title,
+                        finding.url, str(finding.evidence or "")[:500],
+                        str(meta.get("parameter") or ""),
+                        str(meta.get("payload") or ""),
+                        str(meta.get("method") or ""))
+                    cached = validated_cache.get(cache_key)
+                    if cached is not None:
+                        validation_cache_hits += 1
+                        finding.confidence = cached[0]
+                        if finding.metadata is None:
+                            finding.metadata = {}
+                        for k, v in cached[1].items():
+                            finding.metadata.setdefault(k, v)
+                        continue
                     try:
                         matching_validator.validate(finding)
                         eff_conf, downgrade_reason, _ = enforce_receipt_gate(finding, mutate=True)
+                        # Cache only the post-gate verdict.
+                        validated_cache[cache_key] = (
+                            finding.confidence,
+                            {k: v for k, v in
+                             (finding.metadata or {}).items()
+                             if k in ("proof", "validation_note",
+                                      "validated_by", "validator")})
                         if downgrade_reason:
                             self._emit(
                                 EventType.LOG,
@@ -164,7 +192,8 @@ class ValidationEngine:
 
         self._emit(
             EventType.LOG,
-            f"Validation complete: {candidates_evaluated} candidates evaluated, {verified_count} confirmed VERIFIED with machine-checkable proof.",
+            f"Validation complete: {candidates_evaluated} candidates evaluated, {verified_count} confirmed VERIFIED with machine-checkable proof"
+            + (f" ({validation_cache_hits} identical duplicates reused a cached verdict)" if validation_cache_hits else "") + ".",
             phase="Validation",
         )
 

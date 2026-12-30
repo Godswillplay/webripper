@@ -404,9 +404,30 @@ class APISecurityScanner(BaseScanner):
             connector=connector,
             headers=self._build_headers(),
         ) as session:
-            # 1. Excessive data exposure check (safe GET)
-            for url in candidates[:_MAX_EXPOSURE_ENDPOINTS]:
-                await self._check_exposure(session, url)
+            # 1. Excessive data exposure check (safe GET). Bounded
+            # concurrency across candidates when no operator pacing is
+            # set; rate-limit/auth checks below stay sequential.
+            from ..perf_cache import filter_new_candidates_capped
+            exposure_urls = filter_new_candidates_capped(
+                self, candidates,
+                key=lambda u: f"exposure:{u}",
+                cap=_MAX_EXPOSURE_ENDPOINTS)
+            delay = self._effective_delay()
+            workers = max(1, min(5, int(
+                getattr(self._settings, "workers", 3) or 3)))
+            if delay > 0 or workers == 1 or len(exposure_urls) <= 1:
+                for url in exposure_urls:
+                    await self._check_exposure(session, url)
+            else:
+                sem = asyncio.Semaphore(workers)
+
+                async def _bounded_exposure(u: str) -> None:
+                    async with sem:
+                        await self._check_exposure(session, u)
+
+                await asyncio.gather(
+                    *(_bounded_exposure(u) for u in exposure_urls),
+                    return_exceptions=True)
 
             # 2. Rate-limit absence check (strictly bounded burst, authorized only).
             #    Login paths get the POST failed-login burst below instead of
@@ -414,19 +435,38 @@ class APISecurityScanner(BaseScanner):
             if authorized:
                 rl_pool = [u for u in candidates
                            if not _LOGIN_PATH_RE.search(urlparse(u).path)]
-                rl_candidates = sorted(
+                rl_sorted = sorted(
                     rl_pool,
                     key=lambda u: (0 if _AUTH_SENSITIVE_PATH_RE.search(urlparse(u).path) else 1,
                                    0 if "/api" in urlparse(u).path.lower() else 1),
-                )[:_MAX_RATE_LIMIT_ENDPOINTS]
+                )
+                from ..perf_cache import filter_new_candidates_capped
+                rl_candidates = filter_new_candidates_capped(
+                    self, rl_sorted,
+                    key=lambda u: f"ratelimit:{u}",
+                    cap=_MAX_RATE_LIMIT_ENDPOINTS)
                 for url in rl_candidates:
                     await self._check_rate_limit(session, url)
 
-                # 3-5. Auth-surface checks. Rate-limit burst runs last so a
-                # per-IP lockout cannot block password-change restoration.
-                await self._check_login_enumeration(session)
-                await self._check_unauthorized_password_change(session)
-                await self._check_login_rate_limit(session)
+                # 3-5. Auth-surface checks (origin-level, not per seeded
+                # URL: in seeded mode they run once per origin+auth).
+                # Rate-limit burst runs last so a per-IP lockout cannot
+                # block password-change restoration.
+                run_auth_surface = True
+                cache = getattr(self, "_perf_cache", None)
+                if cache is not None:
+                    from ..perf_cache import (auth_fingerprint,
+                                              origin_of)
+                    kept, _ = cache.filter_candidates(
+                        "api_security_auth",
+                        [f"{origin_of(self._get_target_url() or '')}:"
+                         f"{auth_fingerprint(self._settings)}"],
+                        key=lambda x: x)
+                    run_auth_surface = bool(kept)
+                if run_auth_surface:
+                    await self._check_login_enumeration(session)
+                    await self._check_unauthorized_password_change(session)
+                    await self._check_login_rate_limit(session)
 
     async def _check_exposure(self, session: aiohttp.ClientSession, url: str) -> None:
         delay = self._effective_delay()

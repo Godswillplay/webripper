@@ -911,6 +911,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--template-budget", dest="template_budget", type=_int_range(0, 1000000, "--template-budget"), default=500, help="Maximum HTTP requests for template checks (default: 500, covers the 154-template corpus; a smaller budget truncates loudly in the report)")
     p.add_argument("--no-template-clustering", dest="template_clustering", action="store_false", default=True, help="Disable deduplication of identical safe template requests")
     p.add_argument("--no-template-calibration", dest="template_calibration", action="store_false", default=True, help="Disable random-path host calibration for template soft-404 suppression")
+    p.add_argument("--no-seeded-cache", dest="seeded_perf_cache", action="store_false", default=True, help="Disable seeded --urls shared crawl/surface/candidate caches (full rescan per seeded URL)")
     p.add_argument("--source-dir", "--whitebox-source-dir", dest="whitebox_source_dir", default="", help="Opt-in local source tree for white-box route/guard/sink candidates (target optional)")
     p.add_argument("--mobile-artifact", "--mobile", dest="mobile_artifact", default="", help="Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional)")
     p.add_argument("--container-k8s-dir", "--container-dir", dest="container_k8s_dir", default="", help="Opt-in local directory/file for offline container & Kubernetes audit (Dockerfile, image config, compose, K8s manifests/RBAC/NetworkPolicy; target optional)")
@@ -3858,6 +3859,7 @@ def _scan_target(
         template_budget=max(0, int(getattr(opts, "template_budget", 500))),
         template_clustering=bool(getattr(opts, "template_clustering", True)),
         template_calibration=bool(getattr(opts, "template_calibration", True)),
+        seeded_perf_cache=bool(getattr(opts, "seeded_perf_cache", True)),
         whitebox_source_dir=getattr(opts, "whitebox_source_dir", "") or "",
         mobile_artifact=getattr(opts, "mobile_artifact", "") or "",
         container_k8s_dir=getattr(opts, "container_k8s_dir", "") or "",

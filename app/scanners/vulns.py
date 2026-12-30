@@ -183,6 +183,14 @@ class VulnScanner(BaseScanner):
 
         # Collect all testable URLs with parameters
         targets = self._collect_targets()
+        from ..perf_cache import filter_new_candidates_capped
+        targets = filter_new_candidates_capped(
+            self, targets,
+            key=lambda t: (
+                f"{t.get('method')}:{t.get('content_type')}:"
+                f"{t.get('base_url')}|{t.get('param')}|"
+                f"{sorted((t.get('all_params') or {}).items())}"),
+            cap=100)
         if not targets:
             self._log("No parameterized URLs found to test")
             return self._build_result(start, tested=0, authorized=authorized, requests_sent=0)
@@ -643,7 +651,10 @@ class VulnScanner(BaseScanner):
                     # parameter, in which case it is already wired above.
 
         combined = targets + inferred_targets
-        return combined[:100]  # Cap to prevent excessive testing
+        # Seeded mode collects wider; the capped candidate filter in
+        # scan() enforces the same 100-target testing cap on new work.
+        cap = 1000 if getattr(self, "_perf_cache", None) else 100
+        return combined[:cap]
 
     async def _run_tests(self, targets: List[Dict]) -> None:
         """Run all vulnerability tests against collected targets."""

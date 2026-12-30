@@ -316,17 +316,21 @@ class AccessScanner(BaseScanner):
         for u in candidates:
             pu = urlparse(u)
             by_path.setdefault((pu.netloc.lower(), pu.path or "/"), u)
-        endpoints = list(by_path.values())[:_MAX_HEADER_ENDPOINTS]
+        from ..perf_cache import filter_new_candidates_capped
+        endpoints = filter_new_candidates_capped(
+            self, list(by_path.values()),
+            key=lambda u: f"forwarding:{u}",
+            cap=_MAX_HEADER_ENDPOINTS)
         denied_baselines: List[Tuple[str, int, str]] = []
 
-        for url in endpoints:
+        async def _check_one(url: str):
+            """Baseline + forwarding retries for one endpoint."""
             baseline = await self._fetch(session, url)
             if baseline is None:
-                continue
+                return None
             base_status, base_body = baseline
             if base_status not in (401, 403):
-                continue
-            denied_baselines.append((url, base_status, base_body))
+                return None
             path = urlparse(url).path or "/"
             for header_name, header_value in _forwarding_headers(path):
                 retry = await self._fetch(session, url, {header_name: header_value})
@@ -385,6 +389,31 @@ class AccessScanner(BaseScanner):
                     },
                 ))
                 break  # one verified header per endpoint is proof enough
+            return (url, base_status, base_body)
+
+        # Bounded concurrency across endpoints when no operator pacing
+        # is set; retries for one endpoint stay sequential.
+        delay = self._effective_delay()
+        workers = max(1, min(5, int(
+            getattr(self._settings, "workers", 3) or 3)))
+        if delay > 0 or workers == 1 or len(endpoints) <= 1:
+            for url in endpoints:
+                denied = await _check_one(url)
+                if denied is not None:
+                    denied_baselines.append(denied)
+        else:
+            sem = asyncio.Semaphore(workers)
+
+            async def _bounded(u: str):
+                async with sem:
+                    return await _check_one(u)
+
+            for denied in await asyncio.gather(
+                    *(_bounded(u) for u in endpoints),
+                    return_exceptions=True):
+                if isinstance(denied, tuple):
+                    denied_baselines.append(denied)
+
         return denied_baselines
 
     # -- 1b. path-normalization ACL bypass ----------------------------------
@@ -574,7 +603,11 @@ class AccessScanner(BaseScanner):
                         _add(action, name)
                     else:
                         _add(action, name, method=method, fields=dict(fields))
-        targets = targets[:_MAX_SSRF_PARAMS]
+        from ..perf_cache import filter_new_candidates_capped
+        targets = filter_new_candidates_capped(
+            self, targets,
+            key=lambda t: f"ssrf:{t[2]}:{t[0]}|{t[1]}",
+            cap=_MAX_SSRF_PARAMS)
         if not targets:
             return
 

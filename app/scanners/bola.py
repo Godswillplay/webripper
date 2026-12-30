@@ -2124,12 +2124,20 @@ class BOLAScanner(BaseScanner):
         if has_id_a:
             bola_candidates = extract_object_id_candidates(all_items)
             # Bounded replay volume: sensitive-looking object paths first.
+            from ..perf_cache import (filter_new_candidates,
+                                      filter_new_candidates_capped)
+            bfla_candidates = filter_new_candidates(
+                self, bfla_candidates,
+                key=lambda c: f"bfla:{c.get('method')}:{c.get('url')}")
             bola_candidates.sort(key=lambda c: (
                 0 if re.search(r"secret|private|admin|account|user|order|"
                                r"invoice|payment|document|note|book",
                                c.get("url", ""), re.IGNORECASE) else 1,
                 c.get("url", "")))
-            bola_candidates = bola_candidates[:100]
+            bola_candidates = filter_new_candidates_capped(
+                self, bola_candidates,
+                key=lambda c: f"bola:{c.get('method')}:{c.get('url')}",
+                cap=100)
             bfla_candidates = extract_admin_route_candidates(all_items)
 
             self._log(f"Extracted {len(bola_candidates)} BOLA candidates and {len(bfla_candidates)} BFLA candidates")
@@ -2155,7 +2163,12 @@ class BOLAScanner(BaseScanner):
             self._log("Identity A credentials not configured; skipping dual-identity replay to avoid false positives.")
 
         # Adjacent-ID IDOR check (unauthenticated and current session if configured)
-        adjacent_candidates = extract_adjacent_id_candidates(all_items)[:25]
+        adjacent_candidates = extract_adjacent_id_candidates(all_items)
+        from ..perf_cache import filter_new_candidates_capped
+        adjacent_candidates = filter_new_candidates_capped(
+            self, adjacent_candidates,
+            key=lambda c: f"adjacent:{c.get('method')}:{c.get('url')}",
+            cap=25)
         self._log(f"Extracted {len(adjacent_candidates)} adjacent-ID IDOR candidates")
         for cand in adjacent_candidates:
             try:

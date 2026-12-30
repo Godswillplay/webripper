@@ -877,16 +877,26 @@ class VulnScanner(BaseScanner):
             except Exception:
                 return
 
-            # Negative control (lazy): an escaped-quote / benign value must
-            # NOT produce the SQL error. If it does, the "error" is ambient
-            # (error page template, WAF text) and error-based hits are noise.
+            # Negative controls (lazy): a benign value must NOT produce
+            # the SQL error, and neither must an escaped-quote value in
+            # a string context (``apple''`` inside quotes is a literal).
+            # If either does, the "error" is ambient (error page
+            # template, WAF text) and error-based hits are noise.
+            # A numeric original is the exception: ``1''`` is itself
+            # malformed numeric SQL, so its error confirms the numeric
+            # injection surface rather than ambient text -- only the
+            # benign control can suppress there, otherwise every
+            # numeric error-only candidate is swallowed.
             control_has_error: Optional[bool] = None
 
             async def _control_has_sql_error() -> bool:
                 nonlocal control_has_error
                 if control_has_error is None:
                     control_has_error = False
-                    for control_val in (f"{orig_val}''", "wrcontrol123"):
+                    controls = ["wrcontrol123"]
+                    if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", orig_val):
+                        controls.append(f"{orig_val}''")
+                    for control_val in controls:
                         try:
                             _, _, c_body, _ = await self._dispatch_target_probe(
                                 session, target, control_val, proxy,

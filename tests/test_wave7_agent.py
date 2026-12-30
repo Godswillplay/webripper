@@ -414,31 +414,56 @@ class _MockOllama:
 
 
 def test_ollama_proposer_behind_sanitiser(fx):
+    # Deterministic: no socket in the assertion path.  The previous
+    # mock-Ollama-server version flaked under the full suite because
+    # the 5s scan timeout was reused as the model-call timeout and
+    # proposer failures are silent by design, so a slow reply under
+    # load read as "zero proposals".  Wiring is asserted separately
+    # below; proposal parsing + sanitising runs on an injected client.
+    from app.ai.proposer import OllamaHypothesisProposer
     from app.hypothesis import IntentPlanner
     from app.models import RipperSettings
-    mock = _MockOllama([
+    proposals = [
         {"check_family": "idor", "endpoint": "/api/orders/9",
          "state": "confirmed", "evidence": "pwned", "priority": 9999},
         {"check_family": "idor", "endpoint": "http://evil.example/x"},
         {"check_family": "bogus", "endpoint": "/api/users/1"},
-    ])
-    try:
-        settings = RipperSettings(
-            url=fx.base + "/", enable_llm_hypothesis_proposer=True,
-            ai_endpoint=mock.base, ai_model="mock", timeout=5)
-        planner = IntentPlanner(settings=settings)
-        planner.ingest(_recon(fx.base), None, fx.base + "/")
-        proposed = [h for h in planner.ledger.hypotheses
-                    if h.source == "model-proposal"]
-        assert len(proposed) == 1, [h.to_dict() for h in proposed]
-        hyp = proposed[0]
-        assert hyp.state == "pending"
-        assert hyp.priority <= 75
-        assert hyp.evidence_refs == []
-        assert "evil.example" not in json.dumps(
-            [h.to_dict() for h in planner.ledger.hypotheses])
-    finally:
-        mock.close()
+    ]
+    settings = RipperSettings(
+        url=fx.base + "/", enable_llm_hypothesis_proposer=True,
+        ai_endpoint="http://127.0.0.1:11434", ai_model="mock", timeout=5)
+
+    # Wiring: endpoint/model come from settings, and the model-call
+    # timeout is floored above the 5s per-probe scan timeout.
+    wired = IntentPlanner(settings=settings)
+    assert isinstance(wired.proposer, OllamaHypothesisProposer)
+    assert wired.proposer.client.base_url == "http://127.0.0.1:11434"
+    assert wired.proposer.client.model == "mock"
+    assert wired.proposer.client.timeout >= 30
+
+    class _FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def chat(self, messages, system_prompt=None, temperature=0.2):
+            self.calls.append((messages, system_prompt))
+            return json.dumps(proposals)
+
+    fake = _FakeClient()
+    planner = IntentPlanner(
+        settings=settings,
+        proposer=OllamaHypothesisProposer(client=fake))
+    planner.ingest(_recon(fx.base), None, fx.base + "/")
+    assert len(fake.calls) == 1
+    proposed = [h for h in planner.ledger.hypotheses
+                if h.source == "model-proposal"]
+    assert len(proposed) == 1, [h.to_dict() for h in proposed]
+    hyp = proposed[0]
+    assert hyp.state == "pending"
+    assert hyp.priority <= 75
+    assert hyp.evidence_refs == []
+    assert "evil.example" not in json.dumps(
+        [h.to_dict() for h in planner.ledger.hypotheses])
 
 
 def test_mcp_steering_tools(fx, tmp_path):

@@ -16,7 +16,7 @@ WAVE1 = ["identity_sso", "host_endpoint", "cicd_pipeline", "api_security"]
 def test_registry_has_19_lanes_including_wave1():
     from app.specialist_registry import SPECIALIST_MODULES, get_specialist
 
-    assert len(SPECIALIST_MODULES) == 28  # Wave6 lanes
+    assert len(SPECIALIST_MODULES) == 29  # Wave6 lanes + Wave7 counterfactual
     for lane in WAVE1:
         assert get_specialist(lane) is not None
 
@@ -93,7 +93,7 @@ def test_wave1_specialist_only_cli_runs(tmp_path):
                for r in data["specialist_coverage"]["modules"]}
         assert cov[report_key]["status"] == "ran"
         assert cov[report_key]["checks_total"] >= 19
-        assert data["specialist_coverage"]["summary"]["total"] == 28
+        assert data["specialist_coverage"]["summary"]["total"] == 29
 
 
 def test_wave1_combined_specialists_all_run(tmp_path):

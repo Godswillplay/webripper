@@ -102,6 +102,26 @@ class _Slice1Handler(http.server.BaseHTTPRequestHandler):
             self._send(200, b'{"id": 1, "name": "Constant Record"}', "application/json")
             return
 
+        if path == "/sqli/ambient-changed":
+            # Error template for ANY changed value (benign control too):
+            # ambient text, not an injection oracle.
+            raw_id = qs.get("id", [""])[0]
+            if raw_id != "1":
+                self._send(500, b'sqlite3.OperationalError: unrecognized token', "text/plain")
+                return
+            self._send(200, b'{"id": 1, "name": "Constant Record"}', "application/json")
+            return
+
+        if path == "/sqli/ambient-quote":
+            # String-context endpoint whose error template fires on any
+            # quote, including the escaped-quote control (apple'').
+            q = qs.get("q", [""])[0]
+            if "'" in q:
+                self._send(500, b'sqlite3.OperationalError: unrecognized token', "text/plain")
+                return
+            self._send(200, b'{"name": "Constant Record"}', "application/json")
+            return
+
         # ------------------------------------------------------------------
         # Adjacent-ID IDOR endpoints
         # ------------------------------------------------------------------
@@ -293,6 +313,20 @@ def test_sqli_validator_does_not_verify_numeric_error_text_alone(slice1_server, 
     assert validated.confidence == "POSSIBLE"
     assert "proof" not in validated.metadata
     assert validated.metadata.get("observed_sql_error")
+
+
+@pytest.mark.parametrize("path,query", [
+    ("/sqli/ambient-changed", "id=1"),   # benign control errors too
+    ("/sqli/ambient-quote", "q=apple"),  # escaped-quote control errors
+])
+def test_sqli_ambient_error_suppressed_by_negative_controls(
+        slice1_server, path, query):
+    url = f"{slice1_server}{path}?{query}"
+    settings = RipperSettings(url=slice1_server, authorized=True, timeout=5)
+    report = RipReport(url=slice1_server,
+                       captured_requests=[{"url": url, "method": "GET"}])
+    scan_res = VulnScanner(report, settings).scan()
+    assert [f for f in scan_res.findings if "SQLi" in f.title] == []
 
 
 # ===========================================================================

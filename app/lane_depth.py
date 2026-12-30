@@ -136,6 +136,13 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "toll-fraud, voicemail and phone provisioning, Teams/Zoom/"
        "Webex UC policy and emergency calling on provided data; "
        "never registers, calls or probes live SIP."),
+    _d("counterfactual", "D3", 4, 6, ("differential", "live"),
+       "Twin-calibrated counterfactual authorization experiments: "
+       "manufactured expected access matrix over a disposable "
+       "identity universe, exact decision-tree probe pricing, "
+       "canary proof-gated verdicts behind authorization/allowlist/"
+       "approval/budget rails; catalog and GT corpus still thin "
+       "(three catalog definitions, one read operation per experiment)."),
 ]}
 
 

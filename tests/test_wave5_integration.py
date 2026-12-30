@@ -16,7 +16,7 @@ def test_registry_has_25_lanes_including_wave5():
         resolve_specialist_name,
     )
 
-    assert len(SPECIALIST_MODULES) == 28
+    assert len(SPECIALIST_MODULES) == 29
     backup = get_specialist("backup_resilience")
     assert backup is not None
     assert backup.module == "app.backup_resilience"
@@ -80,7 +80,7 @@ def test_wave5_combined_specialists_cli(tmp_path):
     assert cov["backup_resilience"] == "ran"
     assert cov["ai_llm_mcp"] == "ran"
     assert data["backup_resilience"] and data["ai_llm_mcp"]
-    assert data["specialist_coverage"]["summary"]["total"] == 28
+    assert data["specialist_coverage"]["summary"]["total"] == 29
 
 
 def test_wave5_missing_paths_rejected(tmp_path):

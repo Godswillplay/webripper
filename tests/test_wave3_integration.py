@@ -26,7 +26,7 @@ def test_registry_has_22_lanes_including_sast_whitebox():
                                          get_specialist,
                                          resolve_specialist_name)
 
-    assert len(SPECIALIST_MODULES) == 28  # Wave6 lanes
+    assert len(SPECIALIST_MODULES) == 29  # Wave6 lanes + Wave7 counterfactual
     sast = get_specialist("sast_whitebox")
     assert sast is not None
     assert sast.module == "app.sast_whitebox"
@@ -98,7 +98,7 @@ def test_sast_specialist_only_cli_run(tmp_path):
     assert cov["sast_whitebox"]["status"] == "ran"
     assert cov["sast_whitebox"]["checks_total"] == 19
     assert cov["sast_whitebox"]["checks_fired"] >= 2
-    assert data["specialist_coverage"]["summary"]["total"] == 28
+    assert data["specialist_coverage"]["summary"]["total"] == 29
     check_ids = {
         f["metadata"]["check_id"]
         for scan in data["scans"] for f in scan["findings"]
@@ -199,10 +199,10 @@ def test_scan_plan_family_and_coverage_accounting():
     cov = build_specialist_coverage(
         report, settings={"sast_whitebox_paths": ["src"]})
     rows = {r["id"]: r for r in cov["modules"]}
-    assert len(rows) == 28
+    assert len(rows) == 29
     assert rows["sast_whitebox"]["status"] == "ran"
     assert rows["sast_whitebox"]["checks_total"] == 19
-    assert cov["summary"]["total"] == 28
+    assert cov["summary"]["total"] == 29
 
 
 def test_groundtruth_wave3_ratchet():

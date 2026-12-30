@@ -42,7 +42,9 @@ All notable changes to WebRipper are recorded here. The version below is
   (`--counterfactual*`) and MCP (inline `counterfactual_spec`,
   `get_counterfactual_experiments`; 17 tools). Catalog 1,562 checks
   (+3 counterfactual); ground truth 953/953 planted, 0 clean/trap FP
-  (112 traps).
+  (112 traps). Registered as the 29th specialist lane (registry,
+  D3 depth rating, benchmark mapping, specialist coverage and
+  target-less spec-only planning included).
 
 - Wave 7 discovery fixes (2026-12-31 varied-target benchmark):
   cold scans ingest discovered OpenAPI/Swagger specs (bounded common

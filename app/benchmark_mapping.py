@@ -55,6 +55,7 @@ LANE_FRAMEWORKS: Dict[str, Tuple[str, ...]] = {
     "ai_llm_mcp": ("OWASP LLM Top 10", "MITRE ATLAS"),
     "voip_uc": ("NIST SP 800-58", "IETF SIP/SRTP/STIR-SHAKEN RFCs",
                 "CIS Controls"),
+    "counterfactual": ("OWASP API Security Top 10", "OWASP ASVS"),
 }
 
 _PREFIX_FRAMEWORKS: Tuple[Tuple[str, str], ...] = (

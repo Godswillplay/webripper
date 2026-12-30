@@ -1289,3 +1289,37 @@ def add_counterfactual_hypotheses(planner: Any, result: Dict[str, Any]) -> int:
         if planner.ledger.add(hyp) is not None:
             added += 1
     return added
+
+
+class CounterfactualScanner:
+    """Specialist-lane wrapper (registry entry point).
+
+    Lets the lane run target-less from a spec alone (dry-run plan by
+    default) through the same specialist-only CLI path as every other
+    registered lane; the worker path calls :func:`run_counterfactual`
+    directly and is unchanged.
+    """
+
+    name = "counterfactual"
+
+    def __init__(self, rip_report: Any = None, settings: Any = None,
+                 approval_gate: Any = None) -> None:
+        self.rip_report = rip_report
+        self.settings = settings
+        self.approval_gate = approval_gate or getattr(
+            settings, "_approval_gate", None)
+
+    def scan(self) -> ScanResult:
+        result = run_counterfactual(
+            self.rip_report, self.settings,
+            approval_gate=self.approval_gate)
+        scan_result = counterfactual_scan_result(result)
+        # Specialist-only reports take the lane section from scan-result
+        # metadata, so carry the (secret-free) experiments/audit there;
+        # the worker path already stamps counterfactual_experiments.
+        scan_result.metadata = {
+            **scan_result.metadata,
+            "experiments": result.get("experiments") or [],
+            "audit": result.get("audit") or {},
+        }
+        return scan_result

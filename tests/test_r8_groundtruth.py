@@ -35,7 +35,7 @@ EXPECTED_MODULES = {
     "binary_malware",  # Wave 5
     "backup_resilience", "ai_llm_mcp",  # Wave 5
     "voip_uc",  # Wave 6
-    "counterfactual",  # Wave 7 flagship (not a specialist lane)
+    "counterfactual",  # Wave 7 flagship specialist lane
 }
 # Per-module clean-control false-positive budget (measured).
 FP_BUDGET = {m: 0 for m in EXPECTED_MODULES}

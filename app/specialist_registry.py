@@ -427,6 +427,29 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                  "unified-communications"),
         universal_keys=("voip_uc", "voip", "sip"),
     ),
+    SpecialistModule(
+        id="counterfactual",
+        title="Counterfactual authorization experiments "
+              "(twin-calibrated canary proof)",
+        module="app.counterfactual", entry_point="CounterfactualScanner",
+        input_kind="disposable identity-universe JSON spec "
+                   "(owner/stranger/anonymous sessions by source, "
+                   "private-twin/shared/public/deleted canary objects; "
+                   "never credentials); dry-run plan by default, "
+                   "execution needs --counterfactual-execute + "
+                   "--authorized + allowlist + active-probe approval "
+                   "(read-only GET/HEAD, hard budget, kill switch, audit)",
+        cli_flags=("--counterfactual", "--counterfactual-execute",
+                   "--counterfactual-spec", "--counterfactual-budget",
+                   "--no-counterfactual-severity-probe"),
+        settings_fields=("counterfactual", "counterfactual_execute",
+                         "counterfactual_spec",
+                         "counterfactual_spec_json"),
+        report_field="counterfactual_experiments",
+        scanner_names=("counterfactual",),
+        aliases=("counterfactual-authz",),
+        scan_plan_family="authz",
+    ),
 )
 
 _BY_ID: Dict[str, SpecialistModule] = {m.id: m for m in SPECIALIST_MODULES}

@@ -648,7 +648,7 @@ def test_detection_soc_parity_registry_cli_catalog_mcp_universal(tmp_path):
 
     mod = get_specialist("detection_soc")
     assert mod is not None
-    assert len(SPECIALIST_MODULES) == 28
+    assert len(SPECIALIST_MODULES) == 29
 
     parser_flags = {
         opt for action in build_parser()._actions
@@ -679,7 +679,7 @@ def test_detection_soc_parity_registry_cli_catalog_mcp_universal(tmp_path):
     assert cov["detection_soc"]["status"] == "ran"
     assert cov["detection_soc"]["checks_total"] == 28
     assert cov["detection_soc"]["checks_fired"] == 28
-    assert report["specialist_coverage"]["summary"]["total"] == 28
+    assert report["specialist_coverage"]["summary"]["total"] == 29
 
     # Universal input keys
     for key in ("detection_soc", "soc"):

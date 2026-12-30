@@ -571,3 +571,40 @@ def test_model_proposer_cannot_invent_counterfactual_universe():
           "endpoint": "http://127.0.0.1:9/api/docs/101"}],
         "http://127.0.0.1:9")
     assert proposals == []
+
+
+def test_counterfactual_is_registered_specialist_lane(tmp_path):
+    # Catalog lane, registry, depth, mapping and coverage must agree;
+    # a spec alone (no target) plans dry-run via the specialist path.
+    from app.benchmark_mapping import LANE_FRAMEWORKS, mapping_summary
+    from app.check_catalog import list_checks
+    from app.cli import run_cli
+    from app.lane_depth import LANE_DEPTH
+    from app.specialist_registry import SPECIALIST_MODULES, get_specialist
+
+    lane = get_specialist("counterfactual")
+    assert lane is not None
+    assert lane in SPECIALIST_MODULES
+    assert lane.report_field == "counterfactual_experiments"
+    assert {c.lane for c in list_checks()} == {
+        m.id for m in SPECIALIST_MODULES}
+    assert LANE_DEPTH["counterfactual"].gt_planted == 4
+    assert LANE_DEPTH["counterfactual"].gt_traps == 6
+    assert LANE_FRAMEWORKS["counterfactual"]
+    assert "counterfactual" in mapping_summary()["lanes"]
+
+    spec_path = tmp_path / "universe.json"
+    spec_path.write_text(json.dumps(spec_dict()))
+    out = tmp_path / "out.json"
+    rc = run_cli(["--counterfactual", "--counterfactual-spec",
+                  str(spec_path), "--json", str(out),
+                  "--out-dir", str(tmp_path), "-q"])
+    assert rc == 0
+    data = json.loads(out.read_text())
+    experiments = data["counterfactual_experiments"]["experiments"]
+    assert experiments[0]["outcome"] == "planned"  # dry-run, no requests
+    cov = {r["id"]: r for r in
+           data["specialist_coverage"]["modules"]}
+    assert cov["counterfactual"]["status"] == "ran"
+    assert cov["counterfactual"]["checks_total"] == 3
+    assert CANARY not in out.read_text()

@@ -665,7 +665,12 @@ class IntentPlanner:
                     or "http://127.0.0.1:11434",
                     model=getattr(settings, "ai_model", "dolphin3-cyber:8b")
                     or "dolphin3-cyber:8b",
-                    timeout=float(getattr(settings, "timeout", 30) or 30))
+                    # settings.timeout is the per-probe scan timeout
+                    # (often 5s); a local model generation cannot be
+                    # bounded by it or proposals silently vanish
+                    # whenever the endpoint is merely slow.
+                    timeout=max(30.0, float(
+                        getattr(settings, "timeout", 30) or 30)))
             except Exception:
                 self.proposer = NullProposer()
         else:

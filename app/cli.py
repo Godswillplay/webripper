@@ -1915,7 +1915,8 @@ def run_cli(args: Optional[List[str]] = None) -> int:
                               "cicd_pipeline", "api_security",
                               "saas_posture", "iac", "sast_whitebox",
                               "network_infra", "detection_soc", "binary_malware",
-                              "backup_resilience", "ai_llm_mcp", "voip_uc")
+                              "backup_resilience", "ai_llm_mcp", "voip_uc",
+                              "counterfactual")
                 or (_lanes[0] == "container_k8s"
                     and getattr(opts, "container_image_paths", None))
                 or (_lanes[0] == "mobile"
@@ -2472,6 +2473,11 @@ def _specialist_only_lanes(opts) -> List[str]:
                 getattr(opts, "osint_defense_paths", None)
                 or getattr(opts, "live_osint_targets", None)):
             continue
+        if module.id == "counterfactual" and not (
+                getattr(opts, "counterfactual_spec", "") or "").strip():
+            # Bare --counterfactual with no spec has no universe to
+            # plan over; with a target it runs in the worker instead.
+            continue
         lanes.append(module.id)
     return lanes
 
@@ -2558,6 +2564,25 @@ def _specialist_settings(opts) -> RipperSettings:
         audit_log_path=getattr(opts, "audit_log_path", "") or "",
         kill_switch_file=getattr(opts, "kill_switch_file", "") or "",
         kill_switch=bool(getattr(opts, "kill_switch", False)),
+        counterfactual=bool(getattr(opts, "counterfactual", False)
+                            or getattr(opts, "counterfactual_execute",
+                                       False)
+                            or getattr(opts, "counterfactual_spec", "")),
+        counterfactual_execute=bool(
+            getattr(opts, "counterfactual_execute", False)),
+        counterfactual_spec=getattr(opts, "counterfactual_spec", "") or "",
+        counterfactual_budget=max(
+            1, int(getattr(opts, "counterfactual_budget", 24) or 24)),
+        counterfactual_severity_probe=bool(
+            getattr(opts, "counterfactual_severity_probe", True)),
+        scope_hosts=getattr(opts, "scope_hosts", "") or "",
+        auth_cookie=getattr(opts, "cookie", "") or "",
+        auth_token=getattr(opts, "token", "") or "",
+        identity_a_cookie=getattr(opts, "identity_a_cookie", "")
+        or getattr(opts, "cookie", "") or "",
+        identity_a_token=getattr(opts, "identity_a_token", "") or "",
+        identity_b_cookie=getattr(opts, "identity_b_cookie", "") or "",
+        identity_b_token=getattr(opts, "identity_b_token", "") or "",
     )
     from .approvals import ApprovalGate
     settings._approval_gate = ApprovalGate(
@@ -2654,6 +2679,9 @@ def _specialist_scanner(lane_id: str, rip_report, settings):
     if lane_id == "voip_uc":
         from .voip_uc import VoipUcScanner
         return VoipUcScanner(rip_report, settings)
+    if lane_id == "counterfactual":
+        from .counterfactual import CounterfactualScanner
+        return CounterfactualScanner(rip_report, settings)
     raise ValueError(f"unknown specialist lane: {lane_id}")
 
 

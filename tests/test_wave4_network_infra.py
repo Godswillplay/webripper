@@ -582,7 +582,7 @@ def test_network_infra_parity_registry_cli_catalog_mcp_universal(tmp_path):
 
     mod = get_specialist("network_infra")
     assert mod is not None
-    assert len(SPECIALIST_MODULES) == 28  # Wave6 lanes
+    assert len(SPECIALIST_MODULES) == 29  # Wave6 lanes + Wave7 counterfactual
 
     parser_flags = {
         opt for action in build_parser()._actions
@@ -609,7 +609,7 @@ def test_network_infra_parity_registry_cli_catalog_mcp_universal(tmp_path):
     cov = {r["id"]: r for r in report["specialist_coverage"]["modules"]}
     assert cov["network_infra"]["status"] == "ran"
     assert cov["network_infra"]["checks_fired"] >= 20
-    assert report["specialist_coverage"]["summary"]["total"] == 28
+    assert report["specialist_coverage"]["summary"]["total"] == 29
 
     uni = tmp_path / "uni.json"
     uni.write_text(json.dumps({"network_infra": _planted_structured()}),

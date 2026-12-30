@@ -2,9 +2,13 @@
 
 Everything here analyses captures, survey exports and configs the operator
 already has -- airodump-style CSV, JSON AP / Bluetooth device lists,
-hostapd / wpa_supplicant config text, Bluetooth/BLE service listings, and
-Zigbee/Z-Wave config indicators.  Nothing is scanned, probed, transmitted
-or deauthenticated; no radio is touched and no network is contacted.
+hostapd / wpa_supplicant config text, Bluetooth/BLE advertisement and GATT
+listings, and Zigbee/Z-Wave/Thread/Matter, LoRaWAN and NFC/RFID config
+indicators.  Nothing is scanned, probed, transmitted or deauthenticated;
+no radio is touched and no network is contacted.  Absence-based
+inferences (a missing server-name match, mobility domain or client
+certificate in a provided config) are reported at POSSIBLE confidence at
+most; a field that is simply not in the provided data is not evidence.
 
 Findings are tiered ``observed`` (proof is a feature, not a limiter:
 provided-data observations are reported as what they are, never dressed up
@@ -50,6 +54,7 @@ _SECRET_KV_RE = re.compile(
     r"link_key|network_key|trust_center_link_key|tc_link_key|"
     r"shared_secret|auth_server_shared_secret|radius_secret|secret|token|"
     r"api[_-]?key|access[_-]?key|private_key|wep_key\d*|key\d*|"
+    r"credential|passcode|setup_code|dsk|"
     r"install_code|identity)[\"']?)"
     r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,;\"\]}]+)")
 _HEX_KEY_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,}(?![0-9A-Fa-f])")
@@ -157,6 +162,22 @@ class AccessPoint:
     tx_power_dbm: Optional[float] = None
     eap_method: str = ""
     ca_validation: Optional[bool] = None
+    # Round-11 posture fields: explicit provided values only; None/absent
+    # means "not in the provided data", never "disabled".
+    akms: Tuple[str, ...] = ()
+    inner_method: str = ""
+    server_name_validation: Optional[bool] = None
+    ft: Optional[bool] = None            # 802.11r fast transition
+    ft_psk: bool = False
+    pmkid_exposed: bool = False
+    bss_transition: Optional[bool] = None  # 802.11v
+    owe_transition: bool = False
+    channel_width_mhz: Optional[int] = None
+    obs_count: int = 0
+    obs_encryptions: Tuple[str, ...] = ()
+    obs_channels: Tuple[int, ...] = ()
+    obs_signal_min: Optional[float] = None
+    obs_signal_max: Optional[float] = None
     source: str = ""
     psk_fingerprint: str = ""     # never the PSK itself
     psk_length: int = 0
@@ -173,7 +194,12 @@ class AccessPoint:
             "cipher": self.cipher, "auth": self.auth, "hidden": self.hidden,
             "wps": self.wps, "pmf": self.pmf, "signal_dbm": self.signal_dbm,
             "tx_power_dbm": self.tx_power_dbm, "eap_method": self.eap_method,
-            "ca_validation": self.ca_validation, "source": self.source,
+            "ca_validation": self.ca_validation, "akms": list(self.akms),
+            "inner_method": self.inner_method,
+            "server_name_validation": self.server_name_validation,
+            "ft_80211r": self.ft, "bss_transition_80211v": self.bss_transition,
+            "channel_width_mhz": self.channel_width_mhz,
+            "observations": self.obs_count, "source": self.source,
             "psk": self.psk_fingerprint or None,
         }
 
@@ -265,6 +291,57 @@ _DEFAULT_SSID_RE = re.compile(
     r"att[0-9a-z]{6,}|xfinitywifi|setup|mywifi|wifi|internet)$")
 
 
+def _norm_akms(raw: Any) -> Tuple[str, ...]:
+    """Normalise an AKM/key-mgmt value (list or separated string)."""
+    if isinstance(raw, (list, tuple)):
+        parts = [str(p) for p in raw[:16]]
+    elif raw:
+        parts = re.split(r"[\s,;+/]+", str(raw))
+    else:
+        parts = []
+    out = []
+    for part in parts:
+        token = part.strip().upper().replace("_", "-")[:32]
+        if token and token not in out:
+            out.append(token)
+    return tuple(out[:16])
+
+
+def _observation_summary(raw: Any) -> Dict[str, Any]:
+    """Bounded time-series summary from provided per-AP observations."""
+    summary: Dict[str, Any] = {"obs_count": 0, "obs_encryptions": (),
+                               "obs_channels": (), "obs_signal_min": None,
+                               "obs_signal_max": None}
+    if not isinstance(raw, (list, tuple)):
+        return summary
+    encs: List[str] = []
+    chans: List[int] = []
+    signals: List[float] = []
+    count = 0
+    for item in list(raw)[:512]:
+        if not isinstance(item, dict):
+            continue
+        count += 1
+        enc = _norm_encryption(
+            item.get("encryption") or item.get("privacy")
+            or item.get("security"), item.get("auth") or item.get("akm"))
+        if enc and enc not in encs:
+            encs.append(enc)
+        chan = _as_int(item.get("channel") or item.get("chan"))
+        if chan is not None and chan not in chans:
+            chans.append(chan)
+        sig = _as_float(item.get("signal_dbm") or item.get("signal")
+                        or item.get("rssi") or item.get("power"))
+        if sig is not None and -120 <= sig <= 0:
+            signals.append(sig)
+    summary.update(
+        obs_count=count, obs_encryptions=tuple(encs[:8]),
+        obs_channels=tuple(chans[:16]),
+        obs_signal_min=min(signals) if signals else None,
+        obs_signal_max=max(signals) if signals else None)
+    return summary
+
+
 def _ap_from_dict(data: Dict[str, Any], source: str) -> AccessPoint:
     def pick(*keys: str) -> Any:
         for key in keys:
@@ -281,7 +358,8 @@ def _ap_from_dict(data: Dict[str, Any], source: str) -> AccessPoint:
         hidden = True if hidden is None else hidden
         ssid = "" if ssid.strip().lower() in ("<hidden>", "(hidden)",
                                               "hidden") else ssid
-    auth = str(pick("auth", "authentication", "akm", "key_mgmt") or "")
+    auth = " ".join(_norm_akms(
+        pick("auth", "authentication", "akm", "key_mgmt")))
     cipher = str(pick("cipher", "pairwise", "encryption_cipher") or "")
     encryption = _norm_encryption(
         pick("encryption", "privacy", "security", "security_type", "proto"),
@@ -293,6 +371,15 @@ def _ap_from_dict(data: Dict[str, Any], source: str) -> AccessPoint:
         wps = _as_int(data.get("wps_state")) == 2
     psk = str(pick("psk", "wpa_passphrase", "passphrase", "sae_password",
                    "wifi_password") or "")
+    akms = _norm_akms(pick("akm", "akms", "key_mgmt", "authentication",
+                           "auth"))
+    ft = _truthy(pick("ieee80211r", "ft", "ft_enabled", "fast_transition",
+                      "80211r", "roaming_80211r"))
+    ft_psk = bool(_truthy(pick("ft_psk", "ft_psk_enabled"))) or \
+        any(a in ("FT-PSK", "FT/SAE") for a in akms)
+    if ft_psk and ft is None:
+        ft = True
+    obs = _observation_summary(pick("observations", "history", "samples"))
     ap = AccessPoint(
         ssid=ssid[:64], bssid=_norm_mac(pick("bssid", "mac", "address")),
         channel=_as_int(pick("channel", "chan")),
@@ -303,6 +390,25 @@ def _ap_from_dict(data: Dict[str, Any], source: str) -> AccessPoint:
         eap_method=str(pick("eap_method", "eap") or "").upper()[:24],
         ca_validation=_truthy(pick("ca_validation", "validate_ca",
                                    "ca_cert_validation")),
+        akms=akms,
+        inner_method=str(pick("inner_method", "phase2", "inner_auth")
+                         or "").upper()[:24],
+        server_name_validation=_truthy(pick(
+            "server_name_validation", "validate_server_name",
+            "domain_suffix_match_present")),
+        ft=ft, ft_psk=ft_psk,
+        pmkid_exposed=bool(_truthy(pick("pmkid_exposed", "pmkid",
+                                        "pmkid_in_beacon"))),
+        bss_transition=_truthy(pick("ieee80211v", "bss_transition",
+                                    "80211v")),
+        owe_transition=bool(_truthy(pick("owe_transition",
+                                         "owe_transition_mode"))),
+        channel_width_mhz=_as_int(pick("channel_width_mhz",
+                                       "channel_width", "width_mhz")),
+        obs_count=obs["obs_count"], obs_encryptions=obs["obs_encryptions"],
+        obs_channels=obs["obs_channels"],
+        obs_signal_min=obs["obs_signal_min"],
+        obs_signal_max=obs["obs_signal_max"],
         source=source,
         psk_fingerprint=_fingerprint(psk) if psk else "",
         psk_length=len(psk),
@@ -486,7 +592,18 @@ def analyze_access_points(aps: Sequence[AccessPoint]) -> List[Finding]:
                   "effectively bypasses a strong passphrase.",
                 evidence=ev, file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
                 remediation="Disable WPS (especially PIN mode) on the AP."))
-        if ap.pmf == "disabled" and ap.strength >= 3:
+        sae = "SAE" in enc or any("SAE" in a for a in ap.akms)
+        if sae and ap.pmf == "disabled":
+            findings.append(_finding(
+                Severity.HIGH, "wifi-sae-without-pmf",
+                f"WPA3-SAE with PMF disabled: {label}",
+                "SAE requires protected management frames; PMF disabled "
+                "in the provided data means deauth/disassoc frames are "
+                "unauthenticated and the deployment is not WPA3 as "
+                "specified (misconfiguration or a spoofed BSS).",
+                evidence=ev, file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
+                remediation="Set ieee80211w/PMF to required with SAE."))
+        elif ap.pmf == "disabled" and ap.strength >= 3:
             findings.append(_finding(
                 Severity.MEDIUM, "wifi-pmf-disabled",
                 f"Protected management frames disabled: {label}",
@@ -554,6 +671,144 @@ def analyze_access_points(aps: Sequence[AccessPoint]) -> List[Finding]:
                 file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
                 remediation="Pin the RADIUS CA (ca_cert) and server "
                             "name (domain_suffix_match) on every client."))
+        # WPA3 transition / SAE downgrade (survey, AKM list or config).
+        psk_akm = any(a in ("WPA-PSK", "PSK", "FT-PSK") for a in ap.akms)
+        if ap.strength == 4 or (sae and psk_akm):
+            findings.append(_finding(
+                Severity.MEDIUM, "wifi-wpa3-transition-downgrade",
+                f"WPA3 transition mode allows WPA2 downgrade: {label}",
+                "Both SAE and WPA-PSK are offered for this SSID; an "
+                "attacker can force clients onto the WPA2-PSK leg and "
+                "crack the passphrase offline, negating SAE.",
+                evidence=ev + (f" akm={','.join(ap.akms)}" if ap.akms else ""),
+                file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
+                remediation="SAE-only (plus PMF required) once legacy "
+                            "clients are retired."))
+        if ap.owe_transition:
+            findings.append(_finding(
+                Severity.LOW, "wifi-owe-transition-open-leg",
+                f"OWE transition mode has an open leg: {label}",
+                "OWE transition advertises a companion open BSS for "
+                "legacy clients; those clients get no encryption and "
+                "can be steered onto the open leg.",
+                evidence=ev + " owe_transition=true", file_path=fp,
+                ssid=ap.ssid, bssid=ap.bssid, confidence="POSSIBLE",
+                remediation="OWE-only once legacy clients are gone."))
+        # PMKID / 802.11r fast-transition posture.
+        if ap.ft_psk or ap.pmkid_exposed or (
+                ap.ft and ("PSK" in enc or psk_akm)):
+            findings.append(_finding(
+                Severity.MEDIUM, "wifi-ft-psk-pmkid-exposure",
+                f"FT-PSK/PMKID exposure enables offline cracking: {label}",
+                "802.11r fast transition with PSK (or an exposed PMKID) "
+                "lets a passive listener obtain PMKID material and "
+                "dictionary-attack the passphrase offline without "
+                "waiting for a client handshake.",
+                evidence=ev + " ft_psk=" + str(ap.ft_psk).lower()
+                + " pmkid_exposed=" + str(ap.pmkid_exposed).lower(),
+                file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
+                remediation="Prefer FT-EAP/SAE, or a long random "
+                            "passphrase; disable FT-PSK if roaming is "
+                            "not required."))
+        if ap.ft and ap.pmf == "disabled":
+            findings.append(_finding(
+                Severity.MEDIUM, "wifi-roaming-without-pmf",
+                f"802.11r roaming without PMF: {label}",
+                "Fast transition is offered while protected management "
+                "frames are disabled, so unauthenticated deauth frames "
+                "can force re-roams and steer clients.",
+                evidence=ev + " ieee80211r=true", file_path=fp,
+                ssid=ap.ssid, bssid=ap.bssid,
+                remediation="Require PMF (ieee80211w=2) with 802.11r."))
+        if ap.bss_transition and ap.pmf == "disabled":
+            findings.append(_finding(
+                Severity.MEDIUM, "wifi-bss-transition-without-pmf",
+                f"802.11v BSS transition without PMF: {label}",
+                "BSS transition management (802.11v) is enabled while "
+                "PMF is disabled; transition requests are then "
+                "unauthenticated steering instructions.",
+                evidence=ev + " bss_transition=true", file_path=fp,
+                ssid=ap.ssid, bssid=ap.bssid,
+                remediation="Require PMF before enabling 802.11v/k "
+                            "steering."))
+        if ap.server_name_validation is False and (
+                "EAP" in enc or ap.eap_method):
+            findings.append(_finding(
+                Severity.MEDIUM, "wifi-eap-no-server-name",
+                f"Enterprise EAP without server-name validation: {label}",
+                "The provided data says the RADIUS server name is not "
+                "validated"
+                + (f" for {ap.eap_method}"
+                   + (f"/{ap.inner_method}" if ap.inner_method else "")
+                   if ap.eap_method else "")
+                + "; any certificate from a trusted CA (or a rogue "
+                  "RADIUS) can be accepted, enabling credential "
+                  "harvesting on an evil twin.",
+                evidence=ev + " server_name_validation=false",
+                file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
+                remediation="Pin domain_suffix_match/altsubject_match "
+                            "to the RADIUS server name on every client."))
+        # BSSID bit anomalies: multicast bit can never be a real BSS.
+        first_octet = int(ap.bssid[:2], 16) if len(ap.bssid) >= 2 \
+            and re.fullmatch(r"[0-9A-Fa-f]{2}", ap.bssid[:2]) else None
+        if first_octet is not None and first_octet & 0x01:
+            findings.append(_finding(
+                Severity.MEDIUM, "wifi-invalid-bssid",
+                f"Multicast-bit BSSID: {label}",
+                "The BSSID has the multicast bit set, which no real "
+                "access point uses; this is a spoofed/malformed BSS "
+                "or a corrupt export.",
+                evidence=ev, file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
+                confidence="POSSIBLE"))
+        if ap.channel is not None and 1 <= ap.channel <= 14 and \
+                ap.channel_width_mhz is not None and \
+                ap.channel_width_mhz > 20:
+            findings.append(_finding(
+                Severity.LOW, "wifi-wide-channel-24ghz",
+                f"Wide ({ap.channel_width_mhz} MHz) channel in 2.4 GHz: "
+                f"{label}",
+                "A >20 MHz channel in 2.4 GHz overlaps most of the "
+                "band, degrading neighbours and widening the "
+                "interception/DoS footprint.",
+                evidence=ev + f" width={ap.channel_width_mhz}MHz",
+                file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
+                confidence="POSSIBLE",
+                remediation="Use 20 MHz in 2.4 GHz; put wide channels "
+                            "on 5/6 GHz."))
+        # Time-series posture change for one BSSID (provided observations).
+        if ap.obs_count >= 2 and len(ap.obs_encryptions) >= 2:
+            strengths = {_encryption_strength(e) for e in ap.obs_encryptions}
+            if max(strengths) - min(strengths) >= 2:
+                findings.append(_finding(
+                    Severity.HIGH, "wifi-bssid-posture-change-over-time",
+                    f"BSSID encryption posture changed over time: {label}",
+                    f"Observations of {ap.bssid or 'this BSSID'} show "
+                    "encryption changing between "
+                    + ", ".join(ap.obs_encryptions[:4])
+                    + " -- consistent with a rogue AP reusing the BSSID, "
+                      "a downgrade, or a reconfiguration that was not "
+                      "recorded.",
+                    evidence=ev + " observed_encryptions="
+                    + ",".join(ap.obs_encryptions[:4])
+                    + f" observations={ap.obs_count}",
+                    file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
+                    confidence="POSSIBLE",
+                    remediation="Reconcile the change against change "
+                                "records; locate the BSSID if unexplained."))
+        if ap.obs_signal_min is not None and ap.obs_signal_max is not None \
+                and ap.obs_signal_max - ap.obs_signal_min >= 30:
+            findings.append(_finding(
+                Severity.MEDIUM, "wifi-signal-jump-over-time",
+                f"BSSID signal jumped over time: {label}",
+                f"Observed signal for {ap.bssid or 'this BSSID'} ranged "
+                f"{ap.obs_signal_min:g} to {ap.obs_signal_max:g} dBm "
+                f"across {ap.obs_count} observations; a sudden large "
+                "increase is consistent with a much closer transmitter "
+                "(possible rogue) appearing.",
+                evidence=ev + f" signal_range={ap.obs_signal_min:g}.."
+                f"{ap.obs_signal_max:g}dBm observations={ap.obs_count}",
+                file_path=fp, ssid=ap.ssid, bssid=ap.bssid,
+                confidence="POSSIBLE"))
         # Channel / power anomalies (informational).
         if ap.channel is not None and ap.channel > 0 and not (
                 1 <= ap.channel <= 14 or 32 <= ap.channel <= 233):
@@ -648,6 +903,40 @@ def _rogue_ap_findings(aps: List[AccessPoint]) -> List[Finding]:
                     bssids=sorted(bssids)[:16],
                     remediation="Reconcile every BSSID against the AP "
                                 "inventory; investigate unknown OUIs."))
+        # Locally-administered BSSID inside a globally-administered fleet:
+        # normal for a lone virtual BSS, an outlier in a managed cluster.
+        def _la(ap: AccessPoint) -> bool:
+            return len(ap.bssid) >= 2 and bool(
+                re.fullmatch(r"[0-9A-Fa-f]{2}", ap.bssid[:2])) and \
+                bool(int(ap.bssid[:2], 16) & 0x02)
+        la_outliers = [ap for ap in group if _la(ap)]
+        global_aps = [ap for ap in group if ap.bssid and not _la(ap)]
+        if len(group) >= 3 and la_outliers and len(global_aps) >= 2:
+            findings.append(_finding(
+                Severity.MEDIUM, "wifi-locally-administered-bssid",
+                f"Locally-administered BSSID in SSID cluster: {ssid}",
+                f"SSID {ssid!r} is served by globally-administered "
+                f"BSSIDs but also by locally-administered "
+                + ", ".join(ap.bssid for ap in la_outliers[:6])
+                + " -- consistent with a software/rogue AP spoofing "
+                  "the SSID (or an undocumented virtual BSS).",
+                evidence=labels, ssid=ssid, confidence="POSSIBLE",
+                bssids=sorted(bssids)[:16],
+                remediation="Reconcile the BSSID against the AP "
+                            "inventory; investigate if unknown."))
+        ft_values = {ap.ft for ap in group if ap.ft is not None}
+        if ft_values == {True, False}:
+            findings.append(_finding(
+                Severity.LOW, "wifi-roaming-inconsistency",
+                f"Inconsistent 802.11r roaming across SSID cluster: {ssid}",
+                f"Some BSSIDs for {ssid!r} offer 802.11r fast "
+                "transition and others explicitly do not; clients can "
+                "be steered to the non-FT (or differently secured) "
+                "instance and roaming behaviour is unpredictable.",
+                evidence=labels, ssid=ssid, confidence="POSSIBLE",
+                bssids=sorted(bssids)[:16],
+                remediation="Standardise 802.11r/k/v and PMF across "
+                            "every BSSID for this SSID."))
     # Same BSSID advertising different SSIDs/encryption (spoofing indicator).
     by_bssid: Dict[str, List[AccessPoint]] = defaultdict(list)
     for ap in aps:
@@ -740,21 +1029,16 @@ def _analyze_hostapd(text: str, source: str) -> List[Finding]:
         encryption = "WEP"
     elif wpa == 0 and not key_mgmt:
         encryption = "OPEN"
-    elif "SAE" in key_mgmt and "WPA-PSK" in key_mgmt:
+    elif "SAE" in key_mgmt and ("WPA-PSK" in key_mgmt
+                                or "FT-PSK" in key_mgmt):
+        # Per-AP detector emits the transition finding from akms.
         encryption = "WPA2/WPA3-TRANSITION"
-        extra.append(_finding(
-            Severity.MEDIUM, "wifi-wpa3-transition-downgrade",
-            f"WPA3 transition mode allows WPA2 downgrade: {ssid or source}",
-            "wpa_key_mgmt enables both SAE and WPA-PSK; an attacker can "
-            "force clients onto the WPA2-PSK leg and crack the "
-            "passphrase offline, negating SAE.",
-            evidence=f"ssid={ssid} wpa_key_mgmt={key_mgmt}",
-            file_path=source, ssid=ssid,
-            remediation="SAE-only (plus PMF required) once legacy "
-                        "clients are retired."))
     elif "SAE" in key_mgmt:
         encryption = "WPA3-SAE"
-    elif "WPA-EAP" in key_mgmt or "IEEE8021X" in key_mgmt:
+    elif "OWE" in key_mgmt:
+        encryption = "OWE"
+    elif "WPA-EAP" in key_mgmt or "FT-EAP" in key_mgmt \
+            or "IEEE8021X" in key_mgmt:
         encryption = "WPA2-EAP" if wpa >= 2 else "WPA-EAP"
     elif wpa == 1:
         encryption = "WPA-PSK"
@@ -797,6 +1081,52 @@ def _analyze_hostapd(text: str, source: str) -> List[Finding]:
             "config; enterprise auth is likely broken or falling back.",
             evidence=f"ssid={ssid} wpa_key_mgmt={key_mgmt}",
             file_path=source, ssid=ssid, confidence="POSSIBLE"))
+    # SAE password-element derivation: 0=hunting-and-pecking only,
+    # 1=hash-to-element, 2=both.  Hunting-and-pecking has known
+    # side-channel (Dragonblood) exposure; absence is not evidence.
+    if "SAE" in key_mgmt and cfg.get("sae_pwe") in ("0", "2"):
+        extra.append(_finding(
+            Severity.MEDIUM, "wifi-sae-hunting-and-pecking",
+            f"SAE hunting-and-pecking PWE allowed: {ssid or source}",
+            f"sae_pwe={cfg['sae_pwe']} permits the hunting-and-pecking "
+            "password-element derivation, whose timing/cache side "
+            "channels can leak passphrase information; hash-to-element "
+            "(sae_pwe=1) avoids them.",
+            evidence=f"ssid={ssid} sae_pwe={cfg['sae_pwe']}",
+            file_path=source, ssid=ssid,
+            remediation="Set sae_pwe=1 (hash-to-element only)."))
+    ft_enabled = cfg.get("ieee80211r") == "1" or "FT-" in key_mgmt
+    if ft_enabled and not cfg.get("mobility_domain"):
+        extra.append(_finding(
+            Severity.MEDIUM, "wifi-ft-missing-mobility-domain",
+            f"802.11r enabled without a mobility domain: {ssid or source}",
+            "ieee80211r/FT is enabled but no mobility_domain is set in "
+            "the provided config; FT then cannot be scoped to the "
+            "intended AP set and roaming may fall back or fail open "
+            "to full re-authentication.",
+            evidence=f"ssid={ssid} ieee80211r=1 mobility_domain=(absent)",
+            file_path=source, ssid=ssid, confidence="POSSIBLE",
+            remediation="Set a consistent mobility_domain on every "
+                        "FT AP in the ESS."))
+    for kh_key in ("r0kh", "r1kh"):
+        kh_value = cfg.get(kh_key, "")
+        hex_tokens = [t for t in re.split(r"\s+", kh_value)
+                      if re.fullmatch(r"[0-9A-Fa-f]{16,}", t or "")]
+        for token in hex_tokens[:4]:
+            low = token.lower()
+            if len(set(low)) <= 2 or low in _KNOWN_DEFAULT_KEYS:
+                extra.append(_finding(
+                    Severity.HIGH, "wifi-ft-weak-r0kh-key",
+                    f"Weak/default FT key-holder material ({ssid or source})",
+                    f"The {kh_key} key in the provided config is a "
+                    f"known default/low-entropy value "
+                    f"({_fingerprint(token)}); it protects FT key "
+                    "distribution between APs.",
+                    evidence=f"ssid={ssid} {kh_key}=[redacted]",
+                    file_path=source, ssid=ssid,
+                    remediation="Use unique random 128-bit R0KH/R1KH "
+                                "keys per mobility domain."))
+                break
     if cfg.get("macaddr_acl") == "0" and cfg.get("accept_mac_file"):
         extra.append(_finding(
             Severity.INFO, "wifi-mac-acl-disabled",
@@ -812,6 +1142,15 @@ def _analyze_hostapd(text: str, source: str) -> List[Finding]:
         auth=key_mgmt, hidden=cfg.get("ignore_broadcast_ssid") in ("1", "2"),
         wps=wps, pmf=_norm_pmf(cfg.get("ieee80211w")),
         tx_power_dbm=_as_float(cfg.get("txpower") or cfg.get("tx_power")),
+        akms=_norm_akms(key_mgmt),
+        ft=True if ft_enabled else (
+            False if cfg.get("ieee80211r") == "0" else None),
+        ft_psk="FT-PSK" in key_mgmt,
+        bss_transition=True if cfg.get("bss_transition") == "1" or
+        cfg.get("ieee80211v") == "1" else (
+            False if cfg.get("ieee80211v") == "0" else None),
+        owe_transition=bool(cfg.get("owe_transition_ssid")),
+        channel_width_mhz=_as_int(cfg.get("channel_width_mhz")),
         source=source,
         psk_fingerprint=_fingerprint(passphrase) if passphrase else "",
         psk_length=len(passphrase),
@@ -872,9 +1211,67 @@ def _analyze_supplicant(text: str, source: str) -> List[Finding]:
             "domain_suffix_match", "altsubject_match", "subject_match",
             "domain_match"))
         ca_validation: Optional[bool] = None
+        eap_methods = eap.split()
         if eap:
             ca_validation = bool(ca_cert) or server_names
-            if eap in ("PEAP", "TTLS") and not ca_cert and not server_names:
+            if any(m in ("PEAP", "TTLS") for m in eap_methods) \
+                    and ca_cert and not server_names:
+                extra.append(_finding(
+                    Severity.MEDIUM, "wifi-eap-no-server-name",
+                    f"PEAP/TTLS CA pinned but no server-name match: "
+                    f"{ssid or source}",
+                    "ca_cert is set but no domain_suffix_match/"
+                    "altsubject_match appears in the provided config; "
+                    "any certificate chaining to that CA may be "
+                    "accepted for the RADIUS server, weakening "
+                    "evil-twin resistance for the inner credentials.",
+                    evidence=f"ssid={ssid} eap={eap} "
+                             "domain_suffix_match=(absent)",
+                    file_path=source, ssid=ssid, confidence="POSSIBLE",
+                    remediation="Set domain_suffix_match to the RADIUS "
+                                "server name."))
+            if "TLS" in eap_methods and not block.get("client_cert"):
+                extra.append(_finding(
+                    Severity.MEDIUM, "wifi-eap-tls-no-client-cert",
+                    f"EAP-TLS without a client certificate: {ssid or source}",
+                    "eap=TLS is configured but no client_cert appears "
+                    "in the provided config; mutual certificate "
+                    "authentication cannot complete as configured "
+                    "(or the cert is provisioned elsewhere).",
+                    evidence=f"ssid={ssid} eap=TLS client_cert=(absent)",
+                    file_path=source, ssid=ssid, confidence="POSSIBLE",
+                    remediation="Provision a per-device client "
+                                "certificate + private key for EAP-TLS."))
+            weak_fallback = [m for m in eap_methods if m in _WEAK_EAP]
+            if len(eap_methods) > 1 and weak_fallback:
+                extra.append(_finding(
+                    Severity.HIGH, "wifi-weak-eap-fallback",
+                    f"Weak EAP fallback method configured: {ssid or source}",
+                    f"eap={' '.join(eap_methods)} includes weak "
+                    f"method(s) {', '.join(weak_fallback)} alongside a "
+                    "stronger method; a rogue AP can steer negotiation "
+                    "to the weak method and harvest credentials.",
+                    evidence=f"ssid={ssid} eap={eap}", file_path=source,
+                    ssid=ssid,
+                    remediation="Allow only the strong EAP method."))
+            phase1 = block.get("phase1", "").lower().replace(" ", "")
+            if "FAST" in eap_methods and (
+                    "fast_provisioning=1" in phase1
+                    or "fast_provisioning=3" in phase1):
+                extra.append(_finding(
+                    Severity.HIGH,
+                    "wifi-eap-fast-anonymous-provisioning",
+                    f"EAP-FAST anonymous provisioning: {ssid or source}",
+                    "phase1 fast_provisioning permits unauthenticated "
+                    "PAC provisioning; a rogue server can provision "
+                    "itself as the trusted endpoint (MITM).",
+                    evidence=f"ssid={ssid} eap=FAST "
+                             "fast_provisioning=anonymous",
+                    file_path=source, ssid=ssid,
+                    remediation="Use authenticated provisioning "
+                                "(fast_provisioning=2) or EAP-TLS."))
+            if any(m in ("PEAP", "TTLS") for m in eap_methods) \
+                    and not ca_cert and not server_names:
                 extra.append(_finding(
                     Severity.HIGH, "wifi-eap-no-ca-validation",
                     f"PEAP/TTLS without CA validation: {ssid or source}",
@@ -909,7 +1306,7 @@ def _analyze_supplicant(text: str, source: str) -> List[Finding]:
                              "ca_cert=(absent)",
                     file_path=source, ssid=ssid))
             if block.get("identity") and not block.get("anonymous_identity") \
-                    and eap in ("PEAP", "TTLS"):
+                    and any(m in ("PEAP", "TTLS") for m in eap_methods):
                 extra.append(_finding(
                     Severity.LOW, "wifi-eap-identity-leak",
                     f"No anonymous identity for {eap}: {ssid or source}",
@@ -934,7 +1331,15 @@ def _analyze_supplicant(text: str, source: str) -> List[Finding]:
             encryption=encryption, cipher=pairwise, auth=key_mgmt,
             pmf=_norm_pmf(
                 block.get("ieee80211w")), eap_method=eap,
-            ca_validation=ca_validation, source=source,
+            ca_validation=ca_validation, akms=_norm_akms(key_mgmt),
+            inner_method=(re.search(r"auth=([A-Za-z0-9]+)",
+                                    block.get("phase2", ""))
+                          .group(1).upper()
+                          if re.search(r"auth=([A-Za-z0-9]+)",
+                                       block.get("phase2", "")) else ""),
+            ft=True if "FT-" in key_mgmt else None,
+            ft_psk="FT-PSK" in key_mgmt,
+            source=source,
             psk_fingerprint=_fingerprint(passphrase) if passphrase else "",
             psk_length=len(passphrase),
             weak_psk_reasons=_weak_psk_reasons(passphrase, ssid)))
@@ -1087,6 +1492,66 @@ def _bt_device_findings(dev: BluetoothDevice, raw: Dict[str, Any]
             "traffic and GATT access are exposed to passive listeners.",
             evidence=ev + " encryption=false", file_path=dev.source,
             address=dev.address))
+    # Advertisement posture (provided listing fields only).
+    address_type = str(raw.get("address_type") or "").lower()
+    if address_type in ("public", "static", "static_public") and (
+            dev.discoverable or dev.name):
+        findings.append(_finding(
+            Severity.LOW, "bt-static-address-tracking",
+            f"Bluetooth static public address advertised: {label}",
+            "The device advertises with a static public address "
+            "(no resolvable private address rotation in the provided "
+            "listing), so it is trackable across locations.",
+            evidence=ev + f" address_type={address_type}",
+            file_path=dev.source, address=dev.address,
+            confidence="POSSIBLE",
+            remediation="Advertise with resolvable private addresses "
+                        "and rotate them."))
+    advertising = raw.get("advertising") or raw.get("advertisement") or {}
+    if isinstance(advertising, dict) and advertising:
+        interval = _as_float(advertising.get("interval_ms")
+                             or advertising.get("adv_interval_ms"))
+        adv_connectable = _truthy(advertising.get("connectable"))
+        if interval is not None and 0 < interval <= 50 and (
+                adv_connectable or dev.connectable) and \
+                _truthy(advertising.get("whitelist")) is False:
+            findings.append(_finding(
+                Severity.LOW, "bt-fast-connectable-advertising",
+                f"Fast connectable BLE advertising without whitelist: "
+                f"{label}",
+                f"Connectable advertising every {interval:g} ms with "
+                "no whitelist in the provided listing maximises "
+                "discovery, tracking and connection-attempt surface.",
+                evidence=ev + f" adv_interval_ms={interval:g} "
+                              "whitelist=false",
+                file_path=dev.source, address=dev.address,
+                confidence="POSSIBLE",
+                remediation="Slow advertising outside pairing windows "
+                            "and use directed/whitelisted advertising."))
+        mfr = advertising.get("manufacturer_data") or {}
+        id_keys: List[str] = []
+        if isinstance(mfr, dict):
+            id_keys = [str(k)[:32] for k in list(mfr)[:16]
+                       if any(w in str(k).lower() for w in (
+                           "serial", "imei", "mac", "uuid", "device_id",
+                           "asset", "owner", "email"))]
+        for key in ("serial_number", "device_id", "imei"):
+            if advertising.get(key):
+                id_keys.append(key)
+        if id_keys:
+            findings.append(_finding(
+                Severity.MEDIUM, "bt-advertisement-identifier-leak",
+                f"BLE advertisement leaks device identifiers: {label}",
+                "The provided advertisement carries stable identifier "
+                f"field(s) ({', '.join(sorted(set(id_keys))[:6])}, "
+                "values redacted), enabling tracking and inventory "
+                "fingerprinting by any listener.",
+                evidence=ev + " advertisement_fields="
+                + ",".join(sorted(set(id_keys))[:6]),
+                file_path=dev.source, address=dev.address,
+                remediation="Remove stable identifiers from "
+                            "advertisements; keep them behind bonded "
+                            "GATT access."))
     for service in dev.services[:64]:
         uuid = _uuid_text(service)
         if any(u in uuid for u in _DFU_UUIDS):
@@ -1133,8 +1598,6 @@ def _bt_device_findings(dev: BluetoothDevice, raw: Dict[str, Any]
             props = " ".join(str(p) for p in (
                 char.get("properties") or [])).lower() + " " + str(
                 char.get("property") or "").lower()
-            if "write" not in props:
-                continue
             auth = _truthy(char.get("auth_required"))
             enc_req = _truthy(char.get("encryption_required"))
             perms = " ".join(str(p) for p in (
@@ -1143,6 +1606,64 @@ def _bt_device_findings(dev: BluetoothDevice, raw: Dict[str, Any]
             explicit_open = auth is False or enc_req is False or \
                 any(w in perms for w in ("none", "open", "unauthenticated",
                                          "no-auth", "no_auth"))
+            char_uuid = str(char.get("uuid") or "?")[:64]
+            # Sensitive readable characteristics (serial/system/location).
+            if "read" in props and explicit_open and any(
+                    u in char_uuid.lower() for u in (
+                        "2a25", "2a23", "2a67", "2a68", "serial",
+                        "location")):
+                findings.append(_finding(
+                    Severity.MEDIUM, "bt-gatt-read-no-auth",
+                    f"Sensitive GATT characteristic readable without "
+                    f"auth: {label}",
+                    "A sensitive characteristic (serial/system-id/"
+                    "location class) is readable with no authentication "
+                    "or encryption in the provided listing, enabling "
+                    "fingerprinting/tracking by any central.",
+                    evidence=ev + f" characteristic={char_uuid} "
+                                  "properties=read auth=none",
+                    file_path=dev.source, address=dev.address,
+                    remediation="Require bonding + encryption for "
+                                "identifier/location characteristics."))
+            if ("notify" in props or "indicate" in props) and \
+                    enc_req is False:
+                findings.append(_finding(
+                    Severity.MEDIUM, "bt-gatt-notify-no-encryption",
+                    f"GATT notifications without encryption: {label}",
+                    "A notify/indicate characteristic explicitly does "
+                    "not require encryption in the provided listing; "
+                    "its value stream is readable by passive listeners "
+                    "and unauthenticated centrals.",
+                    evidence=ev + f" characteristic={char_uuid} "
+                                  "properties=notify encryption=none",
+                    file_path=dev.source, address=dev.address,
+                    remediation="Require encryption for notification "
+                                "characteristics carrying device data."))
+            for desc in list(char.get("descriptors") or [])[:16]:
+                if not isinstance(desc, dict):
+                    continue
+                dprops = " ".join(str(p) for p in (
+                    desc.get("properties") or [])).lower()
+                if "write" in dprops and (
+                        _truthy(desc.get("auth_required")) is False
+                        or _truthy(desc.get("encryption_required"))
+                        is False):
+                    findings.append(_finding(
+                        Severity.MEDIUM,
+                        "bt-gatt-descriptor-write-no-auth",
+                        f"GATT descriptor writable without auth: {label}",
+                        "A writable descriptor (e.g. the CCCD that "
+                        "enables notifications) explicitly requires no "
+                        "authentication/encryption in the provided "
+                        "listing.",
+                        evidence=ev + " descriptor="
+                        + str(desc.get("uuid") or "?")[:64]
+                        + f" characteristic={char_uuid} auth=none",
+                        file_path=dev.source, address=dev.address,
+                        remediation="Gate descriptor writes behind "
+                                    "bonding + encryption."))
+            if "write" not in props:
+                continue
             if explicit_open:
                 findings.append(_finding(
                     Severity.HIGH, "bt-gatt-write-no-auth",
@@ -1300,6 +1821,15 @@ _KNOWN_DEFAULT_KEYS = {
     "01030507090b0d0f00020406080a0c0d",   # published example network key
     "ffffffffffffffffffffffffffffffff",
 }
+# Well-known MIFARE Classic sector keys and Matter test setup PINs.
+_DEFAULT_CARD_KEYS = {
+    "ffffffffffff", "a0a1a2a3a4a5", "d3f7d3f7d3f7", "000000000000",
+    "b0b1b2b3b4b5", "aabbccddeeff", "1a2b3c4d5e6f",
+}
+_DEFAULT_MATTER_PINS = {
+    "20202021", "12345678", "11111111", "00000000", "87654321",
+    "12312312", "01234567",
+}
 
 
 def _flatten_config(data: Any, prefix: str = ""
@@ -1355,7 +1885,13 @@ def _config_pairs_from_text(text: str) -> List[Tuple[str, Any]]:
 
 def analyze_zigbee_zwave(data: Any, source: str = "iot-config"
                          ) -> List[Finding]:
-    """Zigbee/Z-Wave indicators from provided config text or JSON."""
+    """Zigbee/Z-Wave/Thread/Matter/LoRaWAN/NFC-RFID config indicators.
+
+    Provided config text or JSON only.  Key/PIN/credential values are
+    fingerprinted, never echoed.  Explicit false/true posture fields are
+    LIKELY; inferences from absence are POSSIBLE at most and absent key
+    material is not a finding.
+    """
     if isinstance(data, str):
         pairs = _config_pairs_from_text(data)
         blob = data.lower()
@@ -1367,6 +1903,8 @@ def analyze_zigbee_zwave(data: Any, source: str = "iot-config"
             blob = " ".join(f"{k}={v}" for k, v in pairs)[:MAX_FILE_BYTES].lower()
     findings: List[Finding] = []
     seen_kinds = set()
+    lora_root_keys: Dict[str, str] = {}
+    ndef_state: Dict[str, Optional[bool]] = {}
 
     def add(finding: Finding) -> None:
         kind = finding.metadata.get("kind")
@@ -1401,8 +1939,8 @@ def analyze_zigbee_zwave(data: Any, source: str = "iot-config"
                     f"{key} is a known default/zero key "
                     f"({_fingerprint(text)}).",
                     evidence=f"{key}=[redacted]", file_path=source))
-        if leaf in ("network_key", "networkkey") and hexval in \
-                _KNOWN_DEFAULT_KEYS and hexval:
+        if leaf in ("network_key", "networkkey") and "thread" not in key \
+                and hexval in _KNOWN_DEFAULT_KEYS and hexval:
             if is_zwave or "zwave" in blob:
                 add(_finding(
                     Severity.HIGH, "zwave-default-network-key",
@@ -1454,6 +1992,244 @@ def analyze_zigbee_zwave(data: Any, source: str = "iot-config"
                     "passive listener present at inclusion.",
                     evidence=f"{key}={text[:24]}", file_path=source,
                     remediation="Require S2 (authenticated) inclusion."))
+        # --- Thread / Matter -------------------------------------------
+        is_thread = "thread" in key
+        is_matter = "matter" in key
+        if is_thread and leaf in ("network_key", "thread_network_key",
+                                  "networkkey") and hexval in \
+                _KNOWN_DEFAULT_KEYS and hexval:
+            add(_finding(
+                Severity.HIGH, "thread-default-network-key",
+                "Default/zero Thread network key",
+                "The Thread network key in the provided config is a "
+                f"known default/zero value ({_fingerprint(text)}); it "
+                "is the root of Thread link-layer security.",
+                evidence=f"{key}=[redacted]", file_path=source,
+                remediation="Generate a unique random Thread network "
+                            "key / operational dataset."))
+        if leaf in ("commissioning_credential", "joiner_credential",
+                    "pskd", "commissioning_password") and text and (
+                len(text) < 8 or text.lower() in _COMMON_PSKS
+                or text.isdigit()):
+            add(_finding(
+                Severity.HIGH, "thread-weak-commissioning-credential",
+                "Weak Thread commissioning credential",
+                "The commissioning/joiner credential in the provided "
+                f"config is weak ({_fingerprint(text)}); it gates "
+                "joining the Thread network.",
+                evidence=f"{key}=[redacted]", file_path=source,
+                remediation="Use a long random commissioning "
+                            "credential per device."))
+        if is_thread and leaf in ("border_router_commissioning",
+                                  "commissioning_enabled",
+                                  "external_commissioning") \
+                and _truthy(value):
+            add(_finding(
+                Severity.MEDIUM, "thread-border-commissioning-enabled",
+                "Thread border-router commissioning left enabled",
+                "External/border-router commissioning is enabled in "
+                "the provided config; if not time-boxed, nearby "
+                "devices can attempt to join.",
+                evidence=f"{key}=true", file_path=source,
+                confidence="POSSIBLE",
+                remediation="Enable commissioning only during "
+                            "onboarding windows."))
+        if leaf in ("setup_pin", "setup_passcode", "matter_pin",
+                    "passcode") and text and (
+                text in _DEFAULT_MATTER_PINS or len(text) < 8
+                or len(set(text)) <= 2):
+            add(_finding(
+                Severity.HIGH, "matter-default-setup-pin",
+                "Default/weak Matter setup PIN",
+                "The Matter setup PIN/passcode in the provided config "
+                f"is a known default/test or weak value "
+                f"({_fingerprint(text)}); anyone in BLE range can "
+                "commission the device with it.",
+                evidence=f"{key}=[redacted]", file_path=source,
+                remediation="Use a unique random setup PIN per device "
+                            "and disable commissioning after setup."))
+        # --- Zigbee commissioning posture ------------------------------
+        if leaf in ("install_codes_required", "require_install_codes",
+                    "install_code_required") and _truthy(value) is False:
+            add(_finding(
+                Severity.MEDIUM, "zigbee-install-codes-not-required",
+                "Zigbee install codes not required",
+                "The provided config explicitly does not require "
+                "per-device install codes, so joining falls back to "
+                "shared/default link-key material.",
+                evidence=f"{key}=false", file_path=source,
+                confidence="POSSIBLE",
+                remediation="Require install codes (unique link key "
+                            "per device) for joining."))
+        if leaf in ("network_key_rotation", "key_rotation",
+                    "rotate_network_key") and _truthy(value) is False:
+            add(_finding(
+                Severity.LOW, "zigbee-network-key-rotation-disabled",
+                "Zigbee network-key rotation disabled",
+                "Network-key rotation is explicitly disabled; a "
+                "compromised/removed device keeps valid key material "
+                "indefinitely.",
+                evidence=f"{key}=false", file_path=source,
+                confidence="POSSIBLE",
+                remediation="Rotate the network key on device removal "
+                            "and periodically."))
+        # --- Z-Wave S2 / DSK -------------------------------------------
+        if is_zwave and leaf in ("security", "security_level",
+                                 "inclusion_security") and \
+                "UNAUTHENTICATED" in text.upper():
+            add(_finding(
+                Severity.MEDIUM, "zwave-s2-unauthenticated-inclusion",
+                "Z-Wave S2 unauthenticated inclusion",
+                "Inclusion uses S2 Unauthenticated, which provides "
+                "encryption without device authentication; a nearby "
+                "attacker can include/substitute devices during "
+                "inclusion.",
+                evidence=f"{key}={text[:32]}", file_path=source,
+                remediation="Require S2 Authenticated (DSK verified "
+                            "out of band) for locks/controllers."))
+        if leaf == "dsk" and text:
+            add(_finding(
+                Severity.MEDIUM, "zwave-dsk-in-config",
+                "Z-Wave DSK present in provided config",
+                "A device-specific key (DSK) is stored in the "
+                f"provided config ({_fingerprint(text)}); it is the "
+                "S2 authentication secret for inclusion.",
+                evidence=f"{key}=[redacted]", file_path=source,
+                remediation="Keep DSKs out of shared config; enter "
+                            "them only at inclusion time."))
+        # --- LoRaWAN ----------------------------------------------------
+        is_lora = "lorawan" in key or "lora" in key
+        if leaf in ("activation", "activation_mode", "join_mode") and \
+                text.strip().upper() == "ABP":
+            add(_finding(
+                Severity.MEDIUM, "lorawan-abp-static-session-keys",
+                "LoRaWAN ABP activation (static session keys)",
+                "Activation by personalisation uses static session "
+                "keys with no join procedure; key compromise is "
+                "permanent and frame-counter handling is fragile. "
+                "OTAA derives fresh session keys per join.",
+                evidence=f"{key}=ABP", file_path=source,
+                remediation="Use OTAA with per-device root keys."))
+        if leaf in ("app_key", "nwk_key", "apps_key", "nwks_key",
+                    "app_s_key", "nwk_s_key", "lorawan_app_key",
+                    "lorawan_nwk_key") and text:
+            if leaf in ("app_key", "lorawan_app_key"):
+                lora_root_keys["app"] = hexval
+            if leaf in ("nwk_key", "lorawan_nwk_key"):
+                lora_root_keys["nwk"] = hexval
+            if hexval in _KNOWN_DEFAULT_KEYS and hexval:
+                add(_finding(
+                    Severity.HIGH, "lorawan-default-key",
+                    "Default/zero LoRaWAN key in config",
+                    f"{key} is a known default/zero value "
+                    f"({_fingerprint(text)}).",
+                    evidence=f"{key}=[redacted]", file_path=source,
+                    remediation="Provision unique random per-device "
+                                "root keys."))
+        if leaf in ("frame_counter_reset_allowed", "allow_fcnt_reset",
+                    "fcnt_reset", "frame_counter_reset") \
+                and _truthy(value):
+            add(_finding(
+                Severity.MEDIUM, "lorawan-frame-counter-reset",
+                "LoRaWAN frame-counter reset allowed",
+                "Frame-counter resets are allowed, defeating replay "
+                "protection: captured uplinks can be replayed after "
+                "a reset.",
+                evidence=f"{key}=true", file_path=source,
+                remediation="Disallow FCnt resets; use OTAA rejoin "
+                            "instead."))
+        if leaf in ("dev_nonce_reuse", "devnonce_reuse",
+                    "join_nonce_reuse") and _truthy(value):
+            add(_finding(
+                Severity.HIGH, "lorawan-devnonce-reuse",
+                "LoRaWAN DevNonce reuse",
+                "DevNonce reuse is indicated in the provided data; "
+                "reused join nonces can repeat session keys and "
+                "break join security.",
+                evidence=f"{key}=true", file_path=source,
+                remediation="Persist a monotonic DevNonce/JoinNonce "
+                            "counter per device."))
+        # --- NFC / RFID reader config ----------------------------------
+        is_rfid = any(w in key for w in ("rfid", "nfc", "mifare", "reader"))
+        if leaf in ("default_key", "card_key", "mifare_key",
+                    "sector_key", "desfire_key") and \
+                hexval in _DEFAULT_CARD_KEYS:
+            add(_finding(
+                Severity.HIGH, "rfid-default-card-key",
+                "Default NFC/RFID card key in reader config",
+                f"{key} is a well-known default card/sector key "
+                f"({_fingerprint(text)}); cards protected only by it "
+                "are clonable/readable by anyone.",
+                evidence=f"{key}=[redacted]", file_path=source,
+                remediation="Use diversified per-card keys "
+                            "(DESFire EV2/EV3 or equivalent)."))
+        if leaf in ("uid_only_auth", "uid_only", "auth_by_uid") \
+                and _truthy(value):
+            add(_finding(
+                Severity.HIGH, "rfid-uid-only-auth",
+                "RFID authentication by UID only",
+                "The reader trusts the card UID alone; UIDs are "
+                "readable and emulatable, so badges are trivially "
+                "cloned regardless of card cryptography.",
+                evidence=f"{key}=true", file_path=source,
+                remediation="Authenticate cryptographically "
+                            "(mutual auth + diversified keys), not by "
+                            "UID."))
+        wiegand_bits = _as_int(value) if leaf == "wiegand_bits" else None
+        if (leaf == "wiegand_bits" and wiegand_bits is not None
+                and wiegand_bits <= 26) or (
+                leaf in ("wiegand", "wiegand_enabled") and _truthy(value)):
+            add(_finding(
+                Severity.MEDIUM, "rfid-wiegand-plaintext",
+                "Wiegand reader interface (plaintext, clonable format)",
+                "The reader uses Wiegand"
+                + (f" {wiegand_bits}-bit" if wiegand_bits else "")
+                + ", an unencrypted one-way interface whose card "
+                  "data can be sniffed/replayed between reader and "
+                  "controller.",
+                evidence=f"{key}={text[:24]}", file_path=source,
+                remediation="Use OSDP with Secure Channel instead of "
+                            "Wiegand."))
+        if leaf in ("osdp_secure_channel", "secure_channel") and \
+                _truthy(value) is False and is_rfid:
+            add(_finding(
+                Severity.MEDIUM, "rfid-osdp-no-secure-channel",
+                "OSDP without Secure Channel",
+                "OSDP is configured without its Secure Channel, so "
+                "reader-to-controller traffic is plaintext and "
+                "replayable like Wiegand.",
+                evidence=f"{key}=false", file_path=source,
+                remediation="Enable OSDP Secure Channel with unique "
+                            "keys."))
+        if leaf in ("ndef_writable", "tag_writable"):
+            ndef_state["writable"] = _truthy(value)
+        if leaf in ("ndef_locked", "tag_locked", "locked_read_only"):
+            ndef_state["locked"] = _truthy(value)
+    if ndef_state.get("writable") and ndef_state.get("locked") is not True:
+        add(_finding(
+            Severity.MEDIUM, "nfc-ndef-writable-unlocked",
+            "NFC tag NDEF writable / not locked",
+            "The provided config leaves NDEF content writable "
+            "without a read-only lock, so tags can be rewritten "
+            "with attacker content (rogue URL/record) for the next "
+            "reader/phone.",
+            evidence="ndef_writable=true ndef_locked="
+            + str(ndef_state.get("locked")).lower(),
+            file_path=source, confidence="POSSIBLE",
+            remediation="Lock tags read-only or sign NDEF records "
+                        "after provisioning."))
+    if lora_root_keys.get("app") and \
+            lora_root_keys.get("app") == lora_root_keys.get("nwk") and \
+            lora_root_keys["app"] not in _KNOWN_DEFAULT_KEYS:
+        add(_finding(
+            Severity.MEDIUM, "lorawan-shared-app-nwk-key",
+            "LoRaWAN AppKey and NwkKey are identical",
+            "The same root key is used as both AppKey and NwkKey, "
+            "collapsing the LoRaWAN 1.1 key separation between "
+            "application and network security domains.",
+            evidence="app_key=[redacted] nwk_key=[redacted] (identical)",
+            file_path=source,
+            remediation="Provision distinct AppKey and NwkKey values."))
     # Text-level fallbacks when keys are nested/oddly named.
     if _ZIGBEE_DEFAULT_TC_KEY in re.sub(r"[^0-9a-f]", "", blob):
         add(_finding(
@@ -1469,6 +2245,11 @@ def analyze_zigbee_zwave(data: Any, source: str = "iot-config"
             "Insecure rejoin is enabled in the provided config.",
             evidence="insecure_rejoin=true", file_path=source))
     return findings[:MAX_FINDINGS]
+
+
+# Descriptive alias: the analyser covers Thread/Matter/LoRaWAN/NFC-RFID
+# config as well as Zigbee/Z-Wave.
+analyze_rf_config = analyze_zigbee_zwave
 
 
 # --------------------------------------------------------------------------
@@ -1506,8 +2287,9 @@ class WirelessResult:
             scanner_name="wireless",
             description="Wireless/RF analysis of provided Wi-Fi surveys, "
                         "hostapd/wpa_supplicant configs, Bluetooth/BLE "
-                        "listings and Zigbee/Z-Wave configs (observed "
-                        "tier, offline)",
+                        "listings and Zigbee/Z-Wave/Thread/Matter/"
+                        "LoRaWAN/NFC-RFID configs (observed tier, "
+                        "offline)",
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "access_points": [ap.to_dict()
@@ -1532,6 +2314,8 @@ def _finalize(findings: List[Finding], aps: List[AccessPoint],
         if kind in ("wifi-evil-twin-open-encrypted",
                     "wifi-encryption-downgrade",
                     "wifi-oui-mismatch-cluster",
+                    "wifi-locally-administered-bssid",
+                    "wifi-roaming-inconsistency",
                     "wifi-bssid-inconsistency"):
             key = (kind, finding.title, "")
         else:
@@ -1585,7 +2369,11 @@ def _sniff_text(text: str, source: str, aps: List[AccessPoint],
         return
     if any(word in low for word in ("zigbee", "zwave", "z-wave",
                                     "trust_center", "permit_join",
-                                    "insecure_rejoin")):
+                                    "insecure_rejoin", "lorawan", "lora",
+                                    "rfid", "nfc", "mifare", "wiegand",
+                                    "osdp", "setup_pin",
+                                    "commissioning_credential")) or \
+            re.search(r"(?im)^\s*(thread|matter)\s*:", body):
         findings.extend(analyze_zigbee_zwave(body, source))
         return
     if any(word in low for word in ("bluetooth", "ble", "gatt",
@@ -1611,10 +2399,11 @@ def analyze_wireless(data: Any) -> WirelessResult:
     """Analyse a provided wireless bundle.
 
     Accepted shapes: raw text (airodump CSV / hostapd / wpa_supplicant /
-    Bluetooth listing / Zigbee-Z-Wave config); a list of AP or Bluetooth
-    dicts; or a dict with ``access_points``/``aps``, ``bluetooth_devices``/
-    ``devices``, ``configs`` ({name: text}), ``hostapd``/``wpa_supplicant``
-    text, ``zigbee``/``zwave`` sections and ``text``.
+    Bluetooth listing / RF config); a list of AP or Bluetooth dicts; or a
+    dict with ``access_points``/``aps``, ``bluetooth_devices``/``devices``,
+    ``configs`` ({name: text}), ``hostapd``/``wpa_supplicant`` text,
+    ``zigbee``/``zwave``/``thread``/``matter``/``lorawan``/``nfc``/``rfid``
+    sections and ``text``.
     """
     aps: List[AccessPoint] = []
     devices: List[BluetoothDevice] = []
@@ -1668,10 +2457,11 @@ def analyze_wireless(data: Any) -> WirelessResult:
                 sources.append(key)
                 findings.extend(analyze_wifi_config(str(data[key]), key))
                 handled = True
-        if data.get("zigbee") is not None or data.get("zwave") is not None \
-                or data.get("z_wave") is not None:
-            sources.append("zigbee_zwave")
-            findings.extend(analyze_zigbee_zwave(data, "zigbee_zwave"))
+        if any(data.get(key) is not None for key in (
+                "zigbee", "zwave", "z_wave", "thread", "matter",
+                "lorawan", "lora", "nfc", "rfid", "reader")):
+            sources.append("rf_config")
+            findings.extend(analyze_zigbee_zwave(data, "rf_config"))
             handled = True
         if data.get("text"):
             sources.append("text")
@@ -1772,7 +2562,8 @@ class WirelessScanner:
     @property
     def description(self) -> str:
         return ("Wireless/RF analysis of provided Wi-Fi surveys/configs, "
-                "Bluetooth/BLE listings and Zigbee/Z-Wave configs "
+                "Bluetooth/BLE listings and Zigbee/Z-Wave/Thread/"
+                "Matter/LoRaWAN/NFC-RFID configs "
                 "(observed tier, offline)")
 
     def scan(self) -> ScanResult:

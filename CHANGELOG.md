@@ -24,6 +24,12 @@ All notable changes to WebRipper are recorded here. The version below is
   analysis (URI/JDBC/ADO.NET, redacted), backup retention/encryption/
   restore/staleness cross-checks, and audit-logging config checks.
   Offline, provided data only, observed tier.
+- Wireless/RF depth (round 11): WPA3 transition/SAE downgrade and
+  hunting-and-pecking PWE, PMKID/802.11r/k/v roaming posture, enterprise
+  EAP method/server-name/client-cert analysis, rogue/channel/time-series
+  correlation, BLE advertisement/GATT depth, Thread/Matter, LoRaWAN
+  ABP-vs-OTAA and NFC/RFID reader config — provided data only, absence
+  findings POSSIBLE, secrets fingerprinted.
 
 - Adversarial QA (round 10): credential-leak redaction hardening, ANSI/control
   stripping, poisoned-fixture parser bounds, template-regex ReDoS screen, and

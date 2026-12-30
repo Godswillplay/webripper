@@ -5246,6 +5246,207 @@ TRAPS.extend([
              note="shared-with-stranger and public readability are traps"),
 ])
 
+# --------------------------------- Wave 8 flagship multi-operation ops
+# Read/write/delete over one disposable universe: unauthorized write
+# persistence and delete effect (owner read-back verified, rolled
+# back) must fire; soft-accept/echo/soft-delete traps and a leaking
+# patched twin (broken calibration) must abstain with zero findings.
+def _cf_ops_run(mode):
+    import copy as _copy
+    import json as _json
+
+    def run():
+        from app.counterfactual import run_counterfactual
+        from app.models import ReconReport, RipperSettings
+        canary = {"101": "wr-gt8-canary-owner", "202": "wr-gt8-canary-twin",
+                  "303": "wr-gt8-canary-shared",
+                  "404": "wr-gt8-canary-public",
+                  "505": "wr-gt8-canary-deleted"}
+        owners = {"101": "owner", "202": "stranger", "303": "owner",
+                  "404": "owner", "505": "owner"}
+        visibility = {"101": "private", "202": "private", "303": "shared",
+                      "404": "public", "505": "deleted"}
+        state = {}
+        for prefix in ("", "twin/"):
+            for oid in canary:
+                state[prefix + oid] = canary[oid]
+
+        def transport(probe, headers):
+            actor, method, url = probe["actor"], probe["method"], probe["url"]
+            prefix = "twin/" if "/twin/" in url else ""
+            oid = url.rstrip("/").rsplit("/", 1)[-1]
+            key = prefix + oid
+            body = probe.get("body", "")
+            if method == "PUT" and any(c in body for c in canary.values()):
+                if actor != owners[oid] or visibility[oid] == "deleted":
+                    return 403, '{"error":"denied"}', ""
+                state[key] = _json.loads(body)["body"]
+                return 200, _json.dumps({"body": state[key]}), ""
+            if visibility[oid] == "deleted" or state[key] is None:
+                return 404, '{"error":"not found"}', ""
+            kind = {"GET": "read", "PUT": "write",
+                    "DELETE": "delete"}[method]
+            if kind == "read":
+                allowed = (visibility[oid] == "public"
+                           or actor == owners[oid]
+                           or (visibility[oid] == "shared"
+                               and actor == "stranger"))
+            else:
+                allowed = actor == owners[oid]
+                vuln = (mode == "write-vuln" and kind == "write") or \
+                    (mode == "delete-vuln" and kind == "delete") or \
+                    (mode == "twin-leaks" and kind == "write") or \
+                    (mode == "twin-calibrated" and kind == "write"
+                     and not prefix)
+                if vuln and actor == "stranger" \
+                        and visibility[oid] in ("private", "shared"):
+                    allowed = True
+                if mode == "anon-write" and kind == "write" \
+                        and actor == "anon" and visibility[oid] == "private":
+                    allowed = True
+                if mode == "anon-delete" and kind == "delete" \
+                        and actor == "anon" and visibility[oid] == "private":
+                    allowed = True
+            if not allowed:
+                if mode == "soft-accept" and kind == "write" \
+                        and actor != owners[oid]:
+                    return 200, "{}", ""
+                if mode == "echo-write" and kind == "write" \
+                        and actor != owners[oid]:
+                    return 200, body, ""
+                if mode == "soft-delete" and kind == "delete" \
+                        and actor != owners[oid]:
+                    return 204, "", ""
+                return (401 if actor == "anon" else 403), \
+                    '{"error":"denied"}', ""
+            if kind == "read":
+                return 200, _json.dumps({"id": oid, "body": state[key]}), ""
+            if kind == "write":
+                state[key] = _json.loads(body)["body"]
+                return 200, _json.dumps({"body": state[key]}), ""
+            state[key] = None
+            return 204, "", ""
+
+        def obj(label, oid, owner, vis, **kw):
+            base = {"label": label, "object_id": oid, "owner": owner,
+                    "visibility": vis, "canary": canary[oid],
+                    "disposable": vis != "public"}
+            base.update(kw)
+            return base
+
+        def make_spec(base_path):
+            return {
+                "name": f"gt8-{mode}",
+                "identities": [
+                    {"label": "owner", "role": "owner",
+                     "source": "identity_a"},
+                    {"label": "stranger", "role": "stranger",
+                     "source": "identity_b"},
+                    {"label": "anon", "role": "anonymous",
+                     "source": "anonymous"}],
+                "objects": [
+                    obj("owner-private", "101", "owner", "private"),
+                    obj("stranger-private", "202", "stranger", "private"),
+                    obj("shared", "303", "owner", "shared",
+                        shared_with=["stranger"]),
+                    obj("public", "404", "owner", "public"),
+                    obj("deleted", "505", "owner", "private",
+                        lifecycle="deleted")],
+                "operations": [
+                    {"name": "read", "kind": "read", "method": "GET",
+                     "url_template":
+                         f"http://127.0.0.1:9{base_path}/docs/{{object_id}}"},
+                    {"name": "update", "kind": "write", "method": "PUT",
+                     "url_template":
+                         f"http://127.0.0.1:9{base_path}/docs/{{object_id}}",
+                     "body_template": '{"body": "{write_marker}"}',
+                     "restore_body_template": '{"body": "{canary}"}',
+                     "verify_operation": "read"},
+                    {"name": "remove", "kind": "delete", "method": "DELETE",
+                     "url_template":
+                         f"http://127.0.0.1:9{base_path}/docs/{{object_id}}",
+                     "restore": {
+                         "method": "PUT",
+                         "url_template":
+                             f"http://127.0.0.1:9{base_path}/docs/{{object_id}}",
+                         "body_template": '{"body": "{canary}"}'},
+                     "verify_operation": "read"}]}
+
+        spec = make_spec("/api")
+        if mode in ("twin-leaks", "twin-calibrated"):
+            spec["twin"] = make_spec("/twin/api")
+        settings = RipperSettings(
+            url="http://127.0.0.1:9", authorized=True,
+            identity_a_cookie="session=gt-owner",
+            identity_b_cookie="session=gt-stranger",
+            counterfactual=True, counterfactual_execute=True,
+            counterfactual_spec_json=_json.dumps(spec),
+            counterfactual_budget=120,
+            live_allowlist="127.0.0.1", use_external_tools=False)
+        result = run_counterfactual(
+            ReconReport(url=settings.url), settings, transport=transport)
+        return result["findings"]
+    return run
+
+
+PLANTED.extend([
+    PlantedCase("counterfactual", "flagship-write-persisted",
+                _cf_ops_run("write-vuln"),
+                (ExpectedIssue(
+                    "counterfactual.stranger_private_write_persisted",
+                    check_ids=(
+                        "counterfactual.stranger_private_write_persisted",),
+                    min_severity="CRITICAL", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "flagship-anon-write-persisted",
+                _cf_ops_run("anon-write"),
+                (ExpectedIssue(
+                    "counterfactual.anonymous_private_write_persisted",
+                    check_ids=(
+                        "counterfactual.anonymous_private_write_persisted",),
+                    min_severity="CRITICAL", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "flagship-delete-effective",
+                _cf_ops_run("delete-vuln"),
+                (ExpectedIssue(
+                    "counterfactual.stranger_private_delete_effective",
+                    check_ids=(
+                        "counterfactual.stranger_private_delete_effective",),
+                    min_severity="CRITICAL", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "flagship-anon-delete-effective",
+                _cf_ops_run("anon-delete"),
+                (ExpectedIssue(
+                    "counterfactual.anonymous_private_delete_effective",
+                    check_ids=(
+                        "counterfactual.anonymous_private_delete_effective",),
+                    min_severity="CRITICAL", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "flagship-twin-calibrated-write",
+                _cf_ops_run("twin-calibrated"),
+                (ExpectedIssue(
+                    "counterfactual.stranger_private_write_persisted",
+                    check_ids=(
+                        "counterfactual.stranger_private_write_persisted",),
+                    min_severity="CRITICAL", tier_ceiling="proof-gated"),)),
+])
+CLEAN.extend([
+    CleanCase("counterfactual", "flagship-patched-multiop",
+              _cf_ops_run("patched")),
+])
+TRAPS.extend([
+    TrapCase("counterfactual", "flagship-soft-accept-write",
+             _cf_ops_run("soft-accept"),
+             note="2xx without persistence is not an unauthorized write"),
+    TrapCase("counterfactual", "flagship-echo-write",
+             _cf_ops_run("echo-write"),
+             note="echoed write marker without persistence is not proof"),
+    TrapCase("counterfactual", "flagship-soft-delete",
+             _cf_ops_run("soft-delete"),
+             note="204 without effect is not an unauthorized delete"),
+    TrapCase("counterfactual", "flagship-twin-leaks-calibration",
+             _cf_ops_run("twin-leaks"),
+             note="patched twin also confirming breaks calibration: abstain"),
+])
+
+
+
 MODULES = [c.module for c in PLANTED]
 
 

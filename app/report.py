@@ -1436,18 +1436,29 @@ def _render_counterfactual_section_html(report: ReconReport) -> str:
         '<th>Reason</th></tr></thead><tbody>\n')
     for exp in experiments[:50]:
         plan = _as_dict(exp.get("plan"))
+        baselines = _as_dict(plan.get("baselines"))
+        full_matrix = plan.get("full_matrix_requests") or baselines.get(
+            "full_matrix_requests", "")
+        op_outcomes = _as_dict(exp.get("operation_outcomes"))
+        outcome = exp.get("outcome", "")
+        if op_outcomes:
+            outcome = f"{outcome} ({_join_clean([f'{k}={v}' for k, v in op_outcomes.items()], '; ')})"
+        cleanup = _as_dict(exp.get("cleanup"))
+        reason = exp.get("reason", "")
+        if cleanup:
+            reason = f"{reason} Cleanup: {cleanup.get('status', '')}."
         out += (
             f"<tr><td class='mono'>{_esc(exp.get('name', ''))}<br>"
             f"{_esc(exp.get('experiment_id', ''))}</td>"
-            f"<td>{_esc(exp.get('outcome', ''))}</td>"
+            f"<td>{_esc(outcome)}</td>"
             f"<td>{_esc(exp.get('tier', ''))}</td>"
             f"<td>{_esc(_join_clean(exp.get('leaked_to')))}</td>"
             f"<td>{_esc(exp.get('requests_sent', 0))}</td>"
             f"<td>{_esc(plan.get('expected_requests', ''))} / "
             f"{_esc(plan.get('worst_case_requests', ''))} / "
-            f"{_esc(plan.get('full_matrix_requests', ''))}</td>"
+            f"{_esc(full_matrix)}</td>"
             f"<td>{_esc(_join_clean(exp.get('controls_satisfied'), '; '))}</td>"
-            f"<td>{_esc(exp.get('reason', ''))}</td></tr>\n")
+            f"<td>{_esc(reason)}</td></tr>\n")
     out += "</tbody></table>\n</section>\n"
     return out
 

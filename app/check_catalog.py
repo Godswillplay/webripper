@@ -95,6 +95,29 @@ class CheckCatalog:
                  "Private object shape readable by unauthorized identity "
                  "(no canary; likelihood only)",
                  "HIGH", "observed", "counterfactual-shape-leak"),
+                ("counterfactual.stranger_private_write_persisted",
+                 "Private disposable object writable by stranger "
+                 "identity, persistence verified by owner read-back "
+                 "and rolled back (multi-operation counterfactual proof)",
+                 "CRITICAL", "proof-gated",
+                 "counterfactual-write-vulnerable"),
+                ("counterfactual.anonymous_private_write_persisted",
+                 "Private disposable object writable anonymously, "
+                 "persistence verified by owner read-back and rolled "
+                 "back (multi-operation counterfactual proof)",
+                 "CRITICAL", "proof-gated", "counterfactual-anon-write"),
+                ("counterfactual.stranger_private_delete_effective",
+                 "Private disposable object deletable by stranger "
+                 "identity, effect verified by owner read-back and "
+                 "object recreated (multi-operation counterfactual)",
+                 "CRITICAL", "proof-gated",
+                 "counterfactual-delete-vulnerable"),
+                ("counterfactual.anonymous_private_delete_effective",
+                 "Private disposable object deletable anonymously, "
+                 "effect verified by owner read-back and object "
+                 "recreated (multi-operation counterfactual)",
+                 "CRITICAL", "proof-gated",
+                 "counterfactual-anon-delete"),
             ):
                 self.register(CheckDefinition(
                     id=cid, lane="counterfactual", title=title,

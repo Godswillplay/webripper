@@ -6,6 +6,27 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 8 flagship deepen: multi-operation counterfactual experiments
+  (`app/counterfactual_ops.py`). One disposable identity universe is
+  tested across read/write/delete operations with a manufactured
+  expected matrix per kind (shared-with/public grant read only), an
+  independent verdict per operation, and joint exact decision-tree
+  pricing that orders operations to reuse session calibration;
+  plans/results carry measured request economy vs full-matrix,
+  fixed-checklist and uncalibrated two-session-replay baselines
+  (canonical 3-operation universe: expected ~25.3, actual 26, vs 114
+  full matrix / 36 checklist). Write/delete probes run only on
+  disposable objects with mandatory restore templates: snapshot,
+  ledger-registered mutation, owner read-back verification
+  (soft-accept/echo without persistence never proof), immediate
+  rollback plus final sweep that kill switch/budget cannot block,
+  rollback reserve before mutating, residue reported. Optional
+  patched-twin universe is a negative control (twin confirming
+  abstains; twin inconclusive downgrades VERIFIED to LIKELY).
+  Catalog 1,566 checks (+4 write/delete counterfactual); ground
+  truth 958/958 planted, 0 clean/trap FP (counterfactual lane
+  9 planted / 10 traps). Write/delete proofs are not replayed by
+  retest without the disposable universe.
 - Wave 7 discovery round 2 (benchmark re-run gaps): LIKE-search SQLi
   with masked errors is caught by a control-gated error-status
   differential (quote breaker 5xx vs benign/escaped-quote/double-quote

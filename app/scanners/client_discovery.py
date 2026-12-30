@@ -21,7 +21,7 @@ from ..client_discovery import (
 from ..models import Finding, ScanResult, Severity
 
 _JS_EXTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte")
-_MAX_FILE_BYTES = 2_000_000
+_MAX_FILE_BYTES = 4_000_000  # framework bundles carry routes past 1-2MB
 
 
 class ClientDiscoveryScanner(BaseScanner):

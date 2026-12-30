@@ -644,6 +644,28 @@ class WebRipper:
     # Phase 1: Fetch root HTML
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _is_reachable_auth_status(status: int, headers: Any) -> bool:
+        """401/403 from the target itself means reachable, not unreachable.
+
+        A seeded endpoint like /me answering a clean 401 (or an
+        API-shaped 403: JSON body / WWW-Authenticate) is a live
+        surface scanners must still run against. An HTML 403 block
+        page keeps the WAF semantics handled by the fallback.
+        """
+        if status == 401:
+            return True
+        if status == 403:
+            ct = ""
+            www_auth = ""
+            try:
+                ct = (headers.get("Content-Type", "") or "").lower()
+                www_auth = headers.get("WWW-Authenticate", "") or ""
+            except Exception:
+                pass
+            return "json" in ct or bool(www_auth)
+        return False
+
     async def _fetch_root(self, session: aiohttp.ClientSession) -> bool:
         """Fetch the root page HTML. Returns True on success, with fallback for oversized headers & WAFs."""
         proxy = self._settings.proxy or None
@@ -651,9 +673,15 @@ class WebRipper:
             orig_base_url = self._base_url
             async with session.get(self._base_url, proxy=proxy) as resp:
                 self._record_redirect_hops(resp, orig_base_url)
-                if resp.status != 200:
+                root_status = resp.status
+                if resp.status != 200 and not self._is_reachable_auth_status(
+                        resp.status, resp.headers):
                     self._emit_log(f"Root page returned HTTP {resp.status} — attempting fallback")
                     return await self._fetch_root_fallback(status_code=resp.status)
+                if root_status != 200:
+                    self._emit_log(
+                        f"Root page returned HTTP {root_status} — "
+                        "target reachable (auth-required surface), continuing")
                 final_url = str(resp.url)
                 if final_url != self._base_url:
                     self._base_url = final_url
@@ -669,7 +697,7 @@ class WebRipper:
 
                 self._results.append(FileResult(
                     url=self._base_url,
-                    status=200,
+                    status=root_status,
                     size=root_size,
                     content_type=resp.headers.get("Content-Type", ""),
                     local_path=root_path,
@@ -749,7 +777,8 @@ class WebRipper:
                     self._record_redirect_hops(resp, orig_base_url)
                     observed_status = resp.status
                     observed_headers = _headers_to_dict(resp.headers)
-                    if resp.status == 200:
+                    if resp.status == 200 or self._is_reachable_auth_status(
+                            resp.status, resp.headers):
                         final_url = str(resp.url)
                         if final_url != self._base_url:
                             self._base_url = final_url
@@ -762,7 +791,7 @@ class WebRipper:
 
                         self._results.append(FileResult(
                             url=self._base_url,
-                            status=200,
+                            status=observed_status or 200,
                             size=root_size,
                             content_type=resp.headers.get("Content-Type", ""),
                             local_path=root_path,
@@ -1416,10 +1445,13 @@ class WebRipper:
     async def _deep_scan(self, session: aiohttp.ClientSession) -> None:
         """Fetch discovered JS/CSS files (within configured scope) concurrently, save them, and scan for more URLs."""
         delay = float(self._settings.delay or 0.0)
-        to_scan = [
-            u for u in list(self._discovered)
-            if self._is_scannable(u) and self._is_asset_in_scope(u) and self._is_robot_allowed(u)
-        ]
+        to_scan = sorted(
+            (u for u in list(self._discovered)
+             if self._is_scannable(u) and self._is_asset_in_scope(u)
+             and self._is_robot_allowed(u)),
+            # JS before CSS/maps so bundles persist within max_files.
+            key=lambda u: (0 if urlparse(u).path.lower().endswith(
+                (".js", ".mjs", ".cjs")) else 1, u))
         scanned: Set[str] = set()
         worker_count = 1 if delay > 0 else min(max(1, self._settings.workers), 8)
         sem = asyncio.Semaphore(worker_count)
@@ -1868,7 +1900,12 @@ class WebRipper:
             r.url for r in self._results if r.url and r.status == 200 and r.local_path
         }
         filtered: list[str] = []
-        for url in sorted(self._discovered):
+        # Script/style bundles first: they carry the SPA route surface,
+        # and an alphabetical cap can drop main.<hash>.js behind images.
+        for url in sorted(
+                self._discovered,
+                key=lambda u: (0 if urlparse(u).path.lower().endswith(
+                    (".js", ".mjs", ".cjs", ".css", ".map")) else 1, u)):
             if url in already_downloaded:
                 continue
             parsed = urlparse(url)

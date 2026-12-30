@@ -1274,6 +1274,292 @@ def extract_js_requests(content: str) -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Generic JS request wrappers (lab-manager style)
+#
+# Lab/SPA pages often build requests through a generic helper defined
+# in an external script:  function submitLab(url, data) { fetch(url,
+# {method:'POST', body: JSON.stringify(data)}) }  and the literal
+# endpoint + parameter names only appear at call sites, frequently in
+# inline onclick handlers. Neither side alone yields a replayable
+# target; joining wrapper definition (method/encoding) with call site
+# (URL/params) does. Static, bounded, never executes JS.
+# ---------------------------------------------------------------------------
+
+_MAX_SCRIPT_FETCH = 12          # same-origin script bundles per scan
+_MAX_SCRIPT_BYTES = 4_000_000   # per fetched bundle
+_MAX_JS_READ_BYTES = 4_000_000  # downloaded bundle read cap (routes
+                                # in framework bundles sit past 1MB)
+
+# Identifier length caps keep this linear on minified bundles with
+# very long tokens (unbounded * backtracks quadratically).
+_JS_WRAPPER_DEF = re.compile(
+    r"(?:function\s+(?P<fname>[A-Za-z_$][A-Za-z0-9_$]{0,63})"
+    r"|(?:const|let|var)\s+(?P<vname>[A-Za-z_$][A-Za-z0-9_$]{0,63})\s*=\s*"
+    r"(?:async\s*)?(?:function\s*)?"
+    r"|(?P<oname>[A-Za-z_$][A-Za-z0-9_$]{0,63}"
+    r"(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]{0,63})+)"
+    r"\s*=\s*(?:async\s*)?(?:function\s*)?)"
+    r"\(\s*(?P<params>[^)]{0,200})\)\s*(?:=>\s*)?\{",
+)
+
+
+def _wrapper_request_shape(body: str, params: List[str]) -> Optional[Dict[str, Any]]:
+    """Method/encoding/url-template/data-arg of a wrapper body, or None."""
+    # fetch(urlExpr, {method, body}) / axios(urlExpr, {...})
+    for m in re.finditer(r"\b(?:fetch|axios)\s*\(", body):
+        args_text, _ = _js_balanced(body, m.end() - 1)
+        args = _js_split_top(args_text)
+        if not args:
+            continue
+        url_expr = args[0].strip()
+        method, ctype, data_idx, body_params = "GET", "", -1, []
+        if len(args) > 1 and args[1].strip().startswith("{"):
+            block, _ = _js_balanced(args[1].strip(), 0)
+            entries = dict(_js_object_entries(block))
+            mm = re.search(r"['\"](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]",
+                           entries.get("method", ""), re.IGNORECASE)
+            if mm:
+                method = mm.group(1).upper()
+            body_expr = entries.get("body", "") or entries.get("data", "")
+            if body_expr:
+                if method == "GET":
+                    method = "POST"
+                bp, bc = _js_body_params(body_expr, {}, {})
+                body_params, ctype = bp, bc
+                for i, p in enumerate(params):
+                    if re.search(rf"\b{re.escape(p)}\b", body_expr):
+                        data_idx = i
+                        break
+            if "application/json" in entries.get("headers", "").lower():
+                ctype = "json"
+        shape = _wrapper_shape(url_expr, params, method, ctype,
+                               data_idx, body_params)
+        if shape:
+            return shape
+    # $.ajax({url: expr, type/method, data: expr, contentType})
+    for m in re.finditer(r"(?:\$|jQuery)\s*\.\s*ajax\s*\(", body):
+        args_text, _ = _js_balanced(body, m.end() - 1)
+        args = _js_split_top(args_text)
+        if not args or not args[0].strip().startswith("{"):
+            continue
+        block, _ = _js_balanced(args[0].strip(), 0)
+        entries = dict(_js_object_entries(block))
+        if "url" not in entries:
+            continue
+        method = "GET"
+        mm = re.search(r"['\"](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]",
+                       entries.get("method", "") or entries.get("type", ""),
+                       re.IGNORECASE)
+        if mm:
+            method = mm.group(1).upper()
+        data_expr = entries.get("data", "")
+        body_params, ctype = ([], "")
+        data_idx = -1
+        if data_expr:
+            body_params, ctype = _js_body_params(data_expr, {}, {})
+            if ctype == "json":
+                ctype = "form"  # jQuery serializes objects urlencoded
+            for i, p in enumerate(params):
+                if re.search(rf"\b{re.escape(p)}\b", data_expr):
+                    data_idx = i
+                    break
+        if "json" in entries.get("contentType", "").lower():
+            ctype = "json"
+        shape = _wrapper_shape(entries["url"], params, method, ctype,
+                               data_idx, body_params)
+        if shape:
+            return shape
+    # axios.post(urlExpr, dataExpr) / http.post / api.get ...
+    for m in re.finditer(
+            r"\b(?:axios|http|api|client|request)\s*\.\s*"
+            r"(get|post|put|patch|delete)\s*\(", body, re.IGNORECASE):
+        args_text, _ = _js_balanced(body, m.end() - 1)
+        args = _js_split_top(args_text)
+        if not args:
+            continue
+        method = m.group(1).upper()
+        data_idx, body_params = -1, []
+        if len(args) > 1:
+            body_params, _bc = _js_body_params(args[1], {}, {})
+            for i, p in enumerate(params):
+                if re.search(rf"\b{re.escape(p)}\b", args[1]):
+                    data_idx = i
+                    break
+        shape = _wrapper_shape(args[0].strip(), params, method,
+                               "json" if method != "GET" else "query",
+                               data_idx, body_params)
+        if shape:
+            return shape
+    # xhr.open('POST', urlExpr); xhr.send(bodyExpr)
+    for m in re.finditer(r"\.\s*open\s*\(", body):
+        args_text, end = _js_balanced(body, m.end() - 1)
+        args = _js_split_top(args_text)
+        if len(args) < 2:
+            continue
+        mm = re.search(r"['\"](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['\"]",
+                       args[0], re.IGNORECASE)
+        if not mm:
+            continue
+        method = mm.group(1).upper()
+        data_idx, body_params, ctype = -1, [], ""
+        send_m = re.search(r"\.\s*send\s*\(", body[end:end + 1200])
+        if send_m:
+            s_args, _ = _js_balanced(body, end + send_m.end() - 1)
+            if s_args.strip():
+                body_params, ctype = _js_body_params(s_args.strip(), {}, {})
+                for i, p in enumerate(params):
+                    if re.search(rf"\b{re.escape(p)}\b", s_args):
+                        data_idx = i
+                        break
+        shape = _wrapper_shape(args[1].strip(), params, method, ctype,
+                               data_idx, body_params)
+        if shape:
+            return shape
+    return None
+
+
+def _wrapper_shape(url_expr: str, params: List[str], method: str,
+                   ctype: str, data_idx: int,
+                   body_params: List[str]) -> Optional[Dict[str, Any]]:
+    """Classify a wrapper's URL expression; None if not a wrapper."""
+    url_expr = (url_expr or "").strip()
+    url_template = _js_url_from_expr(url_expr)
+    if not url_template and url_expr in params:
+        # fetch(url, ...) where url is the wrapper's own parameter:
+        # the call site supplies the literal endpoint.
+        url_template = "{" + url_expr + "}"
+    url_from_dataset = bool(re.search(
+        r"\.dataset\.(?:endpoint|url|action)\b|getAttribute\(\s*['\"]data-",
+        url_expr))
+    if not url_template and not url_from_dataset:
+        return None
+    # A bare {param} template means the call site supplies the URL.
+    # A literal/template path means the wrapper owns the URL and the
+    # call site supplies only data (or a path segment).
+    if url_template and not url_template.startswith(("/", "http")) \
+            and not re.fullmatch(r"\{[A-Za-z_$][A-Za-z0-9_$]*\}",
+                                 url_template) \
+            and not url_from_dataset:
+        return None
+    if method != "GET" and not ctype:
+        ctype = "form"
+    if method == "GET" and not ctype:
+        ctype = "query"
+    return {
+        "method": method, "content_type": ctype,
+        "url_template": url_template,
+        "url_from_dataset": url_from_dataset,
+        "data_idx": data_idx, "body_params": list(body_params),
+        "params": list(params),
+    }
+
+
+def extract_js_wrappers(content: str) -> Dict[str, Dict[str, Any]]:
+    """Generic request-wrapper definitions: name -> request shape."""
+    wrappers: Dict[str, Dict[str, Any]] = {}
+    if not content:
+        return wrappers
+    for m in list(_JS_WRAPPER_DEF.finditer(content))[:200]:
+        name = m.group("fname") or m.group("vname") or m.group("oname") or ""
+        name = re.sub(r"\s+", "", name)
+        if not name or len(name.split(".")[-1]) < 3 or name in ("fetch", "axios"):
+            continue
+        params = [p.strip().split("=")[0].strip()
+                  for p in _js_split_top(m.group("params") or "")]
+        params = [p for p in params
+                  if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", p or "")]
+        body, _ = _js_balanced(content, m.end() - 1, limit=16384)
+        shape = _wrapper_request_shape(body, params)
+        if shape:
+            wrappers[name] = shape
+            wrappers.setdefault(name.split(".")[-1], shape)
+    # Arrow wrappers with an expression body (no braces):
+    # const postForm = (endpoint, payload) => $.ajax({url: endpoint, ...});
+    for m in list(re.finditer(
+            r"(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*"
+            r"(?:async\s*)?\(\s*([^)]{0,200})\)\s*=>\s*(?!\{)",
+            content))[:100]:
+        name = m.group(1)
+        if name in wrappers:
+            continue
+        params = [p.strip().split("=")[0].strip()
+                  for p in _js_split_top(m.group(2) or "")]
+        params = [p for p in params
+                  if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", p or "")]
+        body = content[m.end():m.end() + 4096]
+        shape = _wrapper_request_shape(body, params)
+        if shape:
+            wrappers[name] = shape
+    return wrappers
+
+
+def extract_wrapper_calls(
+        content: str,
+        wrappers: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Call sites of known wrappers: [{url, method, params, content_type}]."""
+    results: List[Dict[str, Any]] = []
+    if not content or not wrappers:
+        return results
+    for name, shape in wrappers.items():
+        if "." in name:
+            pat = re.compile(rf"\b{re.escape(name)}\s*\(")
+        else:
+            pat = re.compile(rf"(?<![\w$.]){re.escape(name)}\s*\(")
+        for m in list(pat.finditer(content))[:100]:
+            # Skip the definition itself.
+            prefix = content[max(0, m.start() - 40):m.start()]
+            if re.search(r"(?:function|const|let|var)\s*$", prefix):
+                continue
+            args_text, _ = _js_balanced(content, m.end() - 1)
+            args = _js_split_top(args_text)
+            if not args:
+                continue
+            template = shape.get("url_template", "")
+            url = ""
+            data_idx = int(shape.get("data_idx", -1))
+            if re.fullmatch(r"\{[A-Za-z_$][A-Za-z0-9_$]*\}", template or ""):
+                # Call site supplies the whole URL as first argument.
+                url = _js_url_from_expr(args[0])
+                if data_idx < 0 and len(args) > 1:
+                    data_idx = 1
+            elif template:
+                url = template
+                # Substitute literal segment arguments: {kind} <- 'sql'
+                for i, arg in enumerate(args):
+                    pname = (shape.get("params") or [None] * (i + 1))[i] \
+                        if i < len(shape.get("params") or []) else None
+                    lit = _js_url_from_expr(arg)
+                    if pname and lit and "{" + pname + "}" in url \
+                            and not lit.startswith("/"):
+                        url = url.replace("{" + pname + "}", lit.strip("/"))
+                if "{" in url and url.count("{") > 0 and \
+                        re.search(r"\{[A-Za-z_$][A-Za-z0-9_$]*\}", url) and \
+                        data_idx == 0:
+                    pass  # path placeholder stays; params still recorded
+            if not url or url.startswith("{"):
+                continue
+            params: List[str] = list(shape.get("body_params") or [])
+            if 0 <= data_idx < len(args):
+                arg = args[data_idx].strip()
+                if arg.startswith("{"):
+                    block, _ = _js_balanced(arg, 0)
+                    for k in _js_param_keys(block):
+                        if k not in params:
+                            params.append(k)
+                else:
+                    bp, _bc = _js_body_params(arg, {}, {})
+                    for k in bp:
+                        if k not in params:
+                            params.append(k)
+            results.append({
+                "url": url, "method": shape.get("method", "GET"),
+                "params": params[:25],
+                "content_type": shape.get("content_type", ""),
+            })
+    return results[:200]
+
+
+# ---------------------------------------------------------------------------
 # Scanner
 # ---------------------------------------------------------------------------
 
@@ -1468,6 +1754,7 @@ class EndpointScanner(BaseScanner):
         record_fn,
         graphql_ops: Set[str],
         base_urls: Set[str],
+        wrappers: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         """Extract API routes, fetch/axios/XHR calls, literals, WS, and router paths from JS code."""
         # Extract API paths (allow short paths like /ws and /v1)
@@ -1576,8 +1863,13 @@ class EndpointScanner(BaseScanner):
 
         # JS-constructed requests: method + parameter names + body encoding
         # from fetch/axios/XHR/jQuery/Angular-http call sites (template
-        # literals, concatenation, JSON.stringify/FormData/URLSearchParams).
-        for req in extract_js_requests(content):
+        # literals, concatenation, JSON.stringify/FormData/URLSearchParams),
+        # plus call sites of generic lab-manager wrappers whose method/
+        # encoding were learned from their definitions.
+        js_reqs = extract_js_requests(content)
+        if wrappers:
+            js_reqs = js_reqs + extract_wrapper_calls(content, wrappers)
+        for req in js_reqs:
             raw_url = req["url"]
             if raw_url.startswith(("http://", "https://")):
                 if not self._is_in_scope_url(raw_url):
@@ -1622,6 +1914,7 @@ class EndpointScanner(BaseScanner):
         record_fn,
         graphql_ops: Set[str],
         base_urls: Set[str],
+        wrappers: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         """Extract routes from HTML forms/actions/formactions and inline <script> JS bodies."""
         effective_base = page_url or getattr(self._settings, "url", "") or ""
@@ -1641,7 +1934,58 @@ class EndpointScanner(BaseScanner):
                     continue
                 body = script.get_text() or ""
                 if body.strip():
-                    self._extract_from_js_text(body, source, record_fn, graphql_ops, base_urls)
+                    self._extract_from_js_text(body, source, record_fn, graphql_ops, base_urls, wrappers)
+
+            # 1b. Inline event handlers (onclick=...) and data-endpoint
+            # elements: lab pages wire JS-constructed requests here,
+            # with no <form> and no inline <script> call site.
+            handler_count = 0
+            for tag in soup.find_all(True):
+                if handler_count >= 200:
+                    break
+                attrs = tag.attrs or {}
+                for attr, val in list(attrs.items()):
+                    if attr.lower().startswith('on') and isinstance(val, str) and val.strip():
+                        handler_count += 1
+                        self._extract_from_js_text(
+                            val, source, record_fn, graphql_ops, base_urls, wrappers)
+                data_url = ''
+                for attr in ('data-endpoint', 'data-url', 'data-action'):
+                    if isinstance(attrs.get(attr), str) and attrs[attr].strip():
+                        data_url = attrs[attr].strip()
+                        break
+                if data_url:
+                    resolved = urljoin(effective_base, data_url)
+                    if self._is_in_scope_url(resolved):
+                        method = str(attrs.get('data-method') or '').upper()
+                        ctype = ''
+                        params = [p for p in re.split(r'[,\s]+', str(
+                            attrs.get('data-params') or attrs.get('data-param') or '')) if p]
+                        handler_js = ' '.join(
+                            str(v) for k, v in attrs.items()
+                            if k.lower().startswith('on') and isinstance(v, str))
+                        for wname, shape in (wrappers or {}).items():
+                            if re.search(rf'\b{re.escape(wname)}\s*\(', handler_js):
+                                method = method or shape.get('method', '')
+                                ctype = shape.get('content_type', '')
+                                for p in shape.get('body_params') or []:
+                                    if p not in params:
+                                        params.append(p)
+                                break
+                        parsed_d = urlparse(resolved)
+                        path_key = parsed_d.path or '/'
+                        if parsed_d.query:
+                            for qn in parse_qs(parsed_d.query, keep_blank_values=True):
+                                if qn not in params:
+                                    params.append(qn)
+                        record_fn(
+                            path_key, source,
+                            method=method or 'GET',
+                            full_url=resolved,
+                            params=params or None,
+                            param_source='data_endpoint' if params else '',
+                            content_type=ctype or ('query' if (method or 'GET') == 'GET' else 'form'),
+                        )
 
             # 2. <form action="..." method="..."> and submit button formaction="..."
             parsed_forms = extract_forms_from_html(
@@ -1717,7 +2061,7 @@ class EndpointScanner(BaseScanner):
             for sm in re.finditer(r"<script\b[^>]*>(.*?)</script>", html_content, re.IGNORECASE | re.DOTALL):
                 body = sm.group(1) or ""
                 if body.strip():
-                    self._extract_from_js_text(body, source, record_fn, graphql_ops, base_urls)
+                    self._extract_from_js_text(body, source, record_fn, graphql_ops, base_urls, wrappers)
             for form_entry in extract_forms_from_html(
                 html_content,
                 page_url=effective_base,
@@ -2084,6 +2428,197 @@ class EndpointScanner(BaseScanner):
             self._log(f"OpenAPI spec ingestion error: {exc}")
             return []
 
+    def _collect_script_srcs(self, html_content: str, page_url: str) -> List[str]:
+        """Same-origin script bundle URLs referenced by a page."""
+        srcs: List[str] = []
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(html_content, "html.parser")
+        except Exception:
+            return srcs
+        base = page_url or getattr(self._settings, "url", "") or ""
+        base_tag = soup.find("base", href=True)
+        if base_tag and base_tag.get("href"):
+            base = urljoin(base, str(base_tag["href"]).strip())
+        candidates: List[str] = []
+        for tag in soup.find_all("script", src=True):
+            candidates.append(str(tag["src"]))
+        for tag in soup.find_all("link", href=True):
+            rel = " ".join(tag.get("rel") or []).lower()
+            if "modulepreload" in rel or (
+                    "preload" in rel
+                    and str(tag.get("as") or "").lower() == "script"):
+                candidates.append(str(tag["href"]))
+        for raw in candidates:
+            raw = raw.strip()
+            if not raw or raw.startswith(("data:", "blob:", "javascript:")):
+                continue
+            resolved = urljoin(base, raw) if base else raw
+            if not resolved.startswith(("http://", "https://")):
+                continue
+            if not self._is_in_scope_url(resolved):
+                continue
+            path = urlparse(resolved).path.lower()
+            if not path.endswith((".js", ".mjs", ".cjs")):
+                continue
+            norm = resolved.split("#", 1)[0]
+            if norm not in srcs:
+                srcs.append(norm)
+        return srcs
+
+    async def _fetch_scripts_async(
+            self, urls: List[str]) -> List[Tuple[str, str]]:
+        """Boundedly fetch script bundles; only 200 JS-ish bodies count."""
+        import aiohttp
+
+        found: List[Tuple[str, str]] = []
+        timeout_val = min(float(getattr(self._settings, "timeout", 10) or 10), 10.0)
+        timeout = aiohttp.ClientTimeout(total=timeout_val)
+        connector = aiohttp.TCPConnector(ssl=False)
+        headers = self._build_headers()
+        proxy = self._get_proxy()
+        delay = self._effective_delay()
+        async with aiohttp.ClientSession(
+            trace_configs=aiohttp_trace_configs(),
+            timeout=timeout,
+            connector=connector,
+            headers=headers,
+            max_line_size=131072,
+            max_field_size=131072,
+        ) as session:
+            for idx, url in enumerate(urls[:_MAX_SCRIPT_FETCH]):
+                if idx > 0 and delay > 0:
+                    await asyncio.sleep(delay)
+                if not self._is_in_scope_url(url):
+                    continue
+                try:
+                    async with session.get(
+                            url, allow_redirects=True, proxy=proxy) as resp:
+                        if resp.status != 200:
+                            continue
+                        if not self._is_in_scope_url(str(resp.url)):
+                            continue
+                        ct = (resp.headers.get("Content-Type", "") or "").lower()
+                        if ct and not any(t in ct for t in (
+                                "javascript", "ecmascript", "text/plain",
+                                "application/octet-stream")):
+                            continue
+                        # content.read(n) returns one chunk, not n bytes.
+                        chunks = []
+                        total = 0
+                        async for chunk in resp.content.iter_chunked(65536):
+                            chunks.append(chunk)
+                            total += len(chunk)
+                            if total > _MAX_SCRIPT_BYTES:
+                                break
+                        raw = b"".join(chunks)
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    continue
+                if len(raw) > _MAX_SCRIPT_BYTES:
+                    continue
+                found.append((url, raw.decode("utf-8", errors="ignore")))
+        return found
+
+    def _discover_wrappers_and_scripts(
+            self, all_files: list,
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[Tuple[str, str, str]]]:
+        """Pre-pass: wrapper definitions + bounded script-bundle fetch.
+
+        Cold SPA/lab discovery fails when bundles are referenced by
+        the index/lab page but never entered the downloaded surface
+        (crawl filtering, depth, seeded page only), and when the
+        request shape lives in a generic external script while the
+        literal endpoint lives in an inline handler. Fetching
+        same-origin script srcs (bounded count/size, scope-checked)
+        and joining wrapper definitions with call sites closes both.
+        Lazy import() chunks named by fetched/downloaded bundles get
+        the remaining fetch budget.
+        """
+        wrappers: Dict[str, Dict[str, Any]] = {}
+        fetched: List[Tuple[str, str, str]] = []
+        downloaded_urls = {
+            (getattr(fr, "url", "") or "").split("#", 1)[0]
+            for fr in all_files if getattr(fr, "url", "")
+        }
+        script_srcs: List[str] = []
+        js_texts: List[Tuple[str, str]] = []  # (url, text) for chunk scan
+        for file_result in all_files[:64]:
+            kind = self._classify_file_kind(file_result)
+            if kind not in ("html", "js"):
+                continue
+            try:
+                with open(file_result.local_path, "r",
+                          encoding="utf-8", errors="ignore") as f:
+                    content = f.read(
+                        _MAX_JS_READ_BYTES if kind == "js" else 1_000_000)
+            except (OSError, IOError):
+                continue
+            file_url = getattr(file_result, "url", "") or ""
+            if kind == "html":
+                for src in self._collect_script_srcs(content, file_url):
+                    if src not in downloaded_urls and src not in script_srcs:
+                        script_srcs.append(src)
+                # Inline scripts may define wrappers too.
+                for sm in re.finditer(
+                        r"<script\b[^>]*>(.*?)</script>", content,
+                        re.IGNORECASE | re.DOTALL):
+                    if sm.group(1).strip():
+                        wrappers.update(extract_js_wrappers(sm.group(1)))
+            else:
+                wrappers.update(extract_js_wrappers(content))
+                js_texts.append((file_url, content))
+
+        if self._fetch_discovered_enabled and script_srcs:
+            try:
+                got = self._run_coro_sync(
+                    self._fetch_scripts_async(script_srcs[:_MAX_SCRIPT_FETCH]))
+            except Exception as exc:
+                self._log(f"Script bundle fetch error: {exc}")
+                got = []
+            for url, text in got:
+                fetched.append((url, text, os.path.basename(urlparse(url).path)))
+                wrappers.update(extract_js_wrappers(text))
+                js_texts.append((url, text))
+            if fetched:
+                self._log(
+                    f"Fetched {len(fetched)} same-origin script bundle(s) "
+                    "for route extraction")
+
+        # Lazy chunks: import('./chunk-xyz.js') inside known bundles.
+        remaining = _MAX_SCRIPT_FETCH - len(fetched)
+        if self._fetch_discovered_enabled and remaining > 0:
+            chunk_srcs: List[str] = []
+            known = downloaded_urls | {u for u, _t, _s in fetched}
+            for base_url, text in js_texts:
+                if not base_url:
+                    continue
+                for m in re.finditer(
+                        r"\bimport\s*\(\s*['\"`]([^'\"`]+\.(?:mjs|cjs|js))['\"`]\s*\)",
+                        text):
+                    resolved = urljoin(base_url, m.group(1))
+                    norm = resolved.split("#", 1)[0]
+                    if norm in known or norm in chunk_srcs:
+                        continue
+                    if not self._is_in_scope_url(norm):
+                        continue
+                    chunk_srcs.append(norm)
+                    if len(chunk_srcs) >= remaining:
+                        break
+                if len(chunk_srcs) >= remaining:
+                    break
+            if chunk_srcs:
+                try:
+                    got = self._run_coro_sync(
+                        self._fetch_scripts_async(chunk_srcs))
+                except Exception as exc:
+                    self._log(f"Lazy chunk fetch error: {exc}")
+                    got = []
+                for url, text in got:
+                    fetched.append(
+                        (url, text, os.path.basename(urlparse(url).path)))
+                    wrappers.update(extract_js_wrappers(text))
+        return wrappers, fetched
+
     def scan(self) -> ScanResult:
         start = time.time()
 
@@ -2200,15 +2735,23 @@ class EndpointScanner(BaseScanner):
                     if isinstance(am, str) and am.upper() in _VALID_HTTP_VERBS:
                         entry["allowed_methods"].add(am.upper())
 
+        # Wrapper definitions + bounded same-origin script-bundle
+        # fetch (cold SPA/lab surface), before extraction so inline
+        # handlers can join with external lab-manager definitions.
+        js_wrappers, fetched_scripts = self._discover_wrappers_and_scripts(
+            all_files)
+
         for file_result in all_files:
+            kind = self._classify_file_kind(file_result)
             try:
                 with open(file_result.local_path, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read(1_000_000)  # 1 MB max per file
+                    # Framework bundles carry routes past 1MB.
+                    content = f.read(
+                        _MAX_JS_READ_BYTES if kind == "js" else 1_000_000)
             except (OSError, IOError):
                 continue
 
             source = os.path.basename(file_result.local_path)
-            kind = self._classify_file_kind(file_result)
             file_url = getattr(file_result, "url", "") or ""
 
             if kind == "openapi_json":
@@ -2283,11 +2826,21 @@ class EndpointScanner(BaseScanner):
                     _record_endpoint,
                     graphql_ops,
                     base_urls,
+                    js_wrappers,
                 )
                 continue
 
             # JS / unknown text fallback
-            self._extract_from_js_text(content, source, _record_endpoint, graphql_ops, base_urls)
+            self._extract_from_js_text(
+                content, source, _record_endpoint, graphql_ops, base_urls,
+                js_wrappers)
+
+        # Script bundles fetched cold (script src / modulepreload /
+        # lazy import chunks) that never entered the downloaded surface.
+        for _script_url, script_text, script_source in fetched_scripts:
+            self._extract_from_js_text(
+                script_text, script_source, _record_endpoint,
+                graphql_ops, base_urls, js_wrappers)
 
         # Ingest dynamic network requests recorded during stealth crawl
         captured = (getattr(self._report, "captured_requests", None) or []) if self._report else []

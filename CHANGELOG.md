@@ -6,6 +6,27 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 7 discovery round 2 (benchmark re-run gaps): LIKE-search SQLi
+  with masked errors is caught by a control-gated error-status
+  differential (quote breaker 5xx vs benign/escaped-quote/double-quote
+  controls), paren-close UNION payloads (`')) UNION ...`) reach the
+  column-count oracle inside parenthesized `LIKE '%q%'` searches, and
+  a LIKE boolean pair (`q%' AND '%'='` vs `'x`) lets the validator
+  prove it; JS lab forms built by generic external lab-manager
+  wrappers join with inline `onclick`/`data-endpoint` call sites
+  (method/encoding from the wrapper definition, URL/params from the
+  call site), and same-origin script bundles (script src,
+  modulepreload, lazy `import()` chunks; bounded 12 x 4MB,
+  scope-checked) are fetched cold when they never entered the
+  downloaded surface, with bundle read caps raised past 1MB and
+  JS/CSS prioritized under the crawl file cap; a clean 401 (or
+  API-shaped 403) root is reachable surface, not "target
+  unreachable" (HTML WAF 403 semantics unchanged); seeded `--urls`
+  mode runs origin-passive scanners (headers/cookies/tech/tls/waf/
+  cves/dns/portscan/paths/templates/jwt) once per origin instead of
+  per seeded URL, while per-target discovery/active scanners still
+  run per URL. No new flags, modules, or catalog checks.
+
 - Wave 7 BOLA/JWT benchmark gaps: BOLA candidates cover versioned
   collection/slug objects (`/books/v1/<slug>`, version segment no
   longer mistaken for the id) with nested owner-only sensitive-field

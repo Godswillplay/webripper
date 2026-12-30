@@ -323,6 +323,9 @@ class SQLiValidator(BaseValidator):
         # 2. Boolean & Arithmetic Differential Probe (TRUE vs FALSE condition)
         # -------------------------------------------------------------------
         bool_pairs: List[Tuple[str, str]] = [
+            # LIKE-pattern context (name LIKE '%q%', possibly
+            # double-embedded + parenthesized): '%'='%' vs '%'='x%'.
+            (f"{orig_val}%' AND '%'='", f"{orig_val}%' AND '%'='x"),
             (f"{orig_val} AND 1=1", f"{orig_val} AND 1=2"),
             (f"{orig_val}' AND '1'='1", f"{orig_val}' AND '1'='2"),
             (f'{orig_val}" AND "1"="1', f'{orig_val}" AND "1"="2'),
@@ -404,6 +407,11 @@ class SQLiValidator(BaseValidator):
                 "' UNION SELECT NULL--",
                 "' UNION SELECT NULL,NULL--",
                 "' UNION SELECT NULL,NULL,NULL--",
+                # Parenthesized LIKE search: close pattern + parens
+                # before UNION or it is a syntax error, not an oracle.
+                "')) UNION SELECT NULL--",
+                "') UNION SELECT NULL--",
+                "')) UNION SELECT NULL,NULL--",
             ]
             for ep in error_probes:
                 probe_url, probe_resp = _send_probe(ep)

@@ -21,6 +21,17 @@ from .ledger import (OutcomeMatrix, TrafficLedger, bind_finding_exchanges,
                      build_outcome_matrix, ledger_context, source_context)
 from .ripper import WebRipper
 
+# Origin-passive scanners: their surface is the origin (headers,
+# cookies, TLS, WAF, tech/CVE fingerprint, DNS/port, JWT token,
+# common-path and template corpora), not the seeded URL. In
+# multi-target (--urls) seeded mode they run once per origin;
+# per-target discovery/active scanners (endpoints, vulns, forms,
+# client_discovery, cors, access, bola, ...) still run per URL.
+_ORIGIN_PASSIVE_SCANNERS = frozenset({
+    "headers", "cookies", "tech", "tls", "waf", "cves", "dns",
+    "portscan", "paths", "templates", "jwt",
+})
+
 
 def _resolve_feedback_db_path(feedback_profile: str = "") -> Optional[str]:
     """Resolve local feedback SQLite DB path for a profile name (None = default DB)."""
@@ -115,6 +126,9 @@ class RipperWorker(threading.Thread):
         self._approval_gate = None
         self._imported_surface = None
         self._orchestrator = None
+        self._shared_origin_dedup = False
+        self._origin_passive_done: dict = {}
+        self._origin_passive_skipped: dict = {}
         self._graph_store = None
         self._lease_store = None
 
@@ -197,6 +211,12 @@ class RipperWorker(threading.Thread):
             start_time = datetime.now().isoformat()
 
             targets = [t.strip() for t in self.settings.multi_targets if t.strip()]
+            # Seeded multi-URL mode: origin-passive work is shared
+            # across same-origin targets instead of rescanned per URL.
+            self._shared_origin_dedup = len(targets) > 1 or bool(
+                getattr(self.settings, "url", "")
+                and targets
+                and self.settings.url not in targets)
             if not targets:
                 targets = [self.settings.url] if self.settings.url else []
             elif self.settings.url and self.settings.url not in targets:
@@ -2194,6 +2214,40 @@ class RipperWorker(threading.Thread):
                 if s.name.lower() in normalized_active
                 or _scanner_aliases.get(s.name.lower(), "") in normalized_active
             ]
+
+        if getattr(self, "_shared_origin_dedup", False):
+            parsed_cfg = urlparse(cfg.url or "")
+            origin = f"{parsed_cfg.scheme.lower()}://{parsed_cfg.netloc.lower()}"
+            if parsed_cfg.netloc:
+                done = self._origin_passive_done.setdefault(origin, set())
+                kept = []
+                for s in scanners:
+                    s_name = s.name.lower()
+                    if s_name in _ORIGIN_PASSIVE_SCANNERS:
+                        # paths/templates probe relative to the target
+                        # subpath: only a root run covers the origin,
+                        # a subpath run dedups only itself.
+                        if s_name in ("paths", "templates") and \
+                                (parsed_cfg.path or "/") not in ("", "/"):
+                            key = f"{s_name}:{parsed_cfg.path.rstrip('/')}"
+                        else:
+                            key = s_name
+                        # A root paths/templates run (bare key) covers
+                        # every seeded subpath repeat.
+                        if key in done or s_name in done:
+                            self._origin_passive_skipped[s_name] = \
+                                self._origin_passive_skipped.get(s_name, 0) + 1
+                            self._on_progress(ProgressEvent(
+                                event_type=EventType.LOG,
+                                message=(
+                                    f"Shared-surface dedup: skipping repeat "
+                                    f"{s_name} for origin {origin} "
+                                    f"(already run for a seeded URL)"),
+                            ))
+                            continue
+                        done.add(key)
+                    kept.append(s)
+                scanners = kept
 
         # Build and emit pre-scan plan estimate based on discovered surface & profile
         try:

@@ -54,6 +54,14 @@ _SQLI_ERROR_PAYLOADS = [
     ("' UNION SELECT NULL--", "UNION injection"),
     ("' UNION SELECT NULL,NULL--", "UNION injection (2 columns)"),
     ("' UNION SELECT NULL,NULL,NULL--", "UNION injection (3 columns)"),
+    # Parenthesized LIKE search shape: ((name LIKE '%q%' OR
+    # description LIKE '%q%') AND deleted IS NULL). A plain
+    # ' UNION is a syntax error inside the parens (near "UNION");
+    # closing the pattern + parens first reaches the UNION parse
+    # and its column-count oracle.
+    ("')) UNION SELECT NULL--", "UNION injection (paren-close)"),
+    ("') UNION SELECT NULL--", "UNION injection (single paren-close)"),
+    ("')) UNION SELECT NULL,NULL--", "UNION injection (paren-close, 2 columns)"),
     ("1; SELECT 1--", "Stacked query probe"),
 ]
 
@@ -67,7 +75,7 @@ _SQLI_ERROR_PATTERNS = re.compile(
     r"|operator does not exist:|unterminated quoted string|Npgsql\."
     r"|Microsoft.*ODBC.*Driver|ODBC.*SQL Server"
     r"|ORA-\d{5}|Oracle.*Driver|PLS-\d{4}"
-    r"|SQLite3?::|\[SQLITE_ERROR\]|unrecognized token"
+    r"|SQLite3?::|\[SQLITE_ERROR\]|SQLITE_ERROR:|unrecognized token"
     r"|sqlite3?\.(?:OperationalError|Warning|DatabaseError|ProgrammingError)"
     r"|near\s+[\"'].*?[\"']:\s*syntax error|no such column|incomplete input"
     r"|SQLSTATE\[\d{2}[A-Z0-9]{3}\]"
@@ -994,9 +1002,10 @@ class VulnScanner(BaseScanner):
                         continue
 
             # Test error-based SQLi (incl. UNION column-count oracle)
+            status_oracle: Optional[Tuple[str, int, str]] = None
             for payload, desc_name in _SQLI_ERROR_PAYLOADS:
                 try:
-                    _, _, body, url = await self._dispatch_target_probe(
+                    p_status, _, body, url = await self._dispatch_target_probe(
                         session, target, payload, proxy, allow_redirects=True,
                     )
 
@@ -1012,12 +1021,67 @@ class VulnScanner(BaseScanner):
                             {"sql_error": match.group(0)[:200]},
                         ))
                         return  # One SQLi per param is enough
+                    # Masked-error oracle candidate: a single-quote
+                    # breaker 5xxs while baseline is clean. Many apps
+                    # (parenthesized LIKE search) mask the SQL error
+                    # behind a generic 500, so the status differential
+                    # is the only error signal; controls below decide.
+                    if (status_oracle is None and p_status >= 500
+                            and baseline_status < 500 and "'" in payload):
+                        status_oracle = (payload, p_status, url)
 
                 except (aiohttp.ClientError, asyncio.TimeoutError):
                     continue
 
+            # Masked-error status differential, control-gated: benign,
+            # escaped-quote (apple'' is a literal inside quotes) and
+            # double-quote controls must all stay clean. An app that
+            # 500s on any quote (input validator) trips the escaped
+            # control and is suppressed; a parameterized app never
+            # 5xxs on the breaker. Candidate only (LIKELY): the
+            # validator's LIKE boolean differential proves it.
+            if status_oracle is not None and not re.fullmatch(
+                    r"[+-]?\d+(?:\.\d+)?", orig_val):
+                controls_clean = True
+                control_statuses: Dict[str, int] = {}
+                for control_val in ("wrcontrol123", f"{orig_val}''",
+                                    f'{orig_val}"'):
+                    try:
+                        c_status, _, c_body, _ = \
+                            await self._dispatch_target_probe(
+                                session, target, control_val, proxy,
+                                allow_redirects=True)
+                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                        controls_clean = False
+                        break
+                    control_statuses[control_val] = c_status
+                    if c_status >= 500 or _SQLI_ERROR_PATTERNS.search(c_body):
+                        controls_clean = False
+                        break
+                if controls_clean:
+                    payload, p_status, url = status_oracle
+                    self._add_finding(_sqli_finding(
+                        payload,
+                        "error-status differential",
+                        f"Baseline: HTTP {baseline_status}\n"
+                        f"Payload: {payload} -> HTTP {p_status} "
+                        f"(masked error, no SQL text leaked)\n"
+                        f"Controls clean: {control_statuses}\n"
+                        f"URL: {url[:200]}",
+                        url,
+                        {"payload_true": f"{orig_val}%' AND '%'='",
+                         "payload_false": f"{orig_val}%' AND '%'='x",
+                         "control_statuses": control_statuses},
+                    ))
+                    return
+
             # Test boolean-blind & numeric-context SQLi: compare true vs false conditions
             bool_pairs = [
+                # LIKE-pattern context (name LIKE '%q%'): close the
+                # pattern, then compare '%'='%' (true) vs '%'='x%'
+                # (false). Plain ' AND '1'='1 leaves the trailing %'
+                # inside the compared literal and never diverges.
+                (f"{orig_val}%' AND '%'='", f"{orig_val}%' AND '%'='x"),
                 (f"{orig_val}' OR '1'='1", f"{orig_val}' AND '1'='2"),
                 (f'{orig_val}" OR "1"="1', f'{orig_val}" AND "1"="2'),
                 (f"{orig_val} AND 1=1", f"{orig_val} AND 1=2"),

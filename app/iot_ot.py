@@ -81,8 +81,9 @@ _CRED_KEY_RE = re.compile(
     r"wpa[_-]?key|pre[_-]?shared)")
 _CRED_FILE_KEY_RE = re.compile(
     r"(?i)(_file|_path|_dir|file$|path$|cert|cafile|keyfile|"
-    r"password_file|acl_file|hash|_hash$|policy|length|expiry|"
-    r"min_|max_|require|strength|history|age|lockout|attempts)")
+    r"password_file|acl_file|(^|_)hash(_|$)|policy|length|expiry|"
+    r"(^|_)min_|(^|_)max_|require|strength|history|(^|_)age(_|$)|"
+    r"lockout|attempts)")
 
 
 def _fingerprint(value: str) -> str:
@@ -1602,6 +1603,433 @@ def analyze_ot_config(data: Any, *, source: str = "") -> List[Finding]:
 
 
 # --------------------------------------------------------------------------
+# OT protocol packs (S7 / DNP3 / BACnet / Modbus / EtherNet-IP / IEC 104)
+# --------------------------------------------------------------------------
+
+_OT_PROTOCOL_ALIASES = {
+    "s7": "s7", "s7comm": "s7", "s7commplus": "s7", "profinet": "s7",
+    "dnp3": "dnp3",
+    "bacnet": "bacnet", "bacnet_ip": "bacnet", "bacnet/ip": "bacnet",
+    "modbus": "modbus", "modbus_tcp": "modbus", "modbus/tcp": "modbus",
+    "ethernet_ip": "ethernet_ip", "ethernet/ip": "ethernet_ip",
+    "ethernetip": "ethernet_ip", "cip": "ethernet_ip",
+    "iec104": "iec104", "iec_104": "iec104", "iec60870": "iec104",
+    "iec_60870_5_104": "iec104", "iec-104": "iec104",
+}
+_S7_CONTROL_SERVICES = {
+    "plc_stop", "stop_plc", "plc_start", "program_download",
+    "download_program", "block_download", "memory_write", "write_memory",
+    "force", "forcing", "firmware_update", "factory_reset",
+}
+_DNP3_CONTROL_FUNCTIONS = {
+    "direct_operate", "direct_operate_no_ack", "select_before_operate",
+    "crob", "control_relay", "analog_output", "cold_restart",
+    "warm_restart", "initialize_data", "enable_unsolicited",
+    "disable_unsolicited", "file_write", "delete_file",
+}
+_BACNET_WRITE_SERVICES = {
+    "write_property", "write_property_multiple", "confirmed_write",
+    "reinitialize_device", "device_communication_control",
+    "create_object", "delete_object", "add_list_element",
+    "remove_list_element",
+}
+_CIP_WRITE_SERVICES = {
+    "set_attribute_single", "set_attribute_all", "forward_open",
+    "large_forward_open", "reset", "start", "stop", "create", "delete",
+    "apply_attributes", "program_download", "firmware_update",
+}
+_IEC104_CONTROL_COMMANDS = {
+    "c_sc_na_1", "c_sc_ta_1", "c_dc_na_1", "c_dc_ta_1", "c_rc_na_1",
+    "c_se_na_1", "c_se_nb_1", "c_se_nc_1", "c_bo_na_1", "c_rp_na_1",
+    "single_command", "double_command", "setpoint_command",
+    "regulating_step", "bitstring_command", "reset_process",
+}
+_MODBUS_DIAGNOSTIC_CODES = {8, 11, 12, 17, 20, 21, 43}
+
+
+def _ot_sections(data: Any) -> Dict[str, Any]:
+    """Normalise a protocol pack to {protocol: section-dict-or-text}."""
+    sections: Dict[str, Any] = {}
+    if isinstance(data, dict):
+        protocol = _OT_PROTOCOL_ALIASES.get(
+            str(data.get("protocol") or "").strip().lower())
+        if protocol:
+            sections[protocol] = data
+        for key, value in data.items():
+            proto = _OT_PROTOCOL_ALIASES.get(str(key).strip().lower())
+            if proto and isinstance(value, (dict, str, list)):
+                sections.setdefault(proto, value)
+        # A flat config naming its protocol in a value.
+        if not sections:
+            text = _safe_json_text(data).lower()
+            for alias, proto in _OT_PROTOCOL_ALIASES.items():
+                if re.search(r"\b" + re.escape(alias) + r"\b", text):
+                    sections[proto] = data
+                    break
+    elif isinstance(data, str):
+        low = data.lower()
+        for alias, proto in sorted(_OT_PROTOCOL_ALIASES.items(),
+                                   key=lambda kv: -len(kv[0])):
+            if re.search(r"(?<![\w])" + re.escape(alias) + r"(?![\w])",
+                         low):
+                sections[proto] = data
+                break
+    elif isinstance(data, (list, tuple)):
+        for item in data[:MAX_ENTRIES]:
+            for proto, section in _ot_sections(item).items():
+                sections.setdefault(proto, section)
+    return sections
+
+
+def _section_kv(section: Any) -> Tuple[Dict[str, List[str]], str]:
+    text = section if isinstance(section, str) else _safe_json_text(section)
+    kv = _kv_from(section) if not isinstance(section, str) \
+        else _parse_kv(section)
+    if isinstance(section, str):
+        # Also pick up mid-line assignments ("ethernet_ip
+        # cip_security=false services=...") that line-anchored kv
+        # parsing misses.
+        for m in re.finditer(r"(?<![\w.-])([\w][\w.-]*)\s*[:=]\s*"
+                             r"([^\s,;]+)", section):
+            kv.setdefault(m.group(1).lower(), []).append(
+                m.group(2).strip("'\""))
+    return kv, text
+
+
+def _section_list(section: Any, *keys: str) -> List[str]:
+    values: List[str] = []
+    if isinstance(section, dict):
+        for key in keys:
+            raw = section.get(key)
+            if isinstance(raw, (list, tuple)):
+                values += [str(v).strip().lower().replace("-", "_")
+                           .replace(" ", "_") for v in raw]
+            elif isinstance(raw, str):
+                values += [v.strip().lower().replace("-", "_")
+                           for v in re.split(r"[,;\s]+", raw) if v.strip()]
+    else:
+        text = str(section or "")
+        for key in keys:
+            for m in re.finditer(
+                    r"(?im)(?<![\w.-])" + re.escape(key)
+                    + r"\s*[:=]\s*(.+)$", text):
+                values += [v.strip().lower().replace("-", "_")
+                           for v in re.split(r"[,;\s]+", m.group(1))
+                           if v.strip() and "=" not in v]
+    return values
+
+
+def _flag(kv: Dict[str, List[str]], *keys: str) -> Optional[bool]:
+    """Explicit boolean flag from kv, None when absent/unknown."""
+    for key in keys:
+        for value in kv.get(key, []):
+            if _truthy(value):
+                return True
+            if _falsy(value) and str(value).strip() != "":
+                return False
+    return None
+
+
+def analyze_ot_protocol_pack(data: Any, *, source: str = ""
+                             ) -> List[Finding]:
+    """S7/DNP3/BACnet/Modbus/EtherNet-IP/IEC104 provided-data depth.
+
+    Accepts ``{protocol: section}``, a flat section with a
+    ``protocol`` field, config text naming the protocol, or a list of
+    those.  Only explicit indicators fire at LIKELY; absence of a
+    security flag in a section that otherwise describes control
+    services is POSSIBLE at most.
+    """
+    findings: List[Finding] = []
+    sections = _ot_sections(data)
+    for proto in sorted(sections):
+        section = sections[proto]
+        kv, text = _section_kv(section)
+        low = text.lower()
+
+        if proto == "s7":
+            services = set(_section_list(section, "services",
+                                         "functions", "operations"))
+            control = sorted(services & _S7_CONTROL_SERVICES)
+            secure = _flag(kv, "secure_communication",
+                           "secure_communications", "tls", "tls_enabled")
+            protection = (_first(kv, "protection_level",
+                                 "s7_protection_level", "protection")
+                          or "").lower()
+            if control and secure is not True and \
+                    protection not in ("full", "3", "read_write_protected"):
+                findings.append(_finding(
+                    Severity.CRITICAL, "s7-unauthenticated-control",
+                    "S7 control services without secure communication: "
+                    + ", ".join(control),
+                    f"Provided S7 config {source or ''} exposes "
+                    f"{control} while secure communication is "
+                    + ("disabled" if secure is False else "not shown")
+                    + f" and protection level is "
+                    f"{protection or 'unspecified'}; reachable clients "
+                    "can stop the PLC or download programs.",
+                    evidence=f"services={control} "
+                             f"secure_communication={secure} "
+                             f"protection={protection or 'unset'}",
+                    confidence="LIKELY" if secure is False
+                    else "POSSIBLE",
+                    file_path=source, services=control,
+                    remediation="Enable S7 secure communication, set "
+                                "full protection with a strong "
+                                "password, disable PUT/GET."))
+            if secure is False and not control:
+                findings.append(_finding(
+                    Severity.HIGH, "s7-cleartext-communication",
+                    "S7 secure communication disabled",
+                    f"Provided S7 config {source or ''} disables "
+                    "secure communication; classic S7comm sessions "
+                    "are unauthenticated and replayable.",
+                    evidence="secure_communication=false",
+                    file_path=source))
+            marked = dict(section, protocol="s7") \
+                if isinstance(section, dict) else section
+            findings += [f for f in analyze_ot_config(marked,
+                                                       source=source)
+                         if f.metadata.get("kind") in (
+                             "s7-put-get-enabled", "s7-no-protection",
+                             "ot-web-server-enabled")]
+
+        elif proto == "dnp3":
+            functions = set(_section_list(section, "functions",
+                                          "services", "operations"))
+            control = sorted(functions & _DNP3_CONTROL_FUNCTIONS)
+            secure_auth = _flag(kv, "secure_authentication",
+                                "secure-authentication", "dnp3_sa")
+            tls = _flag(kv, "tls", "tls_enabled", "dnp3_tls")
+            if secure_auth is not True:
+                findings.append(_finding(
+                    Severity.HIGH, "dnp3-no-secure-auth",
+                    "DNP3 Secure Authentication not enabled",
+                    f"Provided DNP3 config {source or ''} does not "
+                    "enable Secure Authentication; control messages "
+                    "are unauthenticated.",
+                    evidence="secure_authentication absent/disabled",
+                    confidence="LIKELY" if secure_auth is False
+                    else "POSSIBLE",
+                    file_path=source))
+            if tls is False:
+                findings.append(_finding(
+                    Severity.MEDIUM, "dnp3-cleartext-transport",
+                    "DNP3 over cleartext transport (no TLS)",
+                    f"Provided DNP3 config {source or ''} disables "
+                    "TLS; measurements and controls cross the network "
+                    "in cleartext and can be spoofed on-path.",
+                    evidence="tls=false", file_path=source,
+                    remediation="Use DNP3 over TLS (port 19999) with "
+                                "mutual certificates, plus Secure "
+                                "Authentication."))
+            if control:
+                findings.append(_finding(
+                    Severity.HIGH, "dnp3-control-exposed",
+                    "DNP3 control functions present: "
+                    + ", ".join(control),
+                    f"Provided DNP3 config {source or ''} exposes "
+                    f"{control}; without Secure Authentication these "
+                    "are unauthenticated physical controls.",
+                    evidence=f"functions={control}",
+                    file_path=source, functions=control))
+            if _flag(kv, "unsolicited_responses",
+                     "unsolicited") is True and secure_auth is not True:
+                findings.append(_finding(
+                    Severity.MEDIUM, "dnp3-unsolicited-unauthenticated",
+                    "DNP3 unsolicited responses without Secure "
+                    "Authentication",
+                    f"Provided DNP3 config {source or ''} enables "
+                    "unsolicited responses while Secure "
+                    "Authentication is off; spoofed outstation events "
+                    "can drive operator/master decisions.",
+                    evidence="unsolicited=true secure_auth=off",
+                    file_path=source))
+
+        elif proto == "bacnet":
+            services = set(_section_list(section, "services",
+                                         "functions", "operations"))
+            writes = sorted(services & _BACNET_WRITE_SERVICES)
+            sc = _flag(kv, "bacnet_sc", "secure_connect", "tls")
+            password = _first(kv, "device_password", "password")
+            weak_password = password is not None and (
+                password == "" or password.lower()
+                in _DEFAULT_PASSWORD_VALUES)
+            if writes and sc is not True:
+                findings.append(_finding(
+                    Severity.HIGH, "bacnet-unauthenticated-write",
+                    "BACnet write services without BACnet/SC: "
+                    + ", ".join(writes),
+                    f"Provided BACnet config {source or ''} enables "
+                    f"{writes} on plain BACnet/IP; any reachable "
+                    "client can rewrite object properties or "
+                    "reinitialise the device"
+                    + (" and the device password is empty/default."
+                       if weak_password else "."),
+                    evidence=f"services={writes} bacnet_sc={sc}",
+                    confidence="LIKELY" if sc is False else "POSSIBLE",
+                    file_path=source, services=writes,
+                    remediation="Migrate to BACnet/SC, disable "
+                                "reinitialize/write services where "
+                                "unused, set a unique device "
+                                "password."))
+            elif weak_password:
+                findings.append(_finding(
+                    Severity.MEDIUM, "bacnet-weak-device-password",
+                    "BACnet device password empty or default",
+                    f"Provided BACnet config {source or ''} uses an "
+                    "empty/default device password, weakening "
+                    "reinitialize and communication-control services.",
+                    evidence="device_password empty/default "
+                             f"({_fingerprint(password or '')})",
+                    file_path=source))
+            marked = dict(section, protocol="bacnet") \
+                if isinstance(section, dict) else section
+            findings += [f for f in analyze_ot_config(marked,
+                                                       source=source)
+                         if f.metadata.get("kind") in (
+                             "bacnet-bbmd-foreign-device",
+                             "bacnet-cleartext",
+                             "bacnet-dangerous-service")]
+
+        elif proto == "modbus":
+            wrapped = section
+            if isinstance(section, dict) and "config" not in section:
+                wrapped = {"config": section,
+                           "registers": section.get("registers", [])}
+            findings += analyze_modbus(wrapped, source=source)
+            codes: List[int] = []
+            if isinstance(section, dict):
+                raw = section.get("function_codes") or \
+                    section.get("functions") or []
+                if isinstance(raw, (list, tuple)):
+                    for code in raw:
+                        try:
+                            codes.append(int(str(code).strip().lower()
+                                             .replace("fc", "")))
+                        except ValueError:
+                            continue
+            diagnostic = sorted(set(codes) & _MODBUS_DIAGNOSTIC_CODES)
+            if diagnostic:
+                findings.append(_finding(
+                    Severity.MEDIUM,
+                    "modbus-diagnostic-function-exposed",
+                    "Modbus diagnostic/file/device-id functions "
+                    "exposed: " + ", ".join(f"FC{c}" for c in diagnostic),
+                    f"Provided Modbus config {source or ''} exposes "
+                    f"function code(s) {diagnostic} (diagnostics, "
+                    "file record access, device identification); "
+                    "these aid fingerprinting and, for file access, "
+                    "configuration extraction/tampering.",
+                    evidence=f"function_codes={sorted(set(codes))}",
+                    file_path=source, function_codes=diagnostic,
+                    remediation="Filter diagnostic/file function codes "
+                                "at the gateway; allowlist only the "
+                                "codes the process needs."))
+            if _flag(kv, "broadcast_writes", "broadcast") is True:
+                findings.append(_finding(
+                    Severity.HIGH, "modbus-broadcast-write",
+                    "Modbus broadcast writes accepted",
+                    f"Provided Modbus config {source or ''} accepts "
+                    "broadcast (unit 0) writes; one frame drives "
+                    "every slave on the segment.",
+                    evidence="broadcast_writes=true",
+                    file_path=source))
+
+        elif proto == "ethernet_ip":
+            services = set(_section_list(section, "services",
+                                         "functions", "operations"))
+            writes = sorted(services & _CIP_WRITE_SERVICES)
+            cip_security = _flag(kv, "cip_security", "cip-security",
+                                 "tls", "dtls")
+            explicit = _flag(kv, "explicit_messaging")
+            if writes and cip_security is not True:
+                findings.append(_finding(
+                    Severity.HIGH,
+                    "ethernet-ip-unauthenticated-control",
+                    "EtherNet/IP CIP control services without CIP "
+                    "Security: " + ", ".join(writes),
+                    f"Provided EtherNet/IP config {source or ''} "
+                    f"exposes {writes}"
+                    + (" via explicit messaging" if explicit else "")
+                    + " without CIP Security; classic EtherNet/IP "
+                    "(TCP/UDP 44818) has no authentication, so any "
+                    "reachable client can set attributes or reset "
+                    "the device.",
+                    evidence=f"services={writes} "
+                             f"cip_security={cip_security}",
+                    confidence="LIKELY" if cip_security is False
+                    else "POSSIBLE",
+                    file_path=source, services=writes,
+                    remediation="Enable CIP Security (TLS/DTLS with "
+                                "certificates), segment cell/area "
+                                "zones, allowlist engineering "
+                                "stations."))
+            elif explicit is True and cip_security is False:
+                findings.append(_finding(
+                    Severity.MEDIUM, "ethernet-ip-cleartext-explicit",
+                    "EtherNet/IP explicit messaging without CIP "
+                    "Security",
+                    f"Provided EtherNet/IP config {source or ''} "
+                    "enables explicit messaging with CIP Security "
+                    "disabled; attribute reads/writes are "
+                    "unauthenticated and cleartext.",
+                    evidence="explicit_messaging=true "
+                             "cip_security=false",
+                    file_path=source))
+
+        elif proto == "iec104":
+            commands = set(_section_list(section, "commands",
+                                         "functions", "services"))
+            control = sorted(commands & _IEC104_CONTROL_COMMANDS)
+            tls = _flag(kv, "tls", "tls_enabled", "iec62351")
+            secure_auth = _flag(kv, "secure_authentication",
+                                "secure-authentication")
+            if control and tls is not True and secure_auth is not True:
+                findings.append(_finding(
+                    Severity.CRITICAL, "iec104-unauthenticated-control",
+                    "IEC 60870-5-104 control commands without TLS/"
+                    "secure authentication: " + ", ".join(control),
+                    f"Provided IEC 104 config {source or ''} accepts "
+                    f"{control} with TLS "
+                    + ("disabled" if tls is False else "not shown")
+                    + " and no secure authentication; classic "
+                    "IEC 104 (TCP 2404) has no authentication, so any "
+                    "reachable client can issue breaker/setpoint "
+                    "commands.",
+                    evidence=f"commands={control} tls={tls}",
+                    confidence="LIKELY" if tls is False else "POSSIBLE",
+                    file_path=source, commands=control,
+                    remediation="Apply IEC 62351-3 TLS with mutual "
+                                "certificates and secure "
+                                "authentication; segment and "
+                                "allowlist control centres."))
+            elif tls is False:
+                findings.append(_finding(
+                    Severity.MEDIUM, "iec104-cleartext-transport",
+                    "IEC 60870-5-104 over cleartext (no IEC 62351 TLS)",
+                    f"Provided IEC 104 config {source or ''} disables "
+                    "TLS; measurements and commands are cleartext "
+                    "and spoofable on-path.",
+                    evidence="tls=false", file_path=source))
+
+    # Network position once for the whole pack, not per protocol.
+    if sections:
+        findings += _ot_network_findings(
+            _flatten(data) if isinstance(data, dict) else {},
+            _safe_json_text(data), source)
+    # De-duplicate (sub-analysers overlap by design).
+    seen = set()
+    unique: List[Finding] = []
+    for finding in findings:
+        key = (finding.metadata.get("kind"), finding.title,
+               finding.file_path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(finding)
+    return unique[:MAX_FINDINGS]
+
+# --------------------------------------------------------------------------
 # UPnP device descriptions / SCPD / SSDP captures
 # --------------------------------------------------------------------------
 
@@ -1821,6 +2249,9 @@ def analyze_text_artifact(name: str, text: str) -> List[Finding]:
     if re.search(r"(allow_anonymous|acl_file|password_file|"
                  r"mosquitto|^listener\s+\d+)", low, re.M):
         return analyze_mqtt_config(body, source=name)
+    if re.search(r"(iec[_-]?104|iec60870|ethernet[_/-]?ip|"
+                 r"cip[_-]?security)", low):
+        return analyze_ot_protocol_pack(body, source=name)
     if re.search(r"(bacnet|bbmd|dnp3|s7comm|put[_-]?get)", low):
         return analyze_ot_config(body, source=name)
     if "modbus" in low:
@@ -2003,6 +2434,45 @@ def analyze_iot_ot(data: Any) -> IoTOtResult:
         sources.append("ot-config")
         findings += analyze_ot_config(ot, source="ot-config")
 
+    ot_pack = None
+    for key in ("ot_protocols", "protocol_pack", "ot_pack",
+                "ot_protocol_pack"):
+        if data.get(key) is not None:
+            ot_pack = data[key]
+            break
+    if ot_pack is not None:
+        sources.append("ot-protocols")
+        counts["ot_protocols"] = len(_ot_sections(ot_pack))
+        findings += analyze_ot_protocol_pack(ot_pack,
+                                             source="ot-protocols")
+
+    firmware_images = []
+    for key in ("firmware_image", "update_package", "firmware_images",
+                "update_packages"):
+        value = data.get(key)
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            firmware_images.extend(value)
+        else:
+            firmware_images.append(value)
+    if firmware_images:
+        from .iot_firmware import analyze_firmware_image
+        summaries = []
+        for item in firmware_images[:MAX_FILES]:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "firmware-image")
+                payload = item.get("data", item.get("bytes", b""))
+            else:
+                name, payload = "firmware-image", item
+            sources.append(name)
+            image_result = analyze_firmware_image(payload, source=name)
+            findings += image_result.findings
+            errors += image_result.errors
+            summaries.append(image_result.summary)
+        counts["firmware_images"] = len(summaries)
+        counts["firmware"] = summaries
+
     upnp = data.get("upnp")
     if upnp is not None:
         for text in ([upnp] if isinstance(upnp, str) else list(upnp)):
@@ -2020,6 +2490,12 @@ def analyze_iot_ot(data: Any) -> IoTOtResult:
         for name, blob in list(blobs.items())[:MAX_FILES]:
             sources.append(str(name))
             findings += analyze_binary_blob(blob, source=str(name))
+            if isinstance(blob, (bytes, bytearray)):
+                from .iot_firmware import (_looks_like_archive,
+                                           analyze_firmware_image)
+                if _looks_like_archive(bytes(blob)):
+                    findings += analyze_firmware_image(
+                        bytes(blob), source=str(name)).findings
             components += extract_components(
                 "\n".join(extract_strings(blob)))
     elif blobs is not None:
@@ -2037,6 +2513,11 @@ def analyze_iot_ot(data: Any) -> IoTOtResult:
 
 _BINARY_EXTS = (".bin", ".elf", ".img", ".fw", ".so", ".ko", ".exe",
                 ".dll", ".o", ".a", ".rom", ".dump")
+_FIRMWARE_EXTS = (".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz",
+                  ".tar.bz2", ".cpio", ".squashfs", ".sqsh", ".img",
+                  ".fw", ".upd", ".trx", ".ubi", ".ubifs", ".uimage",
+                  ".bin", ".rom", ".ota", ".swu", ".raucb")
+MAX_FIRMWARE_BYTES = 64 * 1024 * 1024
 
 
 def _analyze_json_artifact(name: str, doc: Any) -> Tuple[
@@ -2047,7 +2528,10 @@ def _analyze_json_artifact(name: str, doc: Any) -> Tuple[
                                "configs", "mqtt", "mqtt_config",
                                "mqtt_topics", "topics", "modbus",
                                "registers", "ot", "ot_config", "upnp",
-                               "passwd", "shadow", "blobs", "text")):
+                               "passwd", "shadow", "blobs", "text",
+                               "firmware_image", "firmware_images",
+                               "update_package", "ot_protocols",
+                               "protocol_pack")):
         result = analyze_iot_ot(doc)
         return result.findings, result.components, result.upnp_services
     if isinstance(doc, dict) and ("registers" in doc or
@@ -2057,8 +2541,11 @@ def _analyze_json_artifact(name: str, doc: Any) -> Tuple[
                                   .lower().startswith("modbus")):
         return analyze_modbus(doc, source=name), [], []
     if isinstance(doc, dict) and str(doc.get("protocol", "")).lower() \
-            in ("dnp3", "bacnet", "s7"):
-        return analyze_ot_config(doc, source=name), [], []
+            in _OT_PROTOCOL_ALIASES:
+        return analyze_ot_protocol_pack(doc, source=name), [], []
+    if isinstance(doc, dict) and any(
+            str(k).lower() in _OT_PROTOCOL_ALIASES for k in doc):
+        return analyze_ot_protocol_pack(doc, source=name), [], []
     if isinstance(doc, list) and doc and all(
             isinstance(d, dict) and ("path" in d or "mode" in d)
             for d in doc):
@@ -2167,6 +2654,7 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
 
     examined = 0
     skipped = 0
+    firmware_summaries: List[Dict[str, Any]] = []
     for path in files[:MAX_FILES]:
         name = os.path.basename(path)
         if os.path.islink(path):
@@ -2183,6 +2671,26 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
         examined += 1
         sources.append(name)
         lower = name.lower()
+        # Firmware/update images: bounded whole-image unpacking
+        # (listing analysis in memory, nothing extracted to disk).
+        if lower.endswith(_FIRMWARE_EXTS):
+            from .iot_firmware import analyze_firmware_image
+            try:
+                with open(path, "rb") as fh:
+                    image_raw = fh.read(MAX_FIRMWARE_BYTES + 1)
+            except OSError as exc:
+                errors.append(f"{name}: {exc.strerror or exc}")
+                continue
+            image_result = analyze_firmware_image(image_raw,
+                                                  source=name)
+            findings += image_result.findings
+            errors += image_result.errors
+            firmware_summaries.append(image_result.summary)
+            if lower.endswith((".bin", ".img", ".fw", ".rom")):
+                findings += analyze_binary_blob(raw, source=name)
+                components += extract_components(
+                    "\n".join(extract_strings(raw)))
+            continue
         is_binary = lower.endswith(_BINARY_EXTS) or \
             b"\x00" in raw[:8192]
         if is_binary:
@@ -2220,6 +2728,8 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
                      upnp_services,
                      {"files_examined": examined,
                       "skipped_files": skipped,
+                      "firmware_images": len(firmware_summaries),
+                      "firmware": firmware_summaries,
                       "inventory_entries": len(inventory)})
 
 

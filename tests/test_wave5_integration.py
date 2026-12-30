@@ -54,7 +54,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 1493  # Wave6 merged catalog
+    assert len(list_checks()) == 1524  # Wave6 merged catalog
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

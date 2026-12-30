@@ -160,7 +160,7 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="iot_ot", title="IoT / embedded / OT",
         module="app.iot_ot", entry_point="IoTOtScanner",
-        input_kind="firmware/rootfs/config/MQTT/Modbus/UPnP artifact file or directory",
+        input_kind="firmware/update image (zip/tar/cpio/squashfs/uImage), rootfs/config/MQTT/UPnP artifact or OT protocol pack (S7/DNP3/BACnet/Modbus/EtherNet-IP/IEC104) file or directory; Wave 6 depth: bounded in-memory firmware unpacking + update-signature posture (offline, observed tier)",
         cli_flags=("--iot-ot",),
         settings_fields=("iot_ot_paths",),
         report_field="iot_ot", scanner_names=("iot_ot",),
@@ -170,7 +170,7 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="wireless", title="Wireless / RF",
         module="app.wireless", entry_point="WirelessScanner",
-        input_kind="Wi-Fi survey/config, Bluetooth/BLE or Zigbee/Z-Wave/Thread/Matter/LoRaWAN/NFC-RFID file or directory",
+        input_kind="Wi-Fi survey/config, pcap/pcapng capture, Bluetooth/BLE or Zigbee/Z-Wave/Thread/Matter/LoRaWAN/NFC-RFID file or directory; Wave 6 depth: bounded pcap correlation (handshake/PMKID, deauth flood, rogue-AP timeline; no TX, offline, observed tier)",
         cli_flags=("--wireless",),
         settings_fields=("wireless_paths",),
         report_field="wireless", scanner_names=("wireless",),

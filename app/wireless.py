@@ -2306,7 +2306,9 @@ _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
 
 def _finalize(findings: List[Finding], aps: List[AccessPoint],
               devices: List[BluetoothDevice], sources: List[str],
-              errors: List[str]) -> WirelessResult:
+              errors: List[str],
+              extra_summary: Optional[Dict[str, Any]] = None
+              ) -> WirelessResult:
     seen = set()
     unique: List[Finding] = []
     for finding in findings:
@@ -2340,6 +2342,8 @@ def _finalize(findings: List[Finding], aps: List[AccessPoint],
         "sources": list(sources),
         "tier": TIER,
     }
+    if extra_summary:
+        summary.update(extra_summary)
     return WirelessResult(findings=unique, access_points=aps[:MAX_RECORDS],
                           bluetooth_devices=devices[:MAX_RECORDS],
                           summary=summary, errors=errors, sources=sources)
@@ -2395,6 +2399,33 @@ def _looks_like_bt(item: Dict[str, Any]) -> bool:
                                    "discoverable", "connectable", "bdaddr"))
 
 
+def _add_pcap(payload: Any, source: str, aps: List[AccessPoint],
+              findings: List[Finding], errors: List[str]) -> Dict[str, Any]:
+    """Merge one provided capture into the lane (bounded, offline)."""
+    from .wireless_pcap import analyze_pcap
+    if isinstance(payload, dict):
+        source = str(payload.get("name") or source)
+        payload = payload.get("data", payload.get("bytes", b""))
+    result = analyze_pcap(payload, source=source)
+    findings.extend(result.findings)
+    errors.extend(result.errors)
+    pcap_aps = []
+    for entry in result.access_points:
+        ap = AccessPoint(
+            ssid=entry.get("ssid", ""), bssid=entry.get("bssid", ""),
+            channel=entry.get("channel"),
+            encryption=entry.get("encryption", ""),
+            hidden=bool(entry.get("hidden")),
+            # WPS is reported by the pcap check itself; avoid a
+            # duplicate survey-style WPS finding for the same beacon.
+            wps=None, pmf=entry.get("pmf", ""), source=source)
+        pcap_aps.append(ap)
+        aps.append(ap)
+    if pcap_aps:
+        findings.extend(analyze_access_points(pcap_aps))
+    return result.summary
+
+
 def analyze_wireless(data: Any) -> WirelessResult:
     """Analyse a provided wireless bundle.
 
@@ -2421,7 +2452,12 @@ def analyze_wireless(data: Any) -> WirelessResult:
             devices.append(dev)
             findings.extend(_bt_device_findings(dev, raw))
 
-    if isinstance(data, str):
+    pcap_summary: Dict[str, Any] = {}
+    if isinstance(data, (bytes, bytearray)):
+        sources.append("pcap")
+        pcap_summary = _add_pcap(bytes(data), "capture.pcap", aps,
+                                 findings, errors)
+    elif isinstance(data, str):
         sources.append("text")
         _sniff_text(data, "text", aps, devices, findings)
     elif isinstance(data, (list, tuple)):
@@ -2467,6 +2503,23 @@ def analyze_wireless(data: Any) -> WirelessResult:
             sources.append("text")
             _sniff_text(str(data["text"]), "text", aps, devices, findings)
             handled = True
+        for key in ("pcap", "pcapng", "capture", "captures"):
+            value = data.get(key)
+            if value is None:
+                continue
+            handled = True
+            items = value if isinstance(value, (list, tuple)) else [value]
+            for item in items[:MAX_FILES]:
+                sources.append(key)
+                summary = _add_pcap(item, f"{key}.pcap", aps, findings,
+                                    errors)
+                if not pcap_summary:
+                    pcap_summary = summary
+                else:
+                    pcap_summary = {
+                        "captures": pcap_summary.get("captures", 1) + 1,
+                        "packets": pcap_summary.get("packets", 0)
+                        + summary.get("packets", 0)}
         if not handled:
             if _looks_like_ap(data):
                 sources.append("access_point")
@@ -2480,7 +2533,8 @@ def analyze_wireless(data: Any) -> WirelessResult:
                 findings.extend(analyze_zigbee_zwave(data, "config"))
     else:
         errors.append(f"unsupported wireless input: {type(data).__name__}")
-    return _finalize(findings, aps, devices, sources, errors)
+    extra = {"pcap": pcap_summary} if pcap_summary else None
+    return _finalize(findings, aps, devices, sources, errors, extra)
 
 
 def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
@@ -2509,8 +2563,26 @@ def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
     devices: List[BluetoothDevice] = []
     findings: List[Finding] = []
     sources: List[str] = []
+    pcap_summary: Dict[str, Any] = {}
     for path in files[:MAX_FILES]:
         name = os.path.basename(path)
+        if name.lower().endswith((".pcap", ".pcapng", ".cap")):
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read(64 * 1024 * 1024 + 1)
+            except OSError as exc:
+                errors.append(f"{name}: {exc.strerror or exc}")
+                continue
+            sources.append(name)
+            summary = _add_pcap(raw, name, aps, findings, errors)
+            if not pcap_summary:
+                pcap_summary = summary
+            else:
+                pcap_summary = {
+                    "captures": pcap_summary.get("captures", 1) + 1,
+                    "packets": pcap_summary.get("packets", 0)
+                    + summary.get("packets", 0)}
+            continue
         try:
             if os.path.getsize(path) > MAX_FILE_BYTES:
                 errors.append(f"{name}: skipped, exceeds size cap")
@@ -2540,7 +2612,8 @@ def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
     # Cross-file rogue correlation over the whole AP inventory.
     if len(aps) >= 2:
         findings.extend(_rogue_ap_findings(aps))
-    result = _finalize(findings, aps, devices, sources, errors)
+    extra = {"pcap": pcap_summary} if pcap_summary else None
+    result = _finalize(findings, aps, devices, sources, errors, extra)
     result.summary["files"] = len(files[:MAX_FILES])
     return result
 

@@ -15,6 +15,15 @@ All notable changes to WebRipper are recorded here. The version below is
   HVAC/BMS, key management). 28 specialist lanes, check catalog 1,493
   IDs, GT 678/678 planted, 0 clean FP, 0 trap FP. Observed tier only;
   never VERIFIED from provided data; secrets redacted.
+- Specialist Wave 6 (iot_ot + wireless depth): bounded in-memory
+  firmware unpacking (zip/tar/cpio listing analysis, squashfs/uImage
+  embedded-filesystem scan, update-signature/downgrade posture,
+  archive-bomb/zip-slip refusal), OT protocol packs
+  (S7/DNP3/BACnet/Modbus/EtherNet-IP/IEC 60870-5-104), and wireless
+  pcap/pcapng correlation (handshake/PMKID indicators, deauth flood,
+  rogue-AP timeline). 31 new checks; catalog 1,462 IDs, GT 632/632
+  planted, 0 clean FP, 0 trap FP. Observed tier only; never VERIFIED
+  from provided data.
 
 - Specialist Wave 5: forensics EVTX/binary-artifact parsers + Sigma
   engine subset + cross-source correlation; new `detection_soc`

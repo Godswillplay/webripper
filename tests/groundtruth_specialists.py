@@ -3163,6 +3163,219 @@ PLANTED.extend(_W6_PLANTED)
 CLEAN.extend(_W6_CLEAN)
 TRAPS.extend(_W6_TRAPS)
 MODULES = [c.module for c in PLANTED]
+# ------------------------------------------------- Wave 6: firmware/OT/pcap
+def _w6_zip(members):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in members.items():
+            if isinstance(data, tuple):
+                info = zipfile.ZipInfo(name)
+                info.external_attr = data[1] << 16
+                zf.writestr(info, data[0])
+            else:
+                zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _w6_firmware_bad():
+    import json as _json
+    return {"firmware_image": {"name": "update.zip", "data": _w6_zip({
+        "manifest.json": _json.dumps({
+            "firmware_version": "1.0", "allow_downgrade": True,
+            "hash_algorithm": "md5"}),
+        "../../etc/cron.d/evil": "x",
+        "rootfs/usr/bin/helper": (b"\x7fELF" + b"\x00" * 32, 0o104755),
+    })}, "ot_protocols": {
+        "s7": {"secure_communication": False,
+               "services": ["plc_stop", "program_download"]},
+        "dnp3": {"secure_authentication": True, "tls": False},
+        "bacnet": {"bacnet_sc": False, "services": ["write_property"]},
+        "modbus": {"function_codes": [3, 8, 43]},
+        "ethernet_ip": {"cip_security": False,
+                        "services": ["set_attribute_single"]},
+        "iec104": {"tls": False, "commands": ["C_SC_NA_1"]},
+    }}
+
+
+def _w6_firmware_clean():
+    import json as _json
+    return {"firmware_image": {"name": "update.zip", "data": _w6_zip({
+        "manifest.json": _json.dumps({
+            "firmware_version": "2.0", "signature": "manifest.sig",
+            "hash_algorithm": "sha256", "anti_rollback": True}),
+        "manifest.sig": b"\x30" * 64,
+        "rootfs/bin/busybox": (b"\x7fELF" + b"\x00" * 16, 0o100755),
+    })}, "ot_protocols": {
+        "iec104": {"tls": True, "secure_authentication": True,
+                   "commands": ["C_IC_NA_1"]},
+        "ethernet_ip": {"cip_security": True,
+                        "services": ["get_attribute"]},
+    }}
+
+
+def _w6_dot11(fc, a1, a2, a3, body=b""):
+    import struct as _s
+    return _s.pack("<HH", fc, 0) + a1 + a2 + a3 + _s.pack("<H", 0) + body
+
+
+def _w6_beacon(bssid, ssid, channel=6, rsn=True, wps=False):
+    import struct as _s
+    caps = 0x0431 if rsn else 0x0421
+    body = _s.pack("<QHH", 0, 100, caps)
+    body += bytes([0, len(ssid)]) + ssid.encode()
+    body += bytes([3, 1, channel])
+    if rsn:
+        rsn_body = _s.pack("<H", 1) + bytes.fromhex("000fac04")
+        rsn_body += _s.pack("<H", 1) + bytes.fromhex("000fac04")
+        rsn_body += _s.pack("<H", 1) + bytes.fromhex("000fac02")
+        rsn_body += _s.pack("<H", 0x00C0)
+        body += bytes([48, len(rsn_body)]) + rsn_body
+    if wps:
+        wps_body = bytes.fromhex("0050f204") + b"\x10\x4a\x00\x01\x10"
+        body += bytes([221, len(wps_body)]) + wps_body
+    return _w6_dot11(0x0080, b"\xff" * 6, bssid, bssid, body)
+
+
+def _w6_eapol(ap, sta, msg, pmkid=False):
+    import struct as _s
+    info = {1: 0x008A, 2: 0x010A, 3: 0x13CA, 4: 0x030A}[msg]
+    key_data = (bytes([221, 20]) + bytes.fromhex("000fac04")
+                + b"\x11" * 16) if pmkid else b""
+    payload = _s.pack(">BBH", 2, 3, 95 + len(key_data))
+    payload += bytes([2]) + _s.pack(">H", info) + _s.pack(">H", 16)
+    payload += _s.pack(">Q", 1) + b"\x22" * 32 + b"\x00" * 16
+    payload += b"\x00" * 16 + b"\x33" * 16
+    payload += _s.pack(">H", len(key_data)) + key_data
+    llc = bytes.fromhex("aaaa03000000888e")
+    if msg in (1, 3):
+        return _w6_dot11(0x0208, sta, ap, ap, llc + payload)
+    return _w6_dot11(0x0108, ap, sta, ap, llc + payload)
+
+
+def _w6_pcapng(frames):
+    import struct as _s
+
+    def block(btype, body):
+        total = 12 + len(body) + (-len(body) % 4)
+        padded = body + b"\x00" * (-len(body) % 4)
+        return (_s.pack("<II", btype, total) + padded
+                + _s.pack("<I", total))
+    out = block(0x0A0D0D0A, _s.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+    out += block(0x00000001, _s.pack("<HHI", 105, 0, 65535))
+    for ts, frame in frames:
+        ticks = int(ts * 1_000_000)
+        body = _s.pack("<IIIII", 0, ticks >> 32, ticks & 0xFFFFFFFF,
+                       len(frame), len(frame)) + frame
+        out += block(0x00000006, body)
+    return out
+
+
+_W6_AP = bytes.fromhex("aabbccddeeff")
+_W6_AP2 = bytes.fromhex("102233445566")
+_W6_STA = bytes.fromhex("66778899aabb")
+
+
+def _w6_pcap_bad():
+    frames = [(1000.0 + i, _w6_beacon(_W6_AP, "CorpNet", wps=True))
+              for i in range(5)]
+    frames += [(1100.0 + i,
+                _w6_beacon(_W6_AP2, "CorpNet", rsn=False))
+               for i in range(3)]
+    frames += [(1110.0 + i * 0.01, _w6_eapol(_W6_AP, _W6_STA, m))
+               for i, m in enumerate((1, 2, 3, 4))]
+    frames.append((1111.0, _w6_eapol(_W6_AP, _W6_STA, 1, pmkid=True)))
+    import struct as _s
+    frames += [(1120.0 + i * 0.05,
+                _w6_dot11(0x00C0, _W6_STA, _W6_AP, _W6_AP,
+                          _s.pack("<H", 7))) for i in range(40)]
+    return {"pcap": _w6_pcapng(frames)}
+
+
+def _w6_pcap_clean():
+    frames = [(2000.0 + i, _w6_beacon(_W6_AP, "CorpNet"))
+              for i in range(5)]
+    return {"pcap": _w6_pcapng(frames)}
+
+
+def _w6_pcap_trap():
+    import struct as _s
+    frames = []
+    for i in range(10):
+        frames.append((3000.0 + i, _w6_beacon(_W6_AP, "CorpNet",
+                                              channel=6)))
+        frames.append((3000.0 + i, _w6_beacon(_W6_AP2, "CorpNet",
+                                              channel=11)))
+    frames.append((3005.0, _w6_dot11(0x00C0, _W6_STA, _W6_AP, _W6_AP,
+                                     _s.pack("<H", 7))))
+    return {"pcap": _w6_pcapng(frames)}
+
+
+PLANTED.extend([
+    PlantedCase("iot_ot", "firmware-image+ot-protocol-pack",
+                _iot(_w6_firmware_bad()), (
+        ExpectedIssue("unsigned update image",
+                      check_ids=("firmware-unsigned-update-image",),
+                      min_severity="HIGH", tier_ceiling="observed"),
+        ExpectedIssue("weak update integrity",
+                      check_ids=("firmware-weak-update-integrity",)),
+        ExpectedIssue("downgrade allowed",
+                      check_ids=("firmware-downgrade-allowed",)),
+        ExpectedIssue("unsafe archive member",
+                      check_ids=("firmware-unsafe-archive-member",)),
+        ExpectedIssue("setuid in image",
+                      check_ids=("firmware-setuid-binary",)),
+        ExpectedIssue("s7 unauthenticated control",
+                      check_ids=("s7-unauthenticated-control",),
+                      min_severity="CRITICAL"),
+        ExpectedIssue("dnp3 cleartext transport",
+                      check_ids=("dnp3-cleartext-transport",)),
+        ExpectedIssue("bacnet unauthenticated write",
+                      check_ids=("bacnet-unauthenticated-write",)),
+        ExpectedIssue("modbus diagnostic functions",
+                      check_ids=("modbus-diagnostic-function-exposed",)),
+        ExpectedIssue("ethernet-ip unauthenticated control",
+                      check_ids=("ethernet-ip-unauthenticated-control",)),
+        ExpectedIssue("iec104 unauthenticated control",
+                      check_ids=("iec104-unauthenticated-control",),
+                      min_severity="CRITICAL"),
+    )),
+    PlantedCase("wireless", "pcap-correlation", _wireless(_w6_pcap_bad()), (
+        ExpectedIssue("handshake captured",
+                      check_ids=("wifi-pcap-handshake-captured",),
+                      tier_ceiling="observed"),
+        ExpectedIssue("pmkid captured",
+                      check_ids=("wifi-pcap-pmkid-captured",)),
+        ExpectedIssue("deauth flood",
+                      check_ids=("wifi-pcap-deauth-flood",),
+                      min_severity="HIGH"),
+        ExpectedIssue("rogue ap correlation",
+                      check_ids=("wifi-pcap-rogue-ap-correlation",),
+                      min_severity="HIGH"),
+        ExpectedIssue("wps advertised",
+                      check_ids=("wifi-pcap-wps-advertised",)),
+    )),
+])
+CLEAN.extend([
+    CleanCase("iot_ot", "signed-firmware+hardened-ot-pack",
+              _iot(_w6_firmware_clean())),
+    CleanCase("wireless", "pcap-wpa2-pmf-beacons-only",
+              _wireless(_w6_pcap_clean())),
+])
+TRAPS.extend([
+    TrapCase("iot_ot", "plain-document-zip-not-firmware",
+             _iot({"firmware_image": {"name": "docs.zip", "data": _w6_zip(
+                 {"readme.txt": "hello\n", "notes.md": "# hi\n"})}}),
+             note="a document zip is not an unsigned firmware image"),
+    TrapCase("wireless", "pcap-enterprise-aps-single-deauth",
+             _wireless(_w6_pcap_trap()),
+             note="multi-AP SSID from capture start + one deauth is "
+                  "normal enterprise roaming"),
+])
+
+
+MODULES = [c.module for c in PLANTED]
 
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:

@@ -8,7 +8,9 @@ role dumps, and provided query/application code.  Nothing is
 probed: no database is connected to, no query is run, no credential
 is tried, and no network is contacted.  Findings are tiered
 ``observed`` -- observations from provided data, never dressed up as
-VERIFIED from provided data alone.  Evidence snippets are redacted
+VERIFIED from provided data alone.  Transitive privilege-graph paths
+(app.database_graph) are tier ``simulated`` with a grant citation
+per hop.  Evidence snippets are redacted
 (passwords incl. ``requirepass``/ACL/``-p`` dump forms, connection
 URLs, PII in logs) and length-bounded; inputs are bounded in files,
 bytes, lines and findings.
@@ -39,6 +41,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .database_graph import CHECK_DEFS, CHECK_IDS, analyze_database_graph
+from .database_graph import analyze_graph_lines as _analyze_graph_lines
 from .forensics import redact_text as _forensics_redact
 from .models import Finding, ScanResult, Severity
 
@@ -197,8 +201,8 @@ def _to_lines(data: Any, source: str) -> Tuple[List[Line], List[str]]:
 def _finding(sev: Severity, area: str, kind: str, title: str,
              description: str, *, evidence: str = "",
              confidence: str = "LIKELY", source: str = "",
-             line_no: int = 0, **meta: Any) -> Finding:
-    metadata: Dict[str, Any] = {"tier": TIER, "mode_lane": CATEGORY,
+             line_no: int = 0, tier: str = TIER, **meta: Any) -> Finding:
+    metadata: Dict[str, Any] = {"tier": tier, "mode_lane": CATEGORY,
                                 "kind": kind, "area": area,
                                 "source": source, "line": line_no}
     metadata.update(meta)
@@ -206,7 +210,7 @@ def _finding(sev: Severity, area: str, kind: str, title: str,
                    description=description,
                    evidence=redact_text(evidence),
                    file_path=source, line_number=line_no,
-                   confidence=confidence, metadata=metadata, tier=TIER,
+                   confidence=confidence, metadata=metadata, tier=tier,
                    remediation=_REMEDIATION.get(area, ""))
 
 
@@ -2572,7 +2576,9 @@ _AREA_MARKERS = {
 
 
 def _finalize(findings: List[Finding], lines: List[Line],
-              sources: List[str], errors: List[str]) -> DatabaseResult:
+              sources: List[str], errors: List[str],
+              graph_summary: Optional[Dict[str, Any]] = None
+              ) -> DatabaseResult:
     unique = _dedupe(findings)
     unique.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9),
                                str(f.metadata.get("area")),
@@ -2594,6 +2600,10 @@ def _finalize(findings: List[Finding], lines: List[Line],
                           if re.search(pat, doc)],
         "sources": list(sources),
         "tier": TIER,
+        "by_tier": dict(Counter(f.tier for f in unique)),
+        "privilege_graph": graph_summary or {},
+        "checks_catalog": list(CHECK_IDS),
+        "checks_total": len(CHECK_IDS),
     }
     return DatabaseResult(findings=unique, summary=summary,
                           errors=errors, sources=sources)
@@ -2604,7 +2614,12 @@ def _analyze_lines(lines: List[Line], sources: List[str],
     findings = (_config_lines(lines) + _exposure_lines(lines) +
                 _query_log_lines(lines) + _backup_lines(lines) +
                 _privilege_lines(lines) + _code_lines(lines))
-    return _finalize(findings, lines, sources, errors)
+    # Privilege graph: transitive paths are tier ``simulated`` with a
+    # grant citation per hop; direct grants stay ``observed`` above.
+    graph_findings, graph_summary = _analyze_graph_lines(
+        lines, redact=redact_text)
+    return _finalize(findings + graph_findings, lines, sources, errors,
+                     graph_summary)
 
 
 def analyze_database(data: Any) -> DatabaseResult:

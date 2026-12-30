@@ -997,6 +997,24 @@ def run_universal_lanes(settings: Any,
             return analyze_api_security(
                 data.get("api_security") or {}).to_scan_result()
         _run("api_security", _api_lane)
+    if data.get("saas_posture") or data.get("saas"):
+        def _saas_lane() -> ScanResult:
+            from .saas_posture import analyze_saas_posture
+            return analyze_saas_posture(
+                data.get("saas_posture") or data.get("saas") or {}
+            ).to_scan_result()
+        _run("saas_posture", _saas_lane)
+    if data.get("iac"):
+        def _iac_lane() -> ScanResult:
+            from .iac import analyze_iac
+            return analyze_iac(data.get("iac") or "").to_scan_result()
+        _run("iac", _iac_lane)
+    if data.get("cloud_ciem"):
+        def _ciem_lane() -> ScanResult:
+            from .cloud_ciem import analyze_cloud_ciem
+            return analyze_cloud_ciem(
+                data.get("cloud_ciem") or {}).to_scan_result()
+        _run("cloud_ciem", _ciem_lane)
     if data.get("network") or mode in ("redteam", "audit"):
         _run("network_posture", lambda: analyze_network_data(
             ctx, data.get("network") or {}))

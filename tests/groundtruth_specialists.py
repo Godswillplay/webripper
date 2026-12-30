@@ -711,6 +711,120 @@ def _wave1_expected(module):
         for cid in ids)
 
 
+
+# ---------------------------------------------------------------- Wave 2
+def _saas_planted():
+    from app.saas_posture import analyze_saas_posture
+    from tests.test_wave2_saas_posture import PLANTED
+
+    def run():
+        out = []
+        for data in PLANTED.values():
+            out += _findings(analyze_saas_posture(data))
+        return out
+    return run
+
+
+def _saas_clean():
+    from app.saas_posture import analyze_saas_posture
+    from tests.test_wave2_saas_posture import CLEAN
+    return lambda: _findings(analyze_saas_posture(CLEAN))
+
+
+def _iac_planted():
+    from app.iac import analyze_iac
+    from tests.test_wave2_iac import PLANTED
+
+    def run():
+        out = []
+        for data, source in PLANTED.values():
+            out += _findings(analyze_iac(data, source=source))
+        return out
+    return run
+
+
+def _iac_clean():
+    from app.iac import analyze_iac
+    from tests.test_wave2_iac import CLEAN_TF
+    return lambda: _findings(analyze_iac(CLEAN_TF, source="main.tf"))
+
+
+_CIEM_BAD = {"aws": {
+    "iam": {
+        "users": [{"name": "alice", "policies": [{
+            "name": "admin", "document": {"Statement": [
+                {"Effect": "Allow", "Action": "*", "Resource": "*"}]}}]}],
+        "roles": [{"name": "deploy",
+                   "trust_policy": {"Statement": [{
+                       "Effect": "Allow", "Principal": {"AWS": "*"},
+                       "Action": "sts:AssumeRole"}]},
+                   "policies": [{"name": "p", "document": {"Statement": [{
+                       "Effect": "Allow",
+                       "Action": ["iam:PassRole", "lambda:CreateFunction"],
+                       "Resource": "*"}]}}]}]},
+    "s3_buckets": [{"name": "b", "policy": {"Statement": [{
+        "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
+        "Resource": "arn:aws:s3:::b/*"}]}}]}}
+
+
+def _ciem_planted():
+    from app.cloud_ciem import analyze_cloud_ciem
+    return lambda: _findings(analyze_cloud_ciem(_CIEM_BAD))
+
+
+def _ciem_clean():
+    from app.cloud_ciem import analyze_cloud_ciem
+    clean = {"aws": {"iam": {"users": [{"name": "alice", "policies": [{
+        "name": "ro", "document": {"Statement": [{
+            "Effect": "Allow", "Action": ["s3:GetObject"],
+            "Resource": "arn:aws:s3:::b/*",
+            "Condition": {"StringEquals": {"aws:PrincipalOrgID": "o-1"}}}]}}]}]}}}
+    return lambda: _findings(analyze_cloud_ciem(clean))
+
+
+def _image_planted():
+    from app.container_image import analyze_container_image
+    from tests.test_wave2_container_image import PLANTED_IMAGE
+    rbac = {"documents": [
+        {"kind": "ServiceAccount",
+         "metadata": {"name": "app", "namespace": "prod"}},
+        {"kind": "ClusterRole", "metadata": {"name": "binder"},
+         "rules": [{"verbs": ["bind"], "resources": ["clusterroles"],
+                    "apiGroups": ["rbac.authorization.k8s.io"]}]},
+        {"kind": "ClusterRoleBinding", "metadata": {"name": "b1"},
+         "subjects": [{"kind": "ServiceAccount", "name": "app",
+                       "namespace": "prod"}],
+         "roleRef": {"kind": "ClusterRole", "name": "binder"}},
+        {"kind": "NetworkPolicy",
+         "metadata": {"name": "p", "namespace": "prod"},
+         "spec": {"podSelector": {}, "policyTypes": ["Egress"],
+                  "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]}},
+    ]}
+
+    def run():
+        return (_findings(analyze_container_image(PLANTED_IMAGE))
+                + _findings(analyze_container_image(rbac)))
+    return run
+
+
+def _image_clean():
+    from app.container_image import analyze_container_image
+    from tests.test_wave2_container_image import CLEAN_IMAGE
+    return lambda: _findings(analyze_container_image(CLEAN_IMAGE))
+
+
+def _wave2_expected(module):
+    if module == "saas_posture":
+        from tests.test_wave2_saas_posture import PLANTED
+        ids = sorted(PLANTED)
+    else:
+        from tests.test_wave2_iac import PLANTED
+        ids = sorted(PLANTED)
+    return tuple(
+        ExpectedIssue(cid, check_ids=(cid,), tier_ceiling="simulated")
+        for cid in ids)
+
+
 # ------------------------------------------------------------------- cases
 PLANTED: List[PlantedCase] = [
     PlantedCase("cloud", "aws-posture", _cloud(_CLOUD_BAD), (
@@ -893,6 +1007,37 @@ PLANTED: List[PlantedCase] = [
                 _wave1_expected("cicd_pipeline")),
     PlantedCase("api_security", "schema+matrix", _api_planted(),
                 _wave1_expected("api_security")),
+    PlantedCase("saas_posture", "admin-exports", _saas_planted(),
+                _wave2_expected("saas_posture")),
+    PlantedCase("iac", "tf/cfn/ansible/plan/state", _iac_planted(),
+                _wave2_expected("iac")),
+    PlantedCase("cloud", "ciem-effective-permission-graph", _ciem_planted(), (
+        ExpectedIssue("effective admin",
+                      check_ids=("cloud_ciem.aws_effective_admin",),
+                      min_severity="HIGH", tier_ceiling="simulated"),
+        ExpectedIssue("PassRole escalation",
+                      check_ids=("cloud_ciem.aws_passrole_escalation",),
+                      tier_ceiling="simulated"),
+        ExpectedIssue("wildcard trust",
+                      check_ids=("cloud_ciem.aws_wildcard_trust",)),
+        ExpectedIssue("public exposure (policy math)",
+                      check_ids=("cloud_ciem.aws_public_exposure",),
+                      tier_ceiling="simulated"),
+    )),
+    PlantedCase("container_k8s", "image+rbac-graph", _image_planted(), tuple(
+        ExpectedIssue(cid, check_ids=(cid,), tier_ceiling="simulated")
+        for cid in (
+            "container_image.root_user", "container_image.env_secret",
+            "container_image.label_secret",
+            "container_image.history_secret",
+            "container_image.history_curl_pipe_shell",
+            "container_image.sensitive_exposed_port",
+            "container_image.base_image_eol",
+            "container_image.base_image_unpinned",
+            "container_image.layer_secret_file",
+            "container_image.rbac_bind_escalate",
+            "container_image.rbac_cluster_admin_path",
+            "container_image.netpol_metadata_egress"))),
 ]
 
 CLEAN: List[CleanCase] = [
@@ -916,6 +1061,10 @@ CLEAN: List[CleanCase] = [
     CleanCase("host_endpoint", "host-hardened", _host_clean()),
     CleanCase("cicd_pipeline", "workflow-hardened", _cicd_clean()),
     CleanCase("api_security", "api-hardened", _api_clean()),
+    CleanCase("saas_posture", "tenant-hardened", _saas_clean()),
+    CleanCase("iac", "terraform-hardened", _iac_clean()),
+    CleanCase("cloud", "ciem-scoped-readonly", _ciem_clean()),
+    CleanCase("container_k8s", "image-hardened", _image_clean()),
 ]
 
 MODULES = [c.module for c in PLANTED]
@@ -1138,6 +1287,55 @@ def _wave1_traps():
 
 
 TRAPS.extend(_wave1_traps())
+
+
+def _wave2_traps():
+    from app.cloud_ciem import analyze_cloud_ciem
+    from app.container_image import analyze_container_image
+    from app.iac import analyze_iac
+    from app.saas_posture import analyze_saas_posture
+    return [
+        TrapCase("cloud", "ciem-explicit-deny-overrides-admin",
+                 lambda: _findings(analyze_cloud_ciem({"aws": {"iam": {
+                     "users": [{"name": "locked", "policies": [{
+                         "name": "p", "document": {"Statement": [
+                             {"Effect": "Allow", "Action": "*",
+                              "Resource": "*"},
+                             {"Effect": "Deny", "Action": "*",
+                              "Resource": "*"}]}}]}]}}})),
+                 note="explicit Deny wins in policy math"),
+        TrapCase("container_k8s", "namespaced-view-rolebinding",
+                 lambda: _findings(analyze_container_image({"documents": [
+                     {"kind": "ServiceAccount",
+                      "metadata": {"name": "app", "namespace": "prod"}},
+                     {"kind": "RoleBinding",
+                      "metadata": {"name": "view", "namespace": "prod"},
+                      "subjects": [{"kind": "ServiceAccount", "name": "app",
+                                    "namespace": "prod"}],
+                      "roleRef": {"kind": "ClusterRole", "name": "view"}},
+                 ]})),
+                 note="built-in view bound in one namespace"),
+        TrapCase("saas_posture", "domain-restricted-sharing",
+                 lambda: _findings(analyze_saas_posture({
+                     "platform": "microsoft365",
+                     "sharing": {"external_sharing": "allowlist",
+                                 "allowed_domains": ["partner.example"]},
+                     "sharepoint": {"default_link_type": "organization"}})),
+                 note="sharing confined to allowlisted domain"),
+        TrapCase("iac", "pinned-module-encrypted-backend",
+                 lambda: _findings(analyze_iac(
+                     'terraform {\n  backend "s3" {\n'
+                     '    bucket = "tf"\n    encrypt = true\n'
+                     '    dynamodb_table = "locks"\n  }\n}\n'
+                     'module "vpc" {\n'
+                     '  source = "git::https://example.invalid/v.git'
+                     '?ref=0123456789abcdef0123456789abcdef01234567"\n}\n',
+                     source="main.tf")),
+                 note="SHA-pinned module, encrypted+locked backend"),
+    ]
+
+
+TRAPS.extend(_wave2_traps())
 
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:

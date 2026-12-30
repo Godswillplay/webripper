@@ -85,7 +85,7 @@ def _default_lanes() -> List[SpecialistLane]:
                        "headers", "screenshots", "stored_xss",
                        # Provided-data modules on the user-facing surface
                        "mobile", "privacy", "osint_defense",
-                       "email_security", "identity_sso"})),
+                       "email_security", "identity_sso", "saas_posture"})),
         SpecialistLane(
             "business", "Business logic and value-bearing workflows",
             frozenset({"business-logic"}),
@@ -97,7 +97,8 @@ def _default_lanes() -> List[SpecialistLane]:
                        "portscan", "waf", "tech", "emails", "github_dork",
                        # Provided-data field modules + gated universal /
                        # live red-team lanes (infrastructure posture)
-                       "cloud", "cloud_posture", "container_k8s",
+                       "cloud", "cloud_posture", "cloud_ciem",
+                       "container_k8s", "container_image", "iac",
                        "crypto_tls", "network_ad", "supply_chain",
                        "database", "forensics", "iot_ot", "wireless",
                        "physical", "web3", "host_endpoint",

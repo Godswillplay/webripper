@@ -1,4 +1,4 @@
-"""Wave 0+1 integration: 19 lanes wired end to end.
+"""Wave 0+1 integration: 21 lanes wired (Wave 2 added saas_posture + iac) end to end.
 
 Registry, CLI flags, specialist-only execution, worker dispatch,
 universal-input keys, MCP listing, check catalog and check-level
@@ -15,7 +15,7 @@ WAVE1 = ["identity_sso", "host_endpoint", "cicd_pipeline", "api_security"]
 def test_registry_has_19_lanes_including_wave1():
     from app.specialist_registry import SPECIALIST_MODULES, get_specialist
 
-    assert len(SPECIALIST_MODULES) == 19
+    assert len(SPECIALIST_MODULES) == 21
     for lane in WAVE1:
         assert get_specialist(lane) is not None
 
@@ -92,7 +92,7 @@ def test_wave1_specialist_only_cli_runs(tmp_path):
                for r in data["specialist_coverage"]["modules"]}
         assert cov[report_key]["status"] == "ran"
         assert cov[report_key]["checks_total"] >= 19
-        assert data["specialist_coverage"]["summary"]["total"] == 19
+        assert data["specialist_coverage"]["summary"]["total"] == 21
 
 
 def test_wave1_combined_specialists_all_run(tmp_path):

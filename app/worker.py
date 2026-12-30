@@ -1881,6 +1881,34 @@ class RipperWorker(threading.Thread):
                 scanners.append(ApiSecurityLaneScanner(rip_report, cfg))
             except ImportError:
                 pass
+        # Wave 2 lanes + deepening scanners.
+        if (getattr(cfg, "saas_posture_paths", None) or
+                active_set & {"saas_posture", "saas-posture", "saas",
+                              "sspm"}):
+            try:
+                from .saas_posture import SaasPostureScanner
+                scanners.append(SaasPostureScanner(rip_report, cfg))
+            except ImportError:
+                pass
+        if (getattr(cfg, "iac_paths", None) or
+                active_set & {"iac", "terraform", "ansible"}):
+            try:
+                from .iac import IacScanner
+                scanners.append(IacScanner(rip_report, cfg))
+            except ImportError:
+                pass
+        if getattr(cfg, "cloud_ciem_paths", None):
+            try:
+                from .cloud_ciem import CloudCiemScanner
+                scanners.append(CloudCiemScanner(rip_report, cfg))
+            except ImportError:
+                pass
+        if getattr(cfg, "container_image_paths", None):
+            try:
+                from .container_image import ContainerImageScanner
+                scanners.append(ContainerImageScanner(rip_report, cfg))
+            except ImportError:
+                pass
 
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
@@ -1950,6 +1978,7 @@ class RipperWorker(threading.Thread):
             scanners = [
                 s for s in scanners
                 if s.name.lower() in normalized_active
+                or _scanner_aliases.get(s.name.lower(), "") in normalized_active
             ]
 
         # Build and emit pre-scan plan estimate based on discovered surface & profile

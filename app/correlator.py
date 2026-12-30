@@ -561,6 +561,56 @@ def correlate(report: Any) -> List[AttackChain]:
             remediation="Enforce HTTP/2 end-to-end and configure reverse proxy to normalize or reject ambiguous Transfer-Encoding headers.",
         ))
 
+    # --- Cross-lane (Wave 2, plan section 5): CI OIDC -> cloud -> K8s ---
+    def _by_check(check_ids):
+        for flist in cats.values():
+            for f in flist:
+                meta = getattr(f, "metadata", None) or {}
+                if str(meta.get("check_id", "")) in check_ids:
+                    return f
+        return None
+
+    oidc = _by_check({"cicd_pipeline.oidc_subject_wildcard",
+                      "cicd_pipeline.id_token_write_broad"})
+    cloud_path = _by_check({"cloud_ciem.aws_privesc_path",
+                            "cloud_ciem.aws_passrole_escalation",
+                            "cloud_ciem.azure_privesc_path",
+                            "cloud_ciem.gcp_privesc_path",
+                            "cloud_ciem.aws_effective_admin"})
+    rbac_path = _by_check({"container_image.rbac_cluster_admin_path",
+                           "container_image.rbac_bind_escalate",
+                           "container_image.rbac_impersonate"})
+    hops = [h for h in (oidc, cloud_path, rbac_path) if h is not None]
+    if oidc is not None and cloud_path is not None:
+        steps = [
+            AttackChainStep(
+                description="CI OIDC trust subject is wildcard/broad: "
+                            f"{oidc.title}",
+                finding=oidc, source="cicd_pipeline", command=""),
+            AttackChainStep(
+                description="Assumed cloud role reaches privilege "
+                            f"escalation: {cloud_path.title}",
+                finding=cloud_path, source="cloud_ciem", command=""),
+        ]
+        if rbac_path is not None:
+            steps.append(AttackChainStep(
+                description="Workload identity reaches cluster-admin: "
+                            f"{rbac_path.title}",
+                finding=rbac_path, source="container_image", command=""))
+        chains.append(AttackChain(
+            name="CI/CD OIDC Trust → Cloud Privilege Escalation"
+                 + (" → Kubernetes Cluster-Admin" if rbac_path else ""),
+            severity=Severity.CRITICAL if rbac_path else Severity.HIGH,
+            steps=steps,
+            impact="A poisoned CI run assumes a cloud role, escalates "
+                   "in-cloud, and can reach cluster-admin; severity is "
+                   "weakest-hop-adjusted and no hop tier is upgraded.",
+            time_to_exploit="Minutes once a workflow run is controlled",
+            remediation="Scope OIDC subjects to one repo/environment, "
+                        "remove privesc permissions from the assumed role, "
+                        "and cut RBAC bind/escalate/impersonate paths.",
+        ))
+
     # Deduplicate chains by name
     unique_chains: List[AttackChain] = []
     seen_names = set()

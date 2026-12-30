@@ -685,7 +685,11 @@ def _validate_root_opts(opts: Any) -> List[str]:
                          ("identity_sso_paths", "--identity-sso"),
                          ("host_endpoint_paths", "--host-endpoint"),
                          ("cicd_pipeline_paths", "--cicd-pipeline"),
-                         ("api_security_paths", "--api-security-paths")):
+                         ("api_security_paths", "--api-security-paths"),
+                         ("saas_posture_paths", "--saas-posture"),
+                         ("iac_paths", "--iac"),
+                         ("cloud_ciem_paths", "--cloud-ciem"),
+                         ("container_image_paths", "--container-image")):
         for _path in getattr(opts, _attr, []) or []:
             if not os.path.exists(str(_path)):
                 errors.append(f"{_flag} path does not exist: {_path}")
@@ -851,6 +855,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host-endpoint", "--host", dest="host_endpoint_paths", action="append", default=[], metavar="PATH", help="Opt-in provided host/endpoint export (osquery, GPO/Intune/Jamf, EDR policy, sshd/sudoers/sysctl/auditd, service/task listings) file or directory for offline host hardening analysis (repeatable; target optional)")
     p.add_argument("--cicd-pipeline", "--cicd", dest="cicd_pipeline_paths", action="append", default=[], metavar="PATH", help="Opt-in provided CI/CD pipeline definitions (GitHub Actions/GitLab CI/Jenkins/Azure DevOps) or branch-protection/CODEOWNERS/OIDC-trust exports file or directory for offline pipeline analysis (repeatable; target optional)")
     p.add_argument("--api-security-paths", "--api-schema", dest="api_security_paths", action="append", default=[], metavar="PATH", help="Opt-in provided API schema (OpenAPI/AsyncAPI/WSDL/gRPC), auth-matrix or API-key/webhook/rate-limit config file or directory for offline API security lane analysis (repeatable; target optional)")
+    p.add_argument("--saas-posture", "--saas", dest="saas_posture_paths", action="append", default=[], metavar="PATH", help="Opt-in provided SaaS admin export (M365/Google Workspace/Salesforce/GitHub-org/Slack) file or directory for offline SaaS posture analysis: sharing, guests, OAuth grants, audit/DLP/retention, admin sprawl (repeatable; target optional)")
+    p.add_argument("--iac", dest="iac_paths", action="append", default=[], metavar="PATH", help="Opt-in provided infrastructure-as-code file or directory (Terraform HCL/plan/state, CloudFormation, ARM, Pulumi, Ansible) for offline IaC analysis: state secrets, backend, module pinning, variable defaults (repeatable; target optional)")
+    p.add_argument("--cloud-ciem", dest="cloud_ciem_paths", action="append", default=[], metavar="PATH", help="Opt-in provided cloud IAM export file or directory for offline CIEM effective-permission and privilege-escalation graph analysis (repeatable; target optional)")
+    p.add_argument("--container-image", dest="container_image_paths", action="append", default=[], metavar="PATH", help="Opt-in provided container image config/OCI layout/layer listing or K8s RBAC export file or directory for offline image/SBOM and RBAC path-graph analysis (repeatable; target optional)")
     p.add_argument("--supply-chain", dest="scan_supply_chain", action="store_true", help="Enable offline supply-chain scanner (dependency confusion, lockfile integrity, SBOM, offline intel)")
     p.add_argument("--supply-chain-dir", dest="supply_chain_dir", default="", help="Opt-in local directory for offline supply-chain analysis (target optional)")
     p.add_argument("--sbom-format", dest="supply_chain_sbom_format", choices=["cyclonedx", "spdx", "both"], default="", help="SBOM format to emit (cyclonedx, spdx, or both)")
@@ -1791,7 +1799,10 @@ def run_cli(args: Optional[List[str]] = None) -> int:
         if len(_lanes) == 1 and (
                 _lanes[0] in ("cloud", "network_ad", "crypto_tls",
                               "identity_sso", "host_endpoint",
-                              "cicd_pipeline", "api_security")
+                              "cicd_pipeline", "api_security",
+                              "saas_posture", "iac")
+                or (_lanes[0] == "container_k8s"
+                    and getattr(opts, "container_image_paths", None))
                 or (_lanes[0] == "mobile"
                     and getattr(opts, "live_mobile_targets", None))
                 or (_lanes[0] == "container_k8s"
@@ -2367,6 +2378,10 @@ def _specialist_settings(opts) -> RipperSettings:
         host_endpoint_paths=list(getattr(opts, "host_endpoint_paths", []) or []),
         cicd_pipeline_paths=list(getattr(opts, "cicd_pipeline_paths", []) or []),
         api_security_paths=list(getattr(opts, "api_security_paths", []) or []),
+        saas_posture_paths=list(getattr(opts, "saas_posture_paths", []) or []),
+        iac_paths=list(getattr(opts, "iac_paths", []) or []),
+        cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
+        container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_api_security=bool(getattr(opts, "scan_api_security", False)),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False))
         or bool((getattr(opts, "supply_chain_dir", "") or "").strip()),
@@ -2462,6 +2477,12 @@ def _specialist_scanner(lane_id: str, rip_report, settings):
     if lane_id == "api_security":
         from .api_security_lane import ApiSecurityLaneScanner
         return ApiSecurityLaneScanner(rip_report, settings)
+    if lane_id == "saas_posture":
+        from .saas_posture import SaasPostureScanner
+        return SaasPostureScanner(rip_report, settings)
+    if lane_id == "iac":
+        from .iac import IacScanner
+        return IacScanner(rip_report, settings)
     raise ValueError(f"unknown specialist lane: {lane_id}")
 
 
@@ -2522,6 +2543,23 @@ def _run_specialist_lanes(opts, lane_ids: List[str]) -> int:
                 scanner_name=(module.scanner_names[0] if module else lane_id),
                 metadata={"errors": [str(exc)]})
         results.append(result)
+        # Wave 2 deepening: CIEM / image-RBAC scanners feed the same
+        # report section as their parent lane.
+        _deepening = []
+        if lane_id == "cloud" and getattr(settings, "cloud_ciem_paths", None):
+            from .cloud_ciem import CloudCiemScanner
+            _deepening.append(CloudCiemScanner(rip_report, settings))
+        if lane_id == "container_k8s" and getattr(
+                settings, "container_image_paths", None):
+            from .container_image import ContainerImageScanner
+            _deepening.append(ContainerImageScanner(rip_report, settings))
+        for _extra in _deepening:
+            try:
+                results.append(_extra.scan())
+            except Exception as exc:
+                results.append(ScanResult(
+                    scanner_name=_extra.name,
+                    metadata={"errors": [str(exc)]}))
         meta = result.metadata if isinstance(result.metadata, dict) else {}
         if module is not None:
             sections[module.report_field] = {
@@ -3598,6 +3636,10 @@ def _scan_target(
         host_endpoint_paths=list(getattr(opts, "host_endpoint_paths", []) or []),
         cicd_pipeline_paths=list(getattr(opts, "cicd_pipeline_paths", []) or []),
         api_security_paths=list(getattr(opts, "api_security_paths", []) or []),
+        saas_posture_paths=list(getattr(opts, "saas_posture_paths", []) or []),
+        iac_paths=list(getattr(opts, "iac_paths", []) or []),
+        cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
+        container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False)),
         supply_chain_dir=getattr(opts, "supply_chain_dir", "") or "",
         supply_chain_sbom_format=getattr(opts, "supply_chain_sbom_format", "") or "",

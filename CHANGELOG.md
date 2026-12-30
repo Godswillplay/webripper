@@ -6,6 +6,17 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Specialist Wave 2: cloud CIEM effective-permission + privesc graph
+  (28 checks, simulated policy-math tier), container image/SBOM +
+  binding-scoped RBAC path graph (25), new saas_posture lane (35),
+  IaC parser library + thin lane (17), credential rails for
+  authenticated read-only live checks (env-name/secret-store
+  references only, fail-closed, dry-run default, kill/audit/redaction;
+  fake-transport tested, no real credentials), first cross-lane chain
+  (CI/CD OIDC -> cloud privesc -> K8s cluster-admin). 21 specialist
+  lanes, check catalog 1,070 IDs, GT 362/362 planted, 0 clean FP,
+  0/28 trap FP. Provided data only; never VERIFIED from provided data.
+
 - Specialist Wave 0+1: check-catalog registry (965 stable check IDs,
   `checks list [--lane X]`, check-level coverage in reports),
   ingest-hardening library (bounded/archive/JSON/YAML/XML parsing),

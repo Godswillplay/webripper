@@ -70,11 +70,15 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.cloud", entry_point="CloudScanner",
         input_kind="posture JSON/YAML file, snapshot/IaC directory or Terraform plan JSON, "
                    "or live cloud endpoint URL (authorized, dry-run default)",
-        cli_flags=("--cloud", "--cloud-posture", "--live-cloud-target"),
-        settings_fields=("cloud_paths", "live_cloud_targets"),
-        report_field="cloud", scanner_names=("cloud_posture", "cloud"),
-        aliases=("cloud-posture", "aws", "azure", "gcp"),
-        universal_keys=("cloud",),
+        cli_flags=("--cloud", "--cloud-posture", "--cloud-ciem",
+                   "--live-cloud-target"),
+        settings_fields=("cloud_paths", "cloud_ciem_paths",
+                         "live_cloud_targets"),
+        report_field="cloud",
+        scanner_names=("cloud_posture", "cloud", "cloud_ciem"),
+        aliases=("cloud-posture", "aws", "azure", "gcp", "ciem",
+                 "cloud-ciem"),
+        universal_keys=("cloud", "cloud_ciem"),
     ),
     SpecialistModule(
         id="mobile", title="Mobile app static analysis",
@@ -112,10 +116,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                    "directory, or live Docker/kubelet/registry/K8s API URL "
                    "(authorized, dry-run default)",
         cli_flags=("--container-k8s-dir", "--container-dir",
-                   "--live-container-target"),
-        settings_fields=("container_k8s_dir", "live_container_targets"),
-        report_field="container_k8s", scanner_names=("container_k8s",),
-        aliases=("container-k8s", "k8s", "kubernetes", "container"),
+                   "--container-image", "--live-container-target"),
+        settings_fields=("container_k8s_dir", "container_image_paths",
+                         "live_container_targets"),
+        report_field="container_k8s",
+        scanner_names=("container_k8s", "container_image"),
+        aliases=("container-k8s", "k8s", "kubernetes", "container",
+                 "container-image", "image-sbom", "rbac-graph"),
     ),
     SpecialistModule(
         id="crypto_tls", title="Cryptography & TLS posture",
@@ -263,6 +270,29 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         report_field="api_security", scanner_names=("api_security",),
         aliases=("api-security", "api-schema", "openapi"),
         universal_keys=("api_security",),
+    ),
+    SpecialistModule(
+        id="saas_posture", title="SaaS posture (M365/Workspace/Salesforce/GitHub-org/Slack)",
+        module="app.saas_posture", entry_point="SaasPostureScanner",
+        input_kind="admin API / CIS SaaS benchmark export file or directory "
+                   "(provided data; identity_sso owns auth, email owns mail flow)",
+        cli_flags=("--saas-posture", "--saas"),
+        settings_fields=("saas_posture_paths",),
+        report_field="saas_posture", scanner_names=("saas_posture",),
+        aliases=("saas-posture", "saas", "sspm", "m365", "salesforce"),
+        universal_keys=("saas_posture", "saas"),
+    ),
+    SpecialistModule(
+        id="iac", title="Infrastructure as code (Terraform/CFN/ARM/Pulumi/Ansible)",
+        module="app.iac", entry_point="IacScanner",
+        input_kind="Terraform HCL/plan/state, CloudFormation, ARM, Pulumi "
+                   "or Ansible file or directory (shared parser library; "
+                   "cloud/container keep resource checks, dedup by asset_id)",
+        cli_flags=("--iac",),
+        settings_fields=("iac_paths",),
+        report_field="iac", scanner_names=("iac",),
+        aliases=("terraform", "cloudformation", "ansible", "pulumi"),
+        universal_keys=("iac",),
     ),
 )
 

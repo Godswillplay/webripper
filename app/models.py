@@ -297,6 +297,10 @@ class RipperSettings:
     host_endpoint_paths: List[str] = field(default_factory=list)  # Provided host/EDR posture exports (offline)
     cicd_pipeline_paths: List[str] = field(default_factory=list)  # Provided pipeline definitions/exports (offline)
     api_security_paths: List[str] = field(default_factory=list)  # Provided API schema/auth-matrix/config (offline)
+    saas_posture_paths: List[str] = field(default_factory=list)  # Provided SaaS admin exports (offline)
+    iac_paths: List[str] = field(default_factory=list)           # Provided IaC definitions/state/plans (offline)
+    cloud_ciem_paths: List[str] = field(default_factory=list)    # Provided cloud IAM exports for CIEM graph (offline)
+    container_image_paths: List[str] = field(default_factory=list)  # Provided image/OCI/RBAC exports (offline)
     candidate_fail_on_incomplete: bool = True  # CI exit 6 when queue incomplete
     authorized: bool = False      # Explicit authorization scope for active verification modules
     mode: str = "scanner"         # scanner / redteam / audit / simulate
@@ -492,6 +496,10 @@ class RipperSettings:
             "host_endpoint_paths": list(self.host_endpoint_paths),
             "cicd_pipeline_paths": list(self.cicd_pipeline_paths),
             "api_security_paths": list(self.api_security_paths),
+            "saas_posture_paths": list(self.saas_posture_paths),
+            "iac_paths": list(self.iac_paths),
+            "cloud_ciem_paths": list(self.cloud_ciem_paths),
+            "container_image_paths": list(self.container_image_paths),
             "candidate_fail_on_incomplete": self.candidate_fail_on_incomplete,
             "authorized": self.authorized,
             "mode": self.mode,
@@ -1039,6 +1047,8 @@ class ReconReport:
     host_endpoint: dict = field(default_factory=dict)  # provided host/EDR posture analysis (observed)
     cicd_pipeline: dict = field(default_factory=dict)  # provided CI/CD pipeline analysis (observed)
     api_security: dict = field(default_factory=dict)  # provided API schema/matrix analysis (observed/simulated)
+    saas_posture: dict = field(default_factory=dict)  # provided SaaS admin-export analysis (observed)
+    iac: dict = field(default_factory=dict)           # provided IaC analysis (observed)
     engagement: dict = field(default_factory=dict)  # run memory record + diff vs previous
     noise_profile: dict = field(default_factory=dict)   # effective pacing preset
     approval_gates: dict = field(default_factory=dict)  # policy + recorded decisions
@@ -1152,6 +1162,8 @@ class ReconReport:
             "host_endpoint": self.host_endpoint,
             "cicd_pipeline": self.cicd_pipeline,
             "api_security": self.api_security,
+            "saas_posture": self.saas_posture,
+            "iac": self.iac,
             "engagement": self.engagement,
             "noise_profile": self.noise_profile,
             "approval_gates": self.approval_gates,

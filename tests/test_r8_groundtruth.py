@@ -28,6 +28,7 @@ EXPECTED_MODULES = {
     "crypto_tls", "forensics", "iot_ot", "wireless", "osint_defense",
     "physical", "privacy", "web3", "database", "email_security",
     "identity_sso", "host_endpoint", "cicd_pipeline", "api_security",
+    "saas_posture", "iac",  # Wave 2
 }
 # Per-module clean-control false-positive budget (measured).
 FP_BUDGET = {m: 0 for m in EXPECTED_MODULES}

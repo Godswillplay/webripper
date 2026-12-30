@@ -523,6 +523,7 @@ def _handle_list_specialist_lanes(args: Dict[str, Any]) -> str:
     from ..specialists import default_registry
 
     lines = ["=== WebRipper Specialist Lanes ===",
+             f"{len(SPECIALIST_MODULES)} specialist lanes registered",
              "",
              "-- Provided-data specialist modules (CLI input; report field; "
              "scan-plan family) --"]

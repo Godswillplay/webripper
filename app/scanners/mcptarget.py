@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 
+from .. import __version__
 from ..ledger import recorded_urlopen
 from .base import BaseScanner
 from ..models import (
@@ -225,7 +226,7 @@ class MCPTargetScanner(BaseScanner):
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "WebRipper-Recon", "version": "5.0"},
+                "clientInfo": {"name": "WebRipper-Recon", "version": __version__},
             },
         })
         notify_msg = json.dumps({
@@ -349,7 +350,7 @@ class MCPTargetScanner(BaseScanner):
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "WebRipper-Recon", "version": "5.0"},
+                "clientInfo": {"name": "WebRipper-Recon", "version": __version__},
             },
         }
         initialized_notif = {

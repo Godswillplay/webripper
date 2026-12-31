@@ -417,7 +417,7 @@ class SubdomainScanner(BaseScanner):
             raw_timeout = 10.0
         timeout = aiohttp.ClientTimeout(total=max(0.1, min(raw_timeout, 10.0)))
         proxy = self._get_proxy()
-        headers = {"User-Agent": self._settings.user_agent or "WebRipper-Recon/5.0"}
+        headers = {"User-Agent": self._settings.user_agent or "WebRipper-Recon/6.0"}
 
         async with aiohttp.ClientSession(timeout=timeout, headers=headers, cookie_jar=aiohttp.CookieJar(unsafe=True), trace_configs=aiohttp_trace_configs()) as session:
             async def _check_one(sub: str) -> Tuple[str, Dict[str, Any]]:

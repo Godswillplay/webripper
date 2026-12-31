@@ -1,5 +1,5 @@
 """
-WebRipper Recon 5.0 — Root Entry Point.
+WebRipper Recon 6.0 — Root Entry Point.
 Delegates to app.main.main().
 """
 

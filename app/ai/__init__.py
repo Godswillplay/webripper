@@ -1,5 +1,5 @@
 """
-WebRipper Recon 5.0 AI Subsystem.
+WebRipper Recon 6.0 AI Subsystem.
 Local 4B/8B model integration, Ollama manager, and autonomous pentest agent.
 """
 

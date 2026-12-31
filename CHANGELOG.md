@@ -6,6 +6,87 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+## 6.0.0 — 2026-12-31
+
+Waves 7-13 on top of the 5.0.0 line: discovery and proof on real,
+complex local targets, the twin-calibrated counterfactual
+authorization engine, a stateful chain executor, hard HTTP budgets,
+and the first two D4-rated specialist lanes. The detailed entries
+below are the record; this summary states what was actually measured
+and what was not.
+
+Measured on local targets only (single runs unless stated; no
+external target was scanned for these numbers):
+
+- VAmPI: cold (`--authorized`, root only) and seeded runs detect
+  9/9 planted issues (8 VERIFIED + rate-limit LIKELY by design).
+- WebGoat (authorized): 271 findings, 18 VERIFIED of which 15 are
+  lesson proofs (IDOR, SQLi, JWT alg-none, price tampering, XSS),
+  deterministic across two runs, 187s / 3,111 requests.
+- Juice Shop cold (real production bundle, unauthenticated root):
+  553 findings, 16 VERIFIED, 15/118 challenges. Challenge coverage
+  is still low in absolute terms, the uncontended cold wall-time
+  rerun is still owed, and UNION schema/credential extraction is
+  fixture-proven only, not live-proven.
+- VulnerableApp 2.3.0 (held-out, cold): 331 findings, 40 VERIFIED,
+  145/145 ground-truth endpoints known, redirect bypass 8/9
+  (LEVEL_7 unsolved), XXE VERIFIED by local attempt differential
+  (no file-exfiltration probe), 0 secure-variant VERIFIED/LIKELY,
+  229.5s. Scan time went up as coverage did.
+- Counterfactual authorization: from empty recon, live
+  auto-discovery manufactures the disposable identity universe and
+  confirms BOLA/IDOR proof-gated VERIFIED on VAmPI in 17 requests
+  total and on WebGoat in 45 (20 of them recon), inside one hard
+  budget covering recon, manufacture, probes and cleanup. Content
+  prioritisation is heuristic and can abstain on hint-free deep
+  lessons; disposable accounts remain as reported residue.
+- Dogfood false positives: the original self-dogfood was 97.7%
+  false positives. After the Wave 7/11/12 fixes, a 12-run matrix
+  over three friendly repos and then three unfriendly third-party
+  release artifacts (Django, Scrapy, axios; never executed) ends at
+  0 adjudicated false positives (65 findings, 57 real; Wave 13:
+  66 findings with one additional real Django LOW, still 0 FP).
+  That is three artifacts, not a general false-positive rate;
+  axios JS is barely exercised by those lanes.
+- Agent features: the Wave 6 agent evaluation found the planner
+  budget soft (a 5-request budget still made 210 requests) and
+  multi-step chaining broken as autonomous execution. 6.0.0
+  enforces hard HTTP request/discovery/time budgets in the HTTP
+  layer and ships the stateful chain executor (leaked credentials
+  -> login -> authenticated re-crawl -> authz intents, dry-run by
+  default, execution behind authorization/allowlist/approval/
+  kill-switch/audit). Remaining agent limits: no sandbox/container
+  isolation, WinRM is a transport stub that refuses without an
+  injected transport, no MFA/CAPTCHA/WebAuthn/complex OAuth-SAML
+  in the chain executor, and the AI proposer proposes only --
+  deterministic validators decide truth.
+- Specialist lanes: 29 lanes, two rated D4 (`osint_defense` since
+  Wave 12, `mobile` since Wave 13; own corpus-seeded offline
+  discovery, own intel, snapshot/version differential proof, 104
+  planted GT cases each). Both discoveries are corpus-seeded
+  offline -- not internet-wide, no store crawl, no bytecode taint
+  or dynamic mobile lane. Every other lane is below D4 and mostly
+  analyses provided data; provided-data findings are never
+  VERIFIED.
+
+Supporting counts (detail, not capability proof): check catalog
+1,625 definitions; specialist ground truth 1,069/1,069 planted
+issues found with 0 clean/trap false positives on WebRipper's own
+planted corpus; 3,151 tests passed at the Wave 13 base. The
+deterministic fixture benchmark in BENCHMARK.md (37 modelled
+targets, 32 detected, 27 verified, F1 0.9014) is a modelled
+fixture suite, not a real-target result.
+
+Not claimed: DVGA (vulnerable GraphQL) was not run -- GraphQL gaps
+were fixed on fixtures only. Juice Shop cold wall-time, WebGoat
+generic-catalog request cost (1,503 requests is the cost centre,
+with duplicate POSSIBLE CSRF/HTTP-login noise unfixed), and
+VulnerableApp redirect LEVEL_7 remain open. Version is
+single-sourced from `app.__version__` (package metadata, CLI
+`--version`, MCP server version, SARIF/SBOM tool version and intel
+stamps all derive from it).
+
+
 - Wave 13 mobile D4 + npm range-unpinned FN fix: offline corpus
   discovery (`discover_mobile_corpus`: app snapshots/artifact paths ->
   package/signer/scheme/domain/endpoint/SDK graph; lookalike packages,
@@ -47,6 +128,33 @@ All notable changes to WebRipper are recorded here. The version below is
   D4 (own discovery + own intel + GT >= 100; discovery is
   corpus-seeded offline, not internet-wide), first D4 lane.
 
+- Wave 11 benchmark repair: WebGoat assignment-proof oracle +
+  in-session priming (3 lesson VERIFIED: SQLi, XSS, price
+  tampering; 147.5s / 2,088 requests, from 374.1s / 4,764);
+  VAmPI cold and seeded 9/9 planted detected (rate-limit
+  differential LIKELY, RegexDoS timing differential VERIFIED);
+  held-out VulnerableApp 2.3.0 added to the rotation (cold:
+  129/145 ground-truth endpoints known, 10 VERIFIED, 0
+  secure-variant FP, from 0/145 before the discovery fixes);
+  counterfactual lesson-catalog auto-model with form-auth
+  manufacture (fixture VERIFIED in 16 requests, patched refuted
+  in 15; real WebGoat model correct but oracle abstained);
+  dogfood matrix to 0 FP on friendly repos; Juice Shop validator
+  parallelisation (live cold wall-time still unproven that wave).
+  Catalog 1,573; specialist GT 1,000/1,000 planted, 0 clean/trap
+  FP; no D4 lane yet.
+- Wave 10 re-benchmark: generic authenticated SPA catalog
+  discovery (WebGoat authorized 37/37 lessons known, 209-211
+  findings / 3 VERIFIED, no lesson VERIFIED yet that wave);
+  AltoroJ SQLi login bypass VERIFIED (command injection an honest
+  negative -- no exploitable sink in the default config); Juice
+  Shop cold proof scanner (471 findings / 14 VERIFIED / 12/118
+  challenges, 3,697 requests, wall-time unproven under
+  contention); VAmPI seeded enumeration + password-change
+  VERIFIED with disposable victim restored; counterfactual
+  container+child multi-resource leak (2 VERIFIED HIGH, 20
+  requests, cleanup 2/2). Held-out rotation still blocked that
+  wave.
 - Wave 9 counterfactual auto-discovery (`app/counterfactual_auto.py`):
   bare `--counterfactual` no longer needs a hand-written universe spec.
   Operations/auth/owned-object resources are modelled from the
@@ -418,7 +526,7 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## 5.0.0
 
-Current release line. Includes improvement rounds 1–9 on top of the
+Previous release line. Includes improvement rounds 1–9 on top of the
 universal-toolkit build:
 
 - Round 9: EPSS/KEV intel prioritization, stale-intel handling and DB

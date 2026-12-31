@@ -26,6 +26,7 @@ import re
 from typing import Any, Dict, List, Tuple
 from urllib.parse import quote
 
+from . import __version__
 from .anomalies import build_anomaly_summary
 from .cvss import score_finding
 from .ledger import redact_url
@@ -365,7 +366,7 @@ def _build_sarif_dict(report: ReconReport, include_all: bool = False) -> Dict[st
                 "tool": {
                     "driver": {
                         "name": "WebRipper",
-                        "version": "5.0",
+                        "version": __version__,
                         "informationUri": "https://github.com/webripper",
                         "rules": list(rules_by_id.values()),
                     }

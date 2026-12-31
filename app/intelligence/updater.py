@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.error import HTTPError, URLError
 
+from .. import __version__
+
 try:
     from .builder import _TECH_PATTERNS, _classify_tech, _classify_cwe
 except ImportError:
@@ -316,7 +318,7 @@ def stamp_intel_version(
     if not data_as_of:
         data_as_of = _previous_data_as_of(conn)
     if not version:
-        version = f"5.0.0-{datetime.now(timezone.utc).strftime('%Y.%m.%d')}"
+        version = f"{__version__}-{datetime.now(timezone.utc).strftime('%Y.%m.%d')}"
 
     counts = count_table_rows(conn)
     details_dict = details or {}
@@ -440,7 +442,7 @@ def get_intel_metadata(db_path: Optional[Union[str, Path]] = None) -> Dict[str, 
             return {**base, "version": "unreadable", "source_status": "corrupt_database"}
         counts = count_table_rows(conn)
         return {
-            "version": "5.0.0-unversioned",
+            "version": f"{__version__}-unversioned",
             "updated_at": None,
             "data_as_of": data_as_of,
             "table_counts": counts,
@@ -947,7 +949,7 @@ def _default_http_fetch(url: str, timeout: float = 5.0) -> Any:
     """Safely fetch and parse remote JSON payload with strict timeout."""
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "WebRipper-IntelUpdate/5.0"},
+        headers={"User-Agent": "WebRipper-IntelUpdate/6.0"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         content = resp.read().decode("utf-8", errors="ignore")

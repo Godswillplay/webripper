@@ -1,5 +1,5 @@
 """
-WebRipper Recon 5.0 — Native Model Context Protocol (MCP) Server.
+WebRipper Recon 6.0 — Native Model Context Protocol (MCP) Server.
 
 Enables Claude Code, Antigravity, Cursor, and other MCP-enabled AI coding agents
 to perform reconnaissance, query security intelligence, execute canary probes,
@@ -23,6 +23,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .. import __version__
+
 # Setup logging to stderr to prevent corrupting stdio JSON-RPC protocol
 logging.basicConfig(
     stream=sys.stderr,
@@ -32,7 +34,7 @@ logging.basicConfig(
 logger = logging.getLogger("webripper_mcp")
 
 SERVER_NAME = "webripper-recon"
-SERVER_VERSION = "5.0.0"
+SERVER_VERSION = __version__
 PROTOCOL_VERSION = "2024-11-05"
 
 # ---------------------------------------------------------------------------
@@ -837,7 +839,7 @@ def _handle_run_canary(args: Dict[str, Any]) -> str:
         return f"Scenario ID '{scenario_id}' not found in intelligence database."
 
     probe_url = _join_probe_url(target_url, recipe.probe_path)
-    headers = {"User-Agent": "WebRipper-Recon/5.0 (MCP Authorized Security Assessment)"}
+    headers = {"User-Agent": "WebRipper-Recon/6.0 (MCP Authorized Security Assessment)"}
     if recipe.probe_headers:
         headers.update(recipe.probe_headers)
 

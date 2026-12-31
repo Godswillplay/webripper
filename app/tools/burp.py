@@ -232,12 +232,12 @@ class BurpManager:
         if is_linux:
             url = BURP_COMMUNITY_JAR_URL
             installer_dest = self.tools_dir / "burpsuite_community.jar"
-            ua = "Mozilla/5.0 (X11; Linux x86_64) WebRipper/5.0"
+            ua = "Mozilla/5.0 (X11; Linux x86_64) WebRipper/6.0"
             download_msg = "Downloading Burp Suite Community Edition JAR..."
         else:
             url = BURP_COMMUNITY_WINDOWS_URL
             installer_dest = self.tools_dir / "burpsuite_community_setup.exe"
-            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WebRipper/5.0"
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WebRipper/6.0"
             download_msg = "Downloading Burp Suite Community Edition installer..."
 
         try:

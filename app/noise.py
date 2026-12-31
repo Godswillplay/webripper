@@ -83,10 +83,10 @@ class NoiseProfile:
     def user_agent_for(self, index: int, configured: str = "") -> str:
         """Configured UA always wins; rotation only when opted in."""
         if configured and configured.strip() and \
-                configured.strip().lower() != "webripper-recon/5.0":
+                configured.strip().lower() != "webripper-recon/6.0":
             return configured
         if not self.ua_rotation:
-            return configured or "WebRipper-Recon/5.0"
+            return configured or "WebRipper-Recon/6.0"
         return ROTATION_USER_AGENTS[int(index or 0) % len(ROTATION_USER_AGENTS)]
 
     def to_dict(self, *, requested_delay: float = 0.0,

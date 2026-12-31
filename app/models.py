@@ -1,5 +1,5 @@
 """
-WebRipper Recon 5.0 — Data models.
+WebRipper Recon 6.0 — Data models.
 
 Defines all dataclasses and enums shared across modules:
   - RipperSettings: crawl & scan configuration
@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+from . import __version__
 from .ledger import redact_headers, redact_url
 
 
@@ -186,7 +187,7 @@ class RipperSettings:
     proxy: str = ""             # e.g. http://127.0.0.1:8080 for Burp
     custom_headers: Dict[str, str] = field(default_factory=dict)
     custom_cookies: str = ""
-    user_agent: str = "WebRipper-Recon/5.0"
+    user_agent: str = f"WebRipper-Recon/{'.'.join(__version__.split('.')[:2])}"
 
     # Authentication
     auth_cookie: str = ""       # Cookie header value for authenticated scanning

@@ -1,5 +1,5 @@
 """
-CLI / Headless engine & Interactive Wizard for WebRipper Recon 5.0.
+CLI / Headless engine & Interactive Wizard for WebRipper Recon 6.0.
 
 Provides dual-mode operational flexibility:
   1. Interactive Terminal Wizard for human operators (prompt-driven)
@@ -45,13 +45,13 @@ def _dim(t: str) -> str: return _color(t, "90")
 def _bold(t: str) -> str: return _color(t, "1")
 
 
-_BANNER = r"""
+_BANNER = rf"""
  __        __   _    ____  _                       ____                      
  \ \      / /__| |__| __ )(_)_ __  _ __   ___ _ __|  _ \ ___  ___ ___  _ __  
   \ \ /\ / / _ \ '_ \  _ \| | '_ \| '_ \ / _ \ '__| |_) / _ \/ __/ _ \| '_ \ 
    \ V  V /  __/ |_) | |_) | | |_) | |_) |  __/ |  |  _ \  __/ (_| (_) | | | |
     \_/\_/ \___|_.__/|____/|_| .__/| .__/ \___|_|  |_| \_\___|\___\___/|_| |_|
-                             |_|   |_|                          v5.0 Engine  
+                             |_|   |_|                          v{__version__} Engine  
 """
 
 
@@ -854,7 +854,7 @@ def _print_cli_errors(errors: List[str]) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = ReconArgumentParser(
         prog="WebRipperRecon",
-        description="WebRipper Recon 5.0 — Headless Security Reconnaissance Engine & CLI",
+        description=f"WebRipper Recon {'.'.join(__version__.split('.')[:2])} — Headless Security Reconnaissance Engine & CLI",
         epilog=_ROOT_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1106,7 +1106,7 @@ def run_wizard() -> int:
         return 1
 
     print(_cyan(_BANNER))
-    print(_bold("=== WebRipper Recon 5.0 — Interactive Mission Setup ==="))
+    print(_bold(f"=== WebRipper Recon {'.'.join(__version__.split('.')[:2])} — Interactive Mission Setup ==="))
     print(_dim("Configure your security reconnaissance audit interactively.\n"))
 
     def _wizard_input(prompt: str, default: str = "") -> str:

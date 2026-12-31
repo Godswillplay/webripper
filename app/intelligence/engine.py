@@ -14,6 +14,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+from .. import __version__
 from .models import ScenarioRecipe
 from .catalog import CORE_SCENARIOS
 
@@ -704,7 +705,7 @@ class ScenarioEngine:
         """Return counts of all indexed security intelligence artifacts."""
         conn = self._get_connection()
         counts: Dict[str, Any] = {
-            "version": "5.0",
+            "version": ".".join(__version__.split(".")[:2]),
             "scenarios": 0,
             "h1_disclosures": 0,
             "cisa_kev": 0,

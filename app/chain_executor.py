@@ -277,7 +277,7 @@ class ChainExecutor:
                  ) -> Tuple[int, Dict[str, str], str]:
         acquire_budget("chain_executor", settings=self.settings)
         headers = {"User-Agent": getattr(self.settings, "user_agent", "")
-                   or "WebRipper-Chain/5.0", "Accept": "*/*"}
+                   or "WebRipper-Chain/6.0", "Accept": "*/*"}
         if use_session:
             headers.update(self.session.headers())
         if extra_headers:

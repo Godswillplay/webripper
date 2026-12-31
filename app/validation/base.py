@@ -1,5 +1,5 @@
 """
-BaseValidator — Foundation for all proof-based validators in WebRipper Recon 5.0.
+BaseValidator — Foundation for all proof-based validators in WebRipper Recon 6.0.
 
 Provides:
   - HTTPResponse dataclass
@@ -111,7 +111,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 class BaseValidator:
     """
-    Abstract base validator for WebRipper Recon 5.0.
+    Abstract base validator for WebRipper Recon 6.0.
 
     Subclasses must implement:
       - `can_validate(finding: Finding) -> bool`
@@ -169,7 +169,7 @@ class BaseValidator:
                     _set_ci(req_headers, str(k), str(v))
 
         if _get_ci(req_headers, "user-agent") is None:
-            ua = getattr(self.settings, "user_agent", "") or "WebRipper-Validator/5.0"
+            ua = getattr(self.settings, "user_agent", "") or "WebRipper-Validator/6.0"
             req_headers["User-Agent"] = ua
 
         if _get_ci(req_headers, "accept") is None:

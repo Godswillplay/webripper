@@ -526,7 +526,7 @@ class TemplateRunner:
                     _set_ci(str(k), str(v))
 
         if not any(k.lower() == "user-agent" for k in req_headers):
-            ua = getattr(self.settings, "user_agent", "") or "WebRipper-Recon/5.0"
+            ua = getattr(self.settings, "user_agent", "") or "WebRipper-Recon/6.0"
             req_headers["User-Agent"] = _strip_crlf(ua)
 
         if not any(k.lower() == "accept" for k in req_headers):

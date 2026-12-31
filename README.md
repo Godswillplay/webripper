@@ -1,4 +1,4 @@
-# WEBRIPPER RECON 5.0 — COMPREHENSIVE ARCHITECTURE & OPERATIONAL MANUAL
+# WEBRIPPER RECON 6.0 — COMPREHENSIVE ARCHITECTURE & OPERATIONAL MANUAL
 
 ```
 ========================================================================================================
@@ -12,7 +12,7 @@
 ========================================================================================================
  ┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
  │  CORE: Pure Python 3.11+       AUDIT: 37 Scanner Modules       INTELLIGENCE: 30,380 FTS5 Recs   │
- │  RUNTIME: Headless / Zero-GUI  CHAINS: 17 Attack Path Correlators PROTOCOL: MCP JSON-RPC 2.0 Stdio│
+ │  RUNTIME: Headless / Zero-GUI  CHAINS: 23 Correlated Attack Chains PROTOCOL: MCP JSON-RPC 2.0 Stdio│
  └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -20,15 +20,15 @@
 [![Tests: pytest](https://img.shields.io/badge/tests-pytest-brightgreen.svg)](tests/)
 [![Local Intel DB](https://img.shields.io/badge/Intel-Local%20SQLite%20FTS5-success.svg)](app/intelligence/)
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-purple.svg)](app/mcp/)
-[![Intelligence: 30K+ Records](https://img.shields.io/badge/Intel%20DB-30%2C296%20Records-orange.svg)](app/intelligence/)
+[![Intelligence: 30K+ Records](https://img.shields.io/badge/Intel%20DB-30%2C380%20Records-orange.svg)](app/intelligence/)
 
-> **WebRipper Recon 5.0** is an authorized-use, pure-CLI, proof-based briefing engine and web security reconnaissance platform. Its intelligence database is local (SQLite FTS5, no lookup service needed at scan time), but scanning itself talks to the target over the network, and opt-in features (`intel update`, external tools, the local-AI endpoint) may make their own network calls. Default scanner probes are designed to be non-destructive; explicitly opt-in state-changing lanes (`--business-logic`, `--redteam`, `--live-execute`) are not — see §7 and §21. It combines proof-verified vulnerability validation (zero `VERIFIED` without cryptographic or differential proof), SimHash cluster deduplication, dual-identity differential authorization auditing (BOLA/BFLA), attack chain verification, continuous diff briefings ("watch" mode), AI/MCP target auditing, and an embedded JSON-RPC 2.0 Model Context Protocol (MCP) server for autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**) and CI/CD pipelines.
+> **WebRipper Recon 6.0** is an authorized-use, pure-CLI, proof-based briefing engine and web security reconnaissance platform. Its intelligence database is local (SQLite FTS5, no lookup service needed at scan time), but scanning itself talks to the target over the network, and opt-in features (`intel update`, external tools, the local-AI endpoint) may make their own network calls. Default scanner probes are designed to be non-destructive; explicitly opt-in state-changing lanes (`--business-logic`, `--redteam`, `--live-execute`) are not — see §7 and §21. It combines proof-verified vulnerability validation (zero `VERIFIED` without cryptographic or differential proof), SimHash cluster deduplication, dual-identity differential authorization auditing (BOLA/BFLA), attack chain verification, continuous diff briefings ("watch" mode), AI/MCP target auditing, and an embedded JSON-RPC 2.0 Model Context Protocol (MCP) server for autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**) and CI/CD pipelines.
 
 ---
 
 ## 1. Executive Summary & Purpose
 
-**WebRipper Recon 5.0** is an agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+, for use only on systems you own or are authorized to test. Default probes are designed to be non-destructive; state-changing checks are opt-in and gated (see §7). 
+**WebRipper Recon 6.0** is an agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+, for use only on systems you own or are authorized to test. Default probes are designed to be non-destructive; state-changing checks are opt-in and gated (see §7). 
 
 Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 37-scanner-module vulnerability auditing, local bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
 
@@ -48,7 +48,7 @@ Designed for DevSecOps engineers, security researchers, and autonomous AI coding
                    | () () |
                     \  ^  /               TARGET  : https://staging.example.com
                      |||||                PROFILE : STANDARD (Balanced Audit, Depth 2)
-                     |||||                ENGINE  : WebRipper Recon 5.0 (Pure-CLI)
+                     |||||                ENGINE  : WebRipper Recon 6.0 (Pure-CLI)
                  .---'     '---.          STATUS  : Scanners Dispatched     | AutoThrottle ±15%
                 /               \
                |  [!] CRIT : 01  |        [!] FINDINGS RADAR DISCOVERY
@@ -190,7 +190,7 @@ flowchart TD
 
 ## 4. Local Vulnerability Scenario Intelligence Engine
 
-WebRipper Recon 5.0 embeds a local SQLite FTS5 database ([`app/intelligence/intel.db`](app/intelligence/intel.db)) containing **30,380 indexed intelligence records**:
+WebRipper Recon 6.0 embeds a local SQLite FTS5 database ([`app/intelligence/intel.db`](app/intelligence/intel.db)) containing **30,380 indexed intelligence records**:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -307,7 +307,7 @@ pytest tests/ -q
 Run `python -m app.main --wizard` (aliases `-w`, `-i`, `--interactive`; also launched when no arguments are given) to launch the interactive prompt-driven setup. It requires an interactive TTY and asks exactly these questions, in order:
 
 ```text
-=== WebRipper Recon 5.0 — Interactive Mission Setup ===
+=== WebRipper Recon 6.0 — Interactive Mission Setup ===
 [?] Target URL: https://staging.example.com
 Select Audit Profile:
   [1] quick      - Fast passive audit (metadata, headers, secrets, TLS)
@@ -843,7 +843,7 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 
 ## 10. Proof-Based Validation & Confidence Model
 
-WebRipper Recon 5.0 enforces a strict **Proof Mandate**:
+WebRipper Recon 6.0 enforces a strict **Proof Mandate**:
 > **Invariant**: No scanner may mark a finding as `VERIFIED`. Scanners output candidates with `LIKELY` or `POSSIBLE` confidence. A finding is elevated to `VERIFIED` **only** when an independent, proof-based validator executes and attaches verifiable cryptographic or differential evidence to `metadata["proof"]`.
 
 ### Verified Finding Proof Structure
@@ -989,7 +989,7 @@ python -m app.main intel verify [--db PATH] [--json] [--deep] [--max-age-days N]
 
 ## 18. Public Benchmark Harness & Ground Truth Scorecard
 
-WebRipper Recon 5.0 includes an automated benchmark harness (`benchmarks/runner.py`) evaluated against local fixture suites modelled on OWASP Juice Shop, WebGoat, and crAPI vulnerability classes (plus `--live` mode against an ephemeral local HTTP testbed):
+WebRipper Recon 6.0 includes an automated benchmark harness (`benchmarks/runner.py`) evaluated against local fixture suites modelled on OWASP Juice Shop, WebGoat, and crAPI vulnerability classes (plus `--live` mode against an ephemeral local HTTP testbed):
 * **OWASP Juice Shop** (15 ground-truth targets in modelled fixtures)
 * **OWASP WebGoat** (12 ground-truth targets in modelled fixtures)
 * **crAPI** (10 ground-truth targets in modelled fixtures)
@@ -1131,14 +1131,14 @@ jobs:
 
 ## 20. Security & Legal Notice
 
-WebRipper Recon 5.0 is designed strictly for **authorized security audits, defensive posture assessments, and vulnerability remediation** on systems, domains, and applications owned by you or where you possess explicit, written permission from the system owner.
+WebRipper Recon 6.0 is designed strictly for **authorized security audits, defensive posture assessments, and vulnerability remediation** on systems, domains, and applications owned by you or where you possess explicit, written permission from the system owner.
 
 Unauthorized scanning, probing, or testing of third-party systems without prior authorization violates the Computer Fraud and Abuse Act (CFAA), the UK Computer Misuse Act, and international cybersecurity statutes.
 
 > **License**: this repository currently contains **no `LICENSE` file**, so no license terms are granted by this README; do not assume MIT or any other license until one is added.
 
 ---
-*WebRipper Recon 5.0 — Pure-CLI & Agent-Native Security Engineering.*
+*WebRipper Recon 6.0 — Pure-CLI & Agent-Native Security Engineering.*
 
 ## 21. Live-Execution Red-Team Core
 

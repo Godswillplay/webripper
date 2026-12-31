@@ -138,3 +138,83 @@ def test_changelog_covers_current_version_and_round_9():
     text = changelog.read_text(encoding="utf-8")
     assert __version__ in text
     assert re.search(r"round\s*9", text, re.I), "changelog not up to date through round 9"
+    # The current version is a cut release section, not just mentioned
+    # under Unreleased, and the previous release line is retained.
+    headings = re.findall(r"^## (.+)$", text, re.M)
+    assert headings[0] == "Unreleased", headings
+    assert any(h.startswith(__version__) for h in headings), headings
+    assert any(h.startswith("5.0.0") for h in headings), headings
+    assert headings.index("Unreleased") < next(
+        i for i, h in enumerate(headings) if h.startswith(__version__)
+    )
+
+
+def test_version_consumers_derive_from_single_source():
+    """MCP/SARIF/SBOM/intel/UA version stamps must not be copied literals."""
+    from app import __version__
+    from app.mcp.server import SERVER_VERSION
+    from app.models import RipperSettings
+
+    assert SERVER_VERSION == __version__
+    short = ".".join(__version__.split(".")[:2])
+    assert RipperSettings().user_agent == f"WebRipper-Recon/{short}"
+
+
+def test_no_stale_product_version_strings():
+    """No doc or module may still brand itself as the previous release.
+
+    CHANGELOG.md is excluded: it legitimately records the 5.0.0 line.
+    Third-party version literals (jQuery <3.5.0, Mozilla/5.0, SDK
+    old_below thresholds) do not match these product patterns.
+    """
+    patterns = [
+        re.compile(r"Recon 5\.0\b"),
+        re.compile(r"RECON 5\.0\b"),
+        re.compile(r"WebRipper[A-Za-z-]*/5\.0\b"),
+        re.compile(r"webripper-recon/5\.0\b"),
+        re.compile(r"WebRipper-Recon-5\.0\b"),
+        re.compile(r'"5\.0\.0"'),
+    ]
+    roots = [ROOT / "app", ROOT / "benchmarks", ROOT / "docs"]
+    files = [p for r in roots for p in r.rglob("*") if p.suffix in (".py", ".md")]
+    files += [
+        ROOT / name
+        for name in (
+            "README.md", "AGENT_GUIDE.md", "CLAUDE.md", "BENCHMARK.md",
+            "WEBRIPPER_RECON_SPECIFICATION.md", "build.ps1", "main.py",
+        )
+    ]
+    stale = []
+    for path in files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for pattern in patterns:
+            if pattern.search(text):
+                # app/mobile_deep.py SDK old_below="5.0.0" thresholds are
+                # third-party versions, not the product version.
+                if pattern.pattern == r'"5\.0\.0"' and all(
+                    "old_below" in line
+                    for line in text.splitlines()
+                    if '"5.0.0"' in line
+                ):
+                    continue
+                stale.append(f"{path.relative_to(ROOT)}: {pattern.pattern}")
+    assert not stale, f"stale product-version strings: {stale}"
+
+
+def test_docs_state_current_version_catalog_and_d4_lanes():
+    """README/AGENT_GUIDE headline numbers are derived, never hardcoded."""
+    from app import __version__
+    from app.check_catalog import list_checks
+    from app.lane_depth import LANE_DEPTH
+    from app.specialist_registry import SPECIALIST_MODULES
+
+    short = ".".join(__version__.split(".")[:2])
+    catalog = len(list_checks())
+    d4 = sorted(lane for lane, d in LANE_DEPTH.items() if d.rating == "D4")
+    for name in ("README.md", "AGENT_GUIDE.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert f"Recon {short}" in text, f"{name} does not state {short}"
+        assert str(catalog) in text, f"{name} catalog count != {catalog}"
+        assert f"{len(SPECIALIST_MODULES)} specialist" in text
+        for lane in d4:
+            assert lane in text, f"{name} missing D4 lane {lane}"

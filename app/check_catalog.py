@@ -234,6 +234,18 @@ class CheckCatalog:
                 ("two_factor_rate_limit_absent", "identity_sso",
                  "Two-factor verify not rate-limited (wrong-code burst)",
                  "MEDIUM", "CWE-308", "wave17-2fa-rate"),
+                # Wave21 stateful cart differential (authorized +
+                # disposable session, own item, persistence read-back,
+                # fake-item + valid-quantity controls, restore/delete,
+                # never checkout; twin-fixture gated).
+                ("cart_quantity_persisted", "api_security",
+                 "Negative/zero/huge cart quantity persisted on own "
+                 "item (stateful differential)",
+                 "HIGH", "CWE-20", "wave21-cart-quantity"),
+                ("cart_price_field_persisted", "api_security",
+                 "Client-supplied cart price field persisted on own "
+                 "item (stateful differential)",
+                 "HIGH", "CWE-472", "wave21-cart-price"),
             ):
                 self.register(CheckDefinition(
                     id=cid, lane=lane, title=title, severity=severity,

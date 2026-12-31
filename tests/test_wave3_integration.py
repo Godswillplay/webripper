@@ -85,7 +85,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1909  # Wave20 cicd_pipeline D4 (+42)
+    assert len(list_checks()) == 1911  # Wave21 stateful cart differential (+2)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):

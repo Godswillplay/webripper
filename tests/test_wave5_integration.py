@@ -54,7 +54,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 1909  # Wave20 cicd_pipeline D4 (+42)
+    assert len(list_checks()) == 1911  # Wave21 stateful cart differential (+2)
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

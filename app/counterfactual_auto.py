@@ -1,4 +1,4 @@
-"""Counterfactual universe auto-discovery (Wave 9).
+"""Counterfactual universe auto-discovery (Waves 9+13).
 
 Wave 7/8 priced and executed counterfactual experiments over a universe
 the *operator* described in a JSON spec.  That left the flagship lane
@@ -95,6 +95,8 @@ _ID_FIELD_RE = re.compile(r"^(?:id|slug|uuid|name|title|.*_id|.*_title|"
                           r".*_slug|.*_name)$", re.I)
 _VISIBILITY_RE = re.compile(
     r"^(?:visibility|is_public|public|is_private|private|shared)$", re.I)
+_PROFILE_PARENTS = {"profile", "account", "user", "users", "member",
+                    "members", "me"}
 _LITERAL_SEGMENTS = {"register", "login", "signup", "signin", "me",
                      "profile", "whoami", "_debug", "debug", "admin",
                      "health", "docs", "openapi.json", "swagger.json"}
@@ -325,7 +327,14 @@ def _merge_operations(ops: Sequence[Operation]) -> List[Operation]:
 
 def _build_model(base_url: str, ops: Sequence[Operation],
                  sources: Sequence[str]) -> UniverseModel:
-    operations = _merge_operations(list(ops))
+    from .counterfactual_recon import infer_profile_item_operations
+    inferred = infer_profile_item_operations(
+        list(ops),
+        lambda method, path, sources: Operation(
+            method=method, path=path, sources=list(sources)))
+    operations = _merge_operations(list(ops) + inferred)
+    if inferred and "inferred-sibling" not in sources:
+        sources = list(sources) + ["inferred-sibling"]
     model = UniverseModel(base_url=(base_url or "").rstrip("/"),
                           operations=operations,
                           sources=sorted(set(sources)))
@@ -821,12 +830,56 @@ def _surface_operations(recon: Any, base_url: str) -> List[Operation]:
             method = str(meta.get("method", "GET") or "GET").upper()
             params = [p for p in (meta.get("params") or [])
                       if isinstance(p, str)]
+            # Real spa_catalog emissions carry forms[] (action/method/
+            # fields) on catalog-entry/content findings whose own
+            # params are empty; consume the forms as operations too.
+            for form in meta.get("forms") or []:
+                if not isinstance(form, dict) or not form.get("action"):
+                    continue
+                fparts = urllib.parse.urlsplit(str(form["action"]))
+                if fparts.netloc and base_netloc and \
+                        fparts.netloc.lower() != base_netloc:
+                    continue
+                fpath = _strip_context(
+                    _norm_path(fparts.path or "/"), base_path)
+                ffields = [str(fld["name"]) for fld in
+                           form.get("fields") or []
+                           if isinstance(fld, dict) and fld.get("name")
+                           and fld.get("type") not in
+                           ("submit", "button", "reset", "image", "file")]
+                ops.append(Operation(
+                    method=str(form.get("method") or "POST").upper(),
+                    path=fpath,
+                    body_fields=[Field(name=n) for n in ffields],
+                    sources=["spa-catalog"], content_type="form"))
+                if fpath == path and not params:
+                    params = ffields
+            # Concrete item ids from crawl/JS/catalog findings
+            # (/profile/12345) template to the item route; the twin
+            # oracle calibrates the hypothesis, wrong shapes abstain.
+            if method in ("GET", "PUT", "PATCH", "DELETE"):
+                parent, _, seg = path.rpartition("/")
+                parent_seg = parent.rsplit("/", 1)[-1].lower()
+                if parent and seg and "{" not in seg and (
+                        (seg.isdigit() and (len(seg) >= 3 or
+                                            parent_seg in
+                                            _PROFILE_PARENTS))
+                        or re.fullmatch(r"[0-9a-fA-F-]{16,}", seg)
+                        and "-" in seg):
+                    param = "userId" if parent_seg in \
+                        _PROFILE_PARENTS else "id"
+                    path = f"{parent}/{{{param}}}"
             path_params = set(_path_params(path))
             body_fields = [Field(name=p) for p in params
                            if p not in path_params] \
                 if method in ("POST", "PUT", "PATCH") else []
             source = "openapi" if "openapi" in str(
-                meta.get("param_source", "")) else "endpoints"
+                meta.get("param_source", "")) else (
+                "spa-catalog" if any(k in meta for k in
+                                     ("catalog_service", "catalog_entry",
+                                      "catalog_form", "catalog_link",
+                                      "client_api_call"))
+                else "endpoints")
             content_type = str(meta.get("content_type", "") or "")
             if content_type not in ("form", "json"):
                 # Servlet/script endpoints and agree/matching-password
@@ -1403,6 +1456,35 @@ def run_counterfactual_auto(recon: Any, settings: Any,
     to_manufacture = (0 if owner_headers else 1) + \
         (0 if stranger_headers else 1)
     estimated = _estimate_requests(model, max_resources, to_manufacture)
+    live_recon = bool(getattr(settings, "counterfactual_live_recon", True))
+
+    def _sufficient(m) -> bool:
+        try:
+            from .counterfactual_multi import infer_resource_graph
+            graph = infer_resource_graph(m)
+            graph_ok = graph is not None and graph.usable
+        except Exception:
+            graph_ok = False
+        universe = bool([r for r in m.resources if r.usable]
+                        or graph_ok or _lesson(m) is not None)
+        identities = bool((m.register and m.login)
+                          or (owner_headers and stranger_headers))
+        return universe and identities
+
+    from .counterfactual_recon import price_live_recon
+    recon_stats: Dict[str, Any] = {
+        "live": False, "sufficient": _sufficient(model), "requests": 0,
+        "by_phase": {}, "operations_discovered": 0,
+        "catalog_entries": 0, "content_fetched": 0, "js_fetched": 0,
+        "spec_paths_tried": 0, "identity_manufactured": False,
+        "pricing": price_live_recon(budget),
+        "reason": ("captured surface already sufficient; live recon "
+                   "not needed" if _sufficient(model) else
+                   "live recon planned on execution" if live_recon else
+                   "live recon disabled"),
+    }
+    if live_recon and not recon_stats["sufficient"]:
+        estimated += recon_stats["pricing"]["expected_requests"]
 
     def finish(experiments: List[Dict[str, Any]],
                findings: List[Finding], requests_sent: int,
@@ -1421,7 +1503,7 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                                        if r.usable]),
             "identities_manufactured": 0, "objects_manufactured": 0,
             "cleanup": {"deleted": 0, "residue": []},
-            "allocation": [],
+            "allocation": [], "recon": recon_stats,
         }
         if extra:
             summary.update(extra)
@@ -1440,11 +1522,18 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 "reason": "no owned-object resource modelled from the "
                           "discovered OpenAPI/captured surface (need a "
                           "collection create + item read + canary-carrier "
-                          "field); execution would fetch well-known spec "
-                          "locations first",
+                          "field); execution would run live recon "
+                          "(shell/JS/catalog/content/OpenAPI, early-"
+                          "stopped) inside the same budget+rails first"
+                          if live_recon else
+                          "no owned-object resource modelled from the "
+                          "discovered OpenAPI/captured surface and live "
+                          "recon is disabled",
                 "leaked_to": [], "observations": [], "replay": [],
                 "controls_satisfied": [], "requests_sent": 0,
-                "spec": {}, "plan": {}, "checked_at": _now()}]
+                "spec": {}, "plan": {},
+                "pricing": {"recon": recon_stats["pricing"]},
+                "checked_at": _now()}]
         audit.record("counterfactual-auto:plan", mode="counterfactual",
                      target=redact_url(model.base_url), decision="planned",
                      detail=f"resources={len(usable)} "
@@ -1511,20 +1600,181 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 "requests_sent": 0, "spec": {}, "plan": {},
                 "checked_at": _now()}
 
-    def _graph():
+    def _graph(m=None):
         try:
             from .counterfactual_multi import infer_resource_graph
-            g = infer_resource_graph(model)
+            g = infer_resource_graph(m or model)
         except Exception:
             g = None
         return g if g is not None and g.usable else None
 
+    from .scanners.auth_flow import extract_token
+
+    def manufacture_identity(label: str, use_model=None):
+        nonlocal identities_manufactured
+        m = use_model or model
+        if not (m.register and m.login):
+            return {}, ""
+        # Modelled encoding first (form for servlet/lesson apps,
+        # JSON for APIs), then compact credentials (legacy
+        # username/password length caps), then the alternate
+        # encoding when discovery metadata guessed wrong.
+        # Bounded: at most three attempts per identity, every
+        # request inside the hard budget.  Form attempts do the
+        # classic session dance: GET the auth page for hidden
+        # CSRF fields + the pre-auth session cookie, carry both
+        # into the POST, and keep cookie continuity across
+        # register -> login (Spring/Django/Rails shape).
+        modelled = m.register.content_type or "json"
+        if modelled not in ("form", "json"):
+            modelled = "json"
+        alternate = "json" if modelled == "form" else "form"
+        attempts = [(modelled, False), (modelled, True),
+                    (alternate, True)]
+
+        def hidden_fields(path: str, cookie: str):
+            headers = {"Cookie": cookie} if cookie else {}
+            try:
+                status, body, resp_headers, _ = runner.send(
+                    "auth-form", label, "GET",
+                    m.base_url + path, headers)
+            except _BudgetExhausted:
+                return {}, cookie
+            new_cookie = resp_headers.get(
+                "set-cookie", "").split(";")[0].strip()
+            if "=" in new_cookie:
+                cookie = new_cookie
+            hidden: Dict[str, Any] = {}
+            if status == 200 and "<form" in body.lower():
+                for tag in re.findall(r"<input[^>]*>", body, re.I):
+                    if not re.search(r'type\s*=\s*["\']?hidden',
+                                     tag, re.I):
+                        continue
+                    name = re.search(r'name\s*=\s*["\']([^"\']+)',
+                                     tag, re.I)
+                    value = re.search(r'value\s*=\s*["\']([^"\']*)',
+                                      tag, re.I)
+                    if name:
+                        hidden[name.group(1)] = \
+                            value.group(1) if value else ""
+            return hidden, cookie
+
+        for encoding, compact in attempts:
+            if runner.remaining < 2:
+                break
+            if compact:
+                username = "wr" + _secrets.token_hex(4)
+                password = "Wr9!" + _secrets.token_hex(3)
+                email = f"{username}@example.invalid"
+            else:
+                username, password, email = \
+                    _new_identity_credentials()
+            cookie = ""
+            reg_payload = _auth_payload(
+                m.register.body_fields, username, password, email)
+            if encoding == "form":
+                hidden, cookie = hidden_fields(
+                    m.register.path, cookie)
+                for key, value in hidden.items():
+                    reg_payload.setdefault(key, value)
+                reg_payload.setdefault("agree", "agree")
+                reg_payload.setdefault("terms", "on")
+            headers = {"Cookie": cookie} if cookie else {}
+            status, _, resp_headers, _ = runner.send(
+                "register", label, m.register.method,
+                m.base_url + m.register.path, headers,
+                body=reg_payload, content_type=encoding)
+            new_cookie = resp_headers.get(
+                "set-cookie", "").split(";")[0].strip()
+            if "=" in new_cookie:
+                cookie = new_cookie
+            location = resp_headers.get("location", "")
+            if status not in (200, 201, 204, 301, 302, 303) or \
+                    "error" in location.lower():
+                continue
+            login_payload = _auth_payload(
+                m.login.body_fields, username, password, email)
+            if encoding == "form":
+                hidden, cookie = hidden_fields(
+                    m.login.path, cookie)
+                for key, value in hidden.items():
+                    login_payload.setdefault(key, value)
+            headers = {"Cookie": cookie} if cookie else {}
+            status, body, resp_headers, _ = runner.send(
+                "login", label, m.login.method,
+                m.base_url + m.login.path, headers,
+                body=login_payload, content_type=encoding)
+            if status not in (200, 201, 301, 302, 303):
+                continue
+            location = resp_headers.get("location", "")
+            if status in (301, 302, 303) and _LOGIN_RE.search(
+                    urllib.parse.urlsplit(location).path or ""):
+                # Redirect back to the login page (possibly with
+                # a fresh anonymous session cookie) is a failed
+                # login, never a manufactured identity.
+                continue
+            if status == 200 and encoding == "form" and \
+                    "<form" in body.lower() and \
+                    "password" in body.lower():
+                # Login form re-rendered with 200: failed login.
+                continue
+            token = extract_token(body)
+            new_cookie = resp_headers.get(
+                "set-cookie", "").split(";")[0].strip()
+            if "=" in new_cookie:
+                cookie = new_cookie
+            if not token and "=" not in cookie:
+                continue
+            identities_manufactured += 1
+            residue.append({"kind": "account", "label": label,
+                            "username_sha256":
+                                _hash(username)[:16]})
+            if token:
+                return {"Authorization": f"Bearer {token}"}, body
+            return {"Cookie": cookie}, body
+        return {}, ""
+
+
     try:
-        # -- spec fetch when the discovered surface cannot build a universe
-        if (not usable and _graph() is None
-                and _lesson(model) is None) or \
-                ((not owner_headers or not stranger_headers)
-                          and not (model.register and model.login)):
+        # -- live recon when the captured surface cannot build a
+        # universe: walk shell/JS/catalog/content/OpenAPI inside the
+        # same rails+budget, early-stopped, recon identity reused.
+        recon_owner_body = ""
+        if not _sufficient(model) and live_recon:
+            from .counterfactual_recon import discover_live_surface
+            result_recon = discover_live_surface(
+                runner, model.base_url, list(model.operations),
+                build_model=lambda ops: _build_model(
+                    model.base_url, ops,
+                    sorted({src for op in ops for src in op.sources})),
+                is_sufficient=_sufficient,
+                manufacture_owner=lambda m: manufacture_identity(
+                    "owner", use_model=m),
+                owner_headers=owner_headers, budget=budget)
+            recon_stats.update(result_recon.stats)
+            if result_recon.owner_headers and not owner_headers:
+                owner_headers = result_recon.owner_headers
+                recon_owner_body = result_recon.owner_session_body
+            model = _build_model(
+                model.base_url, result_recon.operations,
+                sorted({src for op in result_recon.operations
+                        for src in op.sources}))
+            usable = [r for r in model.resources if r.usable]
+            estimated = _estimate_requests(
+                model, max_resources,
+                (0 if owner_headers else 1)
+                + (0 if stranger_headers else 1))
+            audit.record("counterfactual-auto:recon",
+                         mode="counterfactual",
+                         target=redact_url(model.base_url),
+                         decision="sufficient" if
+                         result_recon.sufficient else "insufficient",
+                         detail=f"requests={result_recon.stats['requests']} "
+                                f"ops={result_recon.stats['operations_discovered']} "
+                                f"content={result_recon.stats['content_fetched']}/"
+                                f"{result_recon.stats['catalog_entries']}")
+        elif not _sufficient(model):
+            # Live recon disabled: legacy spec-location fetch only.
             for spec_path in _SPEC_PATHS:
                 if runner.remaining <= 8:
                     break
@@ -1545,12 +1795,7 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                     list(model.operations) + list(fetched.operations),
                     list(model.sources) + ["openapi-fetched"])
                 usable = [r for r in model.resources if r.usable]
-                estimated = _estimate_requests(
-                    model, max_resources, to_manufacture)
-                if (usable or _graph() is not None
-                        or _lesson(model) is not None) and \
-                        (model.register and model.login or
-                         (owner_headers and stranger_headers)):
+                if _sufficient(model):
                     break
         graph = _graph()
         lesson = _lesson(model)
@@ -1564,132 +1809,7 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 "by_purpose": runner.by_purpose})
 
         # -- manufacture disposable identities ----------------------------
-        from .scanners.auth_flow import extract_token
-
-        def manufacture_identity(label: str):
-            nonlocal identities_manufactured
-            if not (model.register and model.login):
-                return {}, ""
-            # Modelled encoding first (form for servlet/lesson apps,
-            # JSON for APIs), then compact credentials (legacy
-            # username/password length caps), then the alternate
-            # encoding when discovery metadata guessed wrong.
-            # Bounded: at most three attempts per identity, every
-            # request inside the hard budget.  Form attempts do the
-            # classic session dance: GET the auth page for hidden
-            # CSRF fields + the pre-auth session cookie, carry both
-            # into the POST, and keep cookie continuity across
-            # register -> login (Spring/Django/Rails shape).
-            modelled = model.register.content_type or "json"
-            if modelled not in ("form", "json"):
-                modelled = "json"
-            alternate = "json" if modelled == "form" else "form"
-            attempts = [(modelled, False), (modelled, True),
-                        (alternate, True)]
-
-            def hidden_fields(path: str, cookie: str):
-                headers = {"Cookie": cookie} if cookie else {}
-                try:
-                    status, body, resp_headers, _ = runner.send(
-                        "auth-form", label, "GET",
-                        model.base_url + path, headers)
-                except _BudgetExhausted:
-                    return {}, cookie
-                new_cookie = resp_headers.get(
-                    "set-cookie", "").split(";")[0].strip()
-                if "=" in new_cookie:
-                    cookie = new_cookie
-                hidden: Dict[str, Any] = {}
-                if status == 200 and "<form" in body.lower():
-                    for tag in re.findall(r"<input[^>]*>", body, re.I):
-                        if not re.search(r'type\s*=\s*["\']?hidden',
-                                         tag, re.I):
-                            continue
-                        name = re.search(r'name\s*=\s*["\']([^"\']+)',
-                                         tag, re.I)
-                        value = re.search(r'value\s*=\s*["\']([^"\']*)',
-                                          tag, re.I)
-                        if name:
-                            hidden[name.group(1)] = \
-                                value.group(1) if value else ""
-                return hidden, cookie
-
-            for encoding, compact in attempts:
-                if runner.remaining < 2:
-                    break
-                if compact:
-                    username = "wr" + _secrets.token_hex(4)
-                    password = "Wr9!" + _secrets.token_hex(3)
-                    email = f"{username}@example.invalid"
-                else:
-                    username, password, email = \
-                        _new_identity_credentials()
-                cookie = ""
-                reg_payload = _auth_payload(
-                    model.register.body_fields, username, password, email)
-                if encoding == "form":
-                    hidden, cookie = hidden_fields(
-                        model.register.path, cookie)
-                    for key, value in hidden.items():
-                        reg_payload.setdefault(key, value)
-                    reg_payload.setdefault("agree", "agree")
-                    reg_payload.setdefault("terms", "on")
-                headers = {"Cookie": cookie} if cookie else {}
-                status, _, resp_headers, _ = runner.send(
-                    "register", label, model.register.method,
-                    model.base_url + model.register.path, headers,
-                    body=reg_payload, content_type=encoding)
-                new_cookie = resp_headers.get(
-                    "set-cookie", "").split(";")[0].strip()
-                if "=" in new_cookie:
-                    cookie = new_cookie
-                location = resp_headers.get("location", "")
-                if status not in (200, 201, 204, 301, 302, 303) or \
-                        "error" in location.lower():
-                    continue
-                login_payload = _auth_payload(
-                    model.login.body_fields, username, password, email)
-                if encoding == "form":
-                    hidden, cookie = hidden_fields(
-                        model.login.path, cookie)
-                    for key, value in hidden.items():
-                        login_payload.setdefault(key, value)
-                headers = {"Cookie": cookie} if cookie else {}
-                status, body, resp_headers, _ = runner.send(
-                    "login", label, model.login.method,
-                    model.base_url + model.login.path, headers,
-                    body=login_payload, content_type=encoding)
-                if status not in (200, 201, 301, 302, 303):
-                    continue
-                location = resp_headers.get("location", "")
-                if status in (301, 302, 303) and _LOGIN_RE.search(
-                        urllib.parse.urlsplit(location).path or ""):
-                    # Redirect back to the login page (possibly with
-                    # a fresh anonymous session cookie) is a failed
-                    # login, never a manufactured identity.
-                    continue
-                if status == 200 and encoding == "form" and \
-                        "<form" in body.lower() and \
-                        "password" in body.lower():
-                    # Login form re-rendered with 200: failed login.
-                    continue
-                token = extract_token(body)
-                new_cookie = resp_headers.get(
-                    "set-cookie", "").split(";")[0].strip()
-                if "=" in new_cookie:
-                    cookie = new_cookie
-                if not token and "=" not in cookie:
-                    continue
-                identities_manufactured += 1
-                residue.append({"kind": "account", "label": label,
-                                "username_sha256":
-                                    _hash(username)[:16]})
-                if token:
-                    return {"Authorization": f"Bearer {token}"}, body
-                return {"Cookie": cookie}, body
-            return {}, ""
-
-        session_bodies: Dict[str, str] = {}
+        session_bodies: Dict[str, str] = {"owner": recon_owner_body}
         if not owner_headers:
             owner_headers, session_bodies["owner"] = \
                 manufacture_identity("owner")

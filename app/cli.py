@@ -987,6 +987,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-counterfactual-severity-probe", dest="counterfactual_severity_probe", action="store_false", default=True, help="Do not spend one extra anonymous probe after a stranger-confirmed counterfactual leak to split stranger vs anonymous severity")
     p.add_argument("--no-counterfactual-auto", dest="counterfactual_auto", action="store_false", default=True, help="Disable counterfactual universe auto-discovery (require an explicit --counterfactual-spec)")
     p.add_argument("--counterfactual-max-resources", dest="counterfactual_max_resources", type=_int_range(1, 20, "--counterfactual-max-resources"), default=2, help="Owned-object resources modelled/manufactured per auto-discovery run (default: 2)")
+    p.add_argument("--no-counterfactual-live-recon", dest="counterfactual_live_recon", action="store_false", default=True, help="Disable live recon auto-discovery (shell/JS/catalog/content/OpenAPI walk inside the counterfactual budget+rails) when the captured surface cannot build a universe")
     p.add_argument("--chain-execute", dest="chain_execute", action="store_true", help="Execute chain steps; requires --authorized and --live-allowlist/--scope-hosts plus state-changing approval")
     p.add_argument("--steering-file", dest="steering_file", default="", help="Steering directives JSON (MCP steer_scan; tighten-only budgets/approvals/skip/prioritise)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
@@ -2603,6 +2604,8 @@ def _specialist_settings(opts) -> RipperSettings:
             getattr(opts, "counterfactual_auto", True)),
         counterfactual_max_resources=max(
             1, int(getattr(opts, "counterfactual_max_resources", 2) or 2)),
+        counterfactual_live_recon=bool(
+            getattr(opts, "counterfactual_live_recon", True)),
         scope_hosts=getattr(opts, "scope_hosts", "") or "",
         auth_cookie=getattr(opts, "cookie", "") or "",
         auth_token=getattr(opts, "token", "") or "",
@@ -3825,6 +3828,8 @@ def _scan_target(
             getattr(opts, "counterfactual_auto", True)),
         counterfactual_max_resources=max(
             1, int(getattr(opts, "counterfactual_max_resources", 2) or 2)),
+        counterfactual_live_recon=bool(
+            getattr(opts, "counterfactual_live_recon", True)),
         steering_file=getattr(opts, "steering_file", "") or "",
         ai_model=getattr(opts, "ai_model", "dolphin3-cyber:8b") or "dolphin3-cyber:8b",
         ai_endpoint=getattr(opts, "ai_endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",

@@ -396,6 +396,7 @@ class RipperSettings:
     counterfactual_severity_probe: bool = True  # after stranger-confirmed, probe anon to split severity
     counterfactual_auto: bool = True  # no spec: auto-discover universe from OpenAPI/captured surface
     counterfactual_max_resources: int = 2  # owned-object resources modelled/manufactured per run
+    counterfactual_live_recon: bool = True  # captured surface insufficient: walk live shell/JS/catalog/OpenAPI inside budget+rails
     steering_file: str = ""          # MCP/operator steering directives JSON (tighten-only)
     specialist_orchestration_enabled: bool = True  # lane dispatch from hypotheses
     specialist_lane_budgets: str = ""  # e.g. "auth=100,api=50" planned requests
@@ -625,6 +626,7 @@ class RipperSettings:
             "counterfactual_severity_probe": self.counterfactual_severity_probe,
             "counterfactual_auto": self.counterfactual_auto,
             "counterfactual_max_resources": self.counterfactual_max_resources,
+            "counterfactual_live_recon": self.counterfactual_live_recon,
             "steering_file": self.steering_file,
             "specialist_orchestration_enabled": self.specialist_orchestration_enabled,
             "specialist_lane_budgets": self.specialist_lane_budgets,

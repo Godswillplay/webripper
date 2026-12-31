@@ -1572,7 +1572,7 @@ def analyze_physical(data: Any) -> PhysicalResult:
     if isinstance(data, str):
         try:
             parsed = json.loads(data)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             parsed = None
         if isinstance(parsed, dict) and any(
                 k in parsed for k in _CORPUS_KEYS + _BASELINE_KEYS):

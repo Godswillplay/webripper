@@ -158,6 +158,82 @@ class CheckCatalog:
                                 "principal's ownership/sharing.",
                     gt_case=gt))
 
+
+            # Wave16 active classes (authorized live proofs in the
+            # auth_flow / jwt scanners): XXE, NoSQL operator injection,
+            # JWT kid/jwk/alg-confusion, 2FA bypass, file upload,
+            # coupon/business-logic. Each is differential with
+            # negative controls and a hardened-twin fixture case.
+            for cid, lane, title, severity, cwe, gt in (
+                ("jwt_alg_none_escalated", "identity_sso",
+                 "JWT alg=none token with escalated claims accepted",
+                 "CRITICAL", "CWE-347", "wave16-jwt-none"),
+                ("jwt_alg_none_case_variant", "identity_sso",
+                 "JWT alg=None case-variant token accepted",
+                 "CRITICAL", "CWE-347", "wave16-jwt-none-case"),
+                ("jwt_empty_signature", "identity_sso",
+                 "JWT empty signature accepted (stripped)",
+                 "CRITICAL", "CWE-347", "wave16-jwt-stripped"),
+                ("jwt_kid_dev_null", "identity_sso",
+                 "JWT kid path traversal to empty key (/dev/null)",
+                 "CRITICAL", "CWE-347", "wave16-jwt-kid-devnull"),
+                ("jwt_kid_sqli", "identity_sso",
+                 "JWT kid SQL injection (UNION SELECT key)",
+                 "CRITICAL", "CWE-347", "wave16-jwt-kid-sqli"),
+                ("jwt_embedded_jwk", "identity_sso",
+                 "JWT embedded jwk self-signed token accepted",
+                 "CRITICAL", "CWE-347", "wave16-jwt-jwk"),
+                ("jwt_alg_confusion_public_key", "identity_sso",
+                 "JWT RS->HS algorithm confusion (public key as HMAC)",
+                 "CRITICAL", "CWE-347", "wave16-jwt-confusion"),
+                ("two_factor_bypass", "identity_sso",
+                 "Two-factor authentication bypass (not enforced / "
+                 "empty or wrong code accepted)",
+                 "CRITICAL", "CWE-308", "wave16-2fa"),
+                ("nosql_operator_filter", "api_security",
+                 "NoSQL operator injection in collection filter",
+                 "HIGH", "CWE-943", "wave16-nosql-filter"),
+                ("nosql_operator_mass_update", "api_security",
+                 "NoSQL operator-id mass update of collection entries",
+                 "HIGH", "CWE-943", "wave16-nosql-mass-update"),
+                ("nosql_login_bypass", "api_security",
+                 "NoSQL operator-object login bypass",
+                 "CRITICAL", "CWE-943", "wave16-nosql-login"),
+                ("xxe_content_type_switch", "api_security",
+                 "XXE via XML content-type switch on JSON endpoint",
+                 "HIGH", "CWE-611", "wave16-xxe-content-type"),
+                ("xxe_xml_upload", "api_security",
+                 "XXE via XML file upload",
+                 "HIGH", "CWE-611", "wave16-xxe-upload"),
+                ("upload_unrestricted_type", "api_security",
+                 "Unrestricted file upload type (HTML canary retrievable)",
+                 "HIGH", "CWE-434", "wave16-upload-type"),
+                ("upload_size_unenforced", "api_security",
+                 "File upload size limit not enforced at 200KB",
+                 "MEDIUM", "CWE-400", "wave16-upload-size"),
+                ("coupon_forgery", "api_security",
+                 "Coupon forgery from expired/observed code transform",
+                 "HIGH", "CWE-472", "wave16-coupon-forgery"),
+                ("coupon_stacking", "api_security",
+                 "Coupon stacking (same code applied twice)",
+                 "HIGH", "CWE-472", "wave16-coupon-stacking"),
+                ("coupon_reuse_across_accounts", "api_security",
+                 "Coupon reuse across accounts",
+                 "HIGH", "CWE-472", "wave16-coupon-reuse"),
+                ("coupon_discount_tampering", "api_security",
+                 "Coupon discount tampering (client-supplied amount)",
+                 "HIGH", "CWE-472", "wave16-coupon-tamper"),
+            ):
+                self.register(CheckDefinition(
+                    id=cid, lane=lane, title=title, severity=severity,
+                    tier_ceiling="proof-gated", cwe=cwe,
+                    benchmark="OWASP API Security Top 10",
+                    attack="T1190",
+                    remediation="See the finding remediation for this "
+                                "check; validate server-side with "
+                                "negative controls.",
+                    gt_case=gt))
+
     def register(self, definition: CheckDefinition,
                  replace: bool = False) -> CheckDefinition:
         if definition.id in self._by_id and not replace:

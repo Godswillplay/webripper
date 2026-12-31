@@ -83,7 +83,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1689  # Wave15 api D4 (+33) + counterfactual (+1) + sast no-input (+1)
+    assert len(list_checks()) == 1708  # Wave16 active classes (+19)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):

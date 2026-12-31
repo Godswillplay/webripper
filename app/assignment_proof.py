@@ -403,10 +403,43 @@ def traversal_payloads() -> list:
     ]
 
 
+_VERIFY_SELECTOR_RE = re.compile(
+    r"^verif(?:y|ication)[_-]?(?:method|type|mode|channel)$",
+    re.IGNORECASE)
+
+
 def verification_fields(all_params: Dict[str, Any]) -> list:
-    """Security-question / OTP / verification fields in a form."""
+    """Security-question / OTP / verification answer fields.
+
+    A ``verifyMethod``-shaped field is a required method selector,
+    not an answer: removing or mangling it only 400s, and treating
+    it as an answer field poisons every differential.
+    """
     return [k for k in (all_params or {})
-            if _VERIFY_FIELD_RE.search(str(k))]
+            if _VERIFY_FIELD_RE.search(str(k))
+            and not _VERIFY_SELECTOR_RE.match(str(k))]
+
+
+def field_name_mangles(fields) -> list:
+    """(label, overrides) renaming every field, exact name removed.
+
+    Servers that look verification answers up by exact name in a
+    parameter map may treat a renamed field (array notation, dot
+    or trailing-space suffix) as "not provided" and skip the
+    check, even when outright omission is checked. Overrides use
+    None to drop the exact name; the mangled twin carries a wrong
+    answer, so a flip cannot be a correct-answer accident.
+    """
+    attempts = []
+    for label, suffix in (("array-notation", "[]"),
+                          ("dot-mangle", ".x"),
+                          ("space-mangle", " ")):
+        overrides: Dict[str, Any] = {}
+        for field in fields or []:
+            overrides[field] = None
+            overrides[f"{field}{suffix}"] = "wrwrong123"
+        attempts.append((label, overrides))
+    return attempts
 
 
 def privilege_fields(all_params: Dict[str, Any]) -> list:
@@ -499,7 +532,7 @@ def xxe_external_body(field: str, system_id: str) -> str:
 
 _ADMIN_SEGMENT_RE = re.compile(
     r"/(?:admin|manage|management|console|users|user-management|"
-    r"settings|config|dashboard)(?:[/_?]|$)", re.IGNORECASE)
+    r"settings|config|dashboard)(?:[/_?-]|$)", re.IGNORECASE)
 
 
 def admin_link_candidates(page_body: str, page_url: str) -> list:
@@ -508,7 +541,12 @@ def admin_link_candidates(page_body: str, page_url: str) -> list:
     A visible admin link may be legitimate navigation for an admin
     session; a link the page hides (display:none / hidden / comment)
     yet the server honours for this session is the missing
-    function-level access shape. Bounded to three, same-origin.
+    function-level access shape. Bounded, same-origin.
+
+    Catalog pages under a servlet context prefix often carry
+    context-relative hrefs (``/access-control/users`` on a page at
+    ``/WebGoat/...``): the context-prefixed resolution is tried
+    first, the raw root-relative one second.
     """
     from urllib.parse import urljoin, urlparse
 
@@ -522,7 +560,7 @@ def admin_link_candidates(page_body: str, page_url: str) -> list:
                              m.start() + 600))
     if not hidden_spans:
         return []
-    out: Dict[str, None] = {}
+    hrefs = []
     for m in re.finditer(r'href\s*=\s*["\']([^"\']+)["\']', body,
                          re.IGNORECASE):
         href = m.group(1)
@@ -531,13 +569,58 @@ def admin_link_candidates(page_body: str, page_url: str) -> list:
         if not any(start <= m.start() <= end
                    for start, end in hidden_spans):
             continue
-        url = urljoin(page_url, href)
-        if urlparse(url).netloc != urlparse(page_url).netloc:
-            continue
-        out.setdefault(url, None)
-        if len(out) >= 3:
-            break
-    return list(out)
+        if href not in hrefs:
+            hrefs.append(href)
+    page_parts = urlparse(page_url)
+    prefix = ""
+    segments = [s for s in page_parts.path.split("/") if s]
+    if len(segments) > 1:
+        prefix = "/" + segments[0]
+    out: Dict[str, None] = {}
+    # Context-prefixed resolutions first, raw resolutions second,
+    # so the bound cannot starve a later hidden collection.
+    for prefixed in (True, False):
+        for href in hrefs:
+            candidate = href
+            if prefixed:
+                if not prefix or not href.startswith("/") \
+                        or href.startswith(prefix + "/"):
+                    continue
+                candidate = prefix + href
+            url = urljoin(page_url, candidate)
+            if urlparse(url).netloc != page_parts.netloc:
+                continue
+            out.setdefault(url, None)
+    return list(out)[:6]
+
+
+_USER_COLLECTION_RE = re.compile(
+    r"/(?:users|user-management)(?:[-_/]|$)", re.IGNORECASE)
+
+
+def is_user_collection_url(url: str) -> bool:
+    """Hidden link points at a user-collection endpoint."""
+    from urllib.parse import urlparse
+
+    return bool(_USER_COLLECTION_RE.search(
+        urlparse(url or "").path or ""))
+
+
+def user_creation_admin(body: str, username: str):
+    """Admin flag echoed for a created user, or None.
+
+    Returns True/False only when the JSON body echoes the exact
+    canary username we submitted (proof the record is ours);
+    None when there is no such echo or no boolean admin field.
+    """
+    data = parse_json_body(body)
+    if not data:
+        return None
+    lowered = {str(k).lower(): v for k, v in data.items()}
+    if lowered.get("username") != username:
+        return None
+    admin = lowered.get("admin")
+    return admin if isinstance(admin, bool) else None
 
 
 def success_quote(body: str) -> str:
@@ -570,8 +653,12 @@ def admin_menu_names(page_body: str) -> list:
         if not _ADMIN_SEGMENT_RE.search(href):
             continue
         seg = href.rstrip("/").rsplit("/", 1)[-1]
-        seg = re.sub(r"[-_]+", " ", seg).strip()
-        for cand in (text, seg.title(), seg.lower()):
+        # Hyphenated collection variants (users-admin-fix) are
+        # endpoints, not menu labels: only their link text counts,
+        # else a derived "Users Admin Fix" displaces real items.
+        cands = (text,) if "-" in seg else \
+            (text, seg.title(), seg.lower())
+        for cand in cands:
             if cand and len(cand) <= 40 and \
                     cand.lower() not in {k.lower() for k in out}:
                 out.setdefault(cand, None)

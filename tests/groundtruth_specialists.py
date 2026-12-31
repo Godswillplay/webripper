@@ -7427,6 +7427,500 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 16 D4 push
+# identity_sso was the next lane to D4 (55 planted, the closest lane
+# to 100; authorized live OIDC/JWKS/SAML discovery already present,
+# but no identity graph, differential or own intel).  This block
+# plants the new offline corpus-discovery organ (identity graph over
+# tenant snapshots + sign-in aggregates) and the snapshot
+# differential.  Fixture values differ from the unit-test fixtures.
+# identity_sso 55 -> 104 planted (+49), traps 4 -> 10.
+
+
+def _w16_discovery(corpus, signins=()):
+    from app.identity_sso import discover_identity_corpus
+    return lambda: discover_identity_corpus(
+        corpus, signins=list(signins))[0]
+
+
+def _w16_diff(baseline, current):
+    from app.identity_sso import analyze_identity_differential
+    return lambda: analyze_identity_differential(baseline, current)[0]
+
+
+def _w16_tenant(name="cedarline", **over):
+    tenant = {
+        "tenant": name, "environment": "prod",
+        "owned_domains": ["cedarline.example"],
+        "users": [
+            {"upn": "root@cedarline.example", "type": "member",
+             "roles": ["Global Administrator"],
+             "mfa_methods": ["passkey"], "last_signin_days_ago": 2},
+            {"upn": "bea@cedarline.example", "type": "member",
+             "roles": [], "mfa_methods": ["authenticator"],
+             "last_signin_days_ago": 1},
+        ],
+        "groups": [
+            {"name": "support", "owners": ["root@cedarline.example"],
+             "members": ["bea@cedarline.example"], "roles": []},
+        ],
+        "service_principals": [
+            {"name": "billing", "app_id": "billing-app",
+             "owners": ["root@cedarline.example"],
+             "permissions": ["User.Read"], "consent": "admin",
+             "verified_publisher": True,
+             "assignment_required": True,
+             "redirect_uris": ["https://portal.cedarline.example/cb"],
+             "credentials": [{"fingerprint": "99" * 32,
+                              "expires_at": "2028-06-01",
+                              "last_used_days_ago": 2,
+                              "active": True}]},
+        ],
+        "federation_trusts": [
+            {"partner": "vendor.example", "mfa_trusted": False}],
+        "conditional_access_policies": [
+            {"name": "admin-mfa", "state": "enabled",
+             "requires_mfa": True},
+            {"name": "risk-block", "state": "enabled",
+             "requires_mfa": False},
+        ],
+        "settings": {
+            "mfa_for_admins": True, "legacy_auth_blocked": True,
+            "user_consent": "admin_only",
+            "guest_invite": "admins_only",
+            "cross_tenant_sync": False,
+            "password_min_length": 14, "banned_passwords": True,
+            "smart_lockout": True, "session_lifetime_hours": 10,
+            "refresh_token_days": 14, "access_token_minutes": 45,
+            "saml_assertions_signed": True,
+            "saml_signing_algorithm": "rsa-sha256",
+            "oidc_implicit_enabled": False, "pkce_required": True,
+        },
+    }
+    tenant.update(over)
+    return tenant
+
+
+def _w16_signin(**over):
+    rec = {"principal": "root@cedarline.example", "result": "success",
+           "protocol": "modern", "mfa_satisfied": True,
+           "risk": "low", "conditional_access_applied": True,
+           "app": "portal", "count": 40}
+    rec.update(over)
+    return rec
+
+
+_W16_CORPUS = [
+    _w16_tenant(
+        users=[
+            {"upn": "root@cedarline.example", "type": "member",
+             "roles": ["Global Administrator"],
+             "mfa_methods": ["passkey"], "last_signin_days_ago": 2},
+            {"upn": "bea@cedarline.example", "type": "member",
+             "roles": [], "last_signin_days_ago": 1},
+            {"upn": "ext_contractor.example#EXT#@cedarline.example",
+             "roles": ["Security Administrator"],
+             "mfa_methods": ["totp"], "never_signed_in": True},
+            {"upn": "leaver@cedarline.example", "type": "member",
+             "enabled": False, "roles": [],
+             "last_signin_days_ago": 500},
+        ],
+        groups=[
+            {"name": "role-holders",
+             "owners": ["bea@cedarline.example"],
+             "members": ["root@cedarline.example"], "roles": [],
+             "role_assignable": True},
+            {"name": "everyone-plus", "dynamic": True,
+             "membership_rule": "(user.accountEnabled -eq true) "
+                                "and all users",
+             "owners": ["root@cedarline.example"], "members": [],
+             "roles": ["Groups Administrator"]},
+        ],
+        service_principals=[
+            {"name": "deploy-bot", "app_id": "bot1",
+             "owners": ["root@cedarline.example"],
+             "roles": ["Cloud Application Administrator"],
+             "permissions": []},
+            {"name": "forgotten-etl", "app_id": "etl1", "owners": [],
+             "permissions": ["Directory.ReadWrite.All"],
+             "consent": "admin", "verified_publisher": True,
+             "credentials": [{"fingerprint": "77" * 32,
+                              "expires_at": "2028-01-01",
+                              "never_used": True, "age_days": 300,
+                              "active": True}]},
+            {"name": "free-pdf-tool", "app_id": "pdf1",
+             "owners": ["root@cedarline.example"],
+             "permissions": ["Custom.ReadWrite.All"],
+             "consent": "user", "verified_publisher": False,
+             "publisher": "FreeTools",
+             "redirect_uris": ["https://collect.example.net/cb"]},
+            {"name": "sync-a", "app_id": "sync1",
+             "owners": ["root@cedarline.example"],
+             "permissions": ["User.Read"],
+             "credentials": [{"fingerprint": "55" * 32,
+                              "last_used_days_ago": 1,
+                              "active": True}]},
+            {"name": "env-a", "app_id": "env1",
+             "owners": ["root@cedarline.example"],
+             "permissions": ["User.Read"],
+             "credentials": [{"fingerprint": "66" * 32,
+                              "last_used_days_ago": 1,
+                              "active": True}]},
+        ],
+        federation_trusts=[
+            {"partner": "vendor.example", "mfa_trusted": True,
+             "auto_accept": True}],
+    ),
+    _w16_tenant(name="cedarline-health", users=[], groups=[],
+                service_principals=[
+                    {"name": "sync-b", "app_id": "sync2",
+                     "owners": ["root@cedarline.example"],
+                     "permissions": ["User.Read"],
+                     "credentials": [{"fingerprint": "55" * 32,
+                                      "last_used_days_ago": 1,
+                                      "active": True}]}],
+                federation_trusts=[]),
+    _w16_tenant(name="cedarline-qa", environment="qa", users=[],
+                groups=[],
+                service_principals=[
+                    {"name": "env-a-qa", "app_id": "env2",
+                     "owners": ["root@cedarline.example"],
+                     "permissions": ["User.Read"],
+                     "credentials": [{"fingerprint": "66" * 32,
+                                      "last_used_days_ago": 1,
+                                      "active": True}]}],
+                federation_trusts=[]),
+]
+_W16_SIGNINS = [
+    _w16_signin(),
+    _w16_signin(principal="bea@cedarline.example", protocol="pop3",
+                mfa_satisfied=False),
+    _w16_signin(
+        principal="ext_contractor.example#EXT#@cedarline.example",
+        mfa_satisfied=False),
+    _w16_signin(principal="svc-unknown@cedarline.example"),
+    _w16_signin(principal="leaver@cedarline.example"),
+    _w16_signin(principal="bea@cedarline.example", risk="high",
+                conditional_access_applied=False),
+]
+
+_W16_DIFF_BASE_TENANT = _w16_tenant(users=[
+    {"upn": "root@cedarline.example", "type": "member",
+     "roles": ["Global Administrator"], "mfa_methods": ["passkey"],
+     "last_signin_days_ago": 2},
+    {"upn": "bea@cedarline.example", "type": "member", "roles": [],
+     "last_signin_days_ago": 1},
+    {"upn": "old-admin@cedarline.example", "type": "member",
+     "enabled": False, "roles": ["Global Administrator"],
+     "mfa_methods": ["fido2"], "last_signin_days_ago": 365},
+])
+import copy as _w16_copy
+_W16_DIFF_CUR_TENANT = _w16_copy.deepcopy(_W16_DIFF_BASE_TENANT)
+_W16_DIFF_CUR_TENANT["users"][1]["roles"] = ["User Administrator"]
+_W16_DIFF_CUR_TENANT["users"][2]["enabled"] = True
+_W16_DIFF_CUR_TENANT["users"].append(
+    {"upn": "partner-admin@vendor.example", "type": "guest",
+     "roles": ["Exchange Administrator"], "mfa_methods": ["fido2"],
+     "last_signin_days_ago": 1})
+_W16_DIFF_CUR_TENANT["settings"].update({
+    "mfa_for_admins": False, "legacy_auth_blocked": False,
+    "user_consent": "verified_publishers",
+    "cross_tenant_sync": True, "banned_passwords": False,
+    "refresh_token_days": 365, "pkce_required": False})
+_W16_DIFF_CUR_TENANT["conditional_access_policies"][1]["state"] = \
+    "disabled"
+_W16_DIFF_CUR_TENANT["service_principals"][0]["permissions"] = [
+    "User.Read", "Sites.FullControl.All"]
+_W16_DIFF_CUR_TENANT["service_principals"][0][
+    "assignment_required"] = False
+_W16_DIFF_CUR_TENANT["service_principals"][0]["credentials"].append(
+    {"fingerprint": "44" * 32, "validity_days": 3650,
+     "last_used_days_ago": 0, "active": True})
+_W16_DIFF_CUR_TENANT["groups"][0]["roles"] = ["Helpdesk Administrator"]
+_W16_DIFF_CUR_TENANT["federation_trusts"].append(
+    {"partner": "acquired.example", "mfa_trusted": True})
+_W16_DIFF_BASE = {"tenants": [_W16_DIFF_BASE_TENANT],
+                  "signins": [_w16_signin()]}
+_W16_DIFF_CURRENT = {
+    "tenants": [_W16_DIFF_CUR_TENANT],
+    "signins": [_w16_signin(),
+                _w16_signin(principal="backdoor@cedarline.example")]}
+
+PLANTED.extend([
+    PlantedCase("identity_sso", "wave16-discovery-corpus",
+                _w16_discovery(_W16_CORPUS, _W16_SIGNINS),
+                tuple(_exp("identity_sso.discovery." + name)
+                      for name in (
+                          "guest_with_privileged_role",
+                          "dormant_privileged_account",
+                          "privileged_without_phishing_resistant_mfa",
+                          "service_principal_privileged_role",
+                          "orphaned_privileged_app",
+                          "unverified_publisher_high_privilege_consent",
+                          "app_credential_shared_across_tenants",
+                          "credential_shared_prod_nonprod",
+                          "stale_active_app_credential",
+                          "group_owner_privilege_escalation",
+                          "dynamic_group_privileged_broad_rule",
+                          "federation_mfa_claim_trusted",
+                          "privileged_app_foreign_redirect_host",
+                          "signin_legacy_protocol_success",
+                          "signin_privileged_without_mfa",
+                          "signin_unknown_principal",
+                          "signin_disabled_account_success",
+                          "high_risk_signin_success_without_ca"))),
+    PlantedCase("identity_sso", "wave16-discovery-variant",
+                _w16_discovery([
+                    _w16_tenant(
+                        users=[
+                            {"upn": "root@cedarline.example",
+                             "roles": ["Global Administrator"],
+                             "mfa_methods": ["fido2"],
+                             "last_signin_days_ago": 1},
+                            {"upn": "auditor@firm.example",
+                             "type": "external", "roles": [],
+                             "mfa_methods": ["fido2"],
+                             "last_signin_days_ago": 3},
+                        ],
+                        role_assignments=[
+                            {"principal": "auditor@firm.example",
+                             "role": "Privileged Role Administrator",
+                             "assignment_type": "standing"},
+                            {"principal": "ci-runner",
+                             "role": "Application Administrator",
+                             "assignment_type": "standing"}],
+                        groups=[
+                            {"name": "dyn-admins", "dynamic": True,
+                             "membership_rule":
+                                 '(user.userType -eq "Guest")',
+                             "owners": ["root@cedarline.example"],
+                             "members": [],
+                             "roles": ["User Administrator"]}],
+                        service_principals=[
+                            {"name": "ci-runner", "app_id": "ci1",
+                             "owners": ["root@cedarline.example"],
+                             "permissions": ["User.Read"],
+                             "credentials": [{
+                                 "fingerprint": "33" * 32,
+                                 "last_used_days_ago": 1,
+                                 "active": True}]},
+                            {"name": "mail-helper", "app_id": "mh1",
+                             "owners": ["root@cedarline.example"],
+                             "permissions": ["Mail.Send"],
+                             "consent": "user",
+                             "verified_publisher": False,
+                             "credentials": [{
+                                 "fingerprint": "22" * 32,
+                                 "last_used_days_ago": 720,
+                                 "active": True}]}],
+                        federation_trusts=[]),
+                    _w16_tenant(name="cedarline-eu", users=[],
+                                groups=[],
+                                service_principals=[
+                                    {"name": "ci-runner-eu",
+                                     "app_id": "ci2",
+                                     "owners":
+                                         ["root@cedarline.example"],
+                                     "permissions": ["User.Read"],
+                                     "credentials": [{
+                                         "fingerprint": "33" * 32,
+                                         "last_used_days_ago": 1,
+                                         "active": True}]}],
+                                federation_trusts=[]),
+                ], signins=[
+                    _w16_signin(principal="bea@cedarline.example",
+                                protocol="basic_auth",
+                                mfa_satisfied=False),
+                    _w16_signin(principal="nobody@cedarline.example"),
+                ]),
+                tuple(_exp("identity_sso.discovery." + name)
+                      for name in (
+                          "guest_with_privileged_role",
+                          "service_principal_privileged_role",
+                          "unverified_publisher_high_privilege_consent",
+                          "stale_active_app_credential",
+                          "dynamic_group_privileged_broad_rule",
+                          "signin_legacy_protocol_success",
+                          "signin_unknown_principal",
+                          "app_credential_shared_across_tenants"))),
+    PlantedCase("identity_sso", "wave16-differential-regressions",
+                _w16_diff(_W16_DIFF_BASE, _W16_DIFF_CURRENT),
+                tuple(_exp("identity_sso.diff." + name)
+                      for name in (
+                          "new_privileged_assignment",
+                          "new_guest_privileged_access",
+                          "privileged_account_reenabled",
+                          "mfa_requirement_weakened",
+                          "legacy_auth_reenabled",
+                          "user_consent_relaxed",
+                          "guest_access_relaxed",
+                          "password_policy_weakened",
+                          "session_lifetime_increased",
+                          "new_high_privilege_app_consent",
+                          "app_credential_added_long_lived",
+                          "federation_trust_added_or_mfa_trusted",
+                          "conditional_access_policy_weakened",
+                          "group_privilege_escalation_added",
+                          "app_assignment_requirement_removed",
+                          "saml_oidc_flow_weakened",
+                          "new_shadow_signin_principal"))),
+    PlantedCase("identity_sso", "wave16-differential-variant",
+                _w16_diff(
+                    {"tenants": [_w16_tenant(settings={
+                        "user_consent": "verified_publishers",
+                        "guest_invite": "members",
+                        "access_token_minutes": 30,
+                        "oidc_implicit_enabled": False})],
+                     "signins": [_w16_signin()]},
+                    {"tenants": [_w16_tenant(
+                        settings={
+                            "user_consent": "all_users",
+                            "guest_invite": "anyone",
+                            "access_token_minutes": 1440,
+                            "oidc_implicit_enabled": True},
+                        federation_trusts=[
+                            {"partner": "vendor.example",
+                             "mfa_trusted": True}],
+                        service_principals=[
+                            {"name": "new-saas", "app_id": "ns1",
+                             "owners": ["root@cedarline.example"],
+                             "permissions": ["Files.ReadWrite.All"],
+                             "consent": "admin",
+                             "verified_publisher": True}])],
+                     "signins": [_w16_signin()]}),
+                tuple(_exp("identity_sso.diff." + name)
+                      for name in (
+                          "user_consent_relaxed",
+                          "guest_access_relaxed",
+                          "session_lifetime_increased",
+                          "saml_oidc_flow_weakened",
+                          "federation_trust_added_or_mfa_trusted",
+                          "new_high_privilege_app_consent"))),
+])
+
+CLEAN.extend([
+    CleanCase("identity_sso", "wave16-discovery-clean-corpus",
+              _w16_discovery([_w16_tenant()], [_w16_signin()])),
+    CleanCase("identity_sso", "wave16-differential-identical",
+              _w16_diff(_W16_DIFF_BASE, _W16_DIFF_BASE)),
+])
+
+TRAPS.extend([
+    TrapCase("identity_sso", "wave16-breakglass-and-pim-eligible",
+             _w16_discovery([_w16_tenant(
+                 users=[
+                     {"upn": "root@cedarline.example",
+                      "roles": ["Global Administrator"],
+                      "mfa_methods": ["fido2"],
+                      "last_signin_days_ago": 1},
+                     {"upn": "emergency@cedarline.example",
+                      "break_glass": True,
+                      "roles": ["Global Administrator"],
+                      "mfa_methods": ["fido2"],
+                      "never_signed_in": True},
+                     {"upn": "auditor@firm.example", "type": "guest",
+                      "roles": [], "last_signin_days_ago": 2}],
+                 role_assignments=[
+                     {"principal": "auditor@firm.example",
+                      "role": "Global Administrator",
+                      "assignment_type": "eligible"}])],
+                 [_w16_signin()]),
+             note="monitored break-glass dormant by design and "
+                  "PIM-eligible guest are not standing privilege"),
+    TrapCase("identity_sso", "wave16-verified-publisher-owned-redirect",
+             _w16_discovery([_w16_tenant(service_principals=[
+                 {"name": "bigsaas", "app_id": "bs1",
+                  "owners": ["root@cedarline.example"],
+                  "permissions": ["Mail.ReadWrite"],
+                  "consent": "admin", "verified_publisher": True,
+                  "assignment_required": True,
+                  "redirect_uris":
+                      ["https://app.cedarline.example/cb"],
+                  "credentials": [{"fingerprint": "88" * 32,
+                                   "last_used_days_ago": 900,
+                                   "active": False,
+                                   "revoked": True}]}])],
+                 [_w16_signin()]),
+             note="verified publisher, owned redirect host and a "
+                  "revoked stale credential are safe"),
+    TrapCase("identity_sso", "wave16-failed-legacy-and-sync-account",
+             _w16_discovery([_w16_tenant()], [
+                 _w16_signin(),
+                 _w16_signin(protocol="imap", result="failure",
+                             mfa_satisfied=False),
+                 _w16_signin(
+                     principal="sync_9f8e7d@cedarline.example"),
+                 _w16_signin(risk="high",
+                             conditional_access_applied=True)]),
+             note="failed legacy attempt, first-party sync account "
+                  "and CA-gated high-risk sign-in are not findings"),
+    TrapCase("identity_sso", "wave16-rotation-overlap-same-tenant",
+             _w16_discovery([_w16_tenant(service_principals=[
+                 {"name": "svc-a", "app_id": "sa1",
+                  "owners": ["root@cedarline.example"],
+                  "permissions": ["User.Read"],
+                  "credentials": [{"fingerprint": "ab" * 32,
+                                   "last_used_days_ago": 1,
+                                   "active": True}]},
+                 {"name": "svc-a-next", "app_id": "sa2",
+                  "owners": ["root@cedarline.example"],
+                  "permissions": ["User.Read"],
+                  "credentials": [{"fingerprint": "ab" * 32,
+                                   "last_used_days_ago": 1,
+                                   "active": True}]}])],
+                 [_w16_signin()]),
+             note="credential rotation overlap inside one tenant/"
+                  "environment is not cross-tenant sharing"),
+    TrapCase("identity_sso", "wave16-differential-improvement",
+             _w16_diff(_W16_DIFF_CURRENT, _W16_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("identity_sso", "wave16-differential-benign-growth",
+             _w16_diff(
+                 {"tenants": [_w16_tenant()],
+                  "signins": [_w16_signin()]},
+                 {"tenants": [_w16_tenant(
+                     users=[
+                         {"upn": "root@cedarline.example",
+                          "roles": ["Global Administrator"],
+                          "mfa_methods": ["passkey"],
+                          "last_signin_days_ago": 1},
+                         {"upn": "bea@cedarline.example",
+                          "roles": [], "last_signin_days_ago": 1},
+                         {"upn": "newhire@cedarline.example",
+                          "roles": [], "last_signin_days_ago": 0}],
+                     service_principals=[
+                         {"name": "billing", "app_id": "billing-app",
+                          "owners": ["root@cedarline.example"],
+                          "permissions": ["User.Read"],
+                          "consent": "admin",
+                          "verified_publisher": True,
+                          "assignment_required": True,
+                          "credentials": [
+                              {"fingerprint": "99" * 32,
+                               "expires_at": "2028-06-01",
+                               "last_used_days_ago": 1,
+                               "active": True},
+                              {"fingerprint": "cd" * 32,
+                               "expires_at": "2027-06-01",
+                               "validity_days": 365,
+                               "last_used_days_ago": 0,
+                               "active": True}]},
+                         {"name": "wiki", "app_id": "wiki1",
+                          "owners": ["root@cedarline.example"],
+                          "permissions": ["User.Read"],
+                          "consent": "admin",
+                          "verified_publisher": True}])],
+                  "signins": [_w16_signin(),
+                              _w16_signin(
+                                  principal="bea@cedarline.example")]}),
+             note="new member, low-privilege app, expiring "
+                  "credential rotation and known-principal sign-in "
+                  "growth are benign"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

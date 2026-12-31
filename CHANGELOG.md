@@ -91,6 +91,20 @@ All notable changes to WebRipper are recorded here. The version below is
   HTML upload accepted but not retrievable there (LIKELY, not
   VERIFIED); no DoS-class probes (XXE/NoSQL/upload-size challenges
   beyond the bounded 200KB probe are not attempted).
+- Wave 16 (2026-12-31): Fifth D4 lane: identity_sso GT 55 -> 104
+  (offline corpus discovery over tenant snapshots + sign-in
+  aggregates in app/identity_diff.py -- identity graph: guest/
+  dormant/weak-MFA privileged accounts, service principals holding
+  directory roles, orphaned/unverified-publisher high-privilege
+  apps, credentials shared across tenants or prod/non-prod, stale
+  app credentials, group-owner/dynamic-group escalation paths,
+  federation MFA-claim trust, foreign redirect hosts, legacy/
+  privileged-without-MFA/unknown/disabled/high-risk successful
+  sign-ins -- privileged-role/high-privilege-scope/weak-auth intel,
+  snapshot differential; discovery corpus-seeded offline, sign-in
+  aggregates are provided data and never VERIFIED).
+  Catalog 1689 -> 1724, GT 1158 -> 1207/1207, 0 clean/trap FP.
+
 - Wave 15 (2026-12-31): Fourth D4 lane: api_security GT 50 -> 104
   (offline corpus discovery over service-contract snapshots +
   gateway-traffic aggregates, managed-gateway/deprecated-auth

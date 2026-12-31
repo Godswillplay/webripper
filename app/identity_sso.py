@@ -45,7 +45,7 @@ EVIDENCE_CHARS = 400
 TIER = "observed"
 CATEGORY = "identity_sso"
 AREAS = ("saml", "oidc", "mfa", "ca", "federation", "scim", "roles",
-         "consent", "password")
+         "consent", "password", "discovery", "differential")
 
 # check_id -> (area, severity, cwe, title, remediation)
 _CATALOG: Dict[str, Tuple[str, Severity, str, str, str]] = {}
@@ -1175,11 +1175,15 @@ class IdentitySsoAnalysis:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "summary": self.summary, "sources": list(self.sources),
             "errors": list(self.errors),
+            "discovery": self.discovery,
+            "differential": self.differential,
             "findings": [
                 {"severity": f.severity.value, "category": f.category,
                  "title": f.title, "description": f.description,
@@ -1198,7 +1202,9 @@ class IdentitySsoAnalysis:
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
-                      "errors": list(self.errors)})
+                      "errors": list(self.errors),
+                      "discovery": self.discovery,
+                      "differential": self.differential})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
@@ -1207,7 +1213,10 @@ _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
 
 def _finalize(findings: List[Finding], sources: List[str],
               errors: List[str], areas: Set[str],
-              lines: int) -> IdentitySsoAnalysis:
+              lines: int,
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None,
+              ) -> IdentitySsoAnalysis:
     seen = set()
     unique: List[Finding] = []
     for f in findings:
@@ -1235,20 +1244,104 @@ def _finalize(findings: List[Finding], sources: List[str],
         "catalog_checks": len(_CATALOG),
     }
     return IdentitySsoAnalysis(findings=unique, summary=summary,
-                               errors=errors, sources=sources)
+                               errors=errors, sources=sources,
+                               discovery=discovery or {},
+                               differential=differential or {})
+
+
+_CORPUS_KEYS = ("identity_corpus", "tenant_corpus", "tenants",
+                "corpus")
+_SIGNIN_KEYS = ("signins", "signin_aggregates", "sign_in_logs",
+                "sign_in_aggregates")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+
+
+def discover_identity_corpus(corpus, *, signins=()):
+    """Corpus discovery over tenant snapshots + sign-ins
+    (app.identity_diff, corpus-seeded offline, nothing probed)."""
+    from .identity_diff import discover_identity_corpus as _discover
+    return _discover(corpus, signins=signins)
+
+
+def analyze_identity_differential(baseline, current):
+    """Snapshot differential between two identity corpora
+    (app.identity_diff)."""
+    from .identity_diff import analyze_identity_differential as _diff
+    return _diff(baseline, current)
 
 
 def analyze_identity_sso(data: Any, source: str = "") -> IdentitySsoAnalysis:
     """Analyse one provided IdP export / metadata / discovery document.
 
     Accepts a dict/list config, a JSON string, SAML metadata XML text,
-    YAML-ish config text, or an OIDC discovery JSON document.
+    YAML-ish config text, or an OIDC discovery JSON document.  A dict
+    may also carry ``identity_corpus``/``tenants`` (tenant snapshots)
+    plus ``signins`` aggregates for Wave 16 corpus discovery, and
+    ``baseline_snapshot`` + ``current_snapshot`` for the snapshot
+    differential; those keys are analysed by app.identity_diff and
+    excluded from the line-level export analysis.
     """
     src = source or "provided"
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    extra_areas: Set[str] = set()
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = parsed
+    if isinstance(data, dict) and any(
+            k in data for k in _CORPUS_KEYS + _SIGNIN_KEYS
+            + _BASELINE_KEYS + _CURRENT_KEYS):
+        bundle = dict(data)
+        corpus = None
+        for key in _CORPUS_KEYS:
+            if bundle.get(key):
+                corpus = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        signins = []
+        for key in _SIGNIN_KEYS:
+            if bundle.get(key):
+                signins = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        baseline = current = None
+        for key in _BASELINE_KEYS:
+            if bundle.get(key) is not None:
+                baseline = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        for key in _CURRENT_KEYS:
+            if bundle.get(key) is not None:
+                current = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        if corpus is not None or signins:
+            extra_areas.add("discovery")
+            found, discovery = discover_identity_corpus(
+                corpus if corpus is not None else [],
+                signins=signins if isinstance(signins, list)
+                else [signins])
+            extra_findings.extend(found)
+        if baseline is not None and current is not None:
+            extra_areas.add("differential")
+            found, differential = analyze_identity_differential(
+                baseline, current)
+            extra_findings.extend(found)
+        data = bundle
     lines, errors = _to_lines(data, src)
     analyzer = _Analyzer(lines)
     findings = analyzer.run() if lines else []
-    return _finalize(findings, [src], errors, analyzer.areas, len(lines))
+    findings.extend(extra_findings)
+    return _finalize(findings, [src], errors,
+                     analyzer.areas | extra_areas, len(lines),
+                     discovery=discovery, differential=differential)
 
 
 def analyze_identity_sso_paths(paths: Sequence[str]) -> IdentitySsoAnalysis:
@@ -1292,6 +1385,17 @@ def analyze_identity_sso_paths(paths: Sequence[str]) -> IdentitySsoAnalysis:
             errors.append(f"{name}: {exc.strerror or exc}")
             continue
         sources.append(name)
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            sub = analyze_identity_sso(parsed, source=name)
+            findings.extend(sub.findings)
+            areas.update(sub.summary.get("areas_present") or [])
+            errors.extend(sub.errors)
+            continue
         lines, file_errors = _to_lines(text, name)
         errors.extend(file_errors)
         total_lines += len(lines)

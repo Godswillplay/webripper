@@ -260,9 +260,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="identity_sso", title="Identity / SSO (IdP, SAML, OIDC, SCIM, MFA)",
         module="app.identity_sso", entry_point="IdentitySsoScanner",
         input_kind="IdP export (Entra/Okta/Google/Keycloak/Auth0), SAML "
-                   "metadata XML, OIDC discovery or SCIM config file/directory, "
-                   "or live IdP issuer/base URL for OIDC/SAML metadata "
-                   "discovery (authorized, dry-run default)",
+                   "metadata XML, OIDC discovery or SCIM config, "
+                   "tenant-snapshot corpus + sign-in aggregates for "
+                   "offline corpus discovery/differential "
+                   "(app.identity_diff, corpus-seeded, no directory "
+                   "crawl), file/directory, or live IdP issuer/base "
+                   "URL for OIDC/SAML metadata discovery (authorized, "
+                   "dry-run default)",
         cli_flags=("--identity-sso", "--sso", "--live-identity-sso-target"),
         settings_fields=("identity_sso_paths", "live_identity_sso_targets"),
         report_field="identity_sso", scanner_names=("identity_sso",),

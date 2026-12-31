@@ -36,6 +36,26 @@ All notable changes to WebRipper are recorded here. The version below is
   unchanged 1689 (delete
   check ids already catalogued); GT 1158 -> 1160/1160 planted,
   0 clean/trap FP. Rails unchanged.
+- Wave 16 webgoat-live (2026-12-31): Wave15's eight assignment-oracle
+  classes measured live on WebGoat 2023.8 (fresh DB per run, Java 21,
+  heap capped): baseline converted 0/8 (18 VERIFIED / 15 lesson, same
+  as Wave13). Form-shape delivery fixes: orphan catalog pages (all
+  forms fieldless, e.g. XXE) now get group probes; XXE external-entity
+  proof is oracle flip + benign/nonexistent-file controls (live
+  endpoints never echo file content) and accepts xxe/xml/comment
+  action shapes; CSRF two-step flag flow (foreign-origin trigger
+  returns flag, confirm-flag form accepts it, garbage control);
+  missing-function hidden-menu form answered from admin links in the
+  page; assignment budget fair-share (5/target+100, was flat 700
+  starving late groups). Live after: 22 VERIFIED / 19 lesson
+  (+XXE simple, +XXE content-type, +CSRF confirm-flag, +hidden-menu).
+  Not converted, live-probed: SSRF (loopback fetch rejected, lesson
+  flip is a relative-resource swap), auth-bypass (parameter removal
+  does not flip in 2023.8), deserialization (page token is a plain
+  String; flip needs a gadget class), traversal (upload/zip-slip
+  shapes, query traversal WAF-blocked), privilege (no such form).
+  Catalog unchanged at 1689 (no new check definitions).
+
 - Wave 15 (2026-12-31): Fourth D4 lane: api_security GT 50 -> 104
   (offline corpus discovery over service-contract snapshots +
   gateway-traffic aggregates, managed-gateway/deprecated-auth

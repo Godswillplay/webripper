@@ -615,7 +615,7 @@ SEED_CHECKS = (
     ('physical-weak-password-length', 'physical', 'Minimum password length below 8', 'LOW', '', ''),
     ('physical-wiegand-26bit', 'physical', 'Wiegand 26-bit reader format', 'HIGH', '', ''),
     ('physical-wiegand-unencrypted', 'physical', 'Wiegand reader interface', 'MEDIUM', '', ''),
-    # privacy: 96 checks
+    # privacy: 97 checks
     ('privacy-ad-id-collection', 'privacy', 'Advertising ID collection enabled', 'MEDIUM', '', ''),
     ('privacy-anonymisation-ineffective', 'privacy', 'Dataset claimed anonymised is re-identifiable', 'HIGH', '', ''),
     ('privacy-backup-retention-indefinite', 'privacy', 'Backups retained indefinitely', 'MEDIUM', '', ''),
@@ -703,6 +703,7 @@ SEED_CHECKS = (
     ('privacy-sensitive-inference', 'privacy', 'Privacy sensitive inference', '', '', ''),
     ('privacy-session-replay', 'privacy', 'Session replay / keystroke capture', 'HIGH', '', ''),
     ('privacy-soft-delete-never-purged', 'privacy', 'Soft-delete only / deleted data never purged', 'MEDIUM', '', ''),
+    ('privacy-source-tree-input', 'privacy', 'Privacy input looks like a source tree, not a data surface', 'INFO', '', ''),
     ('privacy-tcf-consent-stale', 'privacy', 'TCF consent string older than 13 months', 'MEDIUM', '', ''),
     ('privacy-tcf-string-invalid', 'privacy', 'Malformed TCF consent string', 'MEDIUM', '', ''),
     ('privacy-third-party-cookie', 'privacy', 'Privacy third party cookie', 'MEDIUM', '', ''),

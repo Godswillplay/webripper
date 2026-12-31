@@ -1130,7 +1130,11 @@ def _cookie_lines(lines: List[Line]) -> List[Finding]:
                 "The provided data indicates device/browser "
                 "fingerprinting, a tracking technique that consent "
                 "and cookie controls do not reach.")
-        if re.search(r"(?i)session[_ ]?replay|record(?:ing)?\s+(?:all\s+)?"
+        # (?<![-\w]) keeps authz "two-session replay" /
+        # "two_session_replay_requests" from matching the tracking
+        # technique (dogfood rerun FP class).
+        if re.search(r"(?i)(?<![-\w])session[_ ]?replay|"
+                     r"record(?:ing)?\s+(?:all\s+)?"
                      r"(?:keystrokes|form\s+input|user\s+sessions)|"
                      r"keystroke[_ ]?(?:logging|capture)|"
                      r"capture[_ ]?form[_ ]?data\s+before\s+submit", line) \
@@ -2999,6 +3003,7 @@ def analyze_privacy_paths(paths: Sequence[str],
     errors: List[str] = []
     excluded_fixture_dirs: List[str] = []
     skipped_binary = 0
+    explicit_files = 0
     for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
         if os.path.isdir(path):
@@ -3035,8 +3040,89 @@ def analyze_privacy_paths(paths: Sequence[str],
                     f"{path}: binary/bytecode file skipped")
             elif len(files) < MAX_FILES:
                 files.append((path, path))
+                explicit_files += 1
         else:
             errors.append(f"{path}: not found")
+    # Source-tree gate (dogfood rerun): a directory that is plainly a
+    # codebase -- executable source is a large share and no dataset /
+    # page / consent-export surface is present -- is the wrong input
+    # for this lane. Headlining detector-string self-reference and
+    # absence findings ("no privacy policy") at HIGH/MEDIUM made the
+    # lane unusable on repos (57 FPs on WebRipper itself). Report one
+    # INFO no-suitable-input finding instead, like the cicd lane's
+    # no-pipeline result. Explicitly named files always analyse, and
+    # any real data surface (html/csv/har/consent-cookie export)
+    # disables the gate.
+    if files and not explicit_files:
+        exec_exts = {".py", ".pyw", ".js", ".jsx", ".ts", ".tsx",
+                     ".mjs", ".cjs", ".go", ".java", ".kt", ".php",
+                     ".rb", ".rs", ".c", ".h", ".cpp", ".cs", ".swift",
+                     ".scala", ".pl", ".bat", ".sh"}
+        code_files = sum(
+            1 for _full, disp in files
+            if os.path.splitext(disp.lower())[1] in exec_exts)
+        data_surface = any(
+            os.path.splitext(disp.lower())[1] in {
+                ".html", ".htm", ".csv", ".tsv", ".har"}
+            or re.search(r"(?i)cookie|consent|privacy[-_]?policy|"
+                         r"dsar|data[-_]?export",
+                         os.path.basename(disp))
+            for _full, disp in files)
+        # A stray bundled data file inside a large codebase (e.g. an
+        # intel CSV under app/.../data/) does not make the tree a
+        # dataset surface; a small export folder with a script or
+        # two alongside its CSV still analyses.
+        if ((code_files >= 2 and not data_surface
+                and code_files / len(files) >= 0.25)
+                or (code_files >= 20
+                    and code_files / len(files) >= 0.5)):
+            finding = _finding(
+                Severity.INFO, "rights", "privacy-source-tree-input",
+                "Privacy input looks like a source tree, not a data "
+                "surface",
+                f"The provided directory holds {code_files} source "
+                f"files out of {len(files)} walked and no dataset, "
+                "saved page, cookie/consent export or privacy-policy "
+                "surface. Privacy findings on code/docs would be "
+                "detector-string self-reference and absence noise, "
+                "so none are headlined. Point --privacy at datasets, "
+                "saved pages, cookie/consent exports or policy text, "
+                "or name individual files explicitly.",
+                evidence=f"code_files={code_files} "
+                         f"files_walked={len(files)}",
+                confidence="LIKELY",
+                source=files[0][1], line_no=0)
+            result = PrivacyResult(
+                findings=[finding],
+                summary={
+                    "lines": 0, "findings": 1,
+                    "by_severity": {"INFO": 1},
+                    "by_kind": {"privacy-source-tree-input": 1},
+                    "by_area": {"rights": 1},
+                    "areas_present": [], "tier": TIER,
+                    "files": len(files),
+                    "code_files": code_files,
+                    "source_tree_input": True,
+                    "include_test_fixtures": bool(
+                        include_test_fixtures),
+                    "excluded_test_fixture_dirs": sorted(
+                        set(excluded_fixture_dirs)),
+                    "skipped_binary_files": skipped_binary,
+                    "self_reference_lines_suppressed": 0,
+                    "headline_findings": 1,
+                    "headline_by_severity": {"INFO": 1},
+                    "fixture_findings": 0,
+                    "truncated": len(files) >= MAX_FILES,
+                    "input_warning": (
+                        "input looks like a source tree, not a "
+                        "dataset/page/policy export; no privacy "
+                        "findings headlined -- point --privacy at "
+                        "datasets, saved pages, cookie/consent "
+                        "exports or policy text"),
+                },
+                errors=errors,
+                sources=[disp for _full, disp in files])
+            return result
     lines: List[Line] = []
     sources: List[str] = []
     json_docs: List[Tuple[str, str]] = []

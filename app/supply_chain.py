@@ -3804,6 +3804,29 @@ def analyse_supply_chain_files(
         seen_wave3.add(sig)
         result.issues.append(_wave3_issue(finding))
     result.registries = sorted(registries)
+    # The same unpinned spec declared in several manifests
+    # (requirements.txt + pyproject.toml + setup.py) is one issue,
+    # not one per file (dogfood rerun: 14 of 30 unpinned findings
+    # were cross-manifest duplicates). Keep the first location and
+    # record the rest; a different spec for the same package stays
+    # a separate issue.
+    deduped_issues: List[SupplyChainIssue] = []
+    unpinned_by_spec: Dict[Tuple[str, str, str], SupplyChainIssue] = {}
+    for issue in result.issues:
+        if issue.kind == "requirements-unpinned" and issue.package:
+            key = (issue.ecosystem, issue.package,
+                   re.sub(r"\s+", "", issue.evidence).lower())
+            kept = unpinned_by_spec.get(key)
+            if kept is not None:
+                also = kept.metadata.setdefault(
+                    "also_declared_in", [])
+                loc = f"{issue.file_path}:{issue.line_number}"
+                if loc not in also:
+                    also.append(loc)
+                continue
+            unpinned_by_spec[key] = issue
+        deduped_issues.append(issue)
+    result.issues = deduped_issues
     for issue in result.issues:
         if is_fixture_path(issue.file_path):
             issue.metadata["fixture"] = True

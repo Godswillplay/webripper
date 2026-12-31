@@ -289,3 +289,137 @@ def test_cli_intel_verify(tmp_path, capsys):
     assert payload["ok"] is True
     bad = tmp_path / "bad.db"; bad.write_bytes(b"junk" * 100)
     assert run_cli(["intel", "verify", "--db", str(bad)]) == 1
+
+
+# --- wave14: KEV snapshot sync / snapshot pruning ---------------------------
+
+def _kev_catalog(n, start=3000, date_added="2026-12-30"):
+    return [{
+        "cveID": f"CVE-2024-{start + i}", "vendorProject": "Acme",
+        "product": "Widget", "vulnerabilityName": f"Widget flaw {i}",
+        "dateAdded": date_added, "dueDate": "2027-01-20",
+        "knownRansomwareCampaignUse": "Unknown",
+        "shortDescription": "flaw", "requiredAction": "patch",
+        "cwes": ["CWE-79"],
+    } for i in range(n)]
+
+
+def test_update_syncs_kev_json_snapshot_with_db(tmp_path):
+    db = tmp_path / "intel.db"
+    catalog = {
+        "title": "CISA Catalog of Known Exploited Vulnerabilities",
+        "catalogVersion": "2026.12.30",
+        "dateReleased": "2026-12-30T17:00:00.000Z",
+        "count": 999,  # wrong on purpose: writer reconciles to list length
+        "vulnerabilities": KEV_ROWS,
+    }
+    res = update_intel(db_path=db, offline=False,
+                       custom_fetcher=lambda url: catalog,
+                       sources=["cisa_kev"])
+    snap = res["sources"]["cisa_kev"]["snapshot"]
+    assert snap["status"] == "written" and snap["count"] == 2
+    snapshot = tmp_path / "data" / "cisa_kev.json"
+    payload = json.loads(snapshot.read_text(encoding="utf-8"))
+    assert payload["catalogVersion"] == "2026.12.30"
+    assert payload["dateReleased"] == "2026-12-30T17:00:00.000Z"
+    assert payload["count"] == len(payload["vulnerabilities"]) == 2
+    assert not (tmp_path / "data" / "cisa_kev.json.tmp").exists()
+    fresh = check_intel_freshness(db_path=db, kev_json_path=snapshot, now=NOW)
+    assert fresh["kev_json_count"] == fresh["kev_db_count"] == 2
+    assert fresh["kev_json_drift"] is False
+    assert verify_intel_db(db_path=db, now=NOW)["issues"] == []
+
+
+def test_verify_warns_and_freshness_labels_db_when_snapshot_drifts(tmp_path):
+    db = make_db(tmp_path)  # 2 KEV rows, stamped fresh
+    data_dir = tmp_path / "data"; data_dir.mkdir()
+    snapshot = data_dir / "cisa_kev.json"
+    snapshot.write_text(json.dumps({
+        "catalogVersion": "2026.11.20",
+        "dateReleased": "2026-11-20T17:48:39.1516Z",
+        "count": 1, "vulnerabilities": KEV_ROWS[:1],
+    }), encoding="utf-8")
+    res = verify_intel_db(db_path=db, now=NOW)
+    assert res["ok"] is True  # drift is a warning, not corruption
+    assert any(i["check"] == "kev_json_drift" and i["severity"] == "warning"
+               for i in res["issues"])
+    # Stale warning must label the DB's newest KEV row, not the lagging
+    # snapshot catalog version.
+    fresh = check_intel_freshness(
+        db_path=db, kev_json_path=snapshot, max_age_days=14,
+        now=NOW + timedelta(days=60))
+    assert fresh["kev_json_drift"] is True
+    assert "2026-12-10" in (fresh["warning"] or "")
+    assert "2026.11.20" not in (fresh["warning"] or "")
+
+
+def test_full_kev_catalog_prunes_removed_entries_small_delta_does_not(tmp_path):
+    db = tmp_path / "intel.db"
+    conn = sqlite3.connect(str(db)); ensure_intel_schema(conn)
+    ingest_cisa_kev_delta(conn, KEV_ROWS + _kev_catalog(120))
+    conn.commit(); conn.close()
+    # Full snapshot (>=100) without KEV_ROWS: removed entries + FTS go.
+    catalog = {"catalogVersion": "2026.12.30",
+               "dateReleased": "2026-12-30T17:00:00.000Z",
+               "count": 120, "vulnerabilities": _kev_catalog(120)}
+    res = update_intel(db_path=db, offline=False,
+                       custom_fetcher=lambda url: catalog,
+                       sources=["cisa_kev"])
+    assert res["sources"]["cisa_kev"]["removed_stale"] == 2
+    assert res["table_counts"]["cisa_kev"] == 120
+    conn = sqlite3.connect(str(db))
+    assert conn.execute(
+        "SELECT COUNT(*) FROM intel_fts WHERE source='cisa_kev'"
+    ).fetchone()[0] == 120
+    conn.close()
+    # Small delta payload never prunes the rest of the catalog.
+    res = update_intel(db_path=db, offline=False,
+                       custom_fetcher=lambda url: {"vulnerabilities": KEV_ROWS},
+                       sources=["cisa_kev"])
+    assert res["sources"]["cisa_kev"]["removed_stale"] == 0
+    assert res["table_counts"]["cisa_kev"] == 122
+
+
+def test_full_epss_feed_prunes_older_dated_scores_small_delta_does_not(tmp_path):
+    db = tmp_path / "intel.db"
+    conn = sqlite3.connect(str(db)); ensure_intel_schema(conn)
+    ingest_epss_delta(conn, EPSS_ROWS)  # dated 2026-12-29
+    conn.commit(); conn.close()
+    feed = [{"cve": f"CVE-2024-{2000 + i}", "epss": 0.01,
+             "percentile": 0.5, "date": "2026-12-30"} for i in range(120)]
+    res = update_intel(db_path=db, offline=False,
+                       custom_fetcher=lambda url: {"data": feed},
+                       sources=["epss"])
+    assert res["sources"]["epss"]["pruned_stale"] == 2
+    assert res["table_counts"]["epss_scores"] == 120
+    # Small newer delta must not wipe the snapshot.
+    res = update_intel(
+        db_path=db, offline=False,
+        custom_fetcher=lambda url: {"data": [
+            {"cve": "CVE-2024-1111", "epss": 0.9, "percentile": 0.99,
+             "date": "2026-12-31"}]},
+        sources=["epss"])
+    assert res["sources"]["epss"]["pruned_stale"] == 0
+    assert res["table_counts"]["epss_scores"] == 121
+
+
+def test_bundled_kev_snapshot_in_sync_with_bundled_db():
+    # Guards the header-lag regression: bundled JSON must describe the
+    # same catalog the bundled DB was refreshed from.
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent / "app" / "intelligence"
+    payload = json.loads((root / "data" / "cisa_kev.json").read_text(
+        encoding="utf-8"))
+    conn = sqlite3.connect(f"file:{root / 'intel.db'}?mode=ro", uri=True)
+    try:
+        db_count, db_latest = conn.execute(
+            "SELECT COUNT(*), MAX(date_added) FROM cisa_kev").fetchone()
+        epss_dates = [r[0] for r in conn.execute(
+            "SELECT DISTINCT score_date FROM epss_scores")]
+    finally:
+        conn.close()
+    assert payload["count"] == len(payload["vulnerabilities"]) == db_count
+    assert payload["dateReleased"][:10] >= db_latest
+    assert {v["cveID"] for v in payload["vulnerabilities"]}  # non-empty
+    # EPSS is a single-date snapshot, not an accumulation of stale rows.
+    assert len(epss_dates) == 1

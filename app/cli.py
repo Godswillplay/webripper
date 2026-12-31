@@ -1299,6 +1299,27 @@ def _run_intel_update() -> dict:
     return fn()
 
 
+def _print_intel_update_summary(res: dict) -> None:
+    """Report per-source update outcome (fallback sources stay visible)."""
+    print(_green(f"[*] Intel DB updated successfully (Version {res.get('version', '')})."))
+    for name, report in (res.get("sources") or {}).items():
+        line = (f"    {name}: {report.get('status')} "
+                f"({report.get('records_processed', 0):,} records)")
+        if report.get("error"):
+            line += f" — {report['error']}"
+        snapshot = report.get("snapshot") or {}
+        if snapshot.get("status") == "written":
+            line += (f"; cisa_kev.json snapshot synced "
+                     f"({snapshot.get('count', 0):,} entries, "
+                     f"catalog {snapshot.get('catalog_version') or '?'})")
+        elif snapshot.get("status") == "write_failed":
+            line += f"; cisa_kev.json snapshot write failed — {snapshot.get('error')}"
+        print(line)
+    counts = res.get("table_counts") or {}
+    if counts:
+        print("    " + ", ".join(f"{tbl}: {count:,}" for tbl, count in counts.items()))
+
+
 def _resolve_feedback_db_path(feedback_profile: str = "") -> Optional[str]:
     """Delegate feedback profile DB path resolution to worker helper."""
     from .worker import _resolve_feedback_db_path as _worker_resolve_fb
@@ -1317,7 +1338,7 @@ def _handle_intel_subcommand(subargs: List[str]) -> int:
             from .intelligence.updater import main_update_cli
             return main_update_cli(subargs[1:])
         res = _run_intel_update()
-        print(_green(f"[*] Intel DB updated successfully (Version {res.get('version', '')})."))
+        _print_intel_update_summary(res)
         return 0
     if subcmd == "feedback-stats":
         fp = ReconArgumentParser(
@@ -1870,7 +1891,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
 
     if getattr(opts, "intel_update", False):
         res = _run_intel_update()
-        print(_green(f"[*] Intel DB updated successfully (Version {res.get('version', '')})."))
+        _print_intel_update_summary(res)
         return 0
 
     if getattr(opts, "feedback_stats", False):

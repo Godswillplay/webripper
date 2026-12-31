@@ -43,8 +43,10 @@ URLS = [
 
 
 def test_iter_discovered_default_still_drops_templates():
+    # Brace templates dropped by default; colon templates pass
+    # through as they did pre-Wave21 (cold_proof probes :id routes).
     got = [e["url"] for e in iter_discovered(_recon(URLS), BASE)]
-    assert got == [f"{BASE}/api/Products"]
+    assert got == [f"{BASE}/cart/items/:itemId", f"{BASE}/api/Products"]
 
 
 def test_iter_discovered_optin_keeps_only_cart_templates():

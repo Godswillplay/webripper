@@ -150,8 +150,12 @@ def iter_discovered(recon: Any, target_url: str = "",
             if not cand or "${" in cand:
                 continue
             templated = bool(template_params(cand))
-            if templated and not (include_templated_cart
-                                  and is_templated_cart_path(cand)):
+            # Brace templates were always dropped (consumers cannot
+            # instantiate them); colon templates (:id) historically
+            # pass through and consumers such as cold_proof probe
+            # them, so only brace templates need the cart opt-in.
+            if "{" in cand and not (include_templated_cart
+                                    and is_templated_cart_path(cand)):
                 continue
             if is_destructive_path(cand):
                 continue  # never hand DB-init/reset routes to probers

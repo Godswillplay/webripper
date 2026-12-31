@@ -326,6 +326,33 @@ def _canonical_header_cookie_issue(f: Any) -> Optional[str]:
             "example / documentation credential"):
         return "example_documentation_credential"
 
+    # Passive form observations repeat per form/page: the same
+    # missing-CSRF / login-over-HTTP / autocomplete note on every
+    # form of one origin is one systemic finding with affected
+    # locations, not N POSSIBLE findings. VERIFIED/proof findings
+    # never collapse into (or absorb) these.
+    conf = str(getattr(f, "confidence", "") or "").strip().upper()
+    # VERIFIED never collapses; proof-attached LIKELY (e.g. rate
+    # limit absence) still collapses -- per-instance proof is kept
+    # in per_url_details.
+    if conf != "VERIFIED":
+        if cat == "forms":
+            if "missing csrf" in title or "no anti-csrf" in title \
+                    or "csrf token" in title and "missing" in title:
+                return "form_missing_csrf_token"
+            if "login form submits over http" in title or \
+                    ("password" in title and "over http" in title):
+                return "login_form_over_http"
+            if "password field allows autocomplete" in title:
+                return "password_autocomplete"
+        if cat == "api_security" and title.startswith(
+                "rate limit absent"):
+            # Login rate-limiting is its own systemic issue; the
+            # per-content-page repeats collapse together.
+            if "login" in title:
+                return "rate_limit_absent_login"
+            return "rate_limit_absent_api"
+
     # JWT passive observations repeat per seeded URL for the same token;
     # collapse per origin + token fingerprint (distinct tokens stay apart).
     if cat == "jwt":
@@ -456,6 +483,13 @@ def _merge_header_cookie_group(members: List[Any], issue_key: str) -> Any:
                 rendered.append(raw_ev)
             else:
                 rendered.append(f"[{', '.join(entry_srcs)}] {raw_ev}")
+        # Systemic groups can carry dozens of form snippets; the
+        # full per-instance evidence lives in per_url_details, the
+        # representative keeps a readable sample.
+        if len(rendered) > 8:
+            rendered = rendered[:8] + [
+                f"+{len(rendered) - 8} more instances "
+                f"(see per_url_details)"]
         rep.evidence = "\n".join(rendered)
     if sources:
         rep.metadata["dedup_sources"] = sorted(sources)
@@ -566,7 +600,7 @@ def _per_url_detail(f: Any) -> Dict[str, Any]:
     conf_val = conf.value if hasattr(conf, "value") else str(conf or "")
     meta = getattr(f, "metadata", None) if isinstance(getattr(f, "metadata", None), dict) else {}
     compact_meta: Dict[str, Any] = {}
-    for k in ("method", "cookie_name", "status_code", "header", "header_value", "dedup_sources"):
+    for k in ("method", "cookie_name", "status_code", "header", "header_value", "dedup_sources", "form_action", "form_method", "field_name", "proof", "proof_attached"):
         if k in meta:
             compact_meta[k] = meta[k]
     detail: Dict[str, Any] = {
@@ -582,49 +616,89 @@ def _per_url_detail(f: Any) -> Dict[str, Any]:
     return detail
 
 
+def _instance_key(detail: Dict[str, Any]) -> Tuple[str, ...]:
+    """Identity of one affected instance of a systemic issue.
+
+    Page URL alone is not enough: one lesson page carries several
+    distinct forms (distinct actions), each an affected instance,
+    while the same form seen via crawl + catalog provenance is one.
+    """
+    meta = detail.get("metadata") or {}
+    form_action = str(meta.get("form_action", "") or "").lower()
+    # Distinct forms on one page often share an empty/self action;
+    # their field sets distinguish them. Same form via crawl +
+    # catalog provenance may extract slightly different sets --
+    # overcounting instances inside one systemic finding is the
+    # lesser evil vs silently dropping affected forms.
+    fields = ""
+    if form_action:
+        evidence = str(detail.get("evidence", "") or "")
+        names = set(re.findall(
+            r"""name\s*=\s*["']?([\w\-]+)""", evidence, re.IGNORECASE))
+        m = re.search(r"fields=\[([^\]]*)\]", evidence)
+        if m:
+            names.update(re.findall(r"'([^']+)'", m.group(1)))
+        fields = ",".join(sorted(n.lower() for n in names if n))
+    return (
+        _normalize_dedup_url(str(detail.get("url", "") or "")),
+        form_action,
+        str(meta.get("field_name", "") or "").lower(),
+        fields,
+    )
+
+
 def _collapse_systemic_group(members: List[Any], issue_key: str) -> Any:
     """Collapse findings sharing the same canonical issue across multiple URLs."""
-    # Check distinct normalized URLs across members (including previously collapsed ones)
-    url_order: List[str] = []
-    seen_urls: Set[str] = set()
-    details_by_url: Dict[str, Dict[str, Any]] = {}
+    # Distinct affected instances across members (including
+    # previously collapsed ones): (page, form action, field).
+    details: List[Dict[str, Any]] = []
+    seen_instances: Set[Tuple[str, ...]] = set()
 
     for m in members:
         m_meta = getattr(m, "metadata", None) if isinstance(getattr(m, "metadata", None), dict) else {}
         existing_details = m_meta.get("per_url_details")
         if isinstance(existing_details, list) and existing_details:
-            for d in existing_details:
-                if not isinstance(d, dict):
-                    continue
-                du = str(d.get("url", "") or "")
-                nu = _normalize_dedup_url(du)
-                if nu not in seen_urls:
-                    seen_urls.add(nu)
-                    url_order.append(du)
-                    details_by_url[nu] = dict(d)
+            member_details = [dict(d) for d in existing_details
+                              if isinstance(d, dict)]
         else:
-            du = str(getattr(m, "url", "") or "")
-            nu = _normalize_dedup_url(du)
-            if nu not in seen_urls:
-                seen_urls.add(nu)
-                url_order.append(du)
-                details_by_url[nu] = _per_url_detail(m)
+            member_details = [_per_url_detail(m)]
+        for d in member_details:
+            key = _instance_key(d)
+            if key not in seen_instances:
+                seen_instances.add(key)
+                details.append(d)
 
     rep = _merge_header_cookie_group(members, issue_key)
     if not hasattr(rep, "metadata") or not isinstance(rep.metadata, dict):
         rep.metadata = {}
 
-    affected_urls = sorted((u for u in url_order if u), key=lambda x: x.lower())
-    per_url_details = [details_by_url[_normalize_dedup_url(u)] for u in affected_urls]
-    # Also retain any blank-URL entry detail if present
-    if "" in seen_urls and "" in details_by_url:
-        per_url_details.append(details_by_url[""])
+    affected_urls = sorted(
+        {str(d.get("url", "") or "") for d in details if d.get("url")},
+        key=lambda x: x.lower())
+    per_url_details = sorted(
+        details,
+        key=lambda d: (str(d.get("url", "")).lower(),
+                       str((d.get("metadata") or {}).get(
+                           "form_action", "")).lower()))
 
-    if len(affected_urls) > 1:
+    if len(per_url_details) > 1:
+        # Representative evidence is a summary + one sample; full
+        # per-instance evidence stays in per_url_details. A wall of
+        # merged form snippets also trips downstream entropy-based
+        # confidence heuristics into inflating POSSIBLE -> LIKELY.
+        if len(per_url_details) > 8 or issue_key in (
+                "form_missing_csrf_token", "password_autocomplete",
+                "login_form_over_http"):
+            sample = str(per_url_details[0].get("evidence", "") or "")
+            rep.evidence = (
+                f"{len(per_url_details)} instances across "
+                f"{len(affected_urls)} URLs; e.g. "
+                f"{per_url_details[0].get('url', '')}: {sample[:300]}")
         rep.metadata["systemic"] = True
         rep.metadata["systemic_issue"] = issue_key
         rep.metadata["affected_urls"] = affected_urls
         rep.metadata["affected_count"] = len(affected_urls)
+        rep.metadata["instance_count"] = len(per_url_details)
         rep.metadata["per_url_details"] = per_url_details
         rep.metadata["grouped_locations"] = [
             {
@@ -635,7 +709,7 @@ def _collapse_systemic_group(members: List[Any], issue_key: str) -> Any:
             }
             for d in per_url_details
         ]
-        rep.metadata["cluster_size"] = len(affected_urls)
+        rep.metadata["cluster_size"] = len(per_url_details)
 
     return rep
 

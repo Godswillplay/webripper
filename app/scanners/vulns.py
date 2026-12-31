@@ -11,6 +11,7 @@ Reports initial candidate findings (LIKELY / POSSIBLE); verification with proof 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import difflib
 import html as html_module
 import json
@@ -33,6 +34,38 @@ from ..models import Finding, ScanResult, Severity
 # ---------------------------------------------------------------------------
 # Payloads — carefully crafted for detection, not damage
 # ---------------------------------------------------------------------------
+
+# Per-family request attribution for phase-economy profiling.
+# Concurrent targets share _requests_sent, so family cost is tracked
+# via a contextvar set around each family call in _run_target.
+_FAMILY_CTX: contextvars.ContextVar = contextvars.ContextVar(
+    "wr_vuln_family", default="")
+
+def _norm_body(body: str, *echoes: str) -> str:
+    """Echo/volatile-normalized body for inert-surface detection.
+
+    Assignment/feedback responses echo the submitted value and carry
+    timestamps/counters, so byte-identity never fires even when the
+    parameter is parameterized or ignored. Removing the submitted
+    echoes (raw + URL-encoded) and volatile digit/hex runs makes
+    'nothing perturbed' observable.
+    """
+    out = body or ""
+    for echo in echoes:
+        if echo:
+            out = out.replace(echo, "")
+            out = out.replace(urllib.parse.quote(echo, safe=""), "")
+            out = out.replace(html_module.escape(echo), "")
+    out = re.sub(r"[0-9a-fA-F]{16,}", "#", out)
+    out = re.sub(r"\d{4,}", "#", out)
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _family_delta(scanner, before: Dict[str, int]) -> Dict[str, int]:
+    now = getattr(scanner, "_family_requests", {}) or {}
+    return {k: now[k] - before.get(k, 0) for k in sorted(now)
+            if now[k] - before.get(k, 0)}
+
 
 # XSS: unique canary that shouldn't appear naturally
 _XSS_CANARY = "wrx7k9q"
@@ -848,31 +881,55 @@ class VulnScanner(BaseScanner):
                 getattr(self._settings, "url", "") or "", default=5))
 
             async def _run_target(i: int, target: Dict,
-                                  gated_only: bool = False) -> None:
+                                  gated_only: bool = False,
+                                  baseline_cache: Optional[Dict] = None
+                                  ) -> None:
                 if i % 10 == 0:
                     self._log(f"  Testing {i+1}/{len(targets)}: {target['param']}@{target['base_url'][:50]}")
-                baseline_cache: Dict[str, Tuple[int, Dict[str, str], str, str]] = {}
+                if baseline_cache is None:
+                    baseline_cache = {}
                 async with sem:
+                    async def _fam(name, coro):
+                        tok = _FAMILY_CTX.set(name)
+                        try:
+                            await coro
+                        finally:
+                            _FAMILY_CTX.reset(tok)
                     if target.get("content_type") == "xml":
-                        await self._test_xxe(session, None, target, proxy)
+                        await _fam("xxe", self._test_xxe(
+                            session, None, target, proxy))
                         return
                     if not gated_only:
-                        await self._test_xss(session, None, target, proxy)
-                        await self._test_sqli(session, None, target, proxy, baseline_cache=baseline_cache)
+                        await _fam("xss", self._test_xss(
+                            session, None, target, proxy))
+                        await _fam("sqli", self._test_sqli(
+                            session, None, target, proxy,
+                            baseline_cache=baseline_cache))
                     # Param-name-gated families stay: an assignment
                     # oracle verdict on SQLi/XSS says nothing about a
                     # url/file/redirect-shaped parameter.
-                    await self._test_lfi(session, None, target, proxy, baseline_cache=baseline_cache)
-                    await self._test_ssrf(session, None, target, proxy, baseline_cache=baseline_cache)
-                    await self._test_redirect(session, None, target, proxy)
+                    await _fam("lfi", self._test_lfi(
+                        session, None, target, proxy,
+                        baseline_cache=baseline_cache))
+                    await _fam("ssrf", self._test_ssrf(
+                        session, None, target, proxy,
+                        baseline_cache=baseline_cache))
+                    await _fam("redirect", self._test_redirect(
+                        session, None, target, proxy))
                     if not gated_only:
-                        await self._test_ssti(session, None, target, proxy, baseline_cache=baseline_cache)
+                        await _fam("ssti", self._test_ssti(
+                            session, None, target, proxy,
+                            baseline_cache=baseline_cache))
                     if not gated_only or any(
                             h in target["param"].lower() for h in
                             ("url", "redirect", "next", "return", "header")):
-                        await self._test_crlf(session, None, target, proxy, baseline_cache=baseline_cache)
+                        await _fam("crlf", self._test_crlf(
+                            session, None, target, proxy,
+                            baseline_cache=baseline_cache))
                     if not gated_only:
-                        await self._test_command_injection(session, None, target, proxy, baseline_cache=baseline_cache)
+                        await _fam("cmdi", self._test_command_injection(
+                            session, None, target, proxy,
+                            baseline_cache=baseline_cache))
 
             # Catalog/assignment forms are stateful: the endpoint may
             # only work after its content page was opened in-session,
@@ -895,8 +952,25 @@ class VulnScanner(BaseScanner):
                       f"catalog={len(catalog)} rest={len(rest)}")
             _t0 = time.time()
             _r0 = getattr(self, "_requests_sent", 0)
+            _fam0 = dict(getattr(self, "_family_requests", {}) or {})
             oracle_ids = {id(t) for t in oracle_targets}
             catalog_rest = [t for t in catalog if id(t) not in oracle_ids]
+            # Dead-endpoint gate: assignment probes (benign, XSS
+            # canary, SQLi true-condition) all answered 404/405/410
+            # -- the endpoint does not exist for this method, so no
+            # generic family payload can reflect, error, or diverge
+            # there. Skip the matrix (and its prime) entirely.
+            def _dead(t: Dict) -> bool:
+                statuses = t.get("_assign_statuses") or []
+                return len(statuses) >= 2 and all(
+                    s in (404, 405, 410) for s in statuses)
+            dead = [t for t in catalog_rest if _dead(t)]
+            if dead:
+                catalog_rest = [t for t in catalog_rest
+                                if not _dead(t)]
+                self._log(f"Vuln phases: dead-endpoint gate skipped "
+                          f"{len(dead)} catalog targets "
+                          f"(assignment probes all 404/405/410)")
             # Assignment-oracle targets already got SQLi/XSS/IDOR/auth
             # differentials; only param-gated families remain, still
             # primed per page group.
@@ -905,36 +979,45 @@ class VulnScanner(BaseScanner):
                 if not gated:
                     continue
                 await self._prime_page(session, group[0], proxy)
+                _bcache: Dict = {}
                 await asyncio.gather(
-                    *(_run_target(i, t, gated_only=True)
+                    *(_run_target(i, t, gated_only=True,
+                                  baseline_cache=_bcache)
                       for i, t in enumerate(gated)),
                     return_exceptions=True)
             for group in self._page_groups(catalog_rest):
                 await self._prime_page(session, group[0], proxy)
+                _bcache = {}
                 if delay > 0:
                     for i, t in enumerate(group):
-                        await _run_target(i, t)
+                        await _run_target(i, t, baseline_cache=_bcache)
                 else:
                     await asyncio.gather(
-                        *(_run_target(i, t) for i, t in enumerate(group)),
+                        *(_run_target(i, t, baseline_cache=_bcache)
+                          for i, t in enumerate(group)),
                         return_exceptions=True)
             self._log(f"Vuln phases: catalog generic "
                       f"{time.time() - _t0:.1f}s/"
-                      f"{getattr(self, '_requests_sent', 0) - _r0} req")
+                      f"{getattr(self, '_requests_sent', 0) - _r0} req "
+                      f"families={_family_delta(self, _fam0)} "
+                      f"catalog_rest={len(catalog_rest)}")
             _t0 = time.time()
             _r0 = getattr(self, "_requests_sent", 0)
+            _fam0 = dict(getattr(self, "_family_requests", {}) or {})
+            _bcache = {}
             if delay > 0 or len(rest) <= 1:
                 for i, target in enumerate(rest):
-                    await _run_target(i, target)
+                    await _run_target(i, target, baseline_cache=_bcache)
             else:
                 await asyncio.gather(
-                    *(_run_target(i, target)
+                    *(_run_target(i, target, baseline_cache=_bcache)
                       for i, target in enumerate(rest)),
                     return_exceptions=True,
                 )
             self._log(f"Vuln phases: non-catalog generic "
                       f"{time.time() - _t0:.1f}s/"
-                      f"{getattr(self, '_requests_sent', 0) - _r0} req")
+                      f"{getattr(self, '_requests_sent', 0) - _r0} req "
+                      f"families={_family_delta(self, _fam0)}")
 
     # ------------------------------------------------------------------
     # Assignment-form proof phase (catalog forms, authorized only)
@@ -1158,9 +1241,13 @@ class VulnScanner(BaseScanner):
                 overrides[auth_fields[1]] = "WrWrong1234"
 
         async def send(value):
-            return await self._dispatch_target_probe(
+            result = await self._dispatch_target_probe(
                 session, probe, value, proxy, allow_redirects=True,
                 overrides=overrides or None)
+            # Assignment-phase responsiveness, for generic-phase
+            # economy gating (dead endpoints need no family matrix).
+            target.setdefault("_assign_statuses", []).append(result[0])
+            return result
 
         original = str(target.get("original") or "")
         benign = original or ("1" if is_id_param(param) else "wrcontrol123")
@@ -1247,6 +1334,17 @@ class VulnScanner(BaseScanner):
             true_payload, false_payload = "' OR '1'='1'--", "' OR '1'='2'--"
         t_status, _h, t_body, _u = await send(true_payload)
         oracle = oracle or success_state(t_body) is not None
+        # Generic-phase economy: byte-identical benign vs
+        # true-condition responses mean the parameter is
+        # parameterized/ignored -- generic boolean-blind pairs
+        # cannot diverge there (error-based probes still run).
+        import hashlib as _hashlib
+        target["_assign_benign_hash"] = _hashlib.sha256(
+            _norm_body(b_body, benign).encode(
+                "utf-8", "ignore")).hexdigest()
+        target["_assign_true_hash"] = _hashlib.sha256(
+            _norm_body(t_body, true_payload).encode(
+                "utf-8", "ignore")).hexdigest()
         if success_state(b_body) is False and \
                 success_state(t_body) is True:
             f_status, _h, f_body, _u = await send(false_payload)
@@ -1803,6 +1901,12 @@ class VulnScanner(BaseScanner):
             cm = session.get(effective_url, allow_redirects=allow_redirects, proxy=proxy)
 
         self._requests_sent = getattr(self, "_requests_sent", 0) + 1
+        _fam = _FAMILY_CTX.get()
+        if _fam:
+            _fc = getattr(self, "_family_requests", None)
+            if _fc is None:
+                _fc = self._family_requests = {}
+            _fc[_fam] = _fc.get(_fam, 0) + 1
         async with cm as resp:
             body = await resp.text(errors="ignore")
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -1824,16 +1928,31 @@ class VulnScanner(BaseScanner):
         session: aiohttp.ClientSession,
         target: Dict,
         proxy: Optional[str],
-        baseline_cache: Optional[Dict[str, Tuple[int, Dict[str, str], str, str]]] = None,
+        baseline_cache: Optional[Dict[Any, Tuple[int, Dict[str, str], str, str]]] = None,
     ) -> Tuple[int, Dict[str, str], str, str]:
-        """Fetch or reuse cached baseline response for a target across checks."""
-        if baseline_cache is not None and "baseline" in baseline_cache:
-            return baseline_cache["baseline"]
+        """Fetch or reuse cached baseline response for a target across checks.
+
+        Keyed by the exact benign request (method, URL, full field
+        set at original values), so sibling parameters of one form
+        share a single baseline fetch instead of one per parameter.
+        """
+        cache_key = None
+        if baseline_cache is not None:
+            fields = dict(target.get("all_params") or {})
+            fields[target["param"]] = target.get("original", "")
+            cache_key = (
+                str(target.get("method", "GET")).upper(),
+                target["base_url"],
+                str(target.get("content_type", "query")),
+                tuple(sorted(fields.items())),
+            )
+            if cache_key in baseline_cache:
+                return baseline_cache[cache_key]
         result = await self._dispatch_target_probe(
             session, target, target.get("original", ""), proxy, allow_redirects=True,
         )
-        if baseline_cache is not None:
-            baseline_cache["baseline"] = result
+        if baseline_cache is not None and cache_key is not None:
+            baseline_cache[cache_key] = result
         return result
 
     async def _test_xss(self, session, sem, target, proxy) -> None:
@@ -1890,12 +2009,18 @@ class VulnScanner(BaseScanner):
                     # Ignored parameter: identical body, no canary,
                     # twice in a row -- remaining contexts cannot
                     # reflect either. Stop burning capped requests.
-                    if not is_stored_candidate and probe_canary not in body:
-                        if _prev_body is not None and body == _prev_body:
+                    # Stored candidates too: persistence is already
+                    # covered by the recorded idx-0 canary probe, so
+                    # identical no-canary responses only prove the
+                    # reflected variants cannot reflect.
+                    if probe_canary not in body:
+                        norm = _norm_body(body, probe_payload,
+                                          probe_canary)
+                        if _prev_body is not None and norm == _prev_body:
                             _identical_bodies += 1
                             if _identical_bodies >= 1:
                                 return
-                        _prev_body = body
+                        _prev_body = norm
                     ct = resp_headers.get("content-type", "").lower()
                     if ct and not any(t in ct for t in ("html", "xhtml", "xml", "svg")):
                         # JSON/plain API: reflection is not executable
@@ -2248,17 +2373,30 @@ class VulnScanner(BaseScanner):
             # Test error-based SQLi (incl. UNION column-count oracle)
             status_oracle: Optional[Tuple[str, int, str]] = None
             _identical_to_baseline = 0
-            for payload, desc_name in _SQLI_ERROR_PAYLOADS:
+            _perturbed = False
+            _baseline_norm = _norm_body(baseline_body, orig_val)
+            for _idx, (payload, desc_name) in enumerate(
+                    _SQLI_ERROR_PAYLOADS):
+                # Core breakers (quote/boolean, first 7) perturbed
+                # nothing at all -- echo-normalized. A parameterized
+                # or ignored parameter treats UNION/stacked/boolean
+                # payloads as literals too; skip the tail.
+                if _idx == 7 and not _perturbed:
+                    return
                 try:
                     p_status, _, body, url = await self._dispatch_target_probe(
                         session, target, payload, proxy, allow_redirects=True,
                     )
 
+                    if p_status != baseline_status or \
+                            _norm_body(body, payload) != _baseline_norm:
+                        _perturbed = True
                     # Ignored/parameterized parameter: quote breakers
                     # change nothing at all. After three identical
                     # responses the UNION/boolean families cannot
                     # diverge either -- stop here.
-                    if p_status == baseline_status and body == baseline_body:
+                    if p_status == baseline_status and \
+                            _norm_body(body, payload) == _baseline_norm:
                         _identical_to_baseline += 1
                         if _identical_to_baseline >= 3:
                             return
@@ -2327,6 +2465,22 @@ class VulnScanner(BaseScanner):
                          "control_statuses": control_statuses},
                     ))
                     return
+
+            # Assignment-inert catalog target: benign and
+            # true-condition assignment probes were byte-identical,
+            # so boolean-blind pairs cannot diverge. Error-based
+            # probes above already ran.
+            _bh = target.get("_assign_benign_hash")
+            if _bh and _bh == target.get("_assign_true_hash"):
+                return
+            # Catalog targets already received the assignment
+            # true/false differential (structured success oracle);
+            # generic boolean-blind pairs re-ask the same question
+            # with a weaker length/similarity oracle at 10 req per
+            # target. Error-based probes above still ran.
+            if target.get("catalog") and \
+                    target.get("_assign_statuses"):
+                return
 
             # Test boolean-blind & numeric-context SQLi: compare true vs false conditions
             bool_pairs = [
@@ -2508,6 +2662,14 @@ class VulnScanner(BaseScanner):
                        "content", "module", "name", "url", "src", "img")
         if not any(fp in param_lower for fp in file_params):
             return
+        # Weak hint only ("name" substring: username, name, ...):
+        # traversal-to-passwd/win.ini payloads are the proof class;
+        # the config-file tail (properties/web.xml/.env) is reserved
+        # for strong file-shaped parameters. This was the second
+        # largest catalog-generic cost (15 req x every name param).
+        strong = any(fp in param_lower for fp in file_params
+                     if fp != "name")
+        payloads = _LFI_PAYLOADS if strong else _LFI_PAYLOADS[:7]
 
         async def _body() -> None:
             baseline_body = ""
@@ -2518,7 +2680,7 @@ class VulnScanner(BaseScanner):
             except Exception:
                 baseline_body = ""
 
-            for payload, signature in _LFI_PAYLOADS:
+            for payload, signature in payloads:
                 if signature in baseline_body:
                     continue
                 try:
@@ -2777,7 +2939,10 @@ class VulnScanner(BaseScanner):
                     continue
                 if status1 == 0 or expected1 in baseline_body:
                     continue
-                if body1 == baseline_body and payload1 not in body1:
+                if _norm_body(body1, payload1) == _norm_body(
+                        baseline_body,
+                        str(target.get("original", "") or "")) \
+                        and payload1 not in body1:
                     return  # parameter ignored: no syntax will evaluate
                 if expected1 not in body1.replace(payload1, ""):
                     continue

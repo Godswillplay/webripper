@@ -350,6 +350,7 @@ class FormScanner(BaseScanner):
                             metadata={
                                 "exploit": "On shared/public computers, browser autocomplete fills in saved passwords. An attacker who gains brief physical access can see autofilled credentials.",
                                 "impact": "Credential exposure on shared devices",
+                                "form_action": urljoin(url, action) if action else url,
                                 "cwe": "CWE-524", "owasp": "A04:2021 Insecure Design",
                                 "time_to_exploit": "~1 minute with physical access",
                             },
@@ -368,6 +369,10 @@ class FormScanner(BaseScanner):
                 ):
                     sensitive_inputs.append((inp_name_raw, inp_name, inp_value, "readonly"))
 
+            # Resolve full action URL (form identity for dedup:
+            # same form via crawl + catalog is one instance)
+            full_action = urljoin(url, action) if action else url
+
             # CSRF check (POST forms without CSRF token)
             if method == "POST" and not has_csrf:
                 sev = Severity.HIGH if has_password else Severity.MEDIUM
@@ -380,15 +385,14 @@ class FormScanner(BaseScanner):
                     file_path=filepath, url=url,
                     remediation="Add a hidden CSRF token field that is validated server-side. Use framework-provided CSRF protection (e.g., Django {% csrf_token %}, Rails authenticity_token).",
                     metadata={
+                        "form_action": full_action,
+                        "form_method": method,
                         "exploit": "Attacker creates evil.com with a hidden auto-submitting form: <form action='TARGET/change-password' method='POST'><input name='password' value='hacked123'></form><script>document.forms[0].submit()</script>. When a logged-in victim visits evil.com, their password is changed without their knowledge.",
                         "impact": "Account takeover via CSRF — attacker performs actions as the victim (password change, email change, fund transfer)",
                         "cwe": "CWE-352", "owasp": "A01:2021 Broken Access Control",
                         "time_to_exploit": "~5 minutes",
                     },
                 ))
-
-            # Resolve full action URL
-            full_action = urljoin(url, action) if action else url
 
             # Login over HTTP
             if has_password and urlparse(full_action).scheme.lower() == "http":
@@ -403,6 +407,7 @@ class FormScanner(BaseScanner):
                     metadata={
                         "exploit": "Attacker on the same network (WiFi, corporate LAN) runs Wireshark or tcpdump. When victim submits login, their username and password appear in plaintext in the network capture. Tools like Bettercap automate this with ARP spoofing.",
                         "impact": "Credential theft via network sniffing — full account compromise",
+                        "form_action": full_action,
                         "cwe": "CWE-319", "owasp": "A02:2021 Cryptographic Failures",
                         "time_to_exploit": "~2 minutes on shared network",
                     },

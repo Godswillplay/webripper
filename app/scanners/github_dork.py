@@ -1,5 +1,5 @@
 """
-GitHub dorking scanner for WebRipper Recon 6.0.
+GitHub dorking scanner for WebRipper Recon 6.1.
 
 Searches GitHub for leaked credentials, secrets, and code mentioning the target domain.
 Uses the public GitHub search API (no API key needed for basic search).
@@ -194,7 +194,7 @@ class GitHubDorkScanner(BaseScanner):
         url = f"https://api.github.com/search/code?q={quote(query)}&per_page=5"
         headers = {
             "Accept": "application/vnd.github+json",
-            "User-Agent": self._settings.user_agent or "WebRipper-Recon/6.0",
+            "User-Agent": self._settings.user_agent or "WebRipper-Recon/6.1",
         }
         if token:
             headers["Authorization"] = f"Bearer {token}"

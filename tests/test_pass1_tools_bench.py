@@ -537,7 +537,7 @@ class TestBenchmarkRunnerFixes:
         assert rc_md == 0
         assert md_out.is_file()
         md_text = md_out.read_text(encoding="utf-8")
-        assert "WebRipper Recon 6.0 — Benchmark Scorecard" in md_text
+        assert "WebRipper Recon 6.1 — Benchmark Scorecard" in md_text
 
         json_out = tmp_path / "bench.json"
         rc_json = bench_main(["--output", str(json_out), "--format", "json", "--min-f1", "0.70", "-q"])

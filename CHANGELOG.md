@@ -6,6 +6,33 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+## 6.1.0 — 2027-01-01
+
+Waves 15-20 since 6.0.0. Nine D4 lanes (api_security, identity_sso,
+physical, host_endpoint, sast_whitebox, cicd_pipeline joining
+osint_defense, mobile, email_security), catalog 1867 -> 1909 in
+Wave 20 alone, GT 1438/1438 planted, 0 clean/trap FP. Juice Shop
+authorized 22/118 -> 27/118 challenges (Wave 16-17 JWT/2FA/coupon/
+upload/NoSQL proofs), WebGoat 28 lesson VERIFIED, counterfactual
+write/delete-op auto-discovery from empty recon.
+
+- Wave 20 differential-statistics core (2027-01-01): app/diff_stats.py
+  -- deterministic seeded statistical differential (Cliff's delta,
+  Mann-Whitney permutation p with Holm/Bonferroni/BH correction,
+  bootstrap CI, unstable-control abstention, sequential stopping
+  with alpha-spending, hard sample caps). Wired into SQLi and CMDi
+  timing validators: stats can only support or downgrade/abstain,
+  existing proof gates unchanged and still necessary; a single
+  timing hiccup or noisy baseline no longer verifies.
+- Wave 20 Juice business-logic (2027-01-01): live conversion
+  diagnosed, not shipped -- templated cart endpoints are dropped
+  upstream by discovery, SPA routes carry no extractable total, and
+  basket reads have no server total field, so the Wave 19
+  price/total differential cannot fire live. Authorized before-scan
+  reproduced Wave 19 exactly (27/118, 32 VERIFIED, 0 business
+  findings). Stateful cart differential designed; implementation
+  stopped mid-lane, no code merged.
+
 - Wave 20 (2027-01-01): Ninth D4 lane: cicd_pipeline GT 39 -> 104
   (offline corpus discovery over pipeline snapshots + run-event
   aggregates in app/cicd_pipeline_diff.py -- pipeline/runner/secret

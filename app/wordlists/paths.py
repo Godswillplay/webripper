@@ -324,7 +324,7 @@ def download_seclists(
         tmp_path = dest / f"{name}.tmp"
         try:
             cb(f"Downloading {name}...")
-            req = Request(url, headers={"User-Agent": "WebRipper-Recon/6.0"})
+            req = Request(url, headers={"User-Agent": "WebRipper-Recon/6.1"})
             if opener is not None:
                 resp_ctx = opener.open(req, timeout=timeout)
             else:

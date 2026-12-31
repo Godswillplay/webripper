@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.0 — Advanced Stealth, Anti-Fingerprinting, AutoThrottle & Network Recording.
+WebRipper Recon 6.1 — Advanced Stealth, Anti-Fingerprinting, AutoThrottle & Network Recording.
 
 Inspired by cutting-edge scraping engines (such as Scrapling):
   - Hardened stealth browser args (AutomationControlled suppression, realistic metrics)
@@ -333,7 +333,7 @@ def generate_browser_headers(
     is_chromium = True
     ua_clean = (user_agent or "").strip()
     ua_lower_check = ua_clean.lower()
-    if ua_clean and ua_lower_check != "webripper-recon/6.0" and not ua_lower_check.startswith(("http://", "https://")):
+    if ua_clean and ua_lower_check != "webripper-recon/6.1" and not ua_lower_check.startswith(("http://", "https://")):
         ua = ua_clean
         ua_lower = ua.lower()
         platform = '"Windows"'

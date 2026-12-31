@@ -1,5 +1,5 @@
 """
-ValidationEngine — Central coordinator for proof-based validation in WebRipper Recon 6.0.
+ValidationEngine — Central coordinator for proof-based validation in WebRipper Recon 6.1.
 
 Orchestrates all specialized proof-based validators across all findings in a ReconReport.
 Ensures that no scanner finding is marked VERIFIED without machine-checkable proof.

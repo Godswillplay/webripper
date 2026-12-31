@@ -1,5 +1,5 @@
 """
-Email harvester scanner for WebRipper Recon 6.0.
+Email harvester scanner for WebRipper Recon 6.1.
 
 Extracts and classifies email addresses from downloaded files.
 Assesses social engineering risk per email type.

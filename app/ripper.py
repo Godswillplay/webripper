@@ -913,7 +913,7 @@ class WebRipper:
                         ua_clean = (self._settings.user_agent or "").strip()
                         effective_ua = (
                             profile["user_agent"]
-                            if (not ua_clean or ua_clean.lower() == "webripper-recon/6.0")
+                            if (not ua_clean or ua_clean.lower() == "webripper-recon/6.1")
                             else ua_clean
                         )
                         pw_extra_headers = self._playwright_extra_headers()
@@ -1885,7 +1885,7 @@ class WebRipper:
                     ua_clean = (self._settings.user_agent or "").strip()
                     effective_ua = (
                         profile["user_agent"]
-                        if (not ua_clean or ua_clean.lower() == "webripper-recon/6.0")
+                        if (not ua_clean or ua_clean.lower() == "webripper-recon/6.1")
                         else ua_clean
                     )
                     pw_extra_headers = self._playwright_extra_headers()

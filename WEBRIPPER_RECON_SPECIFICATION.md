@@ -1,16 +1,16 @@
-# WEBRIPPER RECON 6.0 — TECHNICAL ENGINEERING SPECIFICATION
+# WEBRIPPER RECON 6.1 — TECHNICAL ENGINEERING SPECIFICATION
 
 ```
 ========================================================================================
-WEBRIPPER RECON 6.0 — PURE-CLI & AGENT-NATIVE TECHNICAL SPECIFICATION
+WEBRIPPER RECON 6.1 — PURE-CLI & AGENT-NATIVE TECHNICAL SPECIFICATION
 ========================================================================================
 ```
 
 ## 1. Specification Scope
 
-This document specifies the internal architecture, data contracts, and algorithmic behavior of **WebRipper Recon 6.0**. 
+This document specifies the internal architecture, data contracts, and algorithmic behavior of **WebRipper Recon 6.1**. 
 
-WebRipper Recon 6.0 is an authorized, non-destructive, agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+. The system is designed for automated execution in CI/CD pipelines, autonomous AI coding agent workflows (Claude Code, Cursor, Antigravity), and interactive terminal sessions for human operators.
+WebRipper Recon 6.1 is an authorized, non-destructive, agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+. The system is designed for automated execution in CI/CD pipelines, autonomous AI coding agent workflows (Claude Code, Cursor, Antigravity), and interactive terminal sessions for human operators.
 
 ---
 

@@ -1,5 +1,5 @@
 """
-Active vulnerability scanner for WebRipper Recon 6.0.
+Active vulnerability scanner for WebRipper Recon 6.1.
 
 Actually TESTS for vulnerabilities by sending payloads and analyzing responses.
 This is what separates a recon tool from a real vulnerability scanner.

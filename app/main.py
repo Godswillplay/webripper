@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.0 — Headless Application Entrypoint.
+WebRipper Recon 6.1 — Headless Application Entrypoint.
 
 Provides pure-CLI and interactive terminal wizard execution with zero Qt/GUI dependencies:
     Interactive Wizard: py -m app.main (no args) or py -m app.main --wizard

@@ -6252,6 +6252,301 @@ TRAPS.extend([
 ])
 
 
+# ------------------------------------------------------- Wave 13 D4 push
+# mobile was the next lane to D4 (70 planted, live app-link checks).
+# This block plants the new offline corpus-discovery organ (cross-app
+# graph: scheme/authority/component collisions, lookalike packages,
+# multi-signer packages/domains, foreign credential + cleartext
+# endpoints, family permission outliers, SDK skew) and the version
+# differential (regressions between two snapshots of one app), plus
+# the npm range-unpinned supply FN.  Fixture values differ from the
+# unit-test fixtures (different brand/shapes).  Mobile 70 -> 104
+# planted (+34), traps 9 -> 13; supply_chain +2 planted, +1 trap.
+
+
+def _w13_app(pkg, signer="11" * 32, **over):
+    snap = {
+        "package_id": pkg, "platform": "android",
+        "version_name": "3.0", "version_code": "30",
+        "min_sdk": 26, "target_sdk": 34,
+        "permissions": ["android.permission.INTERNET"],
+        "exported_components": [], "url_schemes": [],
+        "associated_domains": [], "discovered_urls": [],
+        "sdk_inventory": [],
+        "signing": {"schemes": ["v2", "v3"],
+                    "certificates": [{"fingerprint": signer}]},
+        "network_config": {"uses_cleartext_traffic": False,
+                           "pinned_domains": [],
+                           "cleartext_domains": []},
+        "posture": {"debuggable": False, "allow_backup": False,
+                    "test_only": False},
+    }
+    snap.update(over)
+    return snap
+
+
+def _w13_discovery(corpus):
+    from app.mobile import discover_mobile_corpus
+    return lambda: discover_mobile_corpus(corpus)[0]
+
+
+def _w13_diff(baseline, current):
+    from app.mobile import analyze_mobile_differential
+    return lambda: analyze_mobile_differential(baseline, current)[0]
+
+
+_W13_BASE = _w13_app(
+    "com.harborbank.mobile", version_name="3.0",
+    exported_components=[{
+        "name": "com.harborbank.SyncService", "type": "service",
+        "permission": "com.harborbank.permission.SYNC"}],
+    associated_domains=["app.harborbank.example"],
+    discovered_urls=["https://api.harborbank.example/v2"],
+    sdk_inventory=[{"name": "HarborNet", "version": "5.1.0",
+                    "tracker": False}],
+    network_config={"uses_cleartext_traffic": False,
+                    "pinned_domains": ["api.harborbank.example"],
+                    "cleartext_domains": []})
+_W13_CURRENT = _w13_app(
+    "com.harborbank.mobile", signer="22" * 32, version_name="3.1",
+    min_sdk=24, target_sdk=32,
+    permissions=["android.permission.INTERNET",
+                 "android.permission.ACCESS_FINE_LOCATION"],
+    exported_components=[
+        {"name": "com.harborbank.SyncService", "type": "service",
+         "permission": ""},
+        {"name": "com.harborbank.ExportProvider", "type": "provider",
+         "permission": "", "authorities": "com.harborbank.export"}],
+    url_schemes=["harborbank://transfer"],
+    associated_domains=[],
+    discovered_urls=["https://api.harborbank.example/v2",
+                     "http://old.harborbank.example/api",
+                     "https://metrics.thirdparty.invalid/ping"],
+    sdk_inventory=[{"name": "HarborNet", "version": "4.9.0",
+                    "tracker": False},
+                   {"name": "AdHarbor", "version": "1.4.0",
+                    "tracker": True}],
+    signing={"schemes": ["v1"],
+             "certificates": [{"fingerprint": "22" * 32}]},
+    network_config={"uses_cleartext_traffic": True,
+                    "pinned_domains": [],
+                    "cleartext_domains": ["old.harborbank.example"]},
+    posture={"debuggable": False, "allow_backup": True,
+             "test_only": True})
+
+PLANTED.extend([
+    PlantedCase("mobile", "wave13-discovery-corpus",
+                _w13_discovery([
+                    _w13_app(
+                        "com.harborbank.mobile",
+                        url_schemes=["harborbank://transfer"],
+                        associated_domains=["app.harborbank.example"],
+                        discovered_urls=[
+                            "https://api.harborbank.example/v2",
+                            "https://app.harborbank.example/login"]),
+                    _w13_app(
+                        "com.harborbank.moblie", signer="33" * 32,
+                        url_schemes=["harborbank://transfer"],
+                        associated_domains=["app.harborbank.example"],
+                        discovered_urls=[
+                            "https://harvest.evil.invalid/oauth/token",
+                            "http://promo.harborbank.example/offer"]),
+                    _w13_app("com.harborbank.mobile",
+                             signer="44" * 32, version_code="29"),
+                ]),
+                tuple(_exp(cid) for cid in (
+                    "mobile.discovery.lookalike_package_id",
+                    "mobile.discovery.scheme_collision",
+                    "mobile.discovery.applink_domain_multiple_signers",
+                    "mobile.discovery.same_package_multiple_signers",
+                    "mobile.discovery.credential_endpoint_foreign_host",
+                    "mobile.discovery.cleartext_endpoint_discovered"))),
+    PlantedCase("mobile", "wave13-discovery-family",
+                _w13_discovery([
+                    _w13_app(
+                        "com.harborbank.one", signer="55" * 32,
+                        permissions=["android.permission.RECORD_AUDIO"],
+                        exported_components=[{
+                            "name": "com.harborbank.SharedProvider",
+                            "type": "provider", "permission": "",
+                            "authorities": "com.harborbank.shared"}],
+                        sdk_inventory=[{"name": "PushKit",
+                                        "version": "1.9.0",
+                                        "tracker": False}]),
+                    _w13_app(
+                        "com.harborbank.two", signer="55" * 32,
+                        exported_components=[{
+                            "name": "com.harborbank.SharedProvider",
+                            "type": "provider", "permission": "",
+                            "authorities": "com.harborbank.shared"}],
+                        sdk_inventory=[{"name": "PushKit",
+                                        "version": "3.0.0",
+                                        "tracker": False}]),
+                    _w13_app("com.harborbank.three", signer="55" * 32),
+                ]),
+                tuple(_exp(cid) for cid in (
+                    "mobile.discovery.permission_outlier_in_family",
+                    "mobile.discovery.sdk_version_skew",
+                    "mobile.discovery.provider_authority_collision",
+                    "mobile.discovery.exported_component_collision"))),
+    PlantedCase("mobile", "wave13-differential-regressions",
+                _w13_diff(_W13_BASE, _W13_CURRENT),
+                tuple(_exp(cid) for cid in (
+                    "mobile.diff.new_exported_component",
+                    "mobile.diff.component_guard_removed",
+                    "mobile.diff.new_dangerous_permission",
+                    "mobile.diff.target_sdk_downgrade",
+                    "mobile.diff.min_sdk_downgrade",
+                    "mobile.diff.signing_certificate_changed",
+                    "mobile.diff.signing_scheme_downgrade",
+                    "mobile.diff.new_cleartext_endpoint",
+                    "mobile.diff.new_third_party_host",
+                    "mobile.diff.new_tracker_sdk",
+                    "mobile.diff.sdk_version_downgrade",
+                    "mobile.diff.new_custom_url_scheme",
+                    "mobile.diff.network_security_weakened",
+                    "mobile.diff.debuggable_or_testonly_enabled",
+                    "mobile.diff.allow_backup_enabled",
+                    "mobile.diff.applink_domain_removed"))),
+    PlantedCase("mobile", "wave13-differential-variant",
+                _w13_diff(
+                    _w13_app(
+                        "org.civictransit.rider",
+                        exported_components=[{
+                            "name": "org.civictransit.VaultProvider",
+                            "type": "provider",
+                            "permission": "org.civictransit.VAULT"}],
+                        sdk_inventory=[{"name": "MapKit",
+                                        "version": "7.0.0",
+                                        "tracker": False}],
+                        network_config={
+                            "uses_cleartext_traffic": False,
+                            "pinned_domains": ["api.civictransit.example"],
+                            "cleartext_domains": []}),
+                    _w13_app(
+                        "org.civictransit.rider", signer="66" * 32,
+                        permissions=["android.permission.CAMERA"],
+                        exported_components=[{
+                            "name": "org.civictransit.VaultProvider",
+                            "type": "provider", "permission": ""}],
+                        url_schemes=["civictransit://ticket"],
+                        sdk_inventory=[{"name": "MapKit",
+                                        "version": "7.0.0",
+                                        "tracker": False},
+                                       {"name": "RideAds",
+                                        "version": "2.0.0",
+                                        "tracker": True}],
+                        network_config={
+                            "uses_cleartext_traffic": False,
+                            "pinned_domains": [],
+                            "cleartext_domains": []})),
+                tuple(_exp(cid) for cid in (
+                    "mobile.diff.component_guard_removed",
+                    "mobile.diff.new_dangerous_permission",
+                    "mobile.diff.signing_certificate_changed",
+                    "mobile.diff.network_security_weakened",
+                    "mobile.diff.new_tracker_sdk",
+                    "mobile.diff.new_custom_url_scheme"))),
+    PlantedCase("mobile", "wave13-discovery-variant",
+                _w13_discovery([
+                    _w13_app("org.civictransit.rider",
+                             url_schemes=["civictransit://ticket"]),
+                    _w13_app("org.civictransit.riders",
+                             signer="77" * 32,
+                             url_schemes=["civictransit://ticket"]),
+                ]),
+                (_exp("mobile.discovery.lookalike_package_id", "HIGH"),
+                 _exp("mobile.discovery.scheme_collision", "MEDIUM"))),
+    PlantedCase("supply_chain", "wave13-npm-unbounded-ranges",
+                lambda: _findings(__import__(
+                    "app.supply_chain", fromlist=["x"])
+                    .analyse_supply_chain_files(
+                        {"package.json":
+                         '{"name":"shop","private":true,'
+                         '"dependencies":{"a":"*","b":"latest",'
+                         '"c":">=2.0.0","d":"1.x"}}'},
+                        use_intel_db=False)),
+                (_exp("manifest-range-unpinned", "MEDIUM"),)),
+    PlantedCase("supply_chain", "wave13-npm-caret-no-lockfile",
+                lambda: _findings(__import__(
+                    "app.supply_chain", fromlist=["x"])
+                    .analyse_supply_chain_files(
+                        {"package.json":
+                         '{"name":"shop","private":true,'
+                         '"dependencies":{"a":"^1.2.3","b":"~2.0.0"}}'},
+                        use_intel_db=False)),
+                (_exp("manifest-range-unpinned", "LOW"),)),
+])
+
+CLEAN.extend([
+    CleanCase("mobile", "wave13-discovery-clean-family",
+              _w13_discovery([
+                  _w13_app("com.harborbank.mobile", signer="88" * 32,
+                           url_schemes=["https://app.harborbank.example"],
+                           associated_domains=["app.harborbank.example"],
+                           discovered_urls=[
+                               "https://api.harborbank.example/login"]),
+                  _w13_app("com.harborbank.mobiles", signer="88" * 32,
+                           associated_domains=["app.harborbank.example"],
+                           discovered_urls=[
+                               "https://app.harborbank.example/oauth"]),
+              ])),
+    CleanCase("mobile", "wave13-differential-identical",
+              _w13_diff(_W13_BASE, _W13_BASE)),
+])
+
+TRAPS.extend([
+    TrapCase("mobile", "wave13-discovery-same-signer-siblings",
+             _w13_discovery([
+                 _w13_app("com.harborbank.mobile", signer="99" * 32,
+                          url_schemes=["mailto://"],
+                          associated_domains=["app.harborbank.example"]),
+                 _w13_app("com.harborbank.mobiles", signer="99" * 32,
+                          url_schemes=["tel://"],
+                          associated_domains=["app.harborbank.example"]),
+             ]),
+             note="same-signer sibling apps with generic schemes and "
+                  "a shared claimed domain are a family, not clones"),
+    TrapCase("mobile", "wave13-differential-improvement",
+             _w13_diff(_W13_BASE, dict(
+                 _W13_BASE, target_sdk=35, min_sdk=28,
+                 sdk_inventory=[{"name": "HarborNet",
+                                 "version": "5.2.0",
+                                 "tracker": False}])),
+             note="posture strengthening between builds is not a "
+                  "regression"),
+    TrapCase("mobile", "wave13-differential-rotation-lineage",
+             _w13_diff(_W13_BASE, dict(
+                 _W13_BASE,
+                 signing={"schemes": ["v2", "v3"],
+                          "rotation_lineage": True,
+                          "certificates": [{"fingerprint": "ab" * 32}]})),
+             note="signer change with rotation lineage is legitimate"),
+    TrapCase("mobile", "wave13-discovery-unknown-signer-domain",
+             _w13_discovery([
+                 _w13_app("com.harborbank.mobile", signing={},
+                          associated_domains=["app.harborbank.example"]),
+                 _w13_app("com.partner.wallet", signing={},
+                          associated_domains=["app.harborbank.example"]),
+             ]),
+             note="shared domain with unknown signers abstains: "
+                  "provided data cannot prove a hijack"),
+    TrapCase("supply_chain", "wave13-npm-library-caret-ranges",
+             lambda: _findings(__import__(
+                 "app.supply_chain", fromlist=["x"])
+                 .analyse_supply_chain_files(
+                     {"package.json":
+                      '{"name":"axios","version":"1.13.2",'
+                      '"main":"index.js","exports":{".":"./index.js"},'
+                      '"dependencies":{"follow-redirects":"^1.15.6",'
+                      '"form-data":"^4.0.4"},'
+                      '"devDependencies":{"mocha":"^10.0.0"}}'},
+                     use_intel_db=False)),
+             note="published library caret ranges are intended "
+                  "consumer resolution (axios dogfood shape)"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

@@ -6,6 +6,28 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 13 mobile D4 + npm range-unpinned FN fix: offline corpus
+  discovery (`discover_mobile_corpus`: app snapshots/artifact paths ->
+  package/signer/scheme/domain/endpoint/SDK graph; lookalike packages,
+  multi-signer packages/App-Link domains, scheme/authority/component
+  collisions, foreign credential + cleartext endpoints, signer-family
+  permission outliers, SDK version skew) and version differential
+  (`analyze_mobile_differential`: exported-component, permission,
+  SDK-level, signer/scheme, endpoint, tracker-SDK, network-config and
+  posture regressions; identical/improved/rotation-lineage silent) in
+  `app/mobile_diff.py`, with snapshot posture, provider authorities and
+  signing-blob fingerprints now recorded by the artifact analyzer.
+  npm: `*`/`latest`/unbounded `>=`/wide ranges in package.json are one
+  aggregated MEDIUM per manifest, caret/tilde ranges one aggregated LOW
+  for app manifests without a lockfile; published-library caret ranges
+  (axios dogfood shape), locked apps, workspace-ancestor lockfiles and
+  peerDependencies stay clean.  Catalog 1598 -> 1625 (+26 mobile, +1
+  supply_chain); specialist GT 1033 -> 1069 planted (mobile 70 -> 104,
+  traps 9 -> 13; supply_chain 15 -> 17, traps 1 -> 2), 0 clean/trap FP.
+  Lane depth: mobile D2.5 -> D4, second D4 lane; discovery is
+  corpus-seeded offline (no store crawl) and there is still no
+  bytecode taint or dynamic lane.
+
 - Wave 12 osint_defense D4: offline seed-corpus discovery
   (`discover_assets`: CT/zone/sitemap/robots/crawl corpus -> classified
   asset graph with dependency edges, discovered lookalikes,

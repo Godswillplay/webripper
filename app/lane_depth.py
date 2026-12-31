@@ -6,11 +6,15 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  One lane is D4 today: osint_defense (Wave 12) -- own offline
+rung.  Two lanes are D4 today: osint_defense (Wave 12) -- own offline
 seed-corpus discovery + permutation watchlist, own takeover/exfil
 intel, snapshot differential proof, authorized live DNS/CT checks,
-and 104 planted GT cases.  Every other lane remains below 100
-planted cases and mostly analyses provided data.
+and 104 planted GT cases; and mobile (Wave 13) -- own offline corpus
+discovery over app snapshots/artifacts, own SDK/permission intel,
+version differential proof, authorized live app-link checks, and 104
+planted GT cases.  Every other lane remains below 100 planted cases
+and mostly analyses provided data.  Both D4 discoveries are
+corpus-seeded offline, not internet/store-wide.
 
 ``gt_planted`` / ``gt_traps`` are a snapshot of
 ``tests/groundtruth_specialists.py``; catalog check counts are derived
@@ -48,10 +52,10 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("cloud", "D3", 15, 4, ("graph", "live"),
        "CIEM effective-permission/path analysis plus authorized live "
        "anonymous-exposure checks; GT still thin for the lane's size."),
-    _d("mobile", "D2.5", 70, 9, ("live",),
-       "APK/IPA + DEX/bundle/SDK inventory and live app-link checks; "
-       "no bytecode taint or dynamic lane."),
-    _d("supply_chain", "D3", 15, 1, ("graph", "intel"),
+    _d("mobile", "D4", 104, 13,
+       ("live", "discovery", "differential", "intel"),
+       "Own offline corpus discovery (app snapshots/artifact paths -> package/signer/scheme/domain/endpoint/SDK graph: lookalike packages, multi-signer packages and App-Link domains, scheme/authority/component collisions, foreign credential and cleartext endpoints, signer-family permission outliers, SDK version skew) with SDK-vulnerability and dangerous-permission intel, version differential proof (exported-component, permission, SDK-level, signer/scheme, endpoint, tracker-SDK, network-config and posture regressions), APK/IPA + DEX/bundle/SDK inventory and authorized live app-link checks; discovery is corpus-seeded offline, not a store crawl, and there is still no bytecode taint or dynamic lane."),
+    _d("supply_chain", "D3", 17, 2, ("graph", "intel"),
        "SBOM (CycloneDX/SPDX), offline CVE/KEV matching, reachability "
        "triage and provenance checks; no registry-live discovery."),
     _d("network_ad", "D2.5", 24, 3, ("graph",),

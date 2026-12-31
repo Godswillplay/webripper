@@ -626,7 +626,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 * **SARIF & renderers**: `--sarif <path>` writes SARIF 2.1.0 (VERIFIED + LIKELY by default; `--sarif-all` adds POSSIBLE/INFO). `--renderers-dir <dir>` writes human-review drafts (HackerOne-style, CSV, GitHub/Jira issues; `--renderer-formats` selects) and never auto-submits.
 * **Sessions, auth, plans, skills, browser session**: `--session-db`/`--session-id`/`--resume` persist and resume scan state in SQLite without redoing completed scanner families. `--auth-context` + `--auth-contexts-file` define named auth contexts, validated via `--auth-probe-url`/`--auth-probe-marker`; `--browser-session <file>` imports an exported browser session (cookie-editor/EditThisCookie/Playwright storage state) as auth contexts, with values never written to reports. `--plan <file>` runs a YAML/JSON automation plan; `--skills-dir`, `--auto-skills` and `--list-skills` manage markdown skill packs that suggest/enable scanners.
 * **Template corpus**: `--template-dir` runs your YAML HTTP check templates; `--template-corpus` runs the built-in original corpus (154 checks), filtered by `--template-tags`, `--template-severity`, `--template-kev-only` and capped by `--template-budget`. `--no-template-clustering`/`--no-template-calibration` opt out of request deduplication and soft-404 host calibration.
-* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); the 29 specialist modules (provided-data, plus authorized live checks for cloud/mobile/container/crypto-TLS/email/OSINT-defense and the opt-in counterfactual authorization experiments) (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT (firmware unpacking + OT protocol packs), wireless (pcap correlation), OSINT defense, physical, privacy, Web3, database, email security, identity/SSO, host/endpoint, CI/CD pipeline, API security, SaaS posture, IaC, SAST white-box, network infrastructure, detection engineering & SOC, binary/malware triage, backup/DR resilience, AI/LLM/MCP security, VoIP/UC, counterfactual authorization experiments) are described by one registry (`app/specialist_registry.py`), can be combined without a target, and every report carries a `specialist_coverage` summary (ran / skipped / no-input per lane); the check catalog holds 1598 catalogued check definitions (`checks list [--lane X]`) and the specialist ground-truth harness measures 1033/1033 planted issues found with 0 clean/trap false positives; `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.* **JWT / OAuth / access / business-logic**: `--jwt`/`--no-jwt` and `--oauth`/`--no-oauth` are on by default (their active replays/probes need `--authorized`); `--access`/`--no-access` controls forwarding-header trust + SSRF canary checks; `--business-logic` is state-changing and opt-in only.
+* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); the 29 specialist modules (provided-data, plus authorized live checks for cloud/mobile/container/crypto-TLS/email/OSINT-defense and the opt-in counterfactual authorization experiments) (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT (firmware unpacking + OT protocol packs), wireless (pcap correlation), OSINT defense, physical, privacy, Web3, database, email security, identity/SSO, host/endpoint, CI/CD pipeline, API security, SaaS posture, IaC, SAST white-box, network infrastructure, detection engineering & SOC, binary/malware triage, backup/DR resilience, AI/LLM/MCP security, VoIP/UC, counterfactual authorization experiments) are described by one registry (`app/specialist_registry.py`), can be combined without a target, and every report carries a `specialist_coverage` summary (ran / skipped / no-input per lane); the check catalog holds 1625 catalogued check definitions (`checks list [--lane X]`) and the specialist ground-truth harness measures 1069/1069 planted issues found with 0 clean/trap false positives; `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.* **JWT / OAuth / access / business-logic**: `--jwt`/`--no-jwt` and `--oauth`/`--no-oauth` are on by default (their active replays/probes need `--authorized`); `--access`/`--no-access` controls forwarding-header trust + SSRF canary checks; `--business-logic` is state-changing and opt-in only.
 * **Engagement memory, approvals, noise, import, client discovery**: runs are recorded per target in engagement memory (`--engagement-db`, `--no-engagement-memory` opts out; see `history` below). `--approval-policy` sets per-action-class policy (`passive`, `active-probe`, `state-changing` × `auto`/`ask`/`deny`) with `--approval-decider` recorded on decisions. `--noise {quiet,normal,loud}` and `--ua-rotation` shape request footprint (noise never loosens an explicit `--delay`). `--import <file>` (repeatable) imports HAR/raw-HTTP recorded traffic as scan surface; `--no-client-discovery` disables client-side JS/source-map discovery.
 * **Universal & live flags**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`/`--kill-switch-file`, `--beacon-*` and `--evasion-*` drive the universal lanes; the `--live-*` family plus `--cleanup` drives live execution (§21).
 
@@ -1016,11 +1016,15 @@ graph/path analysis, live checks, or differential proof; **D4** =
 dedicated-tool parity (own discovery, own intel, own ground truth of at
 least 100 planted cases); **D5** = measurably better than the reference
 tool. Half steps mark lanes part-way to the next rung. Honest current
-state: **one lane is D4** -- `osint_defense` (Wave 12: own offline
+state: **two lanes are D4** -- `osint_defense` (Wave 12: own offline
 seed-corpus discovery + permutation watchlist, own takeover/exfil
-intel, snapshot differential proof, 104 planted GT cases; discovery is
-corpus-seeded offline, not internet-wide). Every other lane remains
-below 100 planted cases and mostly analyses provided data. Ratings live in `app/lane_depth.py`;
+intel, snapshot differential proof, 104 planted GT cases) and
+`mobile` (Wave 13: own offline corpus discovery over app
+snapshots/artifacts, own SDK/permission intel, version differential
+proof, 104 planted GT cases; no bytecode taint or dynamic lane).
+Both discoveries are corpus-seeded offline, not internet/store-wide.
+Every other lane remains below 100 planted cases and mostly analyses
+provided data. Ratings live in `app/lane_depth.py`;
 catalog counts are derived from the check catalog and GT counts are
 guard-checked against `tests/groundtruth_specialists.py`, so this table
 cannot silently go stale.
@@ -1028,8 +1032,8 @@ cannot silently go stale.
 | Lane | Depth | Catalog checks | GT planted | GT traps | Basis |
 |---|---|---:|---:|---:|---|
 | `cloud` | D3 | 132 | 15 | 4 | CIEM effective-permission/path analysis plus authorized live anonymous-exposure checks; GT still thin for the lane's size. |
-| `mobile` | D2.5 | 53 | 70 | 9 | APK/IPA + DEX/bundle/SDK inventory and live app-link checks; no bytecode taint or dynamic lane. |
-| `supply_chain` | D3 | 55 | 15 | 1 | SBOM (CycloneDX/SPDX), offline CVE/KEV matching, reachability triage and provenance checks; no registry-live discovery. |
+| `mobile` | D4 | 79 | 104 | 13 | Own offline corpus discovery (app snapshots/artifact paths -> package/signer/scheme/domain/endpoint/SDK graph: lookalike packages, multi-signer packages and App-Link domains, scheme/authority/component collisions, foreign credential and cleartext endpoints, signer-family permission outliers, SDK version skew) with SDK-vulnerability and dangerous-permission intel, version differential proof (exported-component, permission, SDK-level, signer/scheme, endpoint, tracker-SDK, network-config and posture regressions), APK/IPA + DEX/bundle/SDK inventory and authorized live app-link checks; discovery is corpus-seeded offline, not a store crawl, and there is still no bytecode taint or dynamic lane. |
+| `supply_chain` | D3 | 56 | 17 | 2 | SBOM (CycloneDX/SPDX), offline CVE/KEV matching, reachability triage and provenance checks; no registry-live discovery. |
 | `network_ad` | D2.5 | 19 | 24 | 3 | ADCS ESC family, DCSync/shadow-credential holders and attack-path/choke-point analysis on exports; no live directory collection. |
 | `container_k8s` | D3 | 103 | 22 | 1 | Manifest/RBAC/NetworkPolicy audit, image config/SBOM lane and live Docker/kubelet/registry/K8s anonymous-exposure checks. |
 | `crypto_tls` | D3 | 73 | 26 | 5 | Cert-chain/weak-alg analysis plus authorized live TLS probing; no PQC-readiness or HSM depth. |
@@ -1061,8 +1065,8 @@ Benchmark mapping (`app/benchmark_mapping.py`): every catalogued check
 names the framework family its lane is audited against (CIS, OWASP,
 NIST, IETF SPF/DKIM/DMARC, SLSA, MITRE ATT&CK/ATLAS as applicable) --
 framework families only, never invented clause numbers. CWE coverage is
-1524/1598 catalogued definitions and MITRE ATT&CK technique
-coverage is 677/1598; checks no rule
+1551/1625 catalogued definitions and MITRE ATT&CK technique
+coverage is 694/1625; checks no rule
 honestly covers (pure inventory, attack-indicator detections) stay
 unmapped rather than being stretched. Mapping is visible in
 `checks list [--lane X]`, in each report's `specialist_coverage`

@@ -948,6 +948,14 @@ def _parse_package_json(
         "name": str(data.get("name") or ""),
         "version": str(data.get("version") or ""),
         "publishConfig": data.get("publishConfig") if isinstance(data.get("publishConfig"), dict) else {},
+        # Range-unpinned classification (Wave 13): a published library
+        # (entry points, not private) intentionally declares caret
+        # ranges for consumers to resolve; an app manifest without a
+        # lockfile does not get that pass.
+        "private": data.get("private") is True,
+        "is_library": data.get("private") is not True and any(
+            data.get(key) for key in ("main", "module", "exports",
+                                      "types", "typings")),
     }
     declared: Dict[str, Tuple[str, str, bool, bool]] = {}
     sections = (
@@ -2777,6 +2785,148 @@ def _check_registry_catalog_overlap(
             ))
 
 
+def _npm_spec_class(spec: str) -> str:
+    """Classify an npm version spec: exact | bounded | wide |
+    unbounded | non_registry.
+
+    exact     1.2.3 / =1.2.3 / v1.2.3 (+prerelease/build)
+    bounded   ^1.2.3 ~1.2.3 ^1.2 1.2.x >=1.2.0 <2.0.0 (one major line)
+    wide      1.x 1 ^1 ~1 1.2 - 2.3.4 >=1.0.0 <3.0.0 a||b (cross-major)
+    unbounded * x latest >=1.0.0 >1.0.0 <2.0.0 dist-tags (next/beta)
+    """
+    s = (spec or "").strip()
+    if not s:
+        return "unbounded"
+    low = s.lower()
+    if low.startswith(("file:", "link:", "workspace:", "portal:",
+                       "catalog:", "npm:", "git+", "git:", "github:",
+                       "gitlab:", "bitbucket:", "http://", "https://")):
+        return "non_registry"
+    if "||" in s:
+        classes = [_npm_spec_class(part) for part in s.split("||")]
+        if "unbounded" in classes:
+            return "unbounded"
+        return "wide"
+    if re.fullmatch(r"v?=?\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?"
+                    r"(?:\+[0-9A-Za-z.\-]+)?", s):
+        return "exact"
+    if low in ("*", "x", "latest"):
+        return "unbounded"
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9.\-]*", s):
+        return "unbounded"  # dist-tag: next/beta/canary/...
+    if re.search(r"\s-\s", s):
+        return "wide"  # hyphen range
+    comparators = s.split()
+    if len(comparators) > 1 or s.startswith((">", "<")):
+        has_upper = any(c.startswith("<") for c in comparators)
+        has_lower = any(c.startswith(">") for c in comparators)
+        if has_lower and not has_upper:
+            return "unbounded"
+        if has_upper and not has_lower:
+            return "unbounded"
+        majors = [int(m) for m in re.findall(r"[<>=]+\s*v?(\d+)", s)]
+        if majors and max(majors) - min(majors) > 1:
+            return "wide"
+        return "bounded"
+    m = re.fullmatch(r"([\^~]?)\s*v?(\d+)(?:\.(\d+|x|X|\*))?"
+                     r"(?:\.(\d+|x|X|\*))?(?:-[0-9A-Za-z.\-]+)?", s)
+    if m:
+        _op, _major, minor, patch = m.groups()
+        if minor is None or minor.lower() in ("x", "*"):
+            return "wide"
+        if patch is None or patch.lower() in ("x", "*"):
+            return "bounded"
+        return "bounded"  # ^/~ full version
+    return "wide"
+
+
+def _check_npm_range_unpinned(
+    issues: List[SupplyChainIssue],
+    manifests: List[Tuple[str, Dict[str, Any],
+                          Dict[str, Tuple[str, str, bool, bool]]]],
+    lock_dirs: Set[str],
+) -> None:
+    """npm range-unpinned dependencies (Wave 13 dogfood FN).
+
+    Previously ``^``/``*``/``>=``/``latest`` specs in package.json
+    produced no finding at all.  Discipline so the dogfood matrix
+    stays at 0 FP: unbounded/wide specs are MEDIUM anywhere (even a
+    library must not float across majors or to ``latest``);
+    bounded caret/tilde ranges are one aggregated LOW per manifest
+    only for app manifests (private, or no library entry points)
+    with no lockfile in the manifest's directory or an ancestor
+    (workspace root).  A published library's caret ranges (axios
+    tarball) and a locked app's ranges are intended resolution,
+    not findings.  peerDependencies ranges are intentional and
+    never flagged.  One aggregated issue per manifest per tier --
+    never one finding per package.
+    """
+    for rel_path, meta, declared in manifests:
+        manifest_dir = rel_path.replace("\\", "/").rsplit("/", 1)[0] \
+            if "/" in rel_path.replace("\\", "/") else ""
+        locked = any(
+            manifest_dir == d or manifest_dir.startswith(d + "/")
+            if d else True
+            for d in lock_dirs)
+        wide: List[str] = []
+        bounded: List[str] = []
+        for pkg, (spec, section, _dev, _opt) in sorted(declared.items()):
+            if section == "peerDependencies":
+                continue
+            cls = _npm_spec_class(spec)
+            if cls in ("unbounded", "wide"):
+                wide.append(f"{pkg}@{spec}")
+            elif cls == "bounded":
+                bounded.append(f"{pkg}@{spec}")
+        if wide:
+            issues.append(SupplyChainIssue(
+                kind="manifest-range-unpinned",
+                title=f"{len(wide)} npm dependencies with unbounded/"
+                      f"wide version ranges in {rel_path}",
+                description=(
+                    "These specs float across major versions or to "
+                    "whatever is newest ("
+                    + ", ".join(wide[:12])
+                    + (" ..." if len(wide) > 12 else "")
+                    + "), so an install or lockfile update can "
+                      "silently pull unreviewed, potentially "
+                      "compromised code."),
+                severity=Severity.MEDIUM, confidence="LIKELY",
+                cwe="CWE-1104",
+                owasp="A08:2021 Software and Data Integrity Failures",
+                file_path=rel_path, ecosystem="npm",
+                evidence=f"{len(wide)} wide/unbounded specs",
+                remediation="Pin exact versions or bounded ranges "
+                            "and commit a lockfile with integrity "
+                            "hashes; never use *, latest, or "
+                            "unbounded >= specs.",
+                metadata={"packages": wide,
+                          "aggregated_count": len(wide),
+                          "lockfile_present": locked}))
+        if bounded and not locked and not meta.get("is_library"):
+            issues.append(SupplyChainIssue(
+                kind="manifest-range-unpinned",
+                title=f"{len(bounded)} npm dependencies range-pinned "
+                      f"without a lockfile in {rel_path}",
+                description=(
+                    "This app manifest declares caret/tilde ranges ("
+                    + ", ".join(bounded[:12])
+                    + (" ..." if len(bounded) > 12 else "")
+                    + ") and no lockfile was provided, so installs "
+                      "resolve to whatever version is newest inside "
+                      "each range at install time."),
+                severity=Severity.LOW, confidence="LIKELY",
+                cwe="CWE-1104",
+                owasp="A08:2021 Software and Data Integrity Failures",
+                file_path=rel_path, ecosystem="npm",
+                evidence=f"{len(bounded)} bounded ranges, no lockfile",
+                remediation="Commit package-lock.json (npm ci in CI) "
+                            "or pin exact versions.",
+                metadata={"packages": bounded,
+                          "aggregated_count": len(bounded),
+                          "lockfile_present": False}))
+
+
 def _check_manifest_lockfile_drift(
     issues: List[SupplyChainIssue],
     declared_npm: Dict[str, Tuple[str, str, bool, bool]],
@@ -3470,6 +3620,9 @@ def analyse_supply_chain_files(
     declared_npm: Dict[str, Tuple[str, str, bool, bool]] = {}
     locked_npm: Dict[str, str] = {}
     npm_manifest_file = ""
+    npm_manifests: List[Tuple[str, Dict[str, Any],
+                              Dict[str, Tuple[str, str, bool, bool]]]] = []
+    npm_lock_dirs: Set[str] = set()
     project_name = "application"
     project_version = "0.0.0"
     registries: Set[str] = set()
@@ -3486,12 +3639,18 @@ def analyse_supply_chain_files(
             result.excluded_test_fixture_files.append(rel_path)
             continue
         result.files_matched.append(rel_path)
+        if canon in ("package-lock.json", "npm-shrinkwrap.json",
+                     "yarn.lock", "pnpm-lock.yaml"):
+            _norm = rel_path.replace("\\", "/")
+            npm_lock_dirs.add(_norm.rsplit("/", 1)[0]
+                              if "/" in _norm else "")
         if canon == "package.json":
             meta, decl = _parse_package_json(rel_path, content)
             if meta.get("name") and project_name == "application":
                 project_name = meta["name"]
                 project_version = meta.get("version") or "0.0.0"
             declared_npm.update(decl)
+            npm_manifests.append((rel_path, meta, decl))
             if not npm_manifest_file:
                 npm_manifest_file = rel_path
         elif canon in ("package-lock.json", "npm-shrinkwrap.json"):
@@ -3633,6 +3792,7 @@ def analyse_supply_chain_files(
 
     _check_npm_dependency_confusion(result.issues, npmrc_infos, result.dependencies, declared_npm, registries)
     _check_manifest_lockfile_drift(result.issues, declared_npm, locked_npm, npm_manifest_file)
+    _check_npm_range_unpinned(result.issues, npm_manifests, npm_lock_dirs)
     if registry_catalog:
         _check_registry_catalog_overlap(result.issues, result.dependencies, registries, registry_catalog)
 

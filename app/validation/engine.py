@@ -8,6 +8,8 @@ Ensures that no scanner finding is marked VERIFIED without machine-checkable pro
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from ..models import EventType, Finding, ProgressEvent, ReconReport, RipperSettings
@@ -27,6 +29,31 @@ from .ssti import SSTIValidator
 from .xss import XSSValidator
 
 logger = logging.getLogger("webripper.validation")
+
+
+def validator_concurrency(settings: Any, url: str) -> int:
+    """Concurrent proof validators for one validation pass.
+
+    Loopback labs match the active-probe cap (12): wave12 live cold
+    Juice spent ~100s outside scanner phases, mostly validation.
+    The old ``min(8, active_probe_concurrency(..., default=1))``
+    actually ran 3-wide everywhere: settings.workers defaults to 3,
+    which beats default=1 in that helper, so neither the loopback
+    raise nor remote-sequential ever applied. Remote targets stay
+    sequential unless the operator raised ``workers`` above its
+    default of 3; an operator ``delay`` forces sequential pacing.
+    """
+    from ..perf_cache import is_loopback_url
+    if float(getattr(settings, "delay", 0.0) or 0.0) > 0:
+        return 1
+    workers = int(getattr(settings, "workers", 0) or 0)
+    if workers == 1:
+        return 1
+    if is_loopback_url(url or "") and not getattr(settings, "proxy", ""):
+        return 12
+    if workers > 3:
+        return min(workers, 12)
+    return 1
 
 
 class ValidationEngine:
@@ -238,7 +265,22 @@ class ValidationEngine:
                  if k in ("proof", "validation_note",
                           "validated_by", "validator")})
 
+        # Per-validator wall time (summed across threads) so cold-scan
+        # profiles can see which proof family owns validation time.
+        _val_timing: Dict[str, list] = {}
+        _val_timing_lock = threading.Lock()
+
         def _prime_and_validate(finding, validator):
+            _t0 = time.perf_counter()
+            try:
+                return _prime_and_validate_inner(finding, validator)
+            finally:
+                with _val_timing_lock:
+                    slot = _val_timing.setdefault(validator.name, [0, 0.0])
+                    slot[0] += 1
+                    slot[1] += time.perf_counter() - _t0
+
+        def _prime_and_validate_inner(finding, validator):
             # Stateful assignment/wizard forms only work after their
             # content page was opened in the same session; replay
             # must prime it or the proof probe 500s.
@@ -252,11 +294,9 @@ class ValidationEngine:
                     pass
             return validator.validate(finding)
 
-        from ..perf_cache import active_probe_concurrency
-        concurrency = min(8, active_probe_concurrency(
+        concurrency = validator_concurrency(
             self.settings,
-            getattr(self.settings, "url", "") or recon.url or "",
-            default=1))
+            getattr(self.settings, "url", "") or recon.url or "")
         parallel = [r for r in representatives
                     if r[1].name != "cmdi"]
         sequential = [r for r in representatives
@@ -325,7 +365,12 @@ class ValidationEngine:
         self._emit(
             EventType.LOG,
             f"Validation complete: {candidates_evaluated} candidates evaluated, {verified_count} confirmed VERIFIED with machine-checkable proof"
-            + (f" ({validation_cache_hits} identical duplicates reused a cached verdict)" if validation_cache_hits else "") + ".",
+            + (f" ({validation_cache_hits} identical duplicates reused a cached verdict)" if validation_cache_hits else "") + "."
+            + (" Validator time: " + ", ".join(
+                f"{name} {secs:.1f}s/{count}"
+                for name, (count, secs) in sorted(
+                    _val_timing.items(), key=lambda kv: -kv[1][1]))
+               + "." if _val_timing else ""),
             phase="Validation",
         )
 

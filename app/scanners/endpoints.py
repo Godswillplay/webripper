@@ -1446,8 +1446,13 @@ _MAX_JS_READ_BYTES = 4_000_000  # downloaded bundle read cap (routes
                                 # in framework bundles sit past 1MB)
 
 # Identifier length caps keep this linear on minified bundles with
-# very long tokens (unbounded * backtracks quadratically).
+# very long tokens (unbounded * backtracks quadratically). The
+# leading non-identifier lookbehind stops the alternation being
+# tried mid-identifier at every position (wave12 profile: 5.0s ->
+# 1.2s over a real 27-file bundle corpus, identical matches; it
+# also stops 'const' matching inside e.g. 'xconst').
 _JS_WRAPPER_DEF = re.compile(
+    r"(?<![A-Za-z0-9_$])"
     r"(?:function\s+(?P<fname>[A-Za-z_$][A-Za-z0-9_$]{0,63})"
     r"|(?:const|let|var)\s+(?P<vname>[A-Za-z_$][A-Za-z0-9_$]{0,63})\s*=\s*"
     r"(?:async\s*)?(?:function\s*)?"
@@ -1679,7 +1684,8 @@ def _extract_js_wrappers_uncached(content: str) -> Dict[str, Dict[str, Any]]:
     # Arrow wrappers with an expression body (no braces):
     # const postForm = (endpoint, payload) => $.ajax({url: endpoint, ...});
     for m in list(re.finditer(
-            r"(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*"
+            r"(?<![A-Za-z0-9_$])(?:const|let|var)\s+"
+            r"([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*"
             r"(?:async\s*)?\(\s*([^)]{0,200})\)\s*=>\s*(?!\{)",
             content))[:100]:
         name = m.group(1)

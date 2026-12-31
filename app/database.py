@@ -41,10 +41,17 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from . import regex_prefilter as _rp
 from .database_graph import CHECK_DEFS, CHECK_IDS, analyze_database_graph
 from .database_graph import analyze_graph_lines as _analyze_graph_lines
 from .forensics import redact_text as _forensics_redact
 from .models import Finding, ScanResult, Severity
+
+# Per-line detector patterns go through the mandatory-literal
+# prefilter (app.regex_prefilter): absent keyword => regex skipped.
+_re_search = _rp.search
+_re_match = _rp.match
+_re_sub = _rp.sub
 
 MAX_LINES = 200_000
 MAX_LINE_CHARS = 8192
@@ -122,12 +129,12 @@ def redact_text(value: Any, max_chars: int = EVIDENCE_CHARS) -> str:
         lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
     text = _REQUIREPASS_RE.sub(r"\1\2[redacted]", text)
     text = _IDENTIFIED_BY_RE.sub(r"\1 [redacted]", text)
-    if re.search(r"(?i)\buser\b.*(?:\+@|~|nopass|allcommands)", text):
+    if _re_search(r"(?i)\buser\b.*(?:\+@|~|nopass|allcommands)", text):
         text = _ACL_PASSWORD_RE.sub("[redacted]", text)
-    if re.search(r"(?i)dump|backup", text):
+    if _re_search(r"(?i)dump|backup", text):
         text = _DUMP_P_RE.sub("-p[redacted]", text)
-    if re.search(r"(?i)password|passwd|pwd", text):
-        text = re.sub(r"'[^']*'|\"[^\"]*\"", "'[redacted]'", text)
+    if _re_search(r"(?i)password|passwd|pwd", text):
+        text = _re_sub(r"'[^']*'|\"[^\"]*\"", "'[redacted]'", text)
     text = _SSN_RE.sub("[redacted-ssn]", text)
     return _forensics_redact(text, max_chars)
 
@@ -229,7 +236,7 @@ def _dedupe(findings: List[Finding]) -> List[Finding]:
 
 
 def _value_after(line: str) -> str:
-    m = re.search(r"[:=]\s*(.*)$", line)
+    m = _re_search(r"[:=]\s*(.*)$", line)
     return m.group(1).strip().strip(",;") if m else ""
 
 
@@ -252,7 +259,7 @@ _ENGINE_MARKERS = (
 def _engine_of(line: str, default: str = "") -> str:
     low = line.lower()
     for engine, pattern in _ENGINE_MARKERS:
-        if re.search(pattern, low):
+        if _re_search(pattern, low):
             return engine
     return default
 
@@ -307,17 +314,17 @@ def parse_mysql_config(text: Any) -> Dict[str, Any]:
         line = raw.strip()
         if not line or line[:1] in ("#", ";"):
             continue
-        m = re.match(r"!(include|includedir)\s+(.+)$", line)
+        m = _re_match(r"!(include|includedir)\s+(.+)$", line)
         if m:
             includes.append({"directive": "!" + m.group(1),
                              "path": _unquote_value(m.group(2))})
             continue
-        m = re.match(r"\[([^\]]+)\]", line)
+        m = _re_match(r"\[([^\]]+)\]", line)
         if m:
             section = m.group(1).strip().lower()
             sections.setdefault(section, {})
             continue
-        m = re.match(r"([\w.-]+)\s*(?:=\s*(.*)|\s+(.+))?$", line)
+        m = _re_match(r"([\w.-]+)\s*(?:=\s*(.*)|\s+(.+))?$", line)
         if not m:
             continue
         key = m.group(1).lower().replace("_", "-")
@@ -345,7 +352,7 @@ def parse_postgresql_config(text: Any) -> Dict[str, Any]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        m = re.match(r"([\w.]+)\s*(?:=\s*|\s+)(.+)$", line)
+        m = _re_match(r"([\w.]+)\s*(?:=\s*|\s+)(.+)$", line)
         if not m:
             continue
         key = m.group(1).lower()
@@ -531,7 +538,7 @@ def parse_mongod_config(text: Any) -> Dict[str, Any]:
                     container.append(_yaml_scalar(item))
                     idx += 1
                 continue
-            m = re.match(r"([\w.-]+)\s*:\s*(.*)$", content)
+            m = _re_match(r"([\w.-]+)\s*:\s*(.*)$", content)
             if not m:
                 idx += 1
                 continue
@@ -621,27 +628,27 @@ def parse_database_config(text: Any, format: Optional[str] = None
             return parse_mongod_config(raw)
         if fmt in ("redis", "redis.conf"):
             return parse_redis_config(raw)
-        if re.search(r"(?im)^\s*(?:local|host|hostssl|hostnossl)\s+\S+"
+        if _re_search(r"(?im)^\s*(?:local|host|hostssl|hostnossl)\s+\S+"
                      r"\s+\S+\s+\S+", raw):
             return parse_pg_hba(raw)
-        if re.search(r"(?im)^\s*\[(?:mysqld|client|server|mariadb)\]|"
+        if _re_search(r"(?im)^\s*\[(?:mysqld|client|server|mariadb)\]|"
                      r"!(?:include|includedir)\b|bind[-_]address|"
                      r"skip[-_]grant|secure_file_priv", raw):
             return parse_mysql_config(raw)
-        if re.search(r"(?im)protected[-_]mode|requirepass|"
+        if _re_search(r"(?im)protected[-_]mode|requirepass|"
                      r"rename-command|^\s*bind\s+[\d*]", raw):
             return parse_redis_config(raw)
-        if re.search(r"(?im)bindip|mongod|mongodb|"
+        if _re_search(r"(?im)bindip|mongod|mongodb|"
                      r"^\s*security\s*:\s*$", raw):
             return parse_mongod_config(raw)
-        if re.search(r"(?im)listen_addresses|log_statement|"
+        if _re_search(r"(?im)listen_addresses|log_statement|"
                      r"include_dir|password_encryption", raw):
             return parse_postgresql_config(raw)
     except Exception:  # parser must never raise on provided data
         pass
     settings: Dict[str, Any] = {}
     for line in _parser_lines(raw)[:_MAX_OCCURRENCES]:
-        m = re.match(r"\s*([\w.-]+)\s*[:=]\s*(.+)$", line)
+        m = _re_match(r"\s*([\w.-]+)\s*[:=]\s*(.+)$", line)
         if m:
             settings[m.group(1).lower()] = _parser_value(
                 m.group(1), _unquote_value(m.group(2)))
@@ -665,7 +672,7 @@ def parse_connection_string(value: Any) -> Optional[Dict[str, Any]]:
     text = str(value or "").strip().strip("\"'")[:8192]
     if not text:
         return None
-    ado = re.search(r"(?i)(?:^|;)\s*(?:server|data source)\s*=", text)
+    ado = _re_search(r"(?i)(?:^|;)\s*(?:server|data source)\s*=", text)
     if ado and ";" in text:
         params: Dict[str, Any] = {}
         password_present = False
@@ -682,7 +689,7 @@ def parse_connection_string(value: Any) -> Optional[Dict[str, Any]]:
                 params[key] = _parser_value(key, val)
         host = str(params.get("server") or params.get("data source")
                    or "")
-        host = re.sub(r"(?i)^tcp:", "", host).split(",")[0].strip()
+        host = _re_sub(r"(?i)^tcp:", "", host).split(",")[0].strip()
         return {"scheme": "ado.net",
                 "username": params.get("user id") or params.get("uid"),
                 "password_present": password_present,
@@ -732,7 +739,7 @@ def _connection_password(value: str) -> str:
         # group(2) is the password; re-extract after the last ':' of
         # the userinfo to avoid returning the username.
         return _unquote(m.group(2))
-    m = re.search(r"(?i)(?:^|[;?&])(?:password|pwd)\s*=\s*([^;&\s\"']+)",
+    m = _re_search(r"(?i)(?:^|[;?&])(?:password|pwd)\s*=\s*([^;&\s\"']+)",
                   text)
     return _unquote(m.group(1)) if m else ""
 
@@ -774,7 +781,7 @@ _CLIENT_SECTIONS = {"client", "mysql", "mysqldump", "mysqladmin",
 
 def _posture_key(line: str) -> Optional[str]:
     stripped = line.strip()
-    m = re.match(r"([\w.-]+)\s*(?:[:=]|\s)\s*\S", stripped)
+    m = _re_match(r"([\w.-]+)\s*(?:[:=]|\s)\s*\S", stripped)
     if m:
         key = m.group(1).lower().replace("_", "-")
         if key in _POSTURE_KEYS:
@@ -806,7 +813,7 @@ def _shadowed_posture_lines(lines: List[Line]) -> set:
             section, prev_src = "", src
         if _is_comment(line):
             continue
-        m = re.match(r"\s*\[([^\]]+)\]", line)
+        m = _re_match(r"\s*\[([^\]]+)\]", line)
         if m:
             section = m.group(1).strip().lower()
             continue
@@ -832,7 +839,7 @@ def _pg_hba_rules_from_lines(lines: List[Line]) -> List[Dict[str, Any]]:
         # by _to_lines, and non-rule lines are skipped by the parser,
         # so match rules to candidate lines in order instead).
         candidates = [e for e in entries
-                      if re.match(r"(?i)\s*(?:local|host|hostssl|"
+                      if _re_match(r"(?i)\s*(?:local|host|hostssl|"
                                   r"hostnossl)\s+\S+\s+\S+", e[2])]
         if not candidates:
             continue
@@ -853,10 +860,10 @@ def _include_directives(lines: List[Line]) -> List[Tuple[Line, str]]:
         line = entry[2].strip()
         if _is_comment(line):
             continue
-        m = re.match(r"!(?:include|includedir)\s+(.+)$", line) or \
-            re.match(r"(?i)(?:include|include_if_exists|include_dir)"
+        m = _re_match(r"!(?:include|includedir)\s+(.+)$", line) or \
+            _re_match(r"(?i)(?:include|include_if_exists|include_dir)"
                      r"\s*(?:=\s*|\s+)(.+)$", line) or \
-            re.match(r"(?i)include\s+(\S+)$", line)
+            _re_match(r"(?i)include\s+(\S+)$", line)
         if m:
             path = _unquote_value(m.group(1))
             if os.path.basename(path) not in sources:
@@ -891,7 +898,7 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
         low = line.lower()
         engine = _engine_of(line)
         is_shadowed = (src, no) in shadowed
-        sec_m = re.match(r"\s*\[([^\]]+)\]", line)
+        sec_m = _re_match(r"\s*\[([^\]]+)\]", line)
         if sec_m:
             ini_section = sec_m.group(1).strip().lower()
         client_section = ini_section in _CLIENT_SECTIONS
@@ -902,27 +909,27 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                 confidence=conf, source=src, line_no=no,
                 engine=eng if eng is not None else engine, **meta))
 
-        if re.search(r"(?i)(client|server)_encryption_options\s*:?\s*$",
+        if _re_search(r"(?i)(client|server)_encryption_options\s*:?\s*$",
                      line.strip()):
             section = "cassandra-encryption"
-        elif re.search(r"(?i)audit_logging_options\s*:?\s*$",
+        elif _re_search(r"(?i)audit_logging_options\s*:?\s*$",
                        line.strip()):
             section = "cassandra-audit"
-        elif re.match(r"^\S", line) and ":" in line:
+        elif _re_match(r"^\S", line) and ":" in line:
             section = ""
 
         # --- bind on all interfaces ---
-        if not is_shadowed and not client_section and (re.search(
+        if not is_shadowed and not client_section and (_re_search(
                 r"(?i)(?:bind[-_ ]?address|bindip|bind_ip|network\.host|"
                 r"listen[-_ ]?addresses|listen[-_ ]?address|"
                 r"rpc[-_ ]?address|broadcast[-_ ]?address|"
                 r"transport\.host|http\.host)\s*[:=]\s*['\"]?\s*"
                 r"(?:0\.0\.0\.0|::|\*|\[::\])(?:\b|['\",])", line) or \
-                re.search(r"(?i)^\s*bind\s+(?:.*\s)?(?:0\.0\.0\.0|::|\*)"
+                _re_search(r"(?i)^\s*bind\s+(?:.*\s)?(?:0\.0\.0\.0|::|\*)"
                           r"(?:\s|$)", line) or \
-                re.search(r"(?i)\.bind\s*=\s*(?:0\.0\.0\.0|::|\*)\b", line) or \
-                re.search(r"(?i)bindipall\s*[:=]\s*true\b", line) or \
-                re.search(r"(?i)(?:bind[-_ ]?address|bindip|"
+                _re_search(r"(?i)\.bind\s*=\s*(?:0\.0\.0\.0|::|\*)\b", line) or \
+                _re_search(r"(?i)bindipall\s*[:=]\s*true\b", line) or \
+                _re_search(r"(?i)(?:bind[-_ ]?address|bindip|"
                           r"listen[-_ ]?addresses|network\.host|"
                           r"listen[-_ ]?address)\s*[:=]\s*['\"]?"
                           r"[\w.,:*-]*,(?:0\.0\.0\.0|\*)"
@@ -982,37 +989,37 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
 
         # --- authentication disabled (explicit) ---
         auth_off = None
-        if re.search(r"(?i)skip[-_]grant[-_]tables", line):
+        if _re_search(r"(?i)skip[-_]grant[-_]tables", line):
             auth_off = ("mysql", "skip-grant-tables disables MySQL "
                         "authentication entirely")
-        elif re.search(r"(?i)(?:security\.)?authorization\s*[:=]\s*"
+        elif _re_search(r"(?i)(?:security\.)?authorization\s*[:=]\s*"
                        + _OFF + r"\b", line):
             auth_off = ("mongodb", "MongoDB authorization is disabled")
-        elif re.search(r"(?i)authenticator\s*[:=]\s*"
+        elif _re_search(r"(?i)authenticator\s*[:=]\s*"
                        r"AllowAllAuthenticator", line):
             auth_off = ("cassandra", "Cassandra AllowAllAuthenticator "
                         "accepts any/no credentials")
-        elif re.search(r"(?i)authorizer\s*[:=]\s*AllowAllAuthorizer", line):
+        elif _re_search(r"(?i)authorizer\s*[:=]\s*AllowAllAuthorizer", line):
             auth_off = ("cassandra", "Cassandra AllowAllAuthorizer "
                         "grants all permissions")
-        elif re.search(r"(?i)xpack\.security\.enabled\s*[:=]\s*"
+        elif _re_search(r"(?i)xpack\.security\.enabled\s*[:=]\s*"
                        + _OFF + r"\b", line):
             auth_off = ("elasticsearch", "Elasticsearch security "
                         "(xpack.security) is disabled")
-        elif re.search(r"(?i)--noauth\b|authentication\s*[:=]\s*"
+        elif _re_search(r"(?i)--noauth\b|authentication\s*[:=]\s*"
                        + _OFF + r"\b|auth\s*[:=]\s*" + _OFF + r"\b.*"
                        r"(?:mongo|redis|elastic|cassandra)", line):
             auth_off = (engine, "Authentication is disabled in the "
                         "provided config")
-        elif re.search(r"(?i)^\s*user\s+\S+\s+.*\bnopass\b", line):
+        elif _re_search(r"(?i)^\s*user\s+\S+\s+.*\bnopass\b", line):
             auth_off = ("redis", "Redis ACL user has 'nopass' (no "
                         "password required)")
-        elif re.search(r"(?i)anonymous\s*(?:access)?\s*[:=]\s*"
+        elif _re_search(r"(?i)anonymous\s*(?:access)?\s*[:=]\s*"
                        + _ON + r"\b", line) and engine in (
                            "elasticsearch", "mongodb", ""):
             auth_off = (engine or "elasticsearch",
                         "Anonymous access is enabled")
-        if re.search(r"(?i)xpack\.security\.authc\.anonymous\."
+        if _re_search(r"(?i)xpack\.security\.authc\.anonymous\."
                      r"(?:username|roles)\s*[:=]", line):
             add(Severity.MEDIUM, "database-anonymous-access",
                 "Elasticsearch anonymous access configured",
@@ -1028,7 +1035,7 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                 eng=auth_off[0])
 
         # --- Redis protected mode ---
-        if not is_shadowed and re.search(
+        if not is_shadowed and _re_search(
                 r"(?i)protected[-_]mode\s*(?:[:=]|\s)\s*"
                 r"(?:no|off|false|disabled)\b", line):
             add(Severity.HIGH, "database-redis-protected-mode-off",
@@ -1040,23 +1047,23 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
 
         # --- TLS disabled ---
         tls_off = bool(
-            re.search(r"(?i)require_secure_transport\s*[:=]\s*" + _OFF +
+            _re_search(r"(?i)require_secure_transport\s*[:=]\s*" + _OFF +
                       r"\b", line)
-            or re.search(r"(?i)(?:^|[.\s])ssl\s*[:=]\s*" + _OFF + r"\b", line)
-            or re.search(r"(?i)ssl[-_]?mode\s*[:=]\s*"
+            or _re_search(r"(?i)(?:^|[.\s])ssl\s*[:=]\s*" + _OFF + r"\b", line)
+            or _re_search(r"(?i)ssl[-_]?mode\s*[:=]\s*"
                          r"(?:disable|disabled|prefer)\b", line)
-            or re.search(r"(?i)sslmode\s*=\s*disable\b", line)
-            or re.search(r"(?i)(?:net\.)?tls\.mode\s*[:=]\s*disabled\b",
+            or _re_search(r"(?i)sslmode\s*=\s*disable\b", line)
+            or _re_search(r"(?i)(?:net\.)?tls\.mode\s*[:=]\s*disabled\b",
                          line)
-            or re.search(r"(?i)xpack\.security\.(?:http|transport)\.ssl"
+            or _re_search(r"(?i)xpack\.security\.(?:http|transport)\.ssl"
                          r"\.enabled\s*[:=]\s*" + _OFF + r"\b", line)
-            or re.search(r"(?i)(?:client|server)_encryption_options"
+            or _re_search(r"(?i)(?:client|server)_encryption_options"
                          r"\.enabled\s*[:=]\s*" + _OFF + r"\b", line)
-            or (section == "cassandra-encryption" and re.search(
+            or (section == "cassandra-encryption" and _re_search(
                 r"(?i)^\s+enabled\s*[:=]\s*" + _OFF + r"\b", line))
-            or re.search(r"(?i)requireSSL\s*[:=]\s*false|useSSL\s*[:=]\s*"
+            or _re_search(r"(?i)requireSSL\s*[:=]\s*false|useSSL\s*[:=]\s*"
                          r"false|encrypt\s*[:=]\s*false", line)
-            or re.search(r"(?i)(?:^|[.\s])tls\s*[:=]\s*" + _OFF + r"\b",
+            or _re_search(r"(?i)(?:^|[.\s])tls\s*[:=]\s*" + _OFF + r"\b",
                          line))
         if tls_off and not is_shadowed:
             add(Severity.MEDIUM, "database-tls-disabled",
@@ -1075,8 +1082,8 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
             parsed_cs = parse_connection_string(uri_m.group(0))
             if parsed_cs:
                 conn_strings.append((uri_m.group(0), parsed_cs))
-        if re.search(r"(?i)(?:server|data source)\s*=[^;]+;", line) and \
-                re.search(r"(?i)(?:password|pwd|user id|uid)\s*=", line):
+        if _re_search(r"(?i)(?:server|data source)\s*=[^;]+;", line) and \
+                _re_search(r"(?i)(?:password|pwd|user id|uid)\s*=", line):
             parsed_cs = parse_connection_string(line)
             if parsed_cs:
                 conn_strings.append((line, parsed_cs))
@@ -1133,10 +1140,10 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
             if not parsed_cs["password_present"] and \
                     not parsed_cs.get("username") and \
                     cs_engine in ("redis", "mongodb", "elasticsearch") \
-                    and "." in host and not re.search(
+                    and "." in host and not _re_search(
                         r"(?i)^(localhost|127\.|10\.|192\.168\.|"
                         r"172\.(?:1[6-9]|2\d|3[01])\.|::1)", host) and \
-                    not re.search(r"(?i)\.(local|internal|lan|home)$",
+                    not _re_search(r"(?i)\.(local|internal|lan|home)$",
                                   host):
                 add(Severity.MEDIUM,
                     "database-connection-string-no-auth",
@@ -1149,18 +1156,18 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
         # --- passwords: empty / default / weak / plaintext ---
         pw_value: Optional[str] = None
         pw_key = ""
-        m = re.search(
+        m = _re_search(
             r"(?i)([\w-]*(?:password|passwd|pwd|requirepass|masterauth))"
             r"\s*[:=]\s*"
             r"(\"[^\"]*\"|'[^']*'|[^\s,;\"']*)", line)
         if m:
             pw_key, pw_value = m.group(1), m.group(2).strip("\"'")
         else:
-            m = re.search(r"(?i)\brequirepass\s+(\S+)", line)
+            m = _re_search(r"(?i)\brequirepass\s+(\S+)", line)
             if m:
                 pw_key, pw_value = "requirepass", m.group(1).strip("\"'")
             else:
-                m = re.search(
+                m = _re_search(
                     r"(?i)(?:identified\s+by|password)\s*\(?\s*"
                     r"('[^']*'|\"[^\"]*\")", line)
                 if m:
@@ -1202,14 +1209,14 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
 
         # --- weak auth / weak TLS / auth bypass / runs-as-root / audit ---
         if ini_section in ("mysqld", "server", "mariadb") and \
-                re.match(r"(?i)\s*user\s*=\s*root\b", line):
+                _re_match(r"(?i)\s*user\s*=\s*root\b", line):
             add(Severity.MEDIUM, "database-runs-as-root",
                 "Database server configured to run as root",
                 "The server process runs as root, so a database "
                 "compromise is a host compromise.", eng="mysql")
-        if re.search(r"(?i)default_authentication_plugin\s*[:=]\s*"
+        if _re_search(r"(?i)default_authentication_plugin\s*[:=]\s*"
                      r"mysql_native_password\b", line) or \
-                re.search(r"(?i)password_encryption\s*[:=]\s*md5\b",
+                _re_search(r"(?i)password_encryption\s*[:=]\s*md5\b",
                           line):
             add(Severity.MEDIUM, "database-weak-auth-method",
                 "Weak database authentication method configured",
@@ -1218,27 +1225,27 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                 "caching_sha2_password / scram-sha-256.",
                 feature="weak-password-hashing")
         weak_tls = None
-        if re.search(r"(?i)ssl_min_protocol_version\s*[:=]\s*['\"]?"
+        if _re_search(r"(?i)ssl_min_protocol_version\s*[:=]\s*['\"]?"
                      r"TLSv1(?:\.1)?(?:['\"]|\s|$)", line):
             weak_tls = "TLS below 1.2 allowed"
-        elif re.search(r"(?i)(?:net\.)?tls\.mode\s*[:=]\s*"
+        elif _re_search(r"(?i)(?:net\.)?tls\.mode\s*[:=]\s*"
                        r"(?:allowTLS|preferTLS)\b", line) or \
-                re.match(r"(?i)\s*mode\s*:\s*(?:allowTLS|preferTLS)\b",
+                _re_match(r"(?i)\s*mode\s*:\s*(?:allowTLS|preferTLS)\b",
                          line):
             weak_tls = "TLS mode allows plaintext fallback"
-        elif re.search(r"(?i)allowInvalidCertificates\s*[:=]\s*true|"
+        elif _re_search(r"(?i)allowInvalidCertificates\s*[:=]\s*true|"
                        r"allowConnectionsWithoutCertificates\s*[:=]\s*"
                        r"true", line):
             weak_tls = "invalid/missing client certificates accepted"
-        elif re.search(r"(?i)verification_mode\s*[:=]\s*none\b", line):
+        elif _re_search(r"(?i)verification_mode\s*[:=]\s*none\b", line):
             weak_tls = "certificate verification_mode none"
-        elif re.search(r"(?i)internode_encryption\s*[:=]\s*none\b",
+        elif _re_search(r"(?i)internode_encryption\s*[:=]\s*none\b",
                        line):
             weak_tls = "Cassandra internode encryption none"
-        elif section == "cassandra-encryption" and re.search(
+        elif section == "cassandra-encryption" and _re_search(
                 r"(?i)^\s+optional\s*[:=]\s*true\b", line):
             weak_tls = "client encryption optional (plaintext allowed)"
-        elif re.search(r"(?i)http\.cors\.allow-origin\s*[:=]\s*"
+        elif _re_search(r"(?i)http\.cors\.allow-origin\s*[:=]\s*"
                        r"['\"]?\*['\"]?", line):
             weak_tls = "Elasticsearch CORS allow-origin *"
         if weak_tls and not is_shadowed:
@@ -1246,7 +1253,7 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                 "Weak database TLS/transport security",
                 f"The provided config shows: {weak_tls}.",
                 feature=weak_tls)
-        if re.search(r"(?i)enableLocalhostAuthBypass\s*[:=]\s*true|"
+        if _re_search(r"(?i)enableLocalhostAuthBypass\s*[:=]\s*true|"
                      r"localhostAuthBypass\s*[:=]\s*true", line):
             add(Severity.HIGH, "database-auth-bypass-setting",
                 "Localhost authentication bypass enabled",
@@ -1254,18 +1261,18 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                 "bypass authentication until an admin exists (and "
                 "is often left on).", eng="mongodb")
         audit_off = bool(
-            re.search(r"(?i)\baudit_log\s*[:=]\s*" + _OFF + r"\b", line)
-            or re.search(r"(?i)server_audit_logging\s*[:=]\s*" + _OFF
+            _re_search(r"(?i)\baudit_log\s*[:=]\s*" + _OFF + r"\b", line)
+            or _re_search(r"(?i)server_audit_logging\s*[:=]\s*" + _OFF
                          + r"\b", line)
-            or re.search(r"(?i)log_connections\s*[:=]\s*" + _OFF
+            or _re_search(r"(?i)log_connections\s*[:=]\s*" + _OFF
                          + r"\b", line)
-            or re.search(r"(?i)pgaudit\.log\s*[:=]\s*"
+            or _re_search(r"(?i)pgaudit\.log\s*[:=]\s*"
                          r"(?:'none'|\"none\"|none|''|\"\")\b", line)
-            or re.search(r"(?i)xpack\.security\.audit\.enabled\s*"
+            or _re_search(r"(?i)xpack\.security\.audit\.enabled\s*"
                          r"[:=]\s*" + _OFF + r"\b", line)
-            or re.search(r"(?i)audit[_-]?enabled\s*[:=]\s*" + _OFF
+            or _re_search(r"(?i)audit[_-]?enabled\s*[:=]\s*" + _OFF
                          + r"\b", line)
-            or (section == "cassandra-audit" and re.search(
+            or (section == "cassandra-audit" and _re_search(
                 r"(?i)^\s+enabled\s*[:=]\s*" + _OFF + r"\b", line)))
         if audit_off and not is_shadowed:
             add(Severity.MEDIUM, "database-audit-logging-disabled",
@@ -1276,29 +1283,29 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
 
         # --- excessive privileges ---
         priv = None
-        if re.search(r"(?i)grant\s+all(?:\s+privileges)?\s+on\s+\*\.\*",
+        if _re_search(r"(?i)grant\s+all(?:\s+privileges)?\s+on\s+\*\.\*",
                      line):
             priv = "GRANT ALL on *.* (every database/table)"
-        elif re.search(r"(?i)with\s+grant\s+option", line):
+        elif _re_search(r"(?i)with\s+grant\s+option", line):
             priv = "WITH GRANT OPTION (can re-grant privileges)"
-        elif re.search(r"(?i)grant\s+(?:super|file|process|shutdown|"
+        elif _re_search(r"(?i)grant\s+(?:super|file|process|shutdown|"
                        r"reload)\b[^.\n]*\bon\s+\*\.\*", line):
             priv = "dangerous global privilege (SUPER/FILE/etc.) on *.*"
-        elif re.search(r"(?i)(?:create|alter)\s+(?:role|user)\b[^.\n]*"
+        elif _re_search(r"(?i)(?:create|alter)\s+(?:role|user)\b[^.\n]*"
                        r"(?<!no)superuser\b", line) and \
-                not re.search(r"(?i)nosuperuser", line):
+                not _re_search(r"(?i)nosuperuser", line):
             priv = "SUPERUSER role"
-        elif re.search(r"(?i)is_superuser\s*[:=]\s*(?:on|true|yes|1)\b|"
+        elif _re_search(r"(?i)is_superuser\s*[:=]\s*(?:on|true|yes|1)\b|"
                        r"superuser\s*[:=]\s*(?:true|yes|on)\b", line):
             priv = "superuser flag set"
-        elif re.search(r"(?i)roles?\b[^.\n]*(?:\broot\b|"
+        elif _re_search(r"(?i)roles?\b[^.\n]*(?:\broot\b|"
                        r"dbAdminAnyDatabase|userAdminAnyDatabase|"
                        r"clusterAdmin)", line):
             priv = "MongoDB root/any-database admin role"
-        elif re.search(r"(?i)(?:^|\s)(?:\+@all|allcommands)\b", line) and \
-                re.search(r"(?i)user|acl|redis", line):
+        elif _re_search(r"(?i)(?:^|\s)(?:\+@all|allcommands)\b", line) and \
+                _re_search(r"(?i)user|acl|redis", line):
             priv = "Redis ACL all-commands (+@all)"
-        elif re.search(r"(?i)roles?\b[^.\n]*\bsuperuser\b", line):
+        elif _re_search(r"(?i)roles?\b[^.\n]*\bsuperuser\b", line):
             priv = "Elasticsearch superuser role"
         if priv:
             add(Severity.HIGH, "database-excessive-privileges",
@@ -1306,7 +1313,7 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                 f"The provided data grants excessive privileges: "
                 f"{priv}. Compromise of this account is effectively "
                 "full database compromise.", feature=priv)
-        if re.search(r"(?i)grant\b[^\n]*to\s+'[^']+'@'%'", line):
+        if _re_search(r"(?i)grant\b[^\n]*to\s+'[^']+'@'%'", line):
             add(Severity.MEDIUM, "database-wildcard-host-grant",
                 "Database grant for wildcard host ('%')",
                 "The grant applies to connections from any host, so "
@@ -1315,29 +1322,29 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
 
         # --- dangerous features ---
         danger = None
-        if re.search(r"(?i)xp_cmdshell\s*(?:[:=]|is)?\s*"
+        if _re_search(r"(?i)xp_cmdshell\s*(?:[:=]|is)?\s*"
                      r"(?:enabled|on|true|yes|1)\b", line) or \
-                re.search(r"(?i)sp_configure\s+'xp_cmdshell'\s*,\s*1", line):
+                _re_search(r"(?i)sp_configure\s+'xp_cmdshell'\s*,\s*1", line):
             danger = ("mssql", "xp_cmdshell enabled (OS command "
                       "execution from SQL)")
-        elif re.search(r"(?i)secure_file_priv\s*[:=]\s*"
+        elif _re_search(r"(?i)secure_file_priv\s*[:=]\s*"
                        r"(?:\"\"|''|/)?\s*(?:#.*)?$", line.strip()):
             danger = ("mysql", "secure_file_priv empty/'/' (unrestricted "
                       "LOAD_FILE / INTO OUTFILE file access)")
-        elif re.search(r"(?i)(?:allow_)?local_infile\s*[:=]\s*"
+        elif _re_search(r"(?i)(?:allow_)?local_infile\s*[:=]\s*"
                        + _ON + r"\b", line):
             danger = ("mysql", "local_infile enabled (client-side file "
                       "read via LOAD DATA LOCAL)")
-        elif re.search(r"(?i)javascriptEnabled\s*[:=]\s*true\b", line):
+        elif _re_search(r"(?i)javascriptEnabled\s*[:=]\s*true\b", line):
             danger = ("mongodb", "MongoDB server-side JavaScript "
                       "enabled ($where / mapReduce JS execution)")
-        elif re.search(r"(?i)enable-debug-command\s+(?:yes|local)\b", line):
+        elif _re_search(r"(?i)enable-debug-command\s+(?:yes|local)\b", line):
             danger = ("redis", "Redis debug commands enabled")
-        elif re.search(r"(?i)script\.(?:inline|dynamic)\s*[:=]\s*"
+        elif _re_search(r"(?i)script\.(?:inline|dynamic)\s*[:=]\s*"
                        + _ON + r"\b", line):
             danger = ("elasticsearch", "Elasticsearch inline/dynamic "
                       "scripting enabled")
-        elif re.search(r"(?i)\bload_file\s*\(|\binto\s+(?:outfile|"
+        elif _re_search(r"(?i)\bload_file\s*\(|\binto\s+(?:outfile|"
                        r"dumpfile)\b", line):
             danger = (engine or "mysql", "LOAD_FILE / INTO OUTFILE "
                       "file-access statement in provided data")
@@ -1349,8 +1356,8 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
 
         # --- sensitive query logging ---
         if not is_shadowed and (
-                re.search(r"(?i)general_log\s*[:=]\s*" + _ON + r"\b", line)
-                or re.search(r"(?i)log_statement\s*[:=]\s*['\"]?all\b",
+                _re_search(r"(?i)general_log\s*[:=]\s*" + _ON + r"\b", line)
+                or _re_search(r"(?i)log_statement\s*[:=]\s*['\"]?all\b",
                              line)):
             add(Severity.LOW, "database-sensitive-query-logging",
                 "Full query logging enabled",
@@ -1404,7 +1411,7 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
 
     def first_active(pattern):
         for entry in active:
-            if re.search(pattern, entry[2], re.I):
+            if _re_search(pattern, entry[2], re.I):
                 return entry
         return None
 
@@ -1425,11 +1432,11 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
         r"^\s*bind\s+(?:.*\s)?(?:0\.0\.0\.0|::|\*)(?:\s|$)")
     redis_protected_off = first_active(
         r"protected[-_]mode\s*(?:[:=]|\s)\s*(?:no|off|false)")
-    redis_has_pass = bool(re.search(
+    redis_has_pass = bool(_re_search(
         r"(?im)^\s*requirepass\s+\S+|^\s*user\s+\S+\s+.*[><]\S+",
         active_doc))
     redis_any_bind = first_active(r"^\s*bind\s+\S+")
-    if re.search(r"redis|protected[-_]mode|requirepass|appendonly",
+    if _re_search(r"redis|protected[-_]mode|requirepass|appendonly",
                  active_doc, re.I) and not redis_has_pass and (
             redis_bind_all
             or (redis_protected_off and not redis_any_bind)):
@@ -1441,9 +1448,9 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
         r"bindipall\s*[:=]\s*true")
     mongo_auth_off = first_active(r"authorization\s*[:=]\s*"
                                   + _OFF + r"\b")
-    mongo_auth_absent = bool(re.search(r"mongod|mongodb|bindip",
+    mongo_auth_absent = bool(_re_search(r"mongod|mongodb|bindip",
                                        active_doc, re.I)) and not \
-        re.search(r"(?i)authorization\s*[:=]", active_doc)
+        _re_search(r"(?i)authorization\s*[:=]", active_doc)
     if mongo_bind_all and (mongo_auth_off or mongo_auth_absent):
         combo("mongodb", mongo_auth_off or mongo_bind_all,
               "MongoDB bound to all interfaces with authorization "
@@ -1496,14 +1503,14 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
 
     def first_line(pattern):
         for entry in lines:
-            if re.search(pattern, entry[2], re.I):
+            if _re_search(pattern, entry[2], re.I):
                 return entry
         return None
 
-    if re.search(r"redis|protected[-_]mode|appendonly|maxmemory", low_doc):
-        has_pass = bool(re.search(r"(?i)requirepass\s*[:=]?\s*\S+", doc)) \
-            or bool(re.search(r"(?i)^\s*user\s+\S+\s+.*[><]\S+", doc, re.M))
-        explicit_nopass = bool(re.search(r"(?i)\bnopass\b", doc))
+    if _re_search(r"redis|protected[-_]mode|appendonly|maxmemory", low_doc):
+        has_pass = bool(_re_search(r"(?i)requirepass\s*[:=]?\s*\S+", doc)) \
+            or bool(_re_search(r"(?i)^\s*user\s+\S+\s+.*[><]\S+", doc, re.M))
+        explicit_nopass = bool(_re_search(r"(?i)\bnopass\b", doc))
         if not has_pass and not explicit_nopass and not includes:
             absence("database-redis-no-requirepass",
                     "No Redis requirepass in provided config",
@@ -1511,8 +1518,8 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                     "(or ACL password); a partial export may explain "
                     "the absence.", "redis",
                     first_line(r"redis|protected[-_]mode|appendonly"))
-    if re.search(r"mongod|mongodb|bindip", low_doc):
-        if not re.search(r"(?i)authorization\s*[:=]\s*"
+    if _re_search(r"mongod|mongodb|bindip", low_doc):
+        if not _re_search(r"(?i)authorization\s*[:=]\s*"
                          r"(?:enabled|true|on|disabled|false|off)\b", doc):
             absence("database-auth-not-configured",
                     "No MongoDB authorization setting in provided config",
@@ -1520,8 +1527,8 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                     "security.authorization setting; a partial export "
                     "may explain the absence.", "mongodb",
                     first_line(r"mongod|mongodb|bindip"))
-    if re.search(r"elasticsearch|xpack|cluster\.name", low_doc):
-        if not re.search(r"(?i)xpack\.security\.enabled\s*[:=]\s*"
+    if _re_search(r"elasticsearch|xpack|cluster\.name", low_doc):
+        if not _re_search(r"(?i)xpack\.security\.enabled\s*[:=]\s*"
                          r"(?:true|false|on|off|enabled|disabled)\b", doc):
             absence("database-auth-not-configured",
                     "No Elasticsearch security setting in provided config",
@@ -1529,8 +1536,8 @@ def _config_lines(lines: List[Line]) -> List[Finding]:
                     "xpack.security.enabled setting; a partial export "
                     "may explain the absence.", "elasticsearch",
                     first_line(r"elasticsearch|xpack|cluster\.name"))
-    if re.search(r"cassandra", low_doc) and \
-            not re.search(r"(?i)authenticator\s*[:=]", doc):
+    if _re_search(r"cassandra", low_doc) and \
+            not _re_search(r"(?i)authenticator\s*[:=]", doc):
         absence("database-auth-not-configured",
                 "No Cassandra authenticator in provided config",
                 "The provided Cassandra config contains no "
@@ -1578,9 +1585,9 @@ def _exposure_lines(lines: List[Line]) -> List[Finding]:
     findings: List[Finding] = []
     doc = "\n".join(t for _, _, t in lines)
     # Flattened JSON scan data: port/state/host on separate lines.
-    flat_open = bool(re.search(r"(?i)\.state\s*=\s*open\b", doc))
+    flat_open = bool(_re_search(r"(?i)\.state\s*=\s*open\b", doc))
     flat_host = ""
-    m = re.search(r"(?i)\.(?:host|ip|name)\s*=\s*(\S+)", doc)
+    m = _re_search(r"(?i)\.(?:host|ip|name)\s*=\s*(\S+)", doc)
     if m:
         flat_host = m.group(1)
 
@@ -1592,11 +1599,11 @@ def _exposure_lines(lines: List[Line]) -> List[Finding]:
                                      evidence=line, confidence=conf,
                                      source=src, line_no=no, **meta))
 
-        if re.search(r"(?i)phpmyadmin|phpPgAdmin|adminer|mongo[- ]?express|"
+        if _re_search(r"(?i)phpmyadmin|phpPgAdmin|adminer|mongo[- ]?express|"
                      r"redisinsight|pgadmin|\bkibana\b|rockmongo", line) and \
-                re.search(r"(?i)https?://|\b200\b|open|exposed|public|"
+                _re_search(r"(?i)https?://|\b200\b|open|exposed|public|"
                           r"accessible", line) and \
-                not re.search(r"(?i)disabled|not exposed|blocked|denied|"
+                not _re_search(r"(?i)disabled|not exposed|blocked|denied|"
                               r"localhost only|127\.0\.0\.1", line):
             add(Severity.HIGH, "database-admin-ui-exposed",
                 "Database admin UI exposed in provided data",
@@ -1606,23 +1613,23 @@ def _exposure_lines(lines: List[Line]) -> List[Finding]:
                 engine=_engine_of(line))
             continue
 
-        if re.search(r"(?i)\bclosed\b|\bfiltered\b", line):
+        if _re_search(r"(?i)\bclosed\b|\bfiltered\b", line):
             continue
-        local_only = bool(re.search(
-            r"127\.0\.0\.1|localhost|::1", line)) and not re.search(
+        local_only = bool(_re_search(
+            r"127\.0\.0\.1|localhost|::1", line)) and not _re_search(
                 r"(?i)public|internet|external", line)
 
         port = None
-        m = re.search(r"\b(\d{2,5})/(?:tcp|udp)\s+open\b", line)
+        m = _re_search(r"\b(\d{2,5})/(?:tcp|udp)\s+open\b", line)
         if m:
             port = int(m.group(1))
         elif not local_only:
-            m = re.search(r"(?i)([\w.-]+):(\d{2,5})\b[^.\n]*"
+            m = _re_search(r"(?i)([\w.-]+):(\d{2,5})\b[^.\n]*"
                           r"(?:open|banner|mysql|postgres|mongo|redis|"
                           r"elastic|cassandra|listening)", line)
             if m and int(m.group(2)) in _DB_PORTS:
                 port = int(m.group(2))
-        flat = re.search(r"(?i)\.port\s*=\s*(\d{2,5})\b", line)
+        flat = _re_search(r"(?i)\.port\s*=\s*(\d{2,5})\b", line)
         if port is None and flat and flat_open and \
                 int(flat.group(1)) in _DB_PORTS and \
                 flat_host not in ("127.0.0.1", "localhost", "::1"):
@@ -1631,10 +1638,10 @@ def _exposure_lines(lines: List[Line]) -> List[Finding]:
         if port is not None and port in _DB_PORTS and not local_only:
             engine, sev = _DB_PORTS[port]
             for name, pattern in _SERVICE_ENGINE:
-                if re.search(pattern, low):
+                if _re_search(pattern, low):
                     engine = name
                     break
-            public = bool(re.search(
+            public = bool(_re_search(
                 r"(?i)public|internet|external|0\.0\.0\.0", line))
             add(Severity.HIGH if public else sev,
                 "database-exposed-service",
@@ -1645,7 +1652,7 @@ def _exposure_lines(lines: List[Line]) -> List[Finding]:
                    else "; reachability beyond the scanned vantage "
                         "point is not established by provided data."),
                 engine=engine, port=port)
-            vm = re.search(r"(?i)(?:mysql|mariadb|postgres\w*|mongodb|"
+            vm = _re_search(r"(?i)(?:mysql|mariadb|postgres\w*|mongodb|"
                            r"redis|elasticsearch|cassandra)[^\d\n]*"
                            r"(\d+\.\d+(?:\.\d+)?)", line)
             if vm:
@@ -1658,7 +1665,7 @@ def _exposure_lines(lines: List[Line]) -> List[Finding]:
             continue
 
         # Service named as exposed without a port line.
-        if re.search(r"(?i)(?:mysql|postgres\w*|mongodb|redis|"
+        if _re_search(r"(?i)(?:mysql|postgres\w*|mongodb|redis|"
                      r"elasticsearch|cassandra)\b[^.\n]*"
                      r"(?:publicly\s+accessible|internet[- ]facing|"
                      r"exposed\s+to\s+the\s+internet|open\s+to\s+the\s+"
@@ -1728,11 +1735,11 @@ def _query_log_lines(lines: List[Line]) -> List[Finding]:
 
         # Slow queries.
         slow_secs = None
-        m = re.search(r"(?i)query_time\s*[:=]\s*([\d.]+)", line)
+        m = _re_search(r"(?i)query_time\s*[:=]\s*([\d.]+)", line)
         if m:
             slow_secs = float(m.group(1))
         else:
-            m = re.search(r"(?i)(?:duration|elapsed|execution[_ ]time)"
+            m = _re_search(r"(?i)(?:duration|elapsed|execution[_ ]time)"
                           r"(?:_ms)?\s*[:=]\s*([\d.]+)\s*(ms|s|sec)?\b",
                           line)
             if m:
@@ -1750,19 +1757,19 @@ def _query_log_lines(lines: List[Line]) -> List[Finding]:
 
         # Full-table / collection scans.
         full = None
-        m = re.search(r"(?i)rows_examined\s*[:=]\s*(\d+)", line)
+        m = _re_search(r"(?i)rows_examined\s*[:=]\s*(\d+)", line)
         if m and int(m.group(1)) >= 100_000:
             full = f"rows_examined={m.group(1)}"
-        elif re.search(r"(?i)\btype\s*=\s*ALL\b", line):
+        elif _re_search(r"(?i)\btype\s*=\s*ALL\b", line):
             full = "EXPLAIN type=ALL"
-        elif re.search(r"(?i)\bseq\s+scan\s+on\b", line):
+        elif _re_search(r"(?i)\bseq\s+scan\s+on\b", line):
             full = "PostgreSQL Seq Scan"
-        elif re.search(r"(?i)\bcollscan\b", line):
+        elif _re_search(r"(?i)\bcollscan\b", line):
             full = "MongoDB COLLSCAN"
-        elif re.search(r"(?i)full\s+table\s+scan", line):
+        elif _re_search(r"(?i)full\s+table\s+scan", line):
             full = "full table scan"
-        elif re.search(r"(?i)^\s*(?:\d+\s+)?keys\s+\*\s*$", line) or \
-                re.search(r"(?i)command\s*[:=]\s*['\"]?keys\s+\*", line):
+        elif _re_search(r"(?i)^\s*(?:\d+\s+)?keys\s+\*\s*$", line) or \
+                _re_search(r"(?i)command\s*[:=]\s*['\"]?keys\s+\*", line):
             full = "Redis KEYS *"
         if full:
             add(Severity.MEDIUM, "database-full-table-scan",
@@ -1773,7 +1780,7 @@ def _query_log_lines(lines: List[Line]) -> List[Finding]:
 
         # Injection patterns (indicators in logs, not proof of success).
         for pattern, label, conf in _INJECTION_PATTERNS:
-            if re.search(pattern, line):
+            if _re_search(pattern, line):
                 add(Severity.HIGH, "database-injection-pattern-in-log",
                     "Injection pattern in query log",
                     f"The provided log contains an injection pattern "
@@ -1783,7 +1790,7 @@ def _query_log_lines(lines: List[Line]) -> List[Finding]:
                 break
 
         # Error leakage.
-        if any(re.search(p, line) for p in _ERROR_PATTERNS):
+        if any(_re_search(p, line) for p in _ERROR_PATTERNS):
             add(Severity.MEDIUM, "database-error-leakage-in-log",
                 "Database error detail in provided log",
                 "Detailed SQL errors (schema names, syntax context) "
@@ -1796,12 +1803,12 @@ def _query_log_lines(lines: List[Line]) -> List[Finding]:
             pii = "SSN-like number"
         elif _EMAIL_RE.search(line):
             pii = "email address"
-        elif re.search(r"(?i)\b(?:password|passwd|pwd)\b[^.\n]*"
+        elif _re_search(r"(?i)\b(?:password|passwd|pwd)\b[^.\n]*"
                        r"(?:values|=|:)\s*\(?\s*'[^']+'", line) or \
-                re.search(r"(?i)insert\s+into\s+\w+\s*\([^)]*password",
+                _re_search(r"(?i)insert\s+into\s+\w+\s*\([^)]*password",
                           line):
             pii = "password value in query"
-        elif _CARD_RE.search(line) and re.search(
+        elif _CARD_RE.search(line) and _re_search(
                 r"(?i)card|payment|billing|cc_|credit", line):
             pii = "card-like number"
         if pii:
@@ -1888,21 +1895,21 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
             continue
 
         # --- MySQL SHOW GRANTS ---
-        m = re.match(r"(?i)\s*grant\s+(.+?)\s+on\s+(\S+)\s+to\s+(.+)$",
+        m = _re_match(r"(?i)\s*grant\s+(.+?)\s+on\s+(\S+)\s+to\s+(.+)$",
                      line)
         if m:
             privs_raw, scope, grantee = m.group(1), m.group(2), m.group(3)
             # Split privileges, ignoring column lists in parentheses.
-            privs = [re.sub(r"\s*\(.*\)\s*$", "", p).strip().upper()
+            privs = [_re_sub(r"\s*\(.*\)\s*$", "", p).strip().upper()
                      for p in re.split(r",(?![^()]*\))", privs_raw)]
             privs = [p for p in privs if p]
             scope_clean = scope.strip("`\"';")
             db_part = scope_clean.split(".")[0].strip("`\"'")
-            host_m = re.search(r"@\s*'([^']*)'|@\s*\"([^\"]*)\"|@(\S+)",
+            host_m = _re_search(r"@\s*'([^']*)'|@\s*\"([^\"]*)\"|@(\S+)",
                                grantee)
             host = next((g for g in host_m.groups() if g is not None),
                         "") if host_m else ""
-            user_m = re.search(r"'([^']*)'\s*@", grantee)
+            user_m = _re_search(r"'([^']*)'\s*@", grantee)
             if user_m and user_m.group(1) == "":
                 add(Severity.HIGH, "database-privilege-anonymous-user",
                     "MySQL anonymous account grant",
@@ -1945,14 +1952,14 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
                     f"The grant scope '{scope_clean}' covers "
                     "databases beyond the application's own.",
                     eng="mysql", feature=scope_clean)
-            if re.search(r"(?i)with\s+grant\s+option", line):
+            if _re_search(r"(?i)with\s+grant\s+option", line):
                 add(Severity.HIGH, "database-privilege-grant-option",
                     "MySQL WITH GRANT OPTION",
                     "The account can re-grant its privileges to "
                     "others, defeating revocation and least "
                     "privilege.", eng="mysql")
             continue
-        if re.match(r"(?i)\s*grant\s+.+\s+to\s+.+with\s+admin\s+option",
+        if _re_match(r"(?i)\s*grant\s+.+\s+to\s+.+with\s+admin\s+option",
                     line):
             add(Severity.HIGH, "database-privilege-grant-option",
                 "Role grant WITH ADMIN OPTION",
@@ -1961,10 +1968,10 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
             continue
 
         # --- PostgreSQL role attributes / predefined roles / PUBLIC ---
-        if re.search(r"(?i)\b(?:create|alter)\s+(?:role|user)\b", line):
+        if _re_search(r"(?i)\b(?:create|alter)\s+(?:role|user)\b", line):
             attrs = [a for a in ("SUPERUSER", "CREATEROLE", "CREATEDB",
                                  "REPLICATION", "BYPASSRLS")
-                     if re.search(rf"(?i)\b{a}\b", line)]
+                     if _re_search(rf"(?i)\b{a}\b", line)]
             if attrs:
                 add(Severity.HIGH,
                     "database-privilege-superuser-equivalent",
@@ -1974,7 +1981,7 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
                     "replication, or everything).",
                     eng="postgresql", attribute=attrs[0],
                     attributes=attrs)
-        pg_role_m = re.search(
+        pg_role_m = _re_search(
             r"(?i)\bgrant\s+(\w+)\s+to\s+(\S+)", line)
         if pg_role_m and pg_role_m.group(1).lower() in \
                 _PG_SUPERUSER_ROLES:
@@ -1992,13 +1999,13 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
                 f"'{pg_role_m.group(1)}' reaches beyond the "
                 "account's own objects.", eng="postgresql",
                 attribute=pg_role_m.group(1).lower())
-        if re.search(r"(?i)\bgrant\b.+\bto\s+public\b", line):
+        if _re_search(r"(?i)\bgrant\b.+\bto\s+public\b", line):
             add(Severity.HIGH, "database-privilege-public-grant",
                 "PostgreSQL grant TO PUBLIC",
                 "Every current and future role receives this "
                 "privilege, including low-privilege app accounts.",
                 eng="postgresql")
-        if re.search(r"(?i)\bgrant\b.+\bon\s+all\s+"
+        if _re_search(r"(?i)\bgrant\b.+\bon\s+all\s+"
                      r"(?:tables|sequences|functions|procedures)\b",
                      line):
             add(Severity.MEDIUM, "database-privilege-wildcard-scope",
@@ -2025,7 +2032,7 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
                     "MongoDB any-database role",
                     f"Role '{role}' reaches every database.",
                     eng="mongodb", attribute=role)
-        if re.search(r"(?i)[\"']role[\"']\s*:\s*[\"']readWrite[\"']"
+        if _re_search(r"(?i)[\"']role[\"']\s*:\s*[\"']readWrite[\"']"
                      r"\s*,\s*[\"']db[\"']\s*:\s*[\"']admin[\"']|"
                      r"[\"']db[\"']\s*:\s*[\"']admin[\"']\s*,\s*"
                      r"[\"']role[\"']\s*:\s*[\"']readWrite[\"']", line):
@@ -2034,7 +2041,7 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
                 "Write access to the admin database is a "
                 "privilege-escalation path.", eng="mongodb",
                 attribute="readWrite@admin")
-        if re.search(r"(?i)anyAction|anyResource", line):
+        if _re_search(r"(?i)anyAction|anyResource", line):
             add(Severity.HIGH,
                 "database-privilege-superuser-equivalent",
                 "MongoDB custom role with anyAction/anyResource",
@@ -2042,7 +2049,7 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
                 "resource.", eng="mongodb", attribute="anyAction")
 
         # --- Redis ACL users ---
-        redis_m = re.match(r"(?i)\s*user\s+(\S+)\s+(.+)$", line)
+        redis_m = _re_match(r"(?i)\s*user\s+(\S+)\s+(.+)$", line)
         if redis_m:
             tokens = set(redis_m.group(2).split())
             if tokens & {"+@all", "allcommands", "+@dangerous",
@@ -2069,20 +2076,20 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
                     eng="redis")
 
         # --- Cassandra / MSSQL / Elasticsearch ---
-        if re.search(r"(?i)grant\s+all\s+permissions\s+on\s+all\s+"
+        if _re_search(r"(?i)grant\s+all\s+permissions\s+on\s+all\s+"
                      r"keyspaces", line):
             add(Severity.HIGH,
                 "database-privilege-superuser-equivalent",
                 "Cassandra ALL PERMISSIONS ON ALL KEYSPACES",
                 "The role controls every keyspace.",
                 eng="cassandra", attribute="all-permissions")
-        elif re.search(r"(?i)grant\s+all\s+permissions\s+on\s+"
+        elif _re_search(r"(?i)grant\s+all\s+permissions\s+on\s+"
                        r"keyspace\b", line):
             add(Severity.MEDIUM, "database-privilege-database-all",
                 "Cassandra ALL PERMISSIONS on a keyspace",
                 "ALL includes ALTER/DROP/AUTHORIZE on the keyspace.",
                 eng="cassandra")
-        if re.search(r"(?i)alter\s+server\s+role\s+"
+        if _re_search(r"(?i)alter\s+server\s+role\s+"
                      r"(sysadmin|securityadmin|serveradmin)\s+add\s+"
                      r"member|grant\s+control\s+server\b", line):
             add(Severity.HIGH,
@@ -2091,21 +2098,21 @@ def _privilege_lines(lines: List[Line]) -> List[Finding]:
                 "sysadmin/CONTROL SERVER is full instance control, "
                 "including OS command execution via xp_cmdshell.",
                 eng="mssql", attribute="sysadmin")
-        elif re.search(r"(?i)alter\s+role\s+db_owner\s+add\s+member",
+        elif _re_search(r"(?i)alter\s+role\s+db_owner\s+add\s+member",
                        line):
             add(Severity.MEDIUM, "database-privilege-database-all",
                 "MSSQL db_owner membership",
                 "db_owner can drop/alter every object in the "
                 "database.", eng="mssql", attribute="db_owner")
-        if re.search(r"(?i)[\"']cluster[\"']\s*:\s*\[\s*[\"']all[\"']",
-                     line) or re.search(
+        if _re_search(r"(?i)[\"']cluster[\"']\s*:\s*\[\s*[\"']all[\"']",
+                     line) or _re_search(
                          r"(?i)roles?\b[^\n]*\bsuperuser\b", line):
             add(Severity.HIGH,
                 "database-privilege-superuser-equivalent",
                 "Elasticsearch cluster-all/superuser role",
                 "The role has full cluster control.",
                 eng="elasticsearch", attribute="cluster-all")
-        if re.search(r"(?i)[\"']names[\"']\s*:\s*\[\s*[\"']\*[\"']"
+        if _re_search(r"(?i)[\"']names[\"']\s*:\s*\[\s*[\"']\*[\"']"
                      r"[^\n]*[\"']privileges[\"']\s*:\s*\[\s*[\"']all",
                      line):
             add(Severity.MEDIUM, "database-privilege-wildcard-scope",
@@ -2155,8 +2162,8 @@ def _code_lines(lines: List[Line]) -> List[Finding]:
                 desc, evidence=line, confidence=conf, source=src,
                 line_no=no, engine=eng, pattern=pattern))
 
-        if re.search(rf"\.{_QUERY_CALL}\s*\(\s*{_REQUEST_VALUE}\b",
-                     line) or re.search(
+        if _re_search(rf"\.{_QUERY_CALL}\s*\(\s*{_REQUEST_VALUE}\b",
+                     line) or _re_search(
                          rf"(?i)\b(?:filter|query|where|selector)\w*\s*"
                          rf"=\s*JSON\.parse\s*\(\s*{_REQUEST_VALUE}",
                          line):
@@ -2165,7 +2172,7 @@ def _code_lines(lines: List[Line]) -> List[Finding]:
                 "The whole request object becomes the query, so a "
                 "client can inject operators ($ne, $gt, $where) "
                 "instead of scalar values.")
-        elif not sanitized and re.search(
+        elif not sanitized and _re_search(
                 rf"\.{_QUERY_CALL}\s*\([^\n]*[:=]\s*{_REQUEST_VALUE}",
                 line):
             add(Severity.HIGH, "operator-injection-field",
@@ -2174,46 +2181,46 @@ def _code_lines(lines: List[Line]) -> List[Finding]:
                 "an operator object ({\"$ne\": null}) rather than "
                 "the expected scalar, bypassing authentication "
                 "checks. Cast with String()/Number() or validate.")
-        if re.search(r"\$where\b[^\n]*(?:\+|\$\{|%s|\.format\s*\()",
+        if _re_search(r"\$where\b[^\n]*(?:\+|\$\{|%s|\.format\s*\()",
                      line):
             add(Severity.HIGH, "$where-concatenation",
                 "$where built by string concatenation",
                 "Server-side JavaScript ($where) is built from "
                 "input by concatenation/interpolation: direct "
                 "code injection into the database.")
-        elif re.search(r"\bdb\.eval\s*\(", line):
+        elif _re_search(r"\bdb\.eval\s*\(", line):
             add(Severity.HIGH, "db-eval",
                 "db.eval server-side JavaScript execution",
                 "db.eval executes JavaScript inside the database "
                 "server.")
-        if not sanitized and re.search(
+        if not sanitized and _re_search(
                 r"\$regex\s*:\s*(?![\"'/])[\w$.]+", line):
             add(Severity.MEDIUM, "regex-injection",
                 "$regex built from unvalidated input",
                 "A user-controlled $regex enables regex injection "
                 "and ReDoS against the collection.",
                 conf="POSSIBLE")
-        if re.search(r"(?i)query_string\b[^\n]*(?:query\s*:\s*"
+        if _re_search(r"(?i)query_string\b[^\n]*(?:query\s*:\s*"
                      rf"(?:{_REQUEST_VALUE}|\w+\s*\+)|\+)", line):
             add(Severity.MEDIUM, "elasticsearch-query-string",
                 "Elasticsearch query_string built from input",
                 "Lucene query_string syntax from input allows "
                 "query injection (field probing, wildcards).",
                 conf="POSSIBLE", eng="elasticsearch")
-        if re.search(r"\.(?:eval|evalsha)\s*\([^\n]*(?:\+|req\.|"
+        if _re_search(r"\.(?:eval|evalsha)\s*\([^\n]*(?:\+|req\.|"
                      r"request\.)", line):
             add(Severity.HIGH, "redis-eval-concatenation",
                 "Redis Lua script built by concatenation",
                 "A Lua script sent to Redis is built from input "
                 "by concatenation: script injection.",
                 eng="redis")
-        if re.search(r"\.keys\s*\(\s*['\"]\*['\"]\s*\)", line):
+        if _re_search(r"\.keys\s*\(\s*['\"]\*['\"]\s*\)", line):
             add(Severity.MEDIUM, "redis-keys-star",
                 "Redis KEYS * in application code",
                 "KEYS * blocks the single-threaded server; use "
                 "SCAN with a match pattern.", eng="redis")
-        if re.search(r"\.execute\s*\(\s*f[\"'][^\n]*\{", line) or \
-                re.search(r"(?i)\b(?:cql|session)\.execute\s*\([^\n]*"
+        if _re_search(r"\.execute\s*\(\s*f[\"'][^\n]*\{", line) or \
+                _re_search(r"(?i)\b(?:cql|session)\.execute\s*\([^\n]*"
                           r"(?:\+|%)\s*\w", line):
             add(Severity.HIGH, "query-string-concatenation",
                 "Query built by string interpolation/concatenation",
@@ -2264,14 +2271,14 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                 "directory in the provided data, so it may be "
                 "downloadable over HTTP.")
         public = bool(
-            (backup_file and re.search(
+            (backup_file and _re_search(
                 r"(?i)https?://|publicly\s+accessible|public[- ]read|"
                 r"\b200\s+ok\b|world[- ]readable", line))
-            or re.search(r"(?i)(?:s3://|gs://|bucket)[^.\n]*"
+            or _re_search(r"(?i)(?:s3://|gs://|bucket)[^.\n]*"
                          r"(?:backup|dump)[^.\n]*"
                          r"(?:public[- ]read|publicly|public\s+bucket|"
                          r"acl\s*[:=]\s*public)", line)
-            or re.search(r"(?i)(?:publicly\s+accessible|public)\s+"
+            or _re_search(r"(?i)(?:publicly\s+accessible|public)\s+"
                          r"(?:database\s+)?(?:backup|dump)", line))
         if public:
             add(Severity.HIGH, "database-public-backup",
@@ -2280,7 +2287,7 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                 "is publicly accessible; backups usually contain the "
                 "full dataset including credentials and PII.")
         elif backup_file and not _WEBROOT_RE.search(line) and \
-                not re.search(r"(?i)dump\s*(?:>|to)\b|mysqldump|pg_dump|"
+                not _re_search(r"(?i)dump\s*(?:>|to)\b|mysqldump|pg_dump|"
                               r"mongodump", line):
             add(Severity.LOW, "database-backup-file-present",
                 "Database backup file in provided listing",
@@ -2288,7 +2295,7 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                 "verify it is not web-accessible and is encrypted.",
                 conf="POSSIBLE")
 
-        if re.search(r"(?i)unencrypted\s+(?:database\s+)?(?:backup|dump)|"
+        if _re_search(r"(?i)unencrypted\s+(?:database\s+)?(?:backup|dump)|"
                      r"backup[_ -]?encryption\s*[:=]\s*" + _OFF + r"\b|"
                      r"(?:backup|dump)[^.\n]*encryption\s*[:=]\s*"
                      r"(?:none|off|disabled)\b", line):
@@ -2296,9 +2303,9 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                 "Unencrypted database backup",
                 "Backups are unencrypted in the provided data; anyone "
                 "who obtains a backup file has the full dataset.")
-        elif re.search(r"(?i)\b(?:mysqldump|pg_dump|mongodump|"
+        elif _re_search(r"(?i)\b(?:mysqldump|pg_dump|mongodump|"
                        r"redis-cli\s+--rdb)\b[^.\n]*>\s*\S+", line) and \
-                not re.search(r"(?i)gpg|openssl\s+enc|encrypt", line):
+                not _re_search(r"(?i)gpg|openssl\s+enc|encrypt", line):
             add(Severity.MEDIUM, "database-unencrypted-backup",
                 "Plaintext dump written by backup command",
                 "The backup command writes a plaintext dump with no "
@@ -2306,11 +2313,11 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                 conf="POSSIBLE")
 
         creds = bool(
-            re.search(r"(?i)\b(?:mysqldump|pg_dump|mongodump|mysql|psql)"
+            _re_search(r"(?i)\b(?:mysqldump|pg_dump|mongodump|mysql|psql)"
                       r"\b[^.\n]*(?:\s-p\S+|--password\s*[:=]\s*\S+|"
                       r"\s-p\s+\S+)", line)
-            or re.search(r"(?i)PGPASSWORD\s*[:=]\s*\S+", line)
-            or (mentions_backup and re.search(
+            or _re_search(r"(?i)PGPASSWORD\s*[:=]\s*\S+", line)
+            or (mentions_backup and _re_search(
                 r"(?i)[\w-]*(?:password|passwd|secret|access[_-]?key)"
                 r"\s*[:=]\s*\S+", line))
             or (mentions_backup and _CONN_URL_RE.search(line)))
@@ -2323,12 +2330,12 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                 "in job logs.")
     # --- structured backup-job cross-checks (retention/encryption/...) ---
     doc = "\n".join(t for _, _, t in lines)
-    if re.search(r"(?i)backup|dump|restore", doc):
+    if _re_search(r"(?i)backup|dump|restore", doc):
         settings: Dict[str, Tuple[str, Line]] = {}
         for entry in lines:
             if _is_comment(entry[2]):
                 continue
-            m = re.match(r"\s*([\w.-]+)\s*[:=]\s*(.+)$", entry[2])
+            m = _re_match(r"\s*([\w.-]+)\s*[:=]\s*(.+)$", entry[2])
             if m:
                 key = m.group(1).lower().replace("-", "_") \
                     .rsplit(".", 1)[-1]
@@ -2344,7 +2351,7 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
             found = setting(*names)
             if not found:
                 return None, None
-            m = re.search(r"-?\d+", found[0])
+            m = _re_search(r"-?\d+", found[0])
             return (int(m.group(0)) if m else None), found[1]
 
         def doc_add(sev, kind, title, desc, entry, conf="LIKELY"):
@@ -2408,7 +2415,7 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                     key_value[1])
         key_location = setting("backup_key_location", "key_location",
                                "encryption_key_location")
-        if key_location and re.search(
+        if key_location and _re_search(
                 r"(?i)same|bucket|backup|local|config|alongside",
                 key_location[0]):
             doc_add(Severity.HIGH, "database-backup-key-colocated",
@@ -2417,7 +2424,7 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                     "defeating encryption at rest.", key_location[1])
         cipher = setting("backup_cipher", "cipher", "encryption_cipher",
                          "backup_encryption_algorithm")
-        if cipher and re.search(r"(?i)\becb\b|\bdes\b|\b3des\b|"
+        if cipher and _re_search(r"(?i)\becb\b|\bdes\b|\b3des\b|"
                                 r"\brc4\b|\bmd5\b", cipher[0]):
             doc_add(Severity.MEDIUM, "database-backup-weak-encryption",
                     "Weak backup encryption cipher/mode",
@@ -2436,7 +2443,7 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                     copies_entry)
         destination = setting("backup_destination", "destination",
                               "backup_location", "backup_target")
-        if destination and re.search(
+        if destination and _re_search(
                 r"(?i)^(?:local|same[- ]?(?:host|server|disk)|"
                 r"localhost)\b", destination[0]):
             doc_add(Severity.MEDIUM, "database-backup-single-copy",
@@ -2503,7 +2510,7 @@ def _backup_lines(lines: List[Line]) -> List[Finding]:
                     "failed.", status[1])
 
         # Combo: unencrypted + exposed/long-retained.
-        exposed = bool(re.search(
+        exposed = bool(_re_search(
             r"(?i)https?://[^\s]*(?:backup|dump)|publicly\s+accessible|"
             r"public[- ]read|/var/www|public_html|wwwroot", doc))
         long_retention = retention is not None and retention > 365
@@ -2597,7 +2604,7 @@ def _finalize(findings: List[Finding], lines: List[Line],
                                   for f in unique
                                   if f.metadata.get("engine"))),
         "areas_present": [a for a, pat in _AREA_MARKERS.items()
-                          if re.search(pat, doc)],
+                          if _re_search(pat, doc)],
         "sources": list(sources),
         "tier": TIER,
         "by_tier": dict(Counter(f.tier for f in unique)),

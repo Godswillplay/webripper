@@ -48,7 +48,24 @@ class _FindingCluster:
         self.shape = shape
         self.category = category
         self.members: List[Any] = [rep]
+        # Unique member hashes, rep first.  Duplicates cannot change
+        # the minimum distance to the cluster, so they are not kept.
         self.member_hashes: List[int] = [rep_hash]
+        self._member_hash_set: Set[int] = {rep_hash}
+        # Max Hamming distance from rep_hash to any member hash.
+        # Triangle inequality: no member can be closer to a query
+        # than dist(query, rep) - radius, which prunes the member
+        # scan for far-away candidate clusters.
+        self.radius = 0
+
+    def add_member(self, f: Any, f_hash: int) -> None:
+        self.members.append(f)
+        if f_hash not in self._member_hash_set:
+            self._member_hash_set.add(f_hash)
+            self.member_hashes.append(f_hash)
+            dist = (f_hash ^ self.rep_hash).bit_count()
+            if dist > self.radius:
+                self.radius = dist
 
 
 def _extract_location(f: Any) -> Dict[str, Any]:
@@ -73,24 +90,6 @@ def _extract_location(f: Any) -> Dict[str, Any]:
     }
 
 
-def _simhash_chunks(h: int, num_chunks: int) -> List[Tuple[int, int]]:
-    """Split a 64-bit integer into ``num_chunks`` disjoint (shift, mask) buckets.
-
-    By the pigeonhole principle, two 64-bit integers with Hamming distance
-    < ``num_chunks`` are guaranteed to share at least one identical chunk.
-    """
-    base_width = 64 // num_chunks
-    rem = 64 % num_chunks
-    shift = 0
-    out: List[Tuple[int, int]] = []
-    for idx in range(num_chunks):
-        width = base_width + (1 if idx < rem else 0)
-        mask = (1 << width) - 1
-        out.append((idx, (h >> shift) & mask))
-        shift += width
-    return out
-
-
 def cluster_findings(
     findings: List[Any],
     max_distance: int = 4,
@@ -112,11 +111,28 @@ def cluster_findings(
         return []
 
     clusters: List[_FindingCluster] = []
-    # Exact multi-index hashing (pigeonhole principle) for 64-bit Hamming <= max_distance
+    # Exact multi-index hashing (pigeonhole principle) for 64-bit
+    # Hamming <= max_distance: with more chunks than max_distance, two
+    # hashes within max_distance share at least one identical chunk.
+    # The index is at member-hash level (not cluster level): a query
+    # only distance-checks member hashes sharing a chunk, instead of
+    # scanning every member of every candidate cluster -- correlated
+    # simhashes (shared title/evidence features) make cluster buckets
+    # huge and member scans quadratic in practice.
     use_lsh_index = 0 <= max_distance <= 15
-    num_chunks = max_distance + 1 if use_lsh_index else 0
-    # buckets[cat_norm] -> list of dicts[chunk_val, list[cluster_idx]]
-    cat_buckets: Dict[str, List[Dict[int, List[int]]]] = {}
+    num_chunks = max(5, max_distance + 1) if use_lsh_index else 0
+    # Chunk (shift, mask) specs, widest-first split of the 64 bits.
+    chunk_specs: List[Tuple[int, int]] = []
+    if use_lsh_index:
+        base_width = 64 // num_chunks
+        rem = 64 % num_chunks
+        shift = 0
+        for idx in range(num_chunks):
+            width = base_width + (1 if idx < rem else 0)
+            chunk_specs.append((shift, (1 << width) - 1))
+            shift += width
+    # buckets[cat_norm] -> list of dicts[chunk_val, list[(cluster_idx, hash)]]
+    cat_buckets: Dict[str, List[Dict[int, List[Tuple[int, int]]]]] = {}
     cat_clusters: Dict[str, List[int]] = {}
 
     for f in findings:
@@ -143,41 +159,49 @@ def cluster_findings(
         best_dist = max_distance + 1
 
         cat_norm = (category or "").lower().strip()
+        chunks: List[int] = []
         if use_lsh_index:
+            chunks = [(f_hash >> shift) & mask
+                      for shift, mask in chunk_specs]
             buckets = cat_buckets.get(cat_norm)
-            chunks = _simhash_chunks(f_hash, num_chunks)
             if buckets is not None:
-                cand_idxs: Set[int] = set()
-                for c_idx, c_val in chunks:
-                    hits = buckets[c_idx].get(c_val)
-                    if hits:
-                        cand_idxs.update(hits)
-                for cl_idx in cand_idxs:
+                # Closest member distance per candidate cluster.  Any
+                # member within max_distance shares a chunk with the
+                # query, so it is examined here; members not examined
+                # are > max_distance away and cannot affect the result.
+                closest: Dict[int, int] = {}
+                for c_idx, c_val in enumerate(chunks):
+                    for cl_idx, mh in buckets[c_idx].get(c_val, ()):
+                        d = (f_hash ^ mh).bit_count()
+                        if d <= max_distance and d < closest.get(cl_idx, 99):
+                            closest[cl_idx] = d
+                for cl_idx, min_m in closest.items():
                     c = clusters[cl_idx]
-                    dist = (f_hash ^ c.rep_hash).bit_count()
-                    if dist > max_distance:
-                        min_m = max_distance + 1
-                        for mh in c.member_hashes:
-                            d = (f_hash ^ mh).bit_count()
-                            if d < min_m:
-                                min_m = d
-                        if min_m <= max_distance:
-                            dist = min_m
-                    if dist <= max_distance and (
-                        dist < best_dist or (dist == best_dist and (best_cluster_idx < 0 or cl_idx < best_cluster_idx))
-                    ):
+                    rep_dist = (f_hash ^ c.rep_hash).bit_count()
+                    # Preserve original distance definition: rep
+                    # distance when the rep itself matches, else the
+                    # closest member distance.
+                    dist = rep_dist if rep_dist <= max_distance else min_m
+                    if dist < best_dist or (
+                            dist == best_dist and cl_idx < best_cluster_idx):
                         best_dist = dist
                         best_cluster_idx = cl_idx
         else:
-            for cl_idx in cat_clusters.get(cat_norm, ()):
+            for cl_idx in cat_clusters.get(cat_norm, []):
+                if best_dist == 0:
+                    break  # ascending order: ties keep lowest index
                 c = clusters[cl_idx]
                 dist = (f_hash ^ c.rep_hash).bit_count()
                 if dist > max_distance:
+                    if dist - c.radius >= best_dist:
+                        continue
                     min_m = max_distance + 1
-                    for mh in c.member_hashes:
+                    for mh in c.member_hashes[1:]:
                         d = (f_hash ^ mh).bit_count()
                         if d < min_m:
                             min_m = d
+                            if min_m == 0:
+                                break
                     if min_m <= max_distance:
                         dist = min_m
                 if dist <= max_distance and dist < best_dist:
@@ -186,14 +210,13 @@ def cluster_findings(
 
         if best_cluster_idx >= 0:
             c = clusters[best_cluster_idx]
-            c.members.append(f)
-            c.member_hashes.append(f_hash)
-            if use_lsh_index:
+            is_new_hash = f_hash not in c._member_hash_set
+            c.add_member(f, f_hash)
+            if use_lsh_index and is_new_hash:
                 buckets = cat_buckets[cat_norm]
-                for c_idx, c_val in chunks:
-                    bucket_list = buckets[c_idx].setdefault(c_val, [])
-                    if best_cluster_idx not in bucket_list:
-                        bucket_list.append(best_cluster_idx)
+                for c_idx, c_val in enumerate(chunks):
+                    buckets[c_idx].setdefault(c_val, []).append(
+                        (best_cluster_idx, f_hash))
         else:
             new_idx = len(clusters)
             clusters.append(_FindingCluster(rep=f, rep_hash=f_hash, shape=shape, category=cat_norm))
@@ -203,8 +226,9 @@ def cluster_findings(
                 if buckets is None:
                     buckets = [{} for _ in range(num_chunks)]
                     cat_buckets[cat_norm] = buckets
-                for c_idx, c_val in chunks:
-                    buckets[c_idx].setdefault(c_val, []).append(new_idx)
+                for c_idx, c_val in enumerate(chunks):
+                    buckets[c_idx].setdefault(c_val, []).append(
+                        (new_idx, f_hash))
 
     # Assemble deduplicated findings
     deduplicated: List[Any] = []

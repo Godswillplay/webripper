@@ -297,6 +297,11 @@ def extract_object_id_candidates(captured_requests_or_urls: List[Any]) -> List[D
 
         parsed = urlparse(url)
         path = parsed.path
+        # Unsubstituted route templates ({id}, :id) are not concrete
+        # objects; replaying them literally proves nothing and can
+        # crash fragile handlers that interpolate the id.
+        if "{" in path or re.search(r"/:[A-Za-z_]\w*(?=/|$)", path):
+            continue
         obj_id: Optional[str] = None
         id_location: Optional[str] = None
 

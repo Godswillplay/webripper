@@ -59,6 +59,20 @@ AUTH_ERROR_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+STACK_TRACE_PATTERN = re.compile(
+    r'(?:traceback \(most recent call last\)|stack ?trace|'
+    r'File "[^"]+", line \d+|at [\w.$]+\([^)]*:\d+:\d+\)|'
+    r'"stacktrace"\s*:|exception in thread)',
+    re.IGNORECASE,
+)
+
+DB_ERROR_PATTERN = re.compile(
+    r'(?:sqlite3?\.|operationalerror|syntax error (?:at|near)|unrecognized token|'
+    r'sqlstate|ora-\d{5}|mysql|postgresql|psycopg|odbc|'
+    r'unterminated quoted string|quoted string not properly terminated)',
+    re.IGNORECASE,
+)
+
 PRIVATE_FIELD_KEYS = {
     "email", "role", "username", "token", "secret", "balance",
     "ssn", "password", "phone", "credit_card", "address",
@@ -363,6 +377,17 @@ class GraphQLScanner(BaseScanner):
         # Audit 4c: HTTP GET query acceptance (CSRF / caching / log exposure surface)
         await self._audit_get_method_support(session, endpoint, proxy)
 
+        # Audit 4d/4e: field duplication + directive repetition (cost abuse)
+        await self._audit_field_duplication(session, endpoint, proxy)
+        await self._audit_directive_repetition(session, endpoint, proxy)
+
+        # Audit 4f/4g: verbose stack traces + GraphiQL IDE exposure
+        await self._audit_stack_trace(session, endpoint, proxy)
+        await self._audit_graphiql(session, endpoint, proxy)
+
+        # Audit 4h: string-argument injection (introspection-driven, differential)
+        await self._audit_argument_injection(session, endpoint, proxy, types_info)
+
         # Audit 5: Object-level authorization validation
         await self._audit_object_authorization(session, endpoint, proxy, types_info, discovered_fields)
 
@@ -384,7 +409,9 @@ class GraphQLScanner(BaseScanner):
                 "    queryType { name } "
                 "    mutationType { name } "
                 "    subscriptionType { name } "
-                "    types { name kind description fields { name } } "
+                "    types { name kind description fields { name "
+                "args { name type { name kind ofType { name kind ofType { name kind } } } } "
+                "type { name kind ofType { name kind ofType { name kind } } } } } "
                 "  } "
                 "}"
             )
@@ -415,16 +442,50 @@ class GraphQLScanner(BaseScanner):
                         all_fields: Set[str] = set()
                         query_fields: List[str] = []
                         sensitive_schema_fields: List[str] = []
+                        query_type_name = ((schema.get("queryType") or {}).get("name")
+                                           if isinstance(schema.get("queryType"), dict) else None) or "Query"
+                        type_scalar_fields: Dict[str, List[str]] = {}
+                        query_field_details: List[Dict[str, Any]] = []
+
+                        def _unwrap(tref):
+                            seen = 0
+                            while isinstance(tref, dict) and not tref.get("name") and seen < 6:
+                                tref = tref.get("ofType")
+                                seen += 1
+                            return tref if isinstance(tref, dict) else {}
+
                         for t in raw_types:
                             if isinstance(t, dict):
                                 t_name = t.get("name") or ""
                                 fields = t.get("fields") or []
+                                scalars = []
                                 for f in fields:
                                     if isinstance(f, dict) and f.get("name"):
                                         fname = f["name"]
                                         all_fields.add(fname)
-                                        if t_name == "Query":
+                                        ftype = _unwrap(f.get("type"))
+                                        if ftype.get("kind") in ("SCALAR", "ENUM") or (
+                                            ftype.get("name") in ("String", "ID", "Int", "Float", "Boolean")):
+                                            scalars.append(fname)
+                                        if t_name == query_type_name:
                                             query_fields.append(fname)
+                                            args = []
+                                            for a in f.get("args") or []:
+                                                if isinstance(a, dict) and a.get("name"):
+                                                    at = _unwrap(a.get("type"))
+                                                    args.append({"name": a["name"],
+                                                                 "type": at.get("name"),
+                                                                 "kind": at.get("kind")})
+                                            query_field_details.append({
+                                                "name": fname, "args": args,
+                                                "return_type": ftype.get("name"),
+                                                "return_kind": ftype.get("kind"),
+                                            })
+                                if t_name and scalars:
+                                    type_scalar_fields[t_name] = scalars
+                                for f in fields:
+                                    if isinstance(f, dict) and f.get("name"):
+                                        fname = f["name"]
                                         if (
                                             not t_name.startswith("__")
                                             and _norm_field_key(fname) in _SENSITIVE_SCHEMA_FIELD_KEYS
@@ -500,6 +561,8 @@ class GraphQLScanner(BaseScanner):
                             "custom_types": custom_types,
                             "fields": list(all_fields),
                             "query_fields": query_fields,
+                            "query_field_details": query_field_details,
+                            "type_scalar_fields": type_scalar_fields,
                         }
             except Exception as exc:
                 self._log(f"Introspection probe error: {exc}")
@@ -925,6 +988,223 @@ class GraphQLScanner(BaseScanner):
             self._log(f"GraphQL GET method probe error: {exc}")
 
     # -----------------------------------------------------------------------
+    # Audits 4d-4h: duplication / directives / stack traces / GraphiQL / injection
+    # -----------------------------------------------------------------------
+
+    async def _gql_post(self, session, endpoint, proxy, payload):
+        await self._pace()
+        async with session.post(endpoint, json=payload,
+                                headers={"Content-Type": "application/json"},
+                                proxy=proxy) as resp:
+            text = await resp.text()
+            try:
+                return resp.status, json.loads(text), text
+            except Exception:
+                return resp.status, None, text
+
+    def _cost_finding(self, endpoint, title, desc, payload, status, text, delta, control):
+        self._add_finding(Finding(
+            severity=Severity.LOW, category="graphql", title=title,
+            description=desc, url=endpoint, confidence="VERIFIED",
+            remediation="Enforce per-operation cost limits counting duplicated fields and directives.",
+            metadata={"proof": _build_proof(
+                request_info={"method": "POST", "url": endpoint, "body": payload},
+                response_info={"status": status, "body": text[:500]},
+                observed_delta=delta,
+                extra={"negative_control": control}),
+                "proof_attached": True}))
+
+    async def _audit_field_duplication(self, session, endpoint, proxy) -> None:
+        control = {"query": "{ __typename }"}
+        probe = {"query": "{ " + " ".join(["__typename"] * 50) + " }"}
+        try:
+            cs, cd, _ = await self._gql_post(session, endpoint, proxy, control)
+            ps, pd, pt = await self._gql_post(session, endpoint, proxy, probe)
+        except Exception as exc:
+            self._log(f"Field duplication probe error: {exc}"); return
+        ok = lambda s, d: s == 200 and isinstance(d, dict) and isinstance(d.get("data"), dict) \
+            and d["data"].get("__typename") and not d.get("errors")
+        if ok(cs, cd) and ok(ps, pd):
+            self._cost_finding(
+                endpoint, "GraphQL Field Duplication Allowed",
+                f"{endpoint} executed an operation repeating one field 50 times with no "
+                "duplication/cost limit (field-duplication DoS surface).",
+                probe, ps, pt,
+                "control 1x __typename resolved; probe 50x __typename resolved with no errors",
+                {"request": control, "status": cs})
+
+    async def _audit_directive_repetition(self, session, endpoint, proxy) -> None:
+        control = {"query": "{ __typename @include(if: true) }"}
+        probe = {"query": "{ __typename " + " ".join(["@include(if: true)"] * 20) + " }"}
+        try:
+            cs, cd, _ = await self._gql_post(session, endpoint, proxy, control)
+            ps, pd, pt = await self._gql_post(session, endpoint, proxy, probe)
+        except Exception as exc:
+            self._log(f"Directive repetition probe error: {exc}"); return
+        ok = lambda s, d: s == 200 and isinstance(d, dict) and isinstance(d.get("data"), dict) \
+            and d["data"].get("__typename") and not d.get("errors")
+        if ok(cs, cd) and ok(ps, pd):
+            self._cost_finding(
+                endpoint, "GraphQL Directive Repetition Allowed",
+                f"{endpoint} executed one field carrying 20 repeated @include directives "
+                "with no directive/cost limit (directive-abuse DoS surface).",
+                probe, ps, pt,
+                "control 1x @include resolved; probe 20x @include resolved with no errors",
+                {"request": control, "status": cs})
+
+    async def _audit_stack_trace(self, session, endpoint, proxy) -> None:
+        control = {"query": "{ __typename }"}
+        probe = {"query": "{ __typename @webripperUnknownDirective }"}
+        try:
+            cs, cd, ct = await self._gql_post(session, endpoint, proxy, control)
+            ps, pd, pt = await self._gql_post(session, endpoint, proxy, probe)
+        except Exception as exc:
+            self._log(f"Stack trace probe error: {exc}"); return
+        m = STACK_TRACE_PATTERN.search(pt or "")
+        if m and not STACK_TRACE_PATTERN.search(ct or ""):
+            self._add_finding(Finding(
+                severity=Severity.MEDIUM, category="graphql",
+                title="GraphQL Verbose Stack Trace Error Disclosure",
+                description=f"{endpoint} returned a server stack trace / internal file path "
+                            "in a GraphQL error response, disclosing implementation details.",
+                url=endpoint, confidence="VERIFIED",
+                remediation="Mask internal errors; return generic GraphQL errors without stack traces or paths.",
+                metadata={"cwe": "CWE-209", "proof": _build_proof(
+                    request_info={"method": "POST", "url": endpoint, "body": probe},
+                    response_info={"status": ps, "body": pt[:1000]},
+                    observed_delta=f"control clean (status {cs}); probe leaked: {m.group(0)[:120]}",
+                    extra={"negative_control": {"request": control, "status": cs}}),
+                    "proof_attached": True}))
+
+    async def _audit_graphiql(self, session, endpoint, proxy) -> None:
+        # Endpoint only: probing sibling paths would escape the audited
+        # application's mount point and attribute another app's IDE to it.
+        for url in [endpoint]:
+            try:
+                await self._pace()
+                async with session.get(url, headers={"Accept": "text/html"}, proxy=proxy) as resp:
+                    text = await resp.text()
+                    if resp.status == 200 and "graphiql" in text.lower() and \
+                            "text/html" in resp.headers.get("Content-Type", "").lower():
+                        self._add_finding(Finding(
+                            severity=Severity.LOW, category="graphql",
+                            title="GraphQL GraphiQL Interface Exposed",
+                            description=f"A GraphiQL IDE is served at {url}, giving unauthenticated "
+                                        "visitors an interactive schema/query console.",
+                            url=url, confidence="VERIFIED",
+                            remediation="Disable GraphiQL/IDE endpoints in production or require authentication.",
+                            metadata={"cwe": "CWE-200", "proof": _build_proof(
+                                request_info={"method": "GET", "url": url},
+                                response_info={"status": resp.status, "body": text[:500]},
+                                observed_delta="GET returned HTML GraphiQL IDE page"),
+                                "proof_attached": True}))
+                        return
+            except Exception as exc:
+                self._log(f"GraphiQL probe error: {exc}")
+
+    @staticmethod
+    def _selection(detail, types_info) -> str:
+        if detail.get("return_kind") in ("SCALAR", "ENUM") or \
+                detail.get("return_type") in ("String", "ID", "Int", "Float", "Boolean"):
+            return ""
+        scalars = (types_info.get("type_scalar_fields") or {}).get(detail.get("return_type") or "", [])
+        pref = [s for s in scalars if s in ("id", "name", "title", "email", "username")]
+        chosen = (pref + [s for s in scalars if s not in pref])[:6]
+        return " { " + " ".join(chosen or ["__typename"]) + " }"
+
+    @staticmethod
+    def _arg_literal(arg_type, value=None) -> Optional[str]:
+        if arg_type in ("String", "ID"):
+            return json.dumps("1" if value is None else value)
+        if arg_type == "Int":
+            return "1"
+        if arg_type == "Float":
+            return "1.0"
+        if arg_type == "Boolean":
+            return "true"
+        return None
+
+    def _field_query(self, detail, types_info, overrides=None):
+        overrides = overrides or {}
+        parts = []
+        for a in detail.get("args") or []:
+            lit = self._arg_literal(a.get("type"), overrides.get(a["name"]))
+            if lit is None:
+                return None
+            parts.append(f"{a['name']}: {lit}")
+        argstr = f"({', '.join(parts)})" if parts else ""
+        return f"{{ {detail['name']}{argstr}{self._selection(detail, types_info)} }}"
+
+    async def _audit_argument_injection(self, session, endpoint, proxy, types_info) -> None:
+        """Boolean/error differential SQLi on introspected String/ID query args (max 3)."""
+        tested = 0
+        for detail in types_info.get("query_field_details") or []:
+            if tested >= 3:
+                break
+            for arg in detail.get("args") or []:
+                if arg.get("type") not in ("String", "ID") or tested >= 3:
+                    continue
+                queries = {}
+                for label, val in (("baseline", "1"), ("true", "1' AND '1'='1"),
+                                   ("false", "1' AND '1'='2"), ("error", "1'")):
+                    q = self._field_query(detail, types_info, {arg["name"]: val})
+                    if q is None:
+                        queries = {}
+                        break
+                    queries[label] = {"query": q}
+                if not queries:
+                    continue
+                tested += 1
+                try:
+                    results = {}
+                    for label, payload in queries.items():
+                        results[label] = await self._gql_post(session, endpoint, proxy, payload)
+                except Exception as exc:
+                    self._log(f"GraphQL injection probe error: {exc}"); continue
+                def field_val(label):
+                    d = results[label][1]
+                    return (d.get("data") or {}).get(detail["name"]) if isinstance(d, dict) else None
+                def has_errors(label):
+                    d = results[label][1]
+                    return bool(isinstance(d, dict) and d.get("errors"))
+                base, tru, fal = field_val("baseline"), field_val("true"), field_val("false")
+                nonempty = lambda v: v not in (None, [], {}, "")
+                boolean_proof = (nonempty(base) and nonempty(tru) and tru == base
+                                 and not nonempty(fal) and not has_errors("true")
+                                 and not has_errors("false"))
+                error_proof = (bool(DB_ERROR_PATTERN.search(results["error"][2] or ""))
+                               and not DB_ERROR_PATTERN.search(results["baseline"][2] or "")
+                               and not has_errors("baseline"))
+                if boolean_proof or error_proof:
+                    kind = "boolean differential + DB error" if boolean_proof and error_proof else \
+                        "boolean differential" if boolean_proof else "DB error on quote probe"
+                    self._add_finding(Finding(
+                        severity=Severity.HIGH, category="graphql",
+                        title=f"GraphQL SQL Injection via {detail['name']}.{arg['name']}",
+                        description=f"String argument '{arg['name']}' of GraphQL field "
+                                    f"'{detail['name']}' on {endpoint} is injectable ({kind}): "
+                                    "true/false payloads changed the result set / a quote probe "
+                                    "produced a database error while the baseline was clean.",
+                        url=endpoint, confidence="VERIFIED",
+                        remediation="Use parameterized queries/prepared statements in resolvers; never concatenate GraphQL arguments into SQL.",
+                        metadata={"cwe": "CWE-89", "field": detail["name"], "argument": arg["name"],
+                                  "proof": _build_proof(
+                                      request_info={"method": "POST", "url": endpoint,
+                                                    "body": queries["true"]},
+                                      response_info={"status": results["true"][0],
+                                                     "baseline": str(base)[:300],
+                                                     "true": str(tru)[:300],
+                                                     "false": str(fal)[:300],
+                                                     "error_body": (results["error"][2] or "")[:500]},
+                                      observed_delta=f"{kind}: baseline={str(base)[:120]} "
+                                                     f"true={str(tru)[:120]} false={str(fal)[:120]}",
+                                      extra={"negative_control": {
+                                          "request": queries["false"],
+                                          "status": results["false"][0]}}),
+                                  "proof_attached": True}))
+                    break
+
+    # -----------------------------------------------------------------------
     # Audit 5: Object-Level Authorization Validation
     # -----------------------------------------------------------------------
 
@@ -980,6 +1260,23 @@ class GraphQLScanner(BaseScanner):
                 else:
                     candidate_queries.append((field, f"query {{ {field}(id: \"1\") {{ id email username role name }} }}"))
 
+        # Generic introspection-driven candidates: any object-returning query
+        # field (notes/pastes/documents/...), not just hardcoded user fields.
+        # These require a sensitive key in the response (see loop) so public
+        # catalogue-style fields do not become BOLA false positives.
+        generic_fields: Set[str] = set()
+        for detail in types_info.get("query_field_details") or []:
+            fname = detail.get("name") or ""
+            if not fname or fname.startswith("__") or fname in known_sensitive_fields:
+                continue
+            if detail.get("return_kind") in ("SCALAR", "ENUM") or \
+                    detail.get("return_type") in ("String", "ID", "Int", "Float", "Boolean"):
+                continue
+            q = self._field_query(detail, types_info)
+            if q and len(generic_fields) < 8:
+                generic_fields.add(fname)
+                candidate_queries.append((fname, q))
+
         if not candidate_queries:
             candidate_queries = [
                 ("user", 'query { user(id: "1") { id email username role name } }'),
@@ -1006,7 +1303,10 @@ class GraphQLScanner(BaseScanner):
             headers=clean_headers,
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as unauth_session:
+            bola_found = 0
             for resource_name, query_str in candidate_queries:
+                if bola_found >= 3:
+                    break
                 payload = {"query": query_str}
                 try:
                     await self._pace()
@@ -1031,7 +1331,9 @@ class GraphQLScanner(BaseScanner):
                         data_obj = data.get("data")
                         if isinstance(data_obj, dict):
                             resource_data = data_obj.get(resource_name)
-                            if self._contains_private_records(resource_data):
+                            if self._contains_private_records(
+                                    resource_data,
+                                    require_sensitive=resource_name in generic_fields):
                                 finding = Finding(
                                     severity=Severity.HIGH,
                                     category="graphql",
@@ -1061,7 +1363,7 @@ class GraphQLScanner(BaseScanner):
                                     },
                                 )
                                 self._add_finding(finding)
-                                break
+                                bola_found += 1
                 except Exception as exc:
                     self._log(f"Object-level authorization probe '{resource_name}' error: {exc}")
 
@@ -1172,30 +1474,36 @@ class GraphQLScanner(BaseScanner):
                 except Exception as exc:
                     self._log(f"GraphQL dual-identity BOLA probe '{resource_name}' error: {exc}")
 
-    def _contains_private_records(self, data: Any, _depth: int = 0) -> bool:
+    def _contains_private_records(self, data: Any, _depth: int = 0,
+                                  require_sensitive: bool = False) -> bool:
         """Check if returned data contains private user records (including Relay connections)."""
         if not data or _depth > 6:
             return False
 
         if isinstance(data, list):
-            return any(self._contains_private_records(item, _depth + 1) for item in data)
+            return any(self._contains_private_records(item, _depth + 1, require_sensitive)
+                       for item in data)
 
         if isinstance(data, dict):
-            # Direct sensitive key with non-null, non-empty value (camelCase/snake_case normalized)
+            # Sensitive key (exact or embedded, e.g. ownerEmail) with a real value
+            _sens_sub = ("email", "password", "token", "secret", "ssn", "phone",
+                         "creditcard", "apikey", "privatekey", "balance")
             has_sensitive_key = any(
-                _norm_field_key(k) in PRIVATE_FIELD_KEYS and data[k] is not None and data[k] != ""
+                (_norm_field_key(k) in PRIVATE_FIELD_KEYS
+                 or any(s in _norm_field_key(k) for s in _sens_sub))
+                and data[k] is not None and data[k] != ""
                 for k in data
             )
             # Or if id is present along with at least two other attributes
             has_id_and_attrs = "id" in data and len([k for k in data if data[k] is not None]) >= 3
-            if has_sensitive_key or has_id_and_attrs:
+            if has_sensitive_key or (has_id_and_attrs and not require_sensitive):
                 return True
             # Recurse into Relay/Apollo/paginated wrapper objects (edges -> node, nodes, items, etc.)
             for k, v in data.items():
                 if isinstance(v, (dict, list)) and k.lower() in (
                     "edges", "node", "nodes", "items", "results", "records", "data",
                 ):
-                    if self._contains_private_records(v, _depth + 1):
+                    if self._contains_private_records(v, _depth + 1, require_sensitive):
                         return True
 
         return False

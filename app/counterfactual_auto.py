@@ -248,6 +248,7 @@ class UniverseModel:
             },
             "operations": [op.to_dict() for op in self.operations],
             "resources": [r.to_dict() for r in self.resources],
+            "resource_graph": self._graph_dict(),
             "identities": [
                 {"label": "owner", "role": "owner", "source": "identity_a"},
                 {"label": "stranger", "role": "stranger",
@@ -255,6 +256,15 @@ class UniverseModel:
                 {"label": "anon", "role": "anonymous",
                  "source": "anonymous"}],
         }
+
+
+    def _graph_dict(self) -> Dict[str, Any]:
+        try:
+            from .counterfactual_multi import infer_resource_graph
+            graph = infer_resource_graph(self)
+        except Exception:
+            graph = None
+        return graph.to_dict() if graph else {"usable": False}
 
 
 def _norm_path(path: str) -> str:
@@ -316,6 +326,21 @@ def _build_model(base_url: str, ops: Sequence[Operation],
         elif op.method == "GET" and _PROFILE_RE.search(op.path) \
                 and not op.path_params:
             model.profile = model.profile or op
+    if model.register is None:
+        # Account-collection create carrying a password + identity field
+        # is registration even without a /register path (spec-less apps
+        # commonly POST /api/<Accounts>).
+        for op in operations:
+            if op.method != "POST" or op.path_params:
+                continue
+            segments = [seg for seg in op.path.split("/") if seg]
+            names = {f.name.lower() for f in op.body_fields}
+            if segments and segments[-1].lower() in _ACCOUNT_SEGMENTS \
+                    and any("pass" in n for n in names) \
+                    and names & {"email", "username", "user", "login",
+                                 "name"}:
+                model.register = op
+                break
     model.resources = _build_resources(operations)
     return model
 
@@ -400,8 +425,14 @@ def _build_resources(operations: List[Operation]) -> List[Resource]:
     return resources
 
 
+_NON_CANARY_RE = re.compile(
+    r"^(?:quantity|qty|count|amount|units|rating|price|total|.*Id|.*_id)$",
+    re.I)
+
+
 def _pick_canary_field(fields: Sequence[Field]) -> str:
-    strings = [f for f in fields if f.type in ("string", "")]
+    strings = [f for f in fields if f.type in ("string", "")
+               and not _NON_CANARY_RE.match(f.name)]
     for fld in strings:
         if _SECRET_FIELD_RE.search(fld.name):
             return fld.name
@@ -1086,6 +1117,35 @@ def _auth_payload(fields: Sequence[Field], username: str, password: str,
 def _planned_experiments(model: UniverseModel,
                          max_resources: int) -> List[Dict[str, Any]]:
     planned = []
+    try:
+        from .counterfactual_multi import (infer_resource_graph,
+                                           price_multi_resource)
+        graph = infer_resource_graph(model)
+    except Exception:
+        graph = None
+    if graph is not None and graph.usable:
+        pricing = price_multi_resource(graph)
+        planned.append({
+            "name": f"auto:multi:{graph.child_collection}",
+            "kind": "multi-resource", "resource": graph.child_collection,
+            "outcome": "planned", "tier": "simulated",
+            "reason": "dry-run plan only; execution requires "
+                      "--counterfactual-execute + --authorized + "
+                      "allowlist + active-probe and state-changing "
+                      "approval",
+            "leaked_to": [], "observations": [], "replay": [],
+            "controls_satisfied": [], "requests_sent": 0,
+            "graph": graph.to_dict(), "pricing": pricing,
+            "spec": {"method": "GET",
+                     "primary_object": "owner-container",
+                     "objects": [{"label": "owner-container",
+                                  "url": model.base_url +
+                                  graph.container_template}]},
+            "plan": {"worst_case_requests":
+                     pricing["joint_worst_case_requests"],
+                     "expected_requests":
+                     pricing["joint_expected_requests"]},
+            "checked_at": _now()})
     for resource in [r for r in model.resources if r.usable][:max_resources]:
         for inv in resource.invariants:
             planned.append({
@@ -1340,9 +1400,18 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 "requests_sent": 0, "spec": {}, "plan": {},
                 "checked_at": _now()}
 
+    def _graph():
+        try:
+            from .counterfactual_multi import infer_resource_graph
+            g = infer_resource_graph(model)
+        except Exception:
+            g = None
+        return g if g is not None and g.usable else None
+
     try:
         # -- spec fetch when the discovered surface cannot build a universe
-        if not usable or ((not owner_headers or not stranger_headers)
+        if (not usable and _graph() is None) or \
+                ((not owner_headers or not stranger_headers)
                           and not (model.register and model.login)):
             for spec_path in _SPEC_PATHS:
                 if runner.remaining <= 8:
@@ -1366,10 +1435,12 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 usable = [r for r in model.resources if r.usable]
                 estimated = _estimate_requests(
                     model, max_resources, to_manufacture)
-                if usable and (model.register and model.login or
-                               (owner_headers and stranger_headers)):
+                if (usable or _graph() is not None) and \
+                        (model.register and model.login or
+                         (owner_headers and stranger_headers)):
                     break
-        if not usable:
+        graph = _graph()
+        if not usable and graph is None:
             experiments.append(inconclusive(
                 "auto:discovery", "discovery", "",
                 "no owned-object resource modelled from OpenAPI/captured "
@@ -1380,10 +1451,10 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         # -- manufacture disposable identities ----------------------------
         from .scanners.auth_flow import extract_token
 
-        def manufacture_identity(label: str) -> Dict[str, str]:
+        def manufacture_identity(label: str):
             nonlocal identities_manufactured
             if not (model.register and model.login):
-                return {}
+                return {}, ""
             username, password, email = _new_identity_credentials()
             status, _, _, _ = runner.send(
                 "register", label, model.register.method,
@@ -1391,29 +1462,32 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 body=_auth_payload(model.register.body_fields, username,
                                    password, email))
             if status not in (200, 201, 204):
-                return {}
+                return {}, ""
             status, body, resp_headers, _ = runner.send(
                 "login", label, model.login.method,
                 model.base_url + model.login.path, {},
                 body=_auth_payload(model.login.body_fields, username,
                                    password, email))
             if status not in (200, 201):
-                return {}
+                return {}, ""
             token = extract_token(body)
             cookie = resp_headers.get("set-cookie", "").split(";")[0]
             if not token and "=" not in cookie:
-                return {}
+                return {}, ""
             identities_manufactured += 1
             residue.append({"kind": "account", "label": label,
                             "username_sha256": _hash(username)[:16]})
             if token:
-                return {"Authorization": f"Bearer {token}"}
-            return {"Cookie": cookie}
+                return {"Authorization": f"Bearer {token}"}, body
+            return {"Cookie": cookie}, body
 
+        session_bodies: Dict[str, str] = {}
         if not owner_headers:
-            owner_headers = manufacture_identity("owner")
+            owner_headers, session_bodies["owner"] = \
+                manufacture_identity("owner")
         if not stranger_headers:
-            stranger_headers = manufacture_identity("stranger")
+            stranger_headers, session_bodies["stranger"] = \
+                manufacture_identity("stranger")
         if not owner_headers:
             experiments.append(inconclusive(
                 "auto:identities", "identity-manufacture", "",
@@ -1429,8 +1503,28 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         headers_by_label = {"owner": owner_headers,
                             "stranger": stranger_headers, "anon": {}}
 
+        # -- joint multi-resource experiment (container+child+catalog)
+        graph_collections = set()
+        if graph is not None:
+            from .counterfactual_multi import run_multi_resource
+            multi_exp = run_multi_resource(
+                runner, model, graph, headers_by_label, session_bodies,
+                findings)
+            experiments.append(multi_exp)
+            objects_manufactured += \
+                multi_exp["cleanup"]["children_deleted"] + \
+                len([r for r in multi_exp["cleanup"]["residue"]
+                     if r.get("kind") == "child"])
+            cleanup_deleted += multi_exp["cleanup"]["children_deleted"]
+            residue.extend(multi_exp["cleanup"]["residue"])
+            graph_collections = {graph.child_collection,
+                                 graph.catalog_collection,
+                                 graph.container_collection}
+
         # -- per-resource manufacture + experiments -----------------------
-        for resource in usable[:max_resources]:
+        for resource in [r for r in usable
+                         if r.collection not in graph_collections
+                         ][:max_resources]:
             created: List[Dict[str, Any]] = []   # label/owner/id/canary
             try:
                 if runner.remaining < 10:

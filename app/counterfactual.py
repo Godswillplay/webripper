@@ -84,6 +84,10 @@ CHECK_IDS = (
     # over manufactured disposable objects (app.counterfactual_auto).
     "counterfactual.deleted_object_still_readable",
     "counterfactual.collection_canary_leak",
+    # Wave 10 multi-resource: session-owned container / FK child leak
+    # under shared twin calibration (app.counterfactual_multi).
+    "counterfactual.multi_resource_container_leak",
+    "counterfactual.multi_resource_child_leak",
 )
 
 _ROLES = ("owner", "stranger", "anonymous")

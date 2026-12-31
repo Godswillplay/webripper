@@ -236,6 +236,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "default": 2,
                     "description": "Owned-object resources modelled/manufactured per auto-discovery run"
                 },
+                "counterfactual_live_recon": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Walk the live shell/JS/catalog/content/OpenAPI surface inside the counterfactual budget+rails when captured recon cannot build a universe"
+                },
                 "identity_a_cookie": {"type": "string", "default": "", "description": "Identity A (owner) cookie for BOLA/counterfactual"},
                 "identity_b_cookie": {"type": "string", "default": "", "description": "Identity B (stranger) cookie for BOLA/counterfactual"},
                 "identity_a_token": {"type": "string", "default": "", "description": "Identity A bearer token"},
@@ -641,6 +646,7 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             counterfactual_severity_probe=bool(args.get("counterfactual_severity_probe", True)),
             counterfactual_auto=bool(args.get("counterfactual_auto", True)),
             counterfactual_max_resources=max(1, int(args.get("counterfactual_max_resources") or 2)),
+            counterfactual_live_recon=bool(args.get("counterfactual_live_recon", True)),
             identity_a_cookie=str(args.get("identity_a_cookie") or ""),
             identity_b_cookie=str(args.get("identity_b_cookie") or ""),
             identity_a_token=str(args.get("identity_a_token") or ""),

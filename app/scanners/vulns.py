@@ -84,6 +84,13 @@ _SQLI_ERROR_PATTERNS = re.compile(
     r"|SQL Server.*\bError|unclosed quotation mark"
     r"|quoted string not properly terminated"
     r"|com\.mysql\.jdbc|org\.postgresql\.util\.PSQLException"
+    # HSQLDB / H2 / Derby (embedded Java DBs): lesson and internal
+    # apps surface these raw in JSON feedback fields.
+    r"|org\.hsqldb\.|HSQLDB|malformed (?:binary )?string"
+    r"|user lacks privilege or object not found"
+    r"|unexpected token:?\s+\S+\s+in statement"
+    r"|org\.h2\.jdbc|JdbcSQLSyntaxErrorException"
+    r"|Table\s+\"[^\"]+\"\s+not found|Column\s+\"[^\"]+\"\s+not found"
     # UNION column-count oracle: the error a LIKE/search UNION probe
     # actually elicits when the column count is wrong.
     r"|same number of (?:result )?columns|different number of columns"
@@ -485,8 +492,17 @@ class VulnScanner(BaseScanner):
 
         # From recon findings (EndpointScanner and PathScanner)
         if self._recon and hasattr(self._recon, 'scan_results'):
-            for sr in self._recon.scan_results:
-                for f in sr.findings:
+            _all_findings = [f for sr in self._recon.scan_results
+                             for f in sr.findings]
+            # Authenticated catalog forms are the real attack surface;
+            # they must not be crowded out of the target cap by
+            # inferred/garbage endpoints discovered earlier.
+            _all_findings.sort(
+                key=lambda f: -int((f.metadata or {}).get(
+                    "discovery_priority", 0) or 0)
+                if isinstance(getattr(f, "metadata", None), dict) else 0)
+            for f in _all_findings:
+                if True:
                     if f.category not in ("endpoints", "paths"):
                         continue
                     meta = f.metadata if isinstance(getattr(f, "metadata", None), dict) else {}

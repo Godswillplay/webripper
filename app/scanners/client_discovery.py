@@ -80,7 +80,12 @@ class ClientDiscoveryScanner(BaseScanner):
         def _full(path: str) -> str:
             if path.startswith(("http://", "https://")):
                 return path
-            return urljoin(base, path) if base else path
+            if not base:
+                return path
+            # Relative API refs resolve under the app context path
+            # (/WebGoat/service/...), not the origin root.
+            from ..catalog_discovery import resolve_relative
+            return resolve_relative(base, path)
 
         for route in surface.routes:
             self._add_finding(Finding(

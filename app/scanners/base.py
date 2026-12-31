@@ -253,6 +253,12 @@ class BaseScanner(ABC):
         if cookie_parts:
             headers["Cookie"] = "; ".join(cookie_parts)
         raw_tok = (getattr(self._settings, "auth_token", "") or "").strip()
+        if raw_tok.lower().startswith("cookie:"):
+            # Legacy form-login session stored in the token slot.
+            cookie_val = _clean_cookie_val(raw_tok)
+            if cookie_val and cookie_val not in cookie_parts:
+                headers["Cookie"] = "; ".join(cookie_parts + [cookie_val])
+            raw_tok = ""
         if raw_tok:
             for k in list(headers.keys()):
                 if k.lower() == "authorization":

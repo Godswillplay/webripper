@@ -1068,6 +1068,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--approval-decider", dest="approval_decider", default="operator", help="Name recorded as decider on approval decisions")
     p.add_argument("--import", dest="import_files", action="append", default=[], metavar="FILE", help="Import recorded traffic (HAR or raw HTTP requests) as scan surface; repeatable")
     p.add_argument("--no-client-discovery", dest="scan_client_discovery", action="store_false", default=True, help="Disable client-side JS/source-map discovery")
+    p.add_argument("--no-spa-catalog", dest="scan_spa_catalog", action="store_false", default=True, help="Disable authenticated SPA catalog/menu enumeration")
     p.add_argument("--no-dedup", action="store_true", help="Disable SimHash clustering deduplication")
     p.add_argument("--feedback-profile", dest="feedback_profile", default="", help="Local false-positive feedback profile name")
     p.add_argument("--watch", action="store_true", help="Start continuous monitoring watch mode")
@@ -3054,6 +3055,7 @@ def _execute_whitebox_only(opts) -> int:
         approval_decider=getattr(opts, "approval_decider", "operator") or "operator",
         import_files=list(getattr(opts, "import_files", []) or []),
         scan_client_discovery=bool(getattr(opts, "scan_client_discovery", True)),
+        scan_spa_catalog=bool(getattr(opts, "scan_spa_catalog", True)),
     )
     result = WhiteBoxScanner(RipReport(url=""), settings).scan()
     report = ReconReport(
@@ -3978,6 +3980,7 @@ def _scan_target(
         approval_decider=getattr(opts, "approval_decider", "operator") or "operator",
         import_files=list(getattr(opts, "import_files", []) or []),
         scan_client_discovery=bool(getattr(opts, "scan_client_discovery", True)),
+        scan_spa_catalog=bool(getattr(opts, "scan_spa_catalog", True)),
         enable_dedup=not getattr(opts, "no_dedup", False),
         feedback_profile=getattr(opts, "feedback_profile", "") or "",
         custom_headers=_parse_headers(opts.header),

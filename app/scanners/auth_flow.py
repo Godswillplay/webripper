@@ -293,7 +293,30 @@ class AuthFlowScanner(BaseScanner):
 
     @staticmethod
     def _bearer(token: str) -> Dict[str, str]:
+        # Form-login sessions are carried as "cookie:NAME=value"; they
+        # must go out as a Cookie header, never Bearer.
+        if token and token.lower().startswith("cookie:"):
+            return {"Cookie": token.split(":", 1)[1].strip()}
         return {"Authorization": f"Bearer {token}"} if token else {}
+
+    async def _hidden_fields(self, session, url: str) -> Dict[str, str]:
+        """Hidden form fields (CSRF tokens) from an auth page.
+
+        Spring/Django/Rails form apps reject register/login POSTs
+        without the per-session token rendered into the form; the
+        session cookie from this GET rides along in the jar.
+        """
+        status, _, body = await self._req(
+            session, "GET", url, headers=self._anon_headers())
+        if status != 200 or "<form" not in body.lower():
+            return {}
+        from ..catalog_discovery import parse_html_surface
+        hidden: Dict[str, str] = {}
+        for form in parse_html_surface(body, url)["forms"]:
+            for fld in form["fields"]:
+                if fld["type"] == "hidden" and fld["name"]:
+                    hidden[fld["name"]] = fld["value"]
+        return hidden
 
     async def _register_and_login(self, session, register: _Endpoint,
                                   login: _Endpoint,
@@ -318,6 +341,8 @@ class AuthFlowScanner(BaseScanner):
             form = {k: str(v) for k, v in payload.items()}
             form.setdefault("agree", "agree")
             form.setdefault("terms", "on")
+            for k, v in (await self._hidden_fields(session, register.url)).items():
+                form.setdefault(k, v)
             status, headers, _ = await self._req(
                 session, "POST", register.url, headers=self._anon_headers(),
                 form_body=form)
@@ -347,6 +372,8 @@ class AuthFlowScanner(BaseScanner):
         # login page plus a session cookie (failure redirects back with
         # ?error or re-renders the form with 200).
         form = {k: str(v) for k, v in payload.items()}
+        for k, v in (await self._hidden_fields(session, login.url)).items():
+            form.setdefault(k, v)
         status, headers, body = await self._req(
             session, "POST", login.url, headers=self._anon_headers(),
             form_body=form)
@@ -416,6 +443,29 @@ class AuthFlowScanner(BaseScanner):
                     register = register or self._find(endpoints, _REGISTER_RE, ("POST", "PUT"))
                     login = login or self._find(endpoints, _LOGIN_RE, ("POST", "PUT"))
             if not (register and login):
+                # Context-path fallback: the crawl may only have seen
+                # the login redirect. Probe well-known auth pages
+                # under the app context (GET, form with a password
+                # field wins) before giving up.
+                from ..catalog_discovery import context_base_url
+                base = context_base_url(self._get_target_url() or "")
+
+                async def probe(names, pattern):
+                    for name in names:
+                        url = urljoin(base, name)
+                        status, _, body = await self._req(
+                            session, "GET", url,
+                            headers=self._anon_headers())
+                        if status == 200 and "password" in body.lower():
+                            return _Endpoint("POST", url, [])
+                    return None
+
+                register = register or await probe(
+                    ("register.mvc", "registration", "register",
+                     "signup", "sign-up"), _REGISTER_RE)
+                login = login or await probe(
+                    ("login", "login.mvc", "signin", "sign-in"), _LOGIN_RE)
+            if not (register and login):
                 self._log("No register/login endpoint pair discovered; "
                           "cold auth bootstrap not possible")
                 return {"bootstrapped": False, "reason": "no_auth_endpoints"}
@@ -423,11 +473,15 @@ class AuthFlowScanner(BaseScanner):
 
             profile = self._find_profile(endpoints)
             ident_a = ident_b = None
-            if not getattr(s, "identity_a_token", ""):
+            has_a = bool(getattr(s, "identity_a_token", "")
+                         or getattr(s, "identity_a_cookie", ""))
+            has_b = bool(getattr(s, "identity_b_token", "")
+                         or getattr(s, "identity_b_cookie", ""))
+            if not has_a:
                 ident_a = await self._register_and_login(session, register, login)
-            if not getattr(s, "identity_b_token", ""):
+            if not has_b:
                 ident_b = await self._register_and_login(session, register, login)
-            if ident_a is None and not getattr(s, "identity_a_token", ""):
+            if ident_a is None and not has_a:
                 self._log("Disposable account registration/login failed")
                 return {"bootstrapped": False, "reason": "register_failed"}
             token_a = (ident_a or {}).get("token") or str(getattr(s, "identity_a_token", ""))
@@ -469,17 +523,32 @@ class AuthFlowScanner(BaseScanner):
 
     def _publish_settings(self, register, login, profile, ident_a, ident_b) -> None:
         s = self._settings
+
+        def publish(label: str, ident) -> None:
+            # Cookie sessions belong in *_cookie/auth_cookie; putting
+            # "cookie:JSESSIONID=.." in *_token made every downstream
+            # scanner send it as a Bearer token and stay logged out.
+            token = ident["token"] or ""
+            if token.lower().startswith("cookie:"):
+                setattr(s, f"identity_{label}_cookie",
+                        token.split(":", 1)[1].strip())
+                setattr(s, f"identity_{label}_token", "")
+                if label == "a" and not getattr(s, "auth_cookie", ""):
+                    s.auth_cookie = token.split(":", 1)[1].strip()
+            else:
+                setattr(s, f"identity_{label}_token", token)
+                if label == "a" and not getattr(s, "auth_token", ""):
+                    s.auth_token = token
+
         if ident_a:
-            s.identity_a_token = ident_a["token"]
-            if not getattr(s, "auth_token", ""):
-                s.auth_token = ident_a["token"]
+            publish("a", ident_a)
             if not getattr(s, "auth_test_username", ""):
                 s.auth_test_username = ident_a["username"]
                 s.auth_test_password = ident_a["password"]
             s.auto_auth_a_username = ident_a["username"]
             s.auto_auth_a_password = ident_a["password"]
         if ident_b:
-            s.identity_b_token = ident_b["token"]
+            publish("b", ident_b)
             s.auto_auth_b_username = ident_b["username"]
             s.auto_auth_b_password = ident_b["password"]
         if ident_a or ident_b:
@@ -839,9 +908,16 @@ async def _refresh(settings) -> bool:
                         settings.auth_test_username = username
                         settings.auth_test_password = password
             if token:
-                setattr(settings, f"identity_{label}_token", token)
-                if label == "a":
-                    settings.auth_token = token
+                if token.lower().startswith("cookie:"):
+                    cookie = token.split(":", 1)[1].strip()
+                    setattr(settings, f"identity_{label}_cookie", cookie)
+                    setattr(settings, f"identity_{label}_token", "")
+                    if label == "a":
+                        settings.auth_cookie = cookie
+                else:
+                    setattr(settings, f"identity_{label}_token", token)
+                    if label == "a":
+                        settings.auth_token = token
             else:
                 ok = False
         return ok

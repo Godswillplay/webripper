@@ -28,6 +28,7 @@ _SCANNER_CLASSES: Dict[str, str] = {
     # Offline analysis of crawled/imported material.
     "secrets": "passive", "headers": "passive", "tech": "passive",
     "javascript": "passive", "client_discovery": "passive",
+    "spa_catalog": "active-probe",
     "forms": "passive", "cookies": "passive", "emails": "passive",
     "cves": "passive", "whitebox": "passive", "mobile": "passive", "zap": "passive",
     "cloud": "passive", "container_k8s": "passive", "crypto_tls": "passive",

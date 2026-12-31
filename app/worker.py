@@ -1942,6 +1942,17 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Authenticated SPA catalog enumeration: after auth_flow (tier 1,
+        # stable order) + client discovery, before vulns/access/bola
+        # consume the endpoints surface.
+        if getattr(cfg, "scan_spa_catalog", True) and \
+                (profile != "quick" or "spa_catalog" in active_set):
+            try:
+                from .scanners.spa_catalog import SpaCatalogScanner
+                scanners.append(SpaCatalogScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         if cfg.scan_forms:
             try:
                 from .scanners.forms import FormScanner

@@ -1284,6 +1284,9 @@ class BOLAScanner(BaseScanner):
         if id_upper == "A":
             cookie = cfg["a_cookie"]
             token = cfg["a_token"]
+            if token and token.lower().startswith("cookie:"):
+                cookie = cookie or token.split(":", 1)[1].strip()
+                token = ""
             if cookie:
                 headers["Cookie"] = cookie
             if token:
@@ -1292,6 +1295,9 @@ class BOLAScanner(BaseScanner):
         elif id_upper == "B":
             cookie = cfg["b_cookie"]
             token = cfg["b_token"]
+            if token and token.lower().startswith("cookie:"):
+                cookie = cookie or token.split(":", 1)[1].strip()
+                token = ""
             if cookie:
                 headers["Cookie"] = cookie
             if token:

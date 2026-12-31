@@ -113,7 +113,7 @@ _FILE_PARAMS = frozenset({
 
 # Scanners pinned early: they produce the surface other scanners consume.
 _DISCOVERY_TIER = {"whitebox": 0, "client_discovery": 0, "endpoints": 0, "paths": 0, "tech": 0,
-                   "forms": 1, "javascript": 1, "auth_flow": 1}
+                   "forms": 1, "javascript": 1, "auth_flow": 1, "spa_catalog": 1}
 # Scanners that consume other scanners' results: run late.
 _LATE_TIER = {"scenarios": 3, "cves": 2}
 # Active families the planner may skip when a budget is exhausted.

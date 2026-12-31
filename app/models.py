@@ -249,6 +249,7 @@ class RipperSettings:
     scan_business_logic: bool = False  # coupon/negative-value/mass-assignment (state-changing, opt-in)
     scan_javascript: bool = True
     scan_client_discovery: bool = True  # SPA routes/API/flags/keys from JS + source maps
+    scan_spa_catalog: bool = True  # authenticated SPA catalog/menu enumeration
     noise_profile: str = "normal"       # quiet / normal / loud pacing preset
     ua_rotation: bool = False           # rotate User-Agent (off by default)
     approval_policy: str = ""           # e.g. "active-probe=ask,state-changing=deny"
@@ -469,6 +470,7 @@ class RipperSettings:
             "scan_business_logic": self.scan_business_logic,
             "scan_javascript": self.scan_javascript,
             "scan_client_discovery": self.scan_client_discovery,
+            "scan_spa_catalog": self.scan_spa_catalog,
             "noise_profile": self.noise_profile,
             "ua_rotation": self.ua_rotation,
             "approval_policy": self.approval_policy,

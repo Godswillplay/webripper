@@ -55,8 +55,23 @@ _XHR_OPEN = re.compile(
     r"""\.open\s*\(\s*['"`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['"`]\s*,\s*['"`]([^'"`]{1,300})['"`]""",
     re.IGNORECASE)
 _METHOD_IN_OPTS = re.compile(
-    r"""\bmethod\s*:\s*['"`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['"`]""",
+    r"""\b(?:method|type)\s*:\s*['"`](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['"`]""",
     re.IGNORECASE)
+# jQuery: $.getJSON('service/labels.mvc', ...), $.post(url, data),
+# $.ajax({url: 'service/restart.mvc', type: 'POST', data: {...}})
+_JQUERY_CALL = re.compile(
+    r"""\$\s*\.\s*(getJSON|get|post)\s*\(\s*['"`]([^'"`]{1,300})['"`]""",
+    re.IGNORECASE)
+_JQUERY_AJAX = re.compile(
+    r"""\$\s*\.\s*ajax\s*\(\s*(?:['"`]([^'"`]{1,300})['"`]|\{[^}]{0,2000}?\burl\s*:\s*['"`]([^'"`]{1,300})['"`])""",
+    re.IGNORECASE | re.DOTALL)
+# Backbone models/collections and service-constant tables:
+#   url: 'service/lessonmenu.mvc', urlRoot: 'service/item.mvc',
+#   menuService: 'service/menu.mvc'
+_MODEL_URL = re.compile(
+    r"""\b(?:url|urlRoot)\s*:\s*['"`]([^'"`\s]{1,300})['"`]""")
+_SERVICE_CONST = re.compile(
+    r"""\b\w*[Ss]ervice\w*\s*:\s*['"`]([^'"`\s]{1,300})['"`]""")
 _BODY_KEYS = re.compile(
     r"""\b(?:body|data|payload|params)\s*:\s*(?:JSON\.stringify\s*\(\s*)?\{([^}]{0,2000})\}""",
     re.IGNORECASE | re.DOTALL)
@@ -109,7 +124,7 @@ def _normalize_templates(val: str) -> str:
     return val
 
 
-def _clean_path(raw: str) -> str:
+def _clean_path(raw: str, keep_relative: bool = False) -> str:
     val = _normalize_templates((raw or "").strip())
     if not val or val in ("**", "*") or val.startswith(
             ("//", "data:", "blob:", "javascript:", "mailto:", "${")):
@@ -124,11 +139,19 @@ def _clean_path(raw: str) -> str:
     if val.startswith(("http://", "https://")):
         return val
     if not val.startswith("/"):
-        # Router paths are often relative ("settings/profile").
-        if re.fullmatch(r"[A-Za-z0-9_\-./:{}*]+", val):
-            val = "/" + val
-        else:
+        if not re.fullmatch(r"[A-Za-z0-9_\-./:{}*?=&%]+", val):
             return ""
+        # Relative API references ("service/menu.mvc", "api/items",
+        # "lesson/attack") resolve against the app context path, not
+        # the origin root: keep them relative so consumers can join
+        # them onto the context base instead of dropping it.
+        first = val.split("/", 1)[0].lower()
+        last = val.split("?")[0].rsplit("/", 1)[-1]
+        if keep_relative or first in ("service", "services", "api", "rest") or \
+                re.search(r"\.[a-z]{2,6}$", last, re.IGNORECASE):
+            return val[:300]
+        # Router paths are often relative ("settings/profile").
+        val = "/" + val
     if val.endswith("/**"):
         val = val[:-3] or "/"
     return val[:300]
@@ -341,7 +364,12 @@ def analyze_client_code(text: str, *, source: str = "") -> ClientSurface:
     calls: Dict[Any, Dict[str, Any]] = {}
 
     def _add_call(method: str, raw_url: str, window: str = "") -> None:
-        url = _clean_path(raw_url)
+        url = _clean_path(raw_url, keep_relative=True)
+        # Model/service constants can hold non-URL strings; require a
+        # path shape (slash, extension, or leading slash/hash).
+        if url and not url.startswith(("/", "#", "http")) and \
+                "/" not in url and "." not in url:
+            return
         if not url:
             return
         method = (method or "GET").upper()
@@ -377,6 +405,22 @@ def analyze_client_code(text: str, *, source: str = "") -> ClientSurface:
         _add_call(method, url, content[m.end():m.end() + 1500])
     for m in _XHR_OPEN.finditer(content):
         _add_call(m.group(1), m.group(2))
+    for m in _JQUERY_CALL.finditer(content):
+        method = "POST" if m.group(1).lower() == "post" else "GET"
+        window = content[m.end():m.end() + 1000].split("});")[0]
+        _add_call(method, m.group(2), window)
+    for m in _JQUERY_AJAX.finditer(content):
+        _add_call("GET", m.group(1) or m.group(2),
+                  content[m.start():m.start() + 2000].split("});")[0])
+    for pattern in (_MODEL_URL, _SERVICE_CONST):
+        for m in pattern.finditer(content):
+            # url: inside a $.ajax({...}) call was handled above with
+            # its real method; do not re-emit it as a GET model URL.
+            before = content[max(0, m.start() - 300):m.start()]
+            if "$.ajax" in before.replace(" ", "") and \
+                    "});" not in before.rsplit("$.ajax", 1)[-1]:
+                continue
+            _add_call("GET", m.group(1))
     surface.api_calls = sorted(calls.values(),
                                key=lambda c: (c["url"], c["method"]))[:MAX_ITEMS]
 

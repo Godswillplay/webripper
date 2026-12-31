@@ -6,6 +6,22 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 17 (2026-12-31): Sixth D4 lane: physical GT 54 -> 104
+  (offline corpus discovery over facility snapshots + badge-event
+  aggregates in app/physical_diff.py -- site/zone/door/controller
+  graph: weak-credential and badge-only restricted doors,
+  uncontrolled public-to-restricted paths, controllers in public
+  zones or ownerless/unknown, controller credentials shared across
+  sites or critical/non-critical, dormant/terminated/visitor/
+  clearance-mismatched badges, single-controller blast radius,
+  restricted doors without camera coverage or with alarms
+  disabled, fail-open restricted doors, uncontrolled master keys,
+  wildcard access levels, unknown-badge/impossible-travel badge
+  events -- weak-credential/zone-classification intel, snapshot
+  differential; discovery corpus-seeded offline, badge-event
+  aggregates are provided data and never VERIFIED, no live
+  controller/site checks).
+  Catalog 1743 -> 1780, GT 1209 -> 1259/1259, 0 clean/trap FP.
 - Wave 16 counterfactual delete-op auto (2026-12-31): delete
   operations are auto-discovered from empty recon in exact-REST,
   action-suffix/prefix and body-id shapes across OpenAPI, shell JS

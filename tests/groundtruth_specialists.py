@@ -2083,6 +2083,7 @@ CLEAN: List[CleanCase] = [
     CleanCase("privacy", "consent-flow-clean", _privacy_consent_clean()),
 ]
 
+
 MODULES = [c.module for c in PLANTED]
 
 # ------------------------------------------------------------------- traps
@@ -7918,6 +7919,506 @@ TRAPS.extend([
              note="new member, low-privilege app, expiring "
                   "credential rotation and known-principal sign-in "
                   "growth are benign"),
+])
+
+
+# ------------------------------------------------------- Wave 17 D4 push
+# physical was the sixth lane to D4 (54 planted; facility systems
+# already present, but no site/zone/door/controller graph, snapshot
+# differential or own intel).  This block plants the new offline
+# corpus-discovery organ (facility snapshots + badge-event
+# aggregates) and the snapshot differential.  Fixture values differ
+# from the unit-test fixtures.
+# physical 54 -> 104 planted (+50), traps 7 -> 13.
+
+
+def _w17_discovery(corpus, events=()):
+    from app.physical import discover_physical_corpus
+    return lambda: discover_physical_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w17_diff(baseline, current):
+    from app.physical import analyze_physical_differential
+    return lambda: analyze_physical_differential(baseline, current)[0]
+
+
+def _w17_door(door_id, **over):
+    door = {
+        "id": door_id, "from_zone": "office", "to_zone": "strongroom",
+        "controller_id": "ng-ctl-1",
+        "credential_types": ["desfire_ev3"],
+        "auth_factors": ["badge", "pin"], "anti_passback": True,
+        "door_forced_alarm": True, "door_held_alarm": True,
+        "tamper_alarm": True, "camera_coverage": True,
+        "fail_mode": "fail_secure", "offline_behavior": "deny",
+        "unlocked_schedule": "badge_only",
+    }
+    door.update(over)
+    return door
+
+
+def _w17_site(name="northgate", **over):
+    site = {
+        "site": name, "criticality": "critical",
+        "zones": [
+            {"name": "foyer", "classification": "public"},
+            {"name": "office", "classification": "internal"},
+            {"name": "strongroom", "classification": "restricted"},
+            {"name": "server-hall", "classification": "critical"},
+        ],
+        "doors": [
+            _w17_door("ng-office", from_zone="foyer",
+                      to_zone="office", auth_factors=["badge"]),
+            _w17_door("ng-strong"),
+            _w17_door("ng-server", to_zone="server-hall",
+                      controller_id="ng-ctl-2",
+                      auth_factors=["badge", "biometric"]),
+        ],
+        "controllers": [
+            {"id": "ng-ctl-1", "zone": "office", "owner": "estates",
+             "credential_fingerprint": "11" * 32, "active": True},
+            {"id": "ng-ctl-2", "zone": "office", "owner": "estates",
+             "credential_fingerprint": "22" * 32, "active": True},
+        ],
+        "access_levels": [{"name": "staff", "zones": ["office"]}],
+        "badges": [
+            {"id": "ng-badge-100", "holder": "Nia North",
+             "holder_type": "employee", "holder_status": "active",
+             "status": "active", "clearance": "critical",
+             "zones": ["office", "strongroom", "server-hall"],
+             "last_used_days_ago": 1},
+            {"id": "ng-badge-101", "holder": "Omar Office",
+             "holder_type": "employee", "holder_status": "active",
+             "status": "active", "clearance": "internal",
+             "zones": ["office"], "last_used_days_ago": 2},
+            {"id": "ng-badge-102", "holder": "Pam Pass",
+             "holder_type": "visitor", "holder_status": "active",
+             "status": "active", "clearance": "public",
+             "zones": ["foyer"], "last_used_days_ago": 0},
+        ],
+        "master_keys": [
+            {"id": "ng-mk-1", "holder": "Nia North",
+             "holder_status": "active", "copies_issued": 3,
+             "copies_accounted": 3, "zones": ["strongroom"]}],
+        "settings": {
+            "visitor_id_verification": True,
+            "visitor_escort_required": True,
+            "visitor_approval_required": True,
+            "visitor_badge_expiry_hours": 10,
+            "alarm_monitoring": True,
+            "alarm_communication_paths": "dual",
+            "alarm_zone_bypassed": False,
+            "cctv_recording": True, "cctv_tamper_detection": True,
+            "cctv_encryption": True,
+            "cctv_anonymous_viewing": False,
+            "cctv_public_exposure": False,
+            "cctv_retention_days": 45,
+            "tailgating_controls": True,
+            "key_cabinet_locked": True,
+            "key_inventory_maintained": True,
+            "elevator_badge_required": True,
+            "elevator_restricted_floors": ["7"],
+        },
+    }
+    site.update(over)
+    return site
+
+
+def _w17_depot(**over):
+    site = _w17_site("southdepot", criticality="branch")
+    site["controllers"] = [
+        {"id": "sd-ctl-1", "zone": "office", "owner": "estates",
+         "credential_fingerprint": "33" * 32, "active": True}]
+    site["doors"] = [
+        _w17_door("sd-office", from_zone="foyer", to_zone="office",
+                  controller_id="sd-ctl-1", auth_factors=["badge"]),
+        _w17_door("sd-strong", controller_id="sd-ctl-1"),
+        _w17_door("sd-server", to_zone="server-hall",
+                  controller_id="sd-ctl-1",
+                  auth_factors=["badge", "biometric"]),
+        _w17_door("sd-strong-2", controller_id="sd-ctl-1"),
+    ]
+    site.update(over)
+    return site
+
+
+def _w17_bad_corpus():
+    north = _w17_site()
+    north["zones"].append({"name": "passage",
+                           "classification": "internal"})
+    north["doors"] = [
+        _w17_door("ng-weak", from_zone="passage",
+                  credential_types=["EM4100"]),
+        _w17_door("ng-badgeonly", from_zone="passage",
+                  controller_id="ng-ctl-2", auth_factors=["badge"]),
+        _w17_door("ng-open-1", from_zone="foyer", to_zone="passage",
+                  auth_factors=["none"], unlocked_schedule="24x7"),
+        _w17_door("ng-open-2", from_zone="passage",
+                  auth_factors=["none"], unlocked_schedule="always"),
+        _w17_door("ng-blind", from_zone="passage",
+                  camera_coverage=False),
+        _w17_door("ng-silent", from_zone="passage",
+                  tamper_alarm=False),
+        _w17_door("ng-offline", from_zone="passage",
+                  offline_behavior="grant"),
+        _w17_door("ng-ghost", from_zone="passage",
+                  controller_id="ng-ctl-ghost"),
+    ]
+    north["controllers"] = [
+        {"id": "ng-ctl-1", "zone": "foyer", "owner": "estates",
+         "credential_fingerprint": "44" * 32, "active": True},
+        {"id": "ng-ctl-2", "zone": "office", "owners": [],
+         "credential_fingerprint": "55" * 32, "active": True},
+    ]
+    north["access_levels"] = [{"name": "master-access",
+                               "zones": ["all_zones"]}]
+    north["badges"] = north["badges"] + [
+        {"id": "ng-badge-200", "holder": "Sue Sleeper",
+         "holder_type": "employee", "holder_status": "active",
+         "status": "active", "clearance": "restricted",
+         "zones": ["strongroom"], "last_used_days_ago": 180},
+        {"id": "ng-badge-201", "holder": "Tom Terminated",
+         "holder_type": "employee", "holder_status": "leaver",
+         "status": "active", "clearance": "internal",
+         "zones": ["office"], "last_used_days_ago": 1},
+        {"id": "ng-badge-202", "holder": "Uma Visitor",
+         "holder_type": "guest", "holder_status": "active",
+         "status": "active", "clearance": "restricted",
+         "zones": ["strongroom"], "last_used_days_ago": 0},
+        {"id": "ng-badge-203", "holder": "Val Junior",
+         "holder_type": "employee", "holder_status": "active",
+         "status": "active", "clearance": "internal",
+         "zones": ["server-hall"], "last_used_days_ago": 1},
+        {"id": "ng-badge-204", "holder": "Wes Wildcard",
+         "holder_type": "employee", "holder_status": "active",
+         "status": "active", "clearance": "critical",
+         "zones": [], "access_levels": ["master-access"],
+         "last_used_days_ago": 1},
+    ]
+    north["master_keys"] = [
+        {"id": "ng-mk-9", "holder": "Nia North",
+         "holder_status": "active", "copies_issued": 6,
+         "copies_accounted": 4, "zones": ["strongroom"]}]
+    depot = _w17_depot()
+    depot["controllers"][0]["credential_fingerprint"] = "44" * 32
+    events = [
+        {"badge_id": "ng-badge-999", "site": "northgate",
+         "door": "ng-strong", "result": "granted", "count": 4,
+         "minutes_ago": 40},
+        {"badge_id": "ng-badge-100", "site": "northgate",
+         "door": "ng-strong", "result": "granted",
+         "minutes_ago": 25},
+        {"badge_id": "ng-badge-100", "site": "southdepot",
+         "door": "sd-strong", "result": "granted",
+         "minutes_ago": 5},
+    ]
+    return [north, depot], events
+
+
+_W17_VARIANT_SITE = {
+    "site_id": "eastworks", "environment": "prod",
+    "zones": [{"name": "lobby", "classification": "public"},
+              {"name": "vault", "classification": "restricted"}],
+    "doors": [
+        {"door_id": "ew-weak", "from_zone": "lobby", "zone": "vault",
+         "reader_protocol": "wiegand", "reader_format": "26bit",
+         "pin_required": True, "controller": "ew-ctl",
+         "camera_coverage": True},
+        {"door_id": "ew-badgeonly", "from_zone": "lobby",
+         "zone": "vault", "card_types": ["seos"],
+         "pin_required": False, "biometric_required": False,
+         "controller": "ew-ctl", "camera_coverage": True},
+        {"door_id": "ew-open", "from_zone": "lobby", "zone": "vault",
+         "schedule": "24/7", "controller": "ew-ctl",
+         "camera_coverage": True},
+    ],
+    "controllers": [{"controller_id": "ew-ctl", "zone": "vault",
+                     "owner": "ops", "fingerprint": "66" * 32}],
+    "badges": [
+        {"badge_id": "ew-badge-1", "holder": "Eve East",
+         "badge_type": "employee", "status": "active",
+         "clearance": "restricted", "zones": ["vault"],
+         "never_used": True},
+        {"badge_id": "ew-badge-2", "holder": "Gil Guest",
+         "badge_type": "daypass", "status": "active",
+         "clearance": "restricted", "zones": ["vault"],
+         "last_used_days_ago": 0},
+    ],
+    "master_keys": [
+        {"key_id": "ew-mk-1", "holder": "Hal Holder",
+         "holder_status": "departed", "zones": ["vault"]}],
+}
+
+
+def _w17_diff_pair():
+    import copy as _copy
+    baseline = {"sites": [_w17_site(), _w17_depot()],
+                "badge_events": [
+                    {"badge_id": "ng-badge-100",
+                     "site": "northgate", "result": "granted",
+                     "minutes_ago": 15}]}
+    baseline["sites"][0]["badges"].append(
+        {"id": "ng-badge-300", "holder": "Tom Terminated",
+         "holder_type": "employee", "holder_status": "terminated",
+         "status": "disabled", "clearance": "internal",
+         "zones": ["office"], "last_used_days_ago": 60})
+    current = _copy.deepcopy(baseline)
+    north, depot = current["sites"]
+    for badge in north["badges"]:
+        if badge["id"] == "ng-badge-101":
+            badge["zones"] = ["office", "strongroom"]
+        if badge["id"] == "ng-badge-102":
+            badge["zones"] = ["foyer", "strongroom"]
+        if badge["id"] == "ng-badge-300":
+            badge["status"] = "active"
+    for door in north["doors"]:
+        if door["id"] == "ng-strong":
+            door["auth_factors"] = ["badge"]
+            door["anti_passback"] = False
+            door["unlocked_schedule"] = "always"
+            door["camera_coverage"] = False
+        if door["id"] == "ng-server":
+            door["credential_types"] = ["mifare_classic"]
+            door["door_held_alarm"] = False
+            door["fail_mode"] = "fail_open"
+    north["settings"].update({
+        "key_inventory_maintained": False,
+        "visitor_id_verification": False,
+        "alarm_monitoring": False,
+        "cctv_encryption": False,
+        "elevator_badge_required": False,
+    })
+    depot["controllers"][0]["credential_fingerprint"] = "11" * 32
+    current["badge_events"].append(
+        {"badge_id": "ng-badge-777", "site": "northgate",
+         "result": "granted", "count": 2, "minutes_ago": 3})
+    return baseline, current
+
+
+_W17_DIFF_BASE, _W17_DIFF_CURRENT = _w17_diff_pair()
+
+
+def _w17_diff_variant():
+    import copy as _copy
+    baseline = {"sites": [_w17_site()]}
+    current = _copy.deepcopy(baseline)
+    site = current["sites"][0]
+    site["settings"].update({
+        "visitor_badge_expiry_hours": 96,
+        "alarm_communication_paths": "pstn_only",
+        "cctv_retention_days": 5,
+        "tailgating_controls": False,
+    })
+    site["master_keys"][0]["copies_accounted"] = 2
+    site["doors"].append(_w17_door("ng-strong-new",
+                                   unlocked_schedule="24/7"))
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("physical", "wave17-discovery-corpus",
+                _w17_discovery(*_w17_bad_corpus()),
+                tuple(_exp("physical.discovery." + name)
+                      for name in (
+                          "weak_credential_restricted_door",
+                          "card_only_restricted_door",
+                          "unrestricted_path_to_restricted_zone",
+                          "controller_in_public_zone_controls_"
+                          "restricted",
+                          "controller_credential_shared_across_sites",
+                          "controller_credential_shared_critical_"
+                          "noncritical",
+                          "dormant_badge_restricted_access",
+                          "terminated_holder_active_badge",
+                          "visitor_badge_restricted_access",
+                          "clearance_mismatch_restricted_access",
+                          "orphaned_restricted_controller",
+                          "door_unknown_controller",
+                          "single_controller_restricted_blast_radius",
+                          "restricted_door_no_camera_coverage",
+                          "restricted_door_alarms_disabled",
+                          "fail_open_restricted_door",
+                          "master_key_uncontrolled",
+                          "badge_event_unknown_badge_granted",
+                          "badge_event_impossible_site_travel",
+                          "access_level_wildcard_assigned",
+                      ))),
+    PlantedCase("physical", "wave17-discovery-variant",
+                _w17_discovery(
+                    [_W17_VARIANT_SITE],
+                    events=[{"badge": "ew-shadow", "site": "eastworks",
+                             "result": "granted", "count": 1}]),
+                tuple(_exp("physical.discovery." + name)
+                      for name in (
+                          "weak_credential_restricted_door",
+                          "card_only_restricted_door",
+                          "unrestricted_path_to_restricted_zone",
+                          "dormant_badge_restricted_access",
+                          "visitor_badge_restricted_access",
+                          "master_key_uncontrolled",
+                          "badge_event_unknown_badge_granted",
+                      ))),
+    PlantedCase("physical", "wave17-differential-regressions",
+                _w17_diff(_W17_DIFF_BASE, _W17_DIFF_CURRENT),
+                tuple(_exp("physical.diff." + name)
+                      for name in (
+                          "new_restricted_access_grant",
+                          "new_visitor_restricted_access",
+                          "terminated_badge_reenabled",
+                          "door_auth_weakened",
+                          "weak_credential_enabled_restricted",
+                          "anti_passback_or_tailgating_disabled",
+                          "door_alarm_disabled",
+                          "door_unlocked_schedule_widened",
+                          "fail_mode_weakened",
+                          "camera_coverage_removed_restricted",
+                          "new_shared_controller_credential",
+                          "master_key_control_weakened",
+                          "visitor_policy_weakened",
+                          "alarm_monitoring_weakened",
+                          "cctv_posture_weakened",
+                          "elevator_access_widened",
+                          "new_shadow_badge_event",
+                      ))),
+    PlantedCase("physical", "wave17-differential-variant",
+                _w17_diff(*_w17_diff_variant()),
+                tuple(_exp("physical.diff." + name)
+                      for name in (
+                          "visitor_policy_weakened",
+                          "alarm_monitoring_weakened",
+                          "cctv_posture_weakened",
+                          "master_key_control_weakened",
+                          "anti_passback_or_tailgating_disabled",
+                          "door_unlocked_schedule_widened",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("physical", "wave17-discovery-clean-corpus",
+              _w17_discovery(
+                  [_w17_site()],
+                  events=[{"badge_id": "ng-badge-100",
+                           "site": "northgate",
+                           "result": "granted",
+                           "minutes_ago": 10}])),
+    CleanCase("physical", "wave17-differential-identical",
+              _w17_diff(_W17_DIFF_BASE, _W17_DIFF_BASE)),
+])
+
+
+def _w17_trap_site():
+    site = _w17_site()
+    site["badges"] = site["badges"] + [
+        {"id": "ng-badge-emg", "holder": "Emergency",
+         "holder_type": "employee", "holder_status": "active",
+         "status": "active", "clearance": "critical",
+         "zones": ["strongroom"], "never_used": True,
+         "emergency": True},
+        {"id": "ng-badge-con", "holder": "Con Tractor",
+         "holder_type": "contractor", "holder_status": "active",
+         "status": "active", "clearance": "restricted",
+         "zones": ["strongroom"], "last_used_days_ago": 1},
+        {"id": "ng-badge-oldvis", "holder": "Old Visitor",
+         "holder_type": "visitor", "holder_status": "active",
+         "status": "expired", "clearance": "public",
+         "zones": ["strongroom"], "last_used_days_ago": 200},
+        {"id": "ng-badge-oldleaver", "holder": "Old Leaver",
+         "holder_type": "employee", "holder_status": "terminated",
+         "status": "revoked", "clearance": "internal",
+         "zones": ["strongroom"], "last_used_days_ago": 200},
+    ]
+    site["access_levels"] = [{"name": "master-access",
+                              "zones": ["*"]},
+                             {"name": "staff", "zones": ["office"]}]
+    site["doors"] = site["doors"] + [
+        _w17_door("ng-office-weak", from_zone="foyer",
+                  to_zone="office",
+                  credential_types=["prox_125khz"],
+                  auth_factors=["badge"]),
+        _w17_door("ng-strong-legacy-off",
+                  credential_types=[
+                      {"type": "mifare_classic", "enabled": False},
+                      "desfire_ev3"]),
+        _w17_door("ng-egress", from_zone="strongroom",
+                  to_zone="foyer", egress_only=True,
+                  fail_mode="fail_open", auth_factors=["none"],
+                  unlocked_schedule="always"),
+    ]
+    site["controllers"].append(
+        {"id": "ng-ctl-1-next", "zone": "office", "owner": "estates",
+         "credential_fingerprint": "11" * 32, "active": True})
+    return site
+
+
+TRAPS.extend([
+    TrapCase("physical", "wave17-emergency-contractor-egress",
+             _w17_discovery([_w17_trap_site()]),
+             note="emergency dormant badge, contractor, expired "
+                  "visitor, revoked leaver, unassigned wildcard, "
+                  "weak format internal/disabled and egress-only "
+                  "fail-open are not findings"),
+    TrapCase("physical", "wave17-rotation-and-system-events",
+             _w17_discovery(
+                 [_w17_trap_site()],
+                 events=[
+                     {"badge_id": "ng-badge-999",
+                      "site": "northgate", "result": "denied"},
+                     {"badge_id": "system-fire-panel",
+                      "site": "northgate", "result": "granted"},
+                     {"badge_id": "ng-badge-100",
+                      "site": "northgate", "result": "granted",
+                      "minutes_ago": 9000},
+                     {"badge_id": "ng-badge-100",
+                      "site": "southdepot", "result": "granted",
+                      "minutes_ago": 10},
+                 ]),
+             note="same-site rotation overlap, denied unknown "
+                  "badge, system badge and days-apart site travel "
+                  "are benign"),
+    TrapCase("physical", "wave17-partial-export-no-absence",
+             _w17_discovery([{
+                 "site": "partialworks",
+                 "zones": [{"name": "vault",
+                            "classification": "restricted"}],
+                 "doors": [{"id": "pw-1", "to_zone": "vault",
+                            "controller_id": "pw-ctl",
+                            "credential_types": ["desfire_ev3"]}],
+                 "controllers": [{"id": "pw-ctl", "zone": "vault"}],
+                 "badges": [],
+             }]),
+             note="missing auth/camera/alarm/owner fields in a "
+                  "partial export invent no absence findings"),
+    TrapCase("physical", "wave17-differential-improvement",
+             _w17_diff(_W17_DIFF_CURRENT, _W17_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("physical", "wave17-differential-benign-growth",
+             _w17_diff(
+                 {"sites": [_w17_site()],
+                  "badge_events": [
+                      {"badge_id": "ng-badge-100",
+                       "site": "northgate", "result": "granted"}]},
+                 {"sites": [_w17_site(badges=_w17_site()["badges"] + [
+                      {"id": "ng-badge-new", "holder": "New Hire",
+                       "holder_type": "employee",
+                       "holder_status": "active",
+                       "status": "active", "clearance": "internal",
+                       "zones": ["office"],
+                       "last_used_days_ago": 0}]),
+                     _w17_depot()],
+                  "badge_events": [
+                      {"badge_id": "ng-badge-100",
+                       "site": "northgate", "result": "granted"}]}),
+             note="new site and new internal badge are benign"),
+    TrapCase("physical", "wave17-blast-radius-split",
+             _w17_discovery([_w17_site(
+                 doors=[_w17_door(f"ng-strong-{i}",
+                                  controller_id="ng-ctl-1"
+                                  if i < 3 else "ng-ctl-2")
+                        for i in range(6)])]),
+             note="restricted doors split across controllers is "
+                  "not a single-controller blast radius"),
 ])
 
 

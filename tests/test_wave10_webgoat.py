@@ -281,7 +281,9 @@ def test_refresh_isolates_identity_sessions():
                        settings.identity_b_cookie):
             req = urllib.request.Request(base + "/me",
                                          headers={"Cookie": cookie})
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=30) as resp:
                 assert resp.status == 200, cookie
     finally:
         srv.shutdown(); srv.server_close()

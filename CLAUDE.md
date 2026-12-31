@@ -24,7 +24,7 @@
    - WebRipper Recon operates under authorized, non-destructive verification standards (OWASP WSTG, CWE, CVSS 3.1).
    - Maintain professional, defensive security terminology in all code comments, docstrings, findings descriptions, and documentation to prevent false-positive AI safety filter activations.
 4. **Vulnerability Scenario Intelligence (the `scenarios` scanner)**:
-   - Uses embedded SQLite FTS5 database (`app/intelligence/intel.db`) containing 30,388 total records (1,362 scenarios, 15,219 HackerOne disclosures, 1,882 CISA KEV, 11,835 Nuclei templates, 14 PortSwigger research items, 76 takeover fingerprints).
+   - Uses embedded SQLite FTS5 database (`app/intelligence/intel.db`) containing 30,389 total records (1,362 scenarios, 15,219 HackerOne disclosures, 1,883 CISA KEV, 11,835 Nuclei templates, 14 PortSwigger research items, 76 takeover fingerprints).
    - The `scenarios` scanner matches detected technology stacks and issues a focused set of non-destructive canary probes (15–20 max) to prevent rate-limiting and WAF blocking.
 5. **Deterministic Semantic Exit Codes**:
    - `0`: Clean execution, zero CRITICAL/HIGH findings.

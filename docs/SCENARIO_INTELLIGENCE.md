@@ -4,10 +4,10 @@
 
 WebRipper Recon 6.1 includes an offline vulnerability intelligence engine powered by an embedded SQLite database ([`app/intelligence/intel.db`](../app/intelligence/intel.db)) utilizing **Full-Text Search (FTS5)**. 
 
-The catalog contains **30,388 indexed intelligence records** curated from primary cybersecurity sources:
+The catalog contains **30,389 indexed intelligence records** curated from primary cybersecurity sources:
 - **11,835 Nuclei Community Templates**: Signatures, matchers, CVEs, and CVSS vectors.
 - **15,219 HackerOne Disclosed Reports**: Disclosed bug bounty reports with bounty amounts, programs, and writeup links.
-- **1,882 CISA Known Exploited Vulnerabilities (KEV)**: Catalog of vulnerabilities actively exploited in the wild with required remediation deadlines.
+- **1,883 CISA Known Exploited Vulnerabilities (KEV)**: Catalog of vulnerabilities actively exploited in the wild with required remediation deadlines.
 - **1,362 Curated Scenario Canary Recipes**: Verified recipes with precise HTTP methods, paths, match regexes, and negative regexes.
 - **76 Subdomain Takeover Fingerprints**: Cloud service CNAME patterns and response body fingerprints from `can-i-take-over-xyz`.
 - **14 PortSwigger Advanced Research Methodologies**: Exploitation patterns for HTTP Request Smuggling, Web Cache Poisoning, and OAuth vulnerabilities.

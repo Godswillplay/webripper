@@ -132,7 +132,7 @@ def test_mcp_webripper_scan_exposes_and_gates_scan_bola(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_intel_freshness_warns_for_bundled_stale_snapshot():
-    # Bundled DB refreshed 2026-12-31 (KEV 1882, EPSS 10000); evaluate
+    # Bundled DB refreshed 2026-12-31 (KEV 1883, EPSS 10000); evaluate
     # >14 days later so the snapshot is stale again by construction.
     ref_now = datetime(2027, 1, 20, 12, 0, tzinfo=timezone.utc)
     result = check_intel_freshness(max_age_days=14, now=ref_now)

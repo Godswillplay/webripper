@@ -6,6 +6,41 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 16 juice classes (2026-12-31): generic authorized proofs for
+  the previously untouched classes, each differential with negative
+  controls and a hardened-twin fixture, state-changing only under
+  the auth-flow rails, secrets never stored. JWT forgery replay
+  beyond alg=none: case variants, stripped signature, kid
+  path-traversal (/dev/null empty key) and kid SQLi (UNION SELECT
+  key), embedded-jwk self-signing (pure-stdlib RSA), RS->HS public
+  key confusion reconstructed from JWKS -- all with escalated
+  claims against rejected no-token/garbage controls. NoSQL
+  operator injection: filter widening ($ne vs exact/$eq controls),
+  operator-id mass update of reviews/comments (read-back + restore,
+  same-collection read-back, _id shapes), operator-object login
+  bypass. XXE: XML content-type switch and XML file upload
+  (internal-entity canary + external-resolution error differential
+  against a nonexistent canary path; no real file read). File
+  upload: well-known upload-path discovery under discovered
+  prefixes, HTML canary acceptance/retrieval, bounded 200KB size
+  probe. Two-factor: enroll+confirm on the disposable account
+  (TOTP secret in-memory only), fresh-login enforcement and
+  empty/wrong-code verify probes, disable cleanup. Coupon:
+  codes harvested from observed evidence only (never guessed),
+  structured date/base64 transforms of expired codes, stacking,
+  cross-account reuse, client-supplied discount tampering.
+  Catalog 1689 -> 1708 (+19 proof-gated checks). Juice Shop local:
+  cold 564 findings / 19 VERIFIED, 17/118 challenges, 184.5s
+  (unchanged -- new proofs are authorized-gated); authorized
+  580 / 27 VERIFIED, 27/118, 147.1s (baseline 576/25, 22/118;
+  +Deprecated Interface, Forged Review, Upload Size, Upload Type,
+  NoSQL Manipulation; XXE + NoSQL mass-update VERIFIED spot-checked).
+  Honest limits: JWT forgery, 2FA bypass and coupon forgery did not
+  convert on Juice (strict RS256 verify, no published JWKS, 2FA
+  setup shape unconfirmed, coupon encoding not date-structured);
+  HTML upload accepted but not retrievable there (LIKELY, not
+  VERIFIED); no DoS-class probes (XXE/NoSQL/upload-size challenges
+  beyond the bounded 200KB probe are not attempted).
 - Wave 15 (2026-12-31): Fourth D4 lane: api_security GT 50 -> 104
   (offline corpus discovery over service-contract snapshots +
   gateway-traffic aggregates, managed-gateway/deprecated-auth

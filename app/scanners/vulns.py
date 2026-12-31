@@ -68,6 +68,8 @@ _SQLI_ERROR_PAYLOADS = [
 ]
 
 # SQL error signatures in responses (SQLite, MySQL, PostgreSQL, MSSQL, Oracle)
+_JWT_IN_URL_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*\b")
 _SQLI_ERROR_PATTERNS = re.compile(
     r"(?:SQL syntax.*MySQL|You have an error in your SQL syntax"
     r"|check the manual that corresponds to your MySQL|mysql_fetch|Warning.*\Wmysqli?_"
@@ -907,16 +909,21 @@ class VulnScanner(BaseScanner):
         session context set by viewing the page; submitting cold
         500s or silently no-ops and every payload family misses.
         """
+        await self._prime_page_body(session, target, proxy)
+
+    async def _prime_page_body(self, session, target, proxy) -> str:
+        """Prime the content page and return its body (form/issuer
+        harvesting for the JWT group probe rides on the same fetch)."""
         page_url = target.get("page_url") or ""
         if not page_url:
-            return
+            return ""
         try:
             self._requests_sent = getattr(self, "_requests_sent", 0) + 1
             async with session.get(page_url, proxy=proxy,
                                    allow_redirects=True) as resp:
-                await resp.text(errors="ignore")
+                return await resp.text(errors="ignore")
         except (aiohttp.ClientError, asyncio.TimeoutError):
-            pass
+            return ""
 
     def _emit_assignment(self, target, *, title, severity, vuln_type,
                          payload, status, body, quote, delta, controls,
@@ -974,12 +981,14 @@ class VulnScanner(BaseScanner):
         # Two lanes when a second disposable identity exists: page
         # context is per-session state, so groups sharing a session
         # must stay sequential, but distinct sessions can interleave.
-        lanes = [(session, groups)]
         cookie_b = (getattr(self._settings, "identity_b_cookie", "")
                     or "").strip()
         cookie_a = (getattr(self._settings, "identity_a_cookie", "")
                     or getattr(self._settings, "auth_cookie", "")
                     or "").strip()
+        # Lanes carry (session, groups, own_cookie, other_cookie):
+        # the other manufactured identity is the IDOR canary source.
+        lanes = [(session, groups, cookie_a, cookie_b)]
         session_b = None
         if cookie_b and cookie_b != cookie_a and len(groups) > 1:
             headers = self._build_headers()
@@ -991,18 +1000,75 @@ class VulnScanner(BaseScanner):
                     total=min(self._settings.timeout, 10)),
                 connector=lab_connector(), headers=headers,
                 max_line_size=131072, max_field_size=131072)
-            lanes = [(session, groups[0::2]),
-                     (session_b, groups[1::2])]
+            lanes = [(session, groups[0::2], cookie_a, cookie_b),
+                     (session_b, groups[1::2], cookie_b, cookie_a)]
 
-        async def _lane(sess, lane_groups):
+        # Cross-identity canary precompute, before lanes start: the
+        # other manufactured identity's own record id per path
+        # template. Doing this mid-lane would clobber the other
+        # lane's per-session page context.
+        self._idor_canary = {}
+        if cookie_b and cookie_b != cookie_a:
+            from ..assignment_proof import identity_fields
+            headers = self._build_headers()
+            headers["Cookie"] = cookie_b
+            async with aiohttp.ClientSession(
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                    trace_configs=aiohttp_trace_configs(),
+                    timeout=aiohttp.ClientTimeout(
+                        total=min(self._settings.timeout, 10)),
+                    connector=lab_connector(), headers=headers,
+                    max_line_size=131072,
+                    max_field_size=131072) as canary_sess:
+                templates = [t for t in catalog
+                             if t.get("path_template")][:8]
+                for t in templates:
+                    await self._prime_page(canary_sess, t, proxy)
+                    sibling = re.sub(r"/\{[^}/]+\}", "",
+                                     t["base_url"])
+                    try:
+                        self._requests_sent = getattr(
+                            self, "_requests_sent", 0) + 1
+                        async with canary_sess.get(
+                                sibling, proxy=proxy,
+                                allow_redirects=True) as resp:
+                            body = await resp.text(errors="ignore")
+                    except (aiohttp.ClientError,
+                            asyncio.TimeoutError):
+                        continue
+                    fields = identity_fields(body)
+                    cid = next((str(fields[k]) for k in
+                                ("userid", "user_id", "id",
+                                 "accountid", "account_id")
+                                if k in fields), "")
+                    if cid:
+                        self._idor_canary[t["base_url"]] = {
+                            "id": cid, "name": fields.get("name", "")}
+
+        async def _lane(sess, lane_groups, own_cookie, other_cookie):
             for group in lane_groups:
-                await self._prime_page(sess, group[0], proxy)
+                page_body = await self._prime_page_body(
+                    sess, group[0], proxy)
+                # JWT group probes are pricier than per-target
+                # differentials; keep phase-budget headroom for them.
+                if getattr(self, "_requests_sent", 0) < budget - 200:
+                    try:
+                        await self._assignment_jwt_group(
+                            sess, group, proxy, page_body,
+                            own_cookie=own_cookie)
+                    except (aiohttp.ClientError,
+                            asyncio.TimeoutError):
+                        pass
+                    # JWT issuer/form probes may move page context;
+                    # re-prime before the per-target differentials.
+                    await self._prime_page(sess, group[0], proxy)
                 for target in group:
                     if getattr(self, "_requests_sent", 0) >= budget:
                         return
                     try:
                         if await self._assignment_probe(
-                                sess, target, proxy, group=group):
+                                sess, target, proxy, group=group,
+                                other_cookie=other_cookie):
                             oracle.append(target)
                     except (aiohttp.ClientError,
                             asyncio.TimeoutError):
@@ -1010,7 +1076,8 @@ class VulnScanner(BaseScanner):
 
         try:
             await asyncio.gather(
-                *(_lane(sess, gs) for sess, gs in lanes),
+                *(_lane(sess, gs, own, other)
+                  for sess, gs, own, other in lanes),
                 return_exceptions=True)
         finally:
             if session_b is not None:
@@ -1021,7 +1088,7 @@ class VulnScanner(BaseScanner):
         return oracle
 
     async def _assignment_probe(self, session, target, proxy,
-                                group=None) -> bool:
+                                group=None, other_cookie="") -> bool:
         from ..assignment_proof import identity_fields, is_id_param, \
             success_state
         from ..injection_probes import pick_auth_fields
@@ -1030,7 +1097,8 @@ class VulnScanner(BaseScanner):
         path = urlparse(target["base_url"]).path
         if target.get("path_template"):
             return await self._assignment_idor(
-                session, target, proxy, group=group)
+                session, target, proxy, group=group,
+                other_cookie=other_cookie)
 
         auth_fields = pick_auth_fields(
             param, target.get("all_params") or {}, path)
@@ -1194,9 +1262,11 @@ class VulnScanner(BaseScanner):
         return oracle
 
     async def _assignment_idor(self, session, target, proxy,
-                               group=None) -> bool:
-        """Path-template IDOR: own record vs neighbouring ids."""
-        from ..assignment_proof import identity_fields, success_state
+                               group=None, other_cookie="") -> bool:
+        """Path-template IDOR: cross-identity canary, then bounded
+        sparse-neighbour sweep, against own/far-id controls."""
+        from ..assignment_proof import identity_fields, neighbour_ids, \
+            success_state
 
         template = target["base_url"]
         param = target["param"]
@@ -1258,13 +1328,23 @@ class VulnScanner(BaseScanner):
         own_id = next((str(own[k]) for k in
                        ("userid", "user_id", "id", "accountid",
                         "account_id") if k in own), "")
-        candidates: List[str] = []
-        if own_id.isdigit():
-            base_id = int(own_id)
-            candidates = [str(base_id + d) for d in (1, 2, -1, 3, -2)]
-        candidates += [c for c in ("1", "2", "3") if c not in candidates]
+        # Candidate order: manufactured identity B's own id first
+        # (differential canary -- reaching it as A is proof by
+        # construction), then a bounded sparse-neighbour sweep.
+        canary = (getattr(self, "_idor_canary", {}) or {}).get(
+            template) or {}
+        candidates: List[Tuple[str, str]] = []
+        if canary.get("id") and canary["id"] != own_id:
+            candidates.append((canary["id"], "cross_identity_canary"))
+        for cand in neighbour_ids(own_id, radius=16):
+            if cand not in [c for c, _ in candidates]:
+                candidates.append((cand, "neighbour_sweep"))
+        for cand in ("1", "2", "3"):
+            if cand != own_id and \
+                    cand not in [c for c, _ in candidates]:
+                candidates.append((cand, "neighbour_sweep"))
         oracle = success_state(own_body) is not None
-        for cand in candidates[:6]:
+        for cand, source in candidates[:40]:
             if cand == own_id:
                 continue
             url = template.replace("{" + param + "}", cand)
@@ -1279,30 +1359,264 @@ class VulnScanner(BaseScanner):
             differs = bool(other_id and own_id and other_id != own_id) \
                 or (own.get("name") and other.get("name")
                     and other["name"] != own["name"])
-            if differs and (success_state(body) is True or other_id):
-                quote = next(
-                    (ln.strip()[:160] for ln in body.splitlines()
-                     if str(other.get("name", "\0")) in ln
-                     or other_id in ln), body[:160])
-                emit_target = dict(target)
-                emit_target["base_url"] = url
-                self._emit_assignment(
-                    emit_target,
-                    title=f"IDOR: {param} @ {urlparse(template).path}",
-                    severity=Severity.HIGH,
-                    vuln_type="IDOR (assignment adjacent-id proof)",
-                    payload=cand, status=status, body=body, quote=quote,
-                    delta=(f"Own record id={own_id or '?'} "
-                           f"name={own.get('name', '?')!r}; template "
-                           f"id={cand} returned id={other_id or '?'} "
-                           f"name={other.get('name', '?')!r}"),
-                    controls={"own_id": own_id,
-                              "own_name": own.get("name", "")},
-                    cwe="CWE-639",
-                    remediation="Enforce per-object authorization on "
-                                "every record access.")
-                return True
+            if not (differs and (success_state(body) is True
+                                 or other_id)):
+                continue
+            # Negative controls must stay silent: own id through the
+            # same template, and a far nonexistent id. An oracle
+            # that completes for those too proves nothing.
+            controls: Dict[str, Any] = {
+                "own_id": own_id, "own_name": own.get("name", ""),
+                "candidate_source": source,
+                "canary_id": canary.get("id", ""),
+                "canary_name": canary.get("name", "")}
+            silent = True
+            far = str(int(own_id) + 100000) if own_id.isdigit() \
+                else "999999999"
+            for label, cid in (("own_template", own_id),
+                               ("far_id", far)):
+                if not cid:
+                    continue
+                c_status, c_body = await get(
+                    template.replace("{" + param + "}", cid))
+                c_fields = identity_fields(c_body)
+                c_id = next((str(c_fields[k]) for k in
+                             ("userid", "user_id", "id", "accountid",
+                              "account_id") if k in c_fields), "")
+                controls[label] = {
+                    "id": cid, "status": c_status,
+                    "success": success_state(c_body),
+                    "record_id": c_id}
+                if success_state(c_body) is True and \
+                        c_id and c_id != own_id:
+                    silent = False
+                if label == "far_id" and \
+                        success_state(c_body) is True:
+                    silent = False
+            if not silent:
+                return oracle
+            quote = next(
+                (ln.strip()[:200] for ln in body.splitlines()
+                 if str(other.get("name", "\0")) in ln
+                 or (other_id and other_id in ln)), body[:200])
+            emit_target = dict(target)
+            emit_target["base_url"] = url
+            self._emit_assignment(
+                emit_target,
+                title=f"IDOR: {param} @ {urlparse(template).path}",
+                severity=Severity.HIGH,
+                vuln_type=(f"IDOR (assignment {source} proof)"),
+                payload=cand, status=status, body=body, quote=quote,
+                delta=(f"Own record id={own_id or '?'} "
+                       f"name={own.get('name', '?')!r}; template "
+                       f"id={cand} ({source}) returned "
+                       f"id={other_id or '?'} "
+                       f"name={other.get('name', '?')!r}; own/far "
+                       f"controls silent"),
+                controls=controls,
+                cwe="CWE-639",
+                remediation="Enforce per-object authorization on "
+                            "every record access.")
+            return True
         return oracle
+
+    async def _assignment_jwt_group(self, session, group, proxy,
+                                    page_body, own_cookie="") -> None:
+        """Assignment-form JWT tampering for one catalog page group.
+
+        The token consumer is often a no-field form (token rides in
+        a cookie set by a sibling issuer call wired in page JS), so
+        this runs at group level from the primed page body rather
+        than per fuzz target. Proof is differential: original,
+        garbage-signature and no-token controls stay silent while a
+        privilege-flipped forged token flips the success oracle.
+        """
+        from ..assignment_proof import find_jwts, issuer_candidates, \
+            jwt_variants, page_forms, success_state
+
+        if not group or not page_body:
+            return
+        page_url = group[0].get("page_url") or ""
+        if not page_url:
+            return
+        forms = page_forms(page_body, page_url)
+        if not forms:
+            return
+
+        async def fetch(method, url, data=None, cookie=""):
+            self._requests_sent = getattr(self, "_requests_sent", 0) + 1
+            headers = {"Cookie": cookie} if cookie else None
+            try:
+                cm = session.post(url, data=data or {}, proxy=proxy,
+                                  headers=headers,
+                                  allow_redirects=True) \
+                    if method == "POST" else \
+                    session.get(url, proxy=proxy, headers=headers,
+                                allow_redirects=True)
+                async with cm as resp:
+                    body = await resp.text(errors="ignore")
+                    cookies = resp.headers.getall("Set-Cookie", [])
+                    return resp.status, body, cookies
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                return 0, "", []
+
+        # Issuer calls are often wired in a page-referenced script,
+        # not inline. Fetch same-origin scripts (bounded) and harvest
+        # issuer paths from them, resolved against the page URL --
+        # that is the base the browser would use.
+        harvest = page_body
+        script_srcs = re.findall(
+            r'<script[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']',
+            page_body, re.IGNORECASE)
+        fetched_scripts = 0
+        for src in script_srcs:
+            if fetched_scripts >= 3:
+                break
+            url = urljoin(page_url, src)
+            if urlparse(url).netloc != urlparse(page_url).netloc:
+                continue
+            if any(lib in url.lower() for lib in
+                   ("jquery", "bootstrap", "angular", "backbone",
+                    "underscore", "require", "modernizr")):
+                continue
+            fetched_scripts += 1
+            _st, js_body, _c = await fetch("GET", url)
+            harvest += "\n" + js_body
+        issuers = issuer_candidates(harvest, page_url)
+        if not issuers and not find_jwts(page_body):
+            return
+        # Script fetches may have moved page context.
+        await self._prime_page(session, group[0], proxy)
+
+        # Token sources: (token, cookie_name, issuer_url)
+        sources: List[Tuple[str, str, str]] = []
+        for issuer in issuers[:4]:
+            _st, body, set_cookies = await fetch("GET", issuer)
+            for raw in set_cookies:
+                m = re.match(r"\s*([^=;]+)=([^;]+)", raw)
+                if m and find_jwts(m.group(2)):
+                    sources.append((find_jwts(m.group(2))[0],
+                                    m.group(1).strip(), issuer))
+            for tok in find_jwts(body):
+                sources.append((tok, "access_token", issuer))
+        for tok in find_jwts(page_body):
+            sources.append((tok, "access_token", page_url))
+        # Dedupe by token, keep first (issuer-sourced preferred).
+        seen_tok: Set[str] = set()
+        sources = [s for s in sources
+                   if not (s[0] in seen_tok or seen_tok.add(s[0]))][:3]
+        if not sources:
+            return
+        # Issuer/form probes may have moved page context.
+        await self._prime_page(session, group[0], proxy)
+
+        issuer_parents = {re.sub(r"/[^/]+$", "", urlparse(u).path)
+                          for u in issuers}
+        emitted = getattr(self, "_jwt_emitted", None)
+        if emitted is None:
+            emitted = self._jwt_emitted = set()
+        # Cookie-transport forms (issuer parent) first: they are the
+        # proven consumer shape; token-field forms after.
+        forms = sorted(forms, key=lambda f: (
+            urlparse(f[1]).path not in issuer_parents,
+            not any(re.search(r"token|jwt", x, re.I) for x in f[2])))
+        tried = 0
+        for method, action, fields in forms:
+            if tried >= 3:
+                break
+            path = urlparse(action).path
+            if re.search(r"(?:logout|signout|delete|destroy|remove|"
+                         r"terminate|shutdown)(?:[/_\-]|$)", path,
+                         re.IGNORECASE):
+                continue
+            if action in emitted:
+                continue
+            token_fields = [f for f in fields
+                            if re.search(r"token|jwt", f, re.I)]
+            query_jwt = bool(find_jwts(action))
+            cookie_form = path in issuer_parents
+            if not (token_fields or query_jwt or cookie_form):
+                continue
+            tried += 1
+            for token, cookie_name, issuer in sources[:2]:
+                controls, forged = jwt_variants(
+                    token, context=[urlparse(page_url).hostname or ""])
+                if not forged:
+                    continue
+                transport = ("field:" + token_fields[0]
+                             if token_fields else
+                             "query" if query_jwt else
+                             "cookie:" + cookie_name)
+
+                async def send(value):
+                    data = {f: "" for f in fields}
+                    url = action
+                    cookie = own_cookie
+                    if token_fields:
+                        data[token_fields[0]] = value or ""
+                    elif query_jwt:
+                        url = _JWT_IN_URL_RE.sub(value or "", action,
+                                                 count=1)
+                    else:
+                        parts = [p.strip() for p in
+                                 own_cookie.split(";") if p.strip()
+                                 and not p.strip().startswith(
+                                     cookie_name + "=")]
+                        if value:
+                            parts.append(f"{cookie_name}={value}")
+                        cookie = "; ".join(parts)
+                    return await fetch(method, url, data=data,
+                                       cookie=cookie)
+
+                control_results: Dict[str, Any] = {}
+                silent = True
+                for label, value in controls + [("no_token", "")]:
+                    st, body, _c = await send(value)
+                    control_results[label] = {
+                        "status": st, "success": success_state(body)}
+                    if success_state(body) is True:
+                        silent = False
+                if not silent:
+                    continue
+                for label, value in forged:
+                    st, body, _c = await send(value)
+                    if success_state(body) is not True:
+                        control_results[label] = {
+                            "status": st,
+                            "success": success_state(body)}
+                        continue
+                    quote = next(
+                        (ln.strip()[:200] for ln in body.splitlines()
+                         if "true" in ln.lower()
+                         or "congrat" in ln.lower()), body[:200])
+                    emit_target = {
+                        "base_url": action, "param": transport,
+                        "method": method, "page_url": page_url,
+                        "all_params": {}, "original": "",
+                        "content_type": "form"}
+                    self._emit_assignment(
+                        emit_target,
+                        title=f"JWT: {transport} @ {path}",
+                        severity=Severity.CRITICAL,
+                        vuln_type=(f"JWT tampering (assignment "
+                                   f"{label} proof)"),
+                        payload=f"<{label} token, redacted>",
+                        status=st, body=body, quote=quote,
+                        delta=(f"Token from {issuer} via {transport}; "
+                               f"original/garbage/no-token controls "
+                               f"success!=True; {label} forged token "
+                               f"success=True"),
+                        controls={**control_results,
+                                  "issuer": issuer,
+                                  "transport": transport},
+                        cwe="CWE-347",
+                        remediation="Verify JWT signatures with a "
+                                    "pinned algorithm and strong key "
+                                    "before trusting any claim.")
+                    emitted.add(action)
+                    break
+                if action in emitted:
+                    break
 
     _CSRF_FIELD_HINTS = ("csrf", "xsrf", "__requestverificationtoken",
                          "authenticity_token")

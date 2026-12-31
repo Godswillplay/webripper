@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 24 (2027-01-01): Thirteenth D4 lane: network_infra GT 32 -> 104
+  (offline corpus discovery over network snapshots + flow-event
+  aggregates in app/network_diff.py -- network/credential graph with
+  the real base analyzer run per export: internet-exposed admin/data,
+  any-any allow, unrestricted egress, cleartext-protocol,
+  unauthenticated-service, segmentation-breach, prod/non-prod bridge,
+  flat, management-plane-exposed, weak-SNMP, weak-VPN, broad-peering,
+  sensitive-NAT-forward, firewall-disabled and default-deny-missing
+  prod networks, end-of-life/stale firmware on critical networks,
+  credential fingerprints shared across networks or prod/non-prod,
+  egress-policy drift outliers, ownerless/terminated-owner/
+  decommissioned-but-enabled networks, duplicate identities, stale
+  access reviews, unknown-network and anonymous-admin flow events --
+  EOL/default-community/known-network intel, snapshot differential;
+  discovery corpus-seeded offline, flow aggregates are provided data
+  and never VERIFIED, POSSIBLE ceiling holds, never scans or probes a
+  network or device). Catalog 2047 -> 2094 (network_infra +47), GT
+  1647 -> 1719/1719, 0 clean/trap FP.
+
 - Wave 23 (2027-01-01): Twelfth D4 lane: iot_ot GT 34 -> 104
   (offline corpus discovery over device snapshots + device-event
   aggregates in app/iot_diff.py -- device/credential graph with the

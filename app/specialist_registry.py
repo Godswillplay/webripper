@@ -379,7 +379,10 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.network_infra", entry_point="NetworkInfraScanner",
         input_kind="Nmap XML/text, Masscan JSON, iptables/Cisco ACL, or "
                    "zones/hosts/rules/NAT/device/VPN/peering JSON/YAML export "
-                   "(offline; never connects)",
+                   "(offline; never connects); Wave 24 D4: offline corpus "
+                   "discovery over network snapshots + flow-event aggregates "
+                   "+ snapshot differential (app.network_diff, corpus-seeded, "
+                   "never scans or probes)",
         cli_flags=("--network-infra", "--net-infra"),
         settings_fields=("network_infra_paths",),
         report_field="network_infra", scanner_names=("network_infra",),

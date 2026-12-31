@@ -215,7 +215,7 @@ def test_groundtruth_wave3_ratchet():
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
     total_trap_fp = sum(s.trap_findings for s in scores.values())
-    assert total_p == 1158  # Wave15 api_security D4 (+54)
+    assert total_p == 1160  # Wave15 api D4 (+54) + Wave16 counterfactual delete (+2)
     assert total_f == total_p, {
         m: s.missed for m, s in scores.items() if s.missed}
     assert total_fp == 0

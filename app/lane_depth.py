@@ -189,7 +189,7 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "toll-fraud, voicemail and phone provisioning, Teams/Zoom/"
        "Webex UC policy and emergency calling on provided data; "
        "never registers, calls or probes live SIP."),
-    _d("counterfactual", "D3", 13, 14, ("differential", "live"),
+    _d("counterfactual", "D3", 15, 16, ("differential", "live"),
        "Twin-calibrated counterfactual authorization experiments: "
        "universe auto-discovered from OpenAPI/captured surface and "
        "manufactured canaried (or operator spec), manufactured "
@@ -200,8 +200,12 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "write/delete proofs verified by owner read-back with "
        "guaranteed rollback, patched-twin negative control gating "
        "proof tier, container+child+catalog multi-resource graph "
-       "and lesson-catalog profile experiments over form-auth "
-       "session identities; GT corpus still thin for D4."),
+       "and "
+       "lesson-catalog profile experiments over form-auth "
+       "session identities, and delete-operation auto-discovery "
+       "from empty recon (OpenAPI/REST/catalog shapes plus "
+       "twin-calibrated inferred candidate); GT corpus still "
+       "thin for D4."),
 ]}
 
 

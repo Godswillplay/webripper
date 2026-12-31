@@ -588,8 +588,8 @@ def test_counterfactual_is_registered_specialist_lane(tmp_path):
     assert lane.report_field == "counterfactual_experiments"
     assert {c.lane for c in list_checks()} == {
         m.id for m in SPECIALIST_MODULES}
-    assert LANE_DEPTH["counterfactual"].gt_planted == 13
-    assert LANE_DEPTH["counterfactual"].gt_traps == 14
+    assert LANE_DEPTH["counterfactual"].gt_planted == 15
+    assert LANE_DEPTH["counterfactual"].gt_traps == 16
     assert LANE_FRAMEWORKS["counterfactual"]
     assert "counterfactual" in mapping_summary()["lanes"]
 

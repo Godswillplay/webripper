@@ -6,6 +6,36 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 16 counterfactual delete-op auto (2026-12-31): delete
+  operations are auto-discovered from empty recon in exact-REST,
+  action-suffix/prefix and body-id shapes across OpenAPI, shell JS
+  (fetch/axios/jQuery string-concat suffixes now extracted) and
+  catalog content forms/links (`app/counterfactual_delete.py`);
+  recon no longer early-stops at read sufficiency -- it keeps
+  walking inside the same cap (spec first when only delete is
+  missing, catalog-first with a known candidate) until a delete op
+  is discovered. When none is, a labelled inferred REST candidate
+  (`DELETE /collection/{id}`) is twin-calibrated on sacrificial
+  objects: stranger-positive control proves existence before any
+  verdict, unsupported candidate abstains inconclusive (never
+  patched, never a finding). Disposable lifecycle per cell
+  (create -> owner pre-state -> stranger/anon attempt -> owner
+  verify gone/survives + collection-list verify vs soft-delete)
+  with rollback/residue accounting after the sweep; account/admin
+  and collection-wide (no id binding) deletes are never modelled
+  or probed. Delete pricing expected 13 / worst 16 vs 32 matrix;
+  fixture empty-recon totals: JS action delete proven 40 requests
+  (recon 2, write 14), spec-hidden 42 (recon 3), catalog-form 43
+  (recon 7), inferred 44 (recon 12), patched twin refuted in 42,
+  soft-delete/unsupported abstain. VAmPI empty-recon live (local,
+  killed after): 21 requests total (recon 2: shell + spec; spec
+  declares no book delete), read VERIFIED retained, inferred
+  DELETE /books/v1/{book_title} candidate refuted as existing by
+  negative-twin HTTP 405 -- delete cells inconclusive (not clean),
+  anon-create refuted, residue = 2 accounts + 2 books. Catalog
+  unchanged 1689 (delete
+  check ids already catalogued); GT 1158 -> 1160/1160 planted,
+  0 clean/trap FP. Rails unchanged.
 - Wave 15 (2026-12-31): Fourth D4 lane: api_security GT 50 -> 104
   (offline corpus discovery over service-contract snapshots +
   gateway-traffic aggregates, managed-gateway/deprecated-auth

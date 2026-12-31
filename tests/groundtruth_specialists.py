@@ -5484,6 +5484,47 @@ CLEAN.extend([
     CleanCase("counterfactual", "multi-patched-public-trap",
               _cf_multi_run("patched")),
 ])
+# --------------------------------- Wave 16 delete-op auto (empty recon)
+# Delete operation auto-discovered in action-suffix shape from shell
+# JS, or twin-calibrated as an inferred REST candidate when nothing
+# is discoverable; patched twin refutes, soft-delete and unsupported
+# candidate abstain with no findings.
+def _cf_delete_run(shape, mode):
+    def run():
+        from tests.test_wave16_counterfactual_delete import NotesAPI, run
+        return run(NotesAPI(shape, mode))["findings"]
+    return run
+
+
+PLANTED.extend([
+    PlantedCase("counterfactual", "delete-action-suffix-auto",
+                _cf_delete_run("action-suffix", "vuln"),
+                (ExpectedIssue(
+                    "counterfactual.stranger_private_delete_effective",
+                    check_ids=(
+                        "counterfactual.stranger_private_delete_effective",),
+                    min_severity="HIGH", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "delete-inferred-rest-auto",
+                _cf_delete_run("inferred", "vuln"),
+                (ExpectedIssue(
+                    "counterfactual.anonymous_private_delete_effective",
+                    check_ids=(
+                        "counterfactual.anonymous_private_delete_effective",),
+                    min_severity="CRITICAL", tier_ceiling="proof-gated"),)),
+])
+CLEAN.extend([
+    CleanCase("counterfactual", "delete-action-patched-twin",
+              _cf_delete_run("action-suffix", "patched")),
+])
+TRAPS.extend([
+    TrapCase("counterfactual", "delete-soft-delete-listed",
+             _cf_delete_run("action-suffix", "soft"),
+             note="item denies but canary still listed: not proof"),
+    TrapCase("counterfactual", "delete-inferred-unsupported",
+             _cf_delete_run("unsupported", "patched"),
+             note="inferred candidate 405: abstain, never patched"),
+])
+
 TRAPS.extend([
     TrapCase("counterfactual", "multi-soft404-shell",
              _cf_multi_run("soft404"),

@@ -153,6 +153,7 @@ class Resource:
     read: Optional[Operation] = None
     update: Optional[Operation] = None
     delete: Optional[Operation] = None
+    delete_shape: str = ""           # discovered shape, "" = none found
     list_op: Optional[Operation] = None
     canary_field: str = ""
     id_field: str = ""              # client-chosen id field, "" = server
@@ -187,18 +188,26 @@ class Resource:
                 "statement": "stranger/anonymous write to the owner object "
                              "must not persist (owner read-back)",
                 "operation": f"{self.update.method} {self.item_template}"})
-        if self.delete:
+        from .counterfactual_delete import effective_delete_operation
+        delete_op, delete_shape = effective_delete_operation(self)
+        if delete_op is not None:
             inv.append({
                 "kind": "invariant-delete",
                 "statement": "stranger/anonymous delete of the owner "
-                             "object must not take effect",
-                "operation": f"DELETE {self.item_template}"})
+                             "object must not take effect"
+                             + (" (delete operation is an inferred "
+                                "REST candidate; twin calibration must "
+                                "first prove it exists)"
+                                if delete_shape == "inferred-rest"
+                                else ""),
+                "operation": f"{delete_op.method} {delete_op.path}"})
+        if self.delete:
             inv.append({
                 "kind": "lifecycle-replay",
                 "statement": "after the owner deletes a disposable object, "
                              "pre-state reads succeed and post-state reads "
                              "deny the canary for every actor",
-                "operation": f"DELETE {self.item_template}"})
+                "operation": f"{self.delete.method} {self.delete.path}"})
         if self.list_op:
             inv.append({
                 "kind": "collection-invariant",
@@ -223,6 +232,7 @@ class Resource:
                                  ("update", self.update),
                                  ("delete", self.delete),
                                  ("list", self.list_op))},
+            "delete_discovery": _delete_discovery(self),
             "score": round(self.score, 2),
             "reasons": list(self.reasons),
             "usable": self.usable,
@@ -423,7 +433,13 @@ def _build_resources(operations: List[Operation]) -> List[Resource]:
         if read is None:
             continue
         update = item_ops.get("PUT") or item_ops.get("PATCH")
-        delete = item_ops.get("DELETE")
+        # Delete binds by shape, not only exact REST: action-suffix /
+        # action-prefix / body-id operations discovered from OpenAPI,
+        # JS, catalog forms or captured traffic all count; a
+        # collection-wide delete with no id binding never does.
+        from .counterfactual_delete import find_delete_operation
+        delete, delete_shape = find_delete_operation(
+            operations, collection, id_param)
         list_op = by_key.get(("GET", collection))
         fields = create.body_fields
         canary_field = _pick_canary_field(fields)
@@ -450,7 +466,14 @@ def _build_resources(operations: List[Operation]) -> List[Resource]:
             reasons.append("update operation modelled")
         if delete:
             score += 1.0
-            reasons.append("delete operation modelled (lifecycle/cleanup)")
+            reasons.append(
+                f"delete operation modelled ({delete_shape}: "
+                f"{delete.method} {delete.path}; lifecycle/cleanup)")
+        elif canary_field:
+            reasons.append(
+                "no delete operation discovered; inferred REST "
+                "candidate DELETE " + f"{collection}/{{{id_param}}}"
+                " will be twin-calibrated on sacrificial objects")
         if list_op:
             score += 0.5
             reasons.append("collection list modelled")
@@ -462,11 +485,17 @@ def _build_resources(operations: List[Operation]) -> List[Resource]:
             collection=collection,
             item_template=f"{collection}/{{{id_param}}}",
             id_param=id_param, create=create, read=read, update=update,
-            delete=delete, list_op=list_op, canary_field=canary_field,
+            delete=delete, delete_shape=delete_shape,
+            list_op=list_op, canary_field=canary_field,
             id_field=id_field, visibility_field=visibility_field,
             score=score, reasons=reasons))
     resources.sort(key=lambda r: (-r.score, r.collection))
     return resources
+
+
+def _delete_discovery(resource: Resource) -> Dict[str, Any]:
+    from .counterfactual_delete import delete_discovery
+    return delete_discovery(resource)
 
 
 _NON_CANARY_RE = re.compile(
@@ -844,6 +873,8 @@ def _surface_operations(recon: Any, base_url: str) -> List[Operation]:
                     continue
                 fpath = _strip_context(
                     _norm_path(fparts.path or "/"), base_path)
+                from .counterfactual_delete import template_delete_path
+                fpath = template_delete_path(fpath)
                 ffields = [str(fld["name"]) for fld in
                            form.get("fields") or []
                            if isinstance(fld, dict) and fld.get("name")
@@ -871,6 +902,8 @@ def _surface_operations(recon: Any, base_url: str) -> List[Operation]:
                     param = "userId" if parent_seg in \
                         _PROFILE_PARENTS else "id"
                     path = f"{parent}/{{{param}}}"
+            from .counterfactual_delete import template_delete_path
+            path = template_delete_path(path)
             path_params = set(_path_params(path))
             body_fields = [Field(name=p) for p in params
                            if p not in path_params] \
@@ -950,8 +983,10 @@ def _template_concrete(
                 sources=["captured"]))
             continue
         parent, _, seg = path.rpartition("/")
-        templated = path
-        if parent and seg and seg.lower() not in _LITERAL_SEGMENTS and \
+        from .counterfactual_delete import template_delete_path
+        templated = template_delete_path(path)
+        if templated == path and parent and seg and \
+                seg.lower() not in _LITERAL_SEGMENTS and \
                 (parent in collections or
                  len(shapes.get((method, parent), ())) >= 2) and \
                 method in ("GET", "PUT", "PATCH", "DELETE"):
@@ -1309,7 +1344,8 @@ def _planned_experiments(model: UniverseModel,
         covered = set()
         if resource.update:
             covered.add("update")       # multi-op engine cell
-        if resource.delete and resource.id_field:
+        if resource.delete and resource.id_field and \
+                resource.delete_shape == "exact-rest":
             covered.add("delete")       # recreatable-id engine cell
         planned.append(plan_write_experiment(
             model, resource, has_stranger=True, covered=covered))
@@ -1356,7 +1392,7 @@ def _estimate_requests(model: UniverseModel, max_resources: int,
         from .counterfactual_write import price_write_experiments
         covered = ({"update"} if resource.update else set()) | \
             ({"delete"} if resource.delete and resource.id_field
-             else set())
+             and resource.delete_shape == "exact-rest" else set())
         total += int(round(price_write_experiments(
             resource, has_stranger=True,
             covered=covered)["expected_requests"]))
@@ -1364,8 +1400,8 @@ def _estimate_requests(model: UniverseModel, max_resources: int,
             total += 4                              # lifecycle replay
         if resource.list_op:
             total += 2                              # collection invariant
-        if resource.delete:
-            total += 3                              # cleanup
+        total += 3                                  # cleanup (effective
+        # delete: discovered shape or inferred REST candidate)
     return total
 
 
@@ -1432,7 +1468,7 @@ def _spec_dict(model: UniverseModel, resource: Resource,
         # collection create with the same id -- earns a delete operation.
         # Server-assigned-id resources keep the lifecycle-replay
         # experiment instead of a stranger-delete probe.
-        if resource.id_field:
+        if resource.id_field and resource.delete_shape == "exact-rest":
             restore_payload = _object_payload(
                 resource, "{object_id}", "{canary}")
             restore = {
@@ -1443,6 +1479,9 @@ def _spec_dict(model: UniverseModel, resource: Resource,
         else:
             restore = None
         if restore is not None:
+            # The multi-op engine's delete kind is exact REST only;
+            # action/body-id shapes are proven by the sacrificial
+            # write cells instead (no rollback-recreate needed).
             operations.append({
                 "name": "remove", "kind": "delete", "method": "DELETE",
                 "url_template": item_url, "restore": restore,
@@ -1487,6 +1526,24 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         identities = bool((m.register and m.login)
                           or (owner_headers and stranger_headers))
         return universe and identities
+
+    def _delete_sufficient(m) -> bool:
+        # Recon may early-stop only once a delete operation is
+        # discovered for a usable resource (or the universe shape --
+        # lesson/graph -- has no owned-object delete cell).  Read
+        # sufficiency alone no longer stops the walk: the delete op
+        # may live in the spec/catalog phases not yet visited.
+        try:
+            from .counterfactual_multi import infer_resource_graph
+            graph = infer_resource_graph(m)
+            if graph is not None and graph.usable:
+                return True
+        except Exception:
+            pass
+        if _lesson(m) is not None:
+            return True
+        return any(r.usable and r.delete is not None
+                   for r in m.resources)
 
     from .counterfactual_recon import price_live_recon
     recon_stats: Dict[str, Any] = {
@@ -1765,6 +1822,7 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                     model.base_url, ops,
                     sorted({src for op in ops for src in op.sources})),
                 is_sufficient=_sufficient,
+                is_delete_sufficient=_delete_sufficient,
                 manufacture_owner=lambda m: manufacture_identity(
                     "owner", use_model=m),
                 owner_headers=owner_headers, budget=budget)
@@ -1973,7 +2031,7 @@ def run_counterfactual_auto(recon: Any, settings: Any,
 
                 reserve = (6 if resource.delete else 0) + \
                     (3 if resource.list_op else 0) + \
-                    (len(created) if resource.delete else 0)
+                    len(created)  # cleanup via effective delete
                 engine_budget = max(0, runner.remaining - reserve)
                 multiop = bool(resource.update or resource.delete) and \
                     engine_budget >= 14
@@ -2041,9 +2099,10 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 covered = set()
                 if multiop and resource.update:
                     covered.add("update")
-                if multiop and resource.delete and resource.id_field:
+                if multiop and resource.delete and resource.id_field \
+                        and resource.delete_shape == "exact-rest":
                     covered.add("delete")
-                cleanup_reserve = len(created) if resource.delete else 0
+                cleanup_reserve = len(created)
                 write_exp = run_write_experiments(
                     runner, model, resource, headers_by_label, findings,
                     covered=covered, cleanup_reserve=cleanup_reserve)
@@ -2076,22 +2135,15 @@ def run_counterfactual_auto(recon: Any, settings: Any,
             finally:
                 # Cleanup manufactured objects (counts against budget;
                 # residue is reported when it cannot run or fails).
+                from .counterfactual_delete import delete_request
                 for obj in created:
-                    if not resource.delete:
-                        residue.append({
-                            "kind": "object", "resource": resource.collection,
-                            "label": obj["label"],
-                            "object_id_sha256":
-                                _hash(obj["object_id"])[:16],
-                            "reason": "no delete operation modelled"})
-                        continue
-                    url = model.base_url + resource.item_template.replace(
-                        "{" + resource.id_param + "}",
-                        urllib.parse.quote(obj["object_id"], safe=""))
+                    method, url, del_body, del_ct = delete_request(
+                        resource, model.base_url, obj["object_id"])
                     try:
                         status, _, _, _ = runner.send(
-                            "cleanup-delete", obj["owner"], "DELETE", url,
-                            headers_by_label[obj["owner"]])
+                            "cleanup-delete", obj["owner"], method, url,
+                            headers_by_label[obj["owner"]],
+                            body=del_body, content_type=del_ct)
                     except _BudgetExhausted:
                         status = 0
                     if status in (200, 201, 202, 204, 404):
@@ -2102,7 +2154,9 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                             "label": obj["label"],
                             "object_id_sha256":
                                 _hash(obj["object_id"])[:16],
-                            "reason": f"cleanup delete -> HTTP {status}"})
+                            "reason": f"cleanup delete "
+                                      f"({resource.delete_shape or 'inferred-rest'}) "
+                                      f"-> HTTP {status}"})
     except _BudgetExhausted as exc:
         experiments.append(inconclusive(
             "auto:budget", "budget", "", str(exc) + "; oracle abstains"))
@@ -2139,14 +2193,15 @@ def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
     def sweep_residue(reason: str) -> None:
         if not lifecycle_id[0]:
             return
-        url = model.base_url + resource.item_template.replace(
-            "{" + resource.id_param + "}",
-            urllib.parse.quote(lifecycle_id[0], safe=""))
+        from .counterfactual_delete import delete_request
+        method, url, del_body, del_ct = delete_request(
+            resource, model.base_url, lifecycle_id[0])
         if runner.remaining > cleanup_reserve:
             try:
                 status, _, _, _ = runner.send(
-                    "lifecycle-sweep-delete", "owner", "DELETE", url,
-                    headers_by_label["owner"])
+                    "lifecycle-sweep-delete", "owner", method, url,
+                    headers_by_label["owner"], body=del_body,
+                    content_type=del_ct)
             except _BudgetExhausted:
                 status = 0
             if status in (200, 201, 202, 204, 404):
@@ -2198,9 +2253,11 @@ def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
                           "pre-state; sweep delete failed/unfunded")
             return exp
         exp["controls_satisfied"].append("owner-positive-prestate")
+        from .counterfactual_delete import delete_request as _del_req
+        _m, _u, _b, _ct = _del_req(resource, model.base_url, object_id)
         status, _, _, _ = runner.send(
-            "lifecycle-delete", "owner", "DELETE", url,
-            headers_by_label["owner"])
+            "lifecycle-delete", "owner", _m, _u,
+            headers_by_label["owner"], body=_b, content_type=_ct)
         exp["observations"].append({
             "actor": "owner", "object": "lifecycle-object",
             "phase": "delete", "observation": "deleted"

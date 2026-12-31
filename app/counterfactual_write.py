@@ -1,4 +1,17 @@
-"""Auto-discovered WRITE-operation counterfactual experiments (Wave 15).
+"""Auto-discovered WRITE-operation counterfactual experiments (Waves 15-16).
+
+Wave 16 delete-op auto: the delete cell no longer requires the exact
+REST shape to have been modelled.  Action-suffix / action-prefix /
+body-id delete operations auto-discovered from OpenAPI, JS, catalog
+forms or captured traffic are probed in their own shape, and when
+discovery found no delete operation at all a labelled inferred REST
+candidate (``DELETE /collection/{id}``) is twin-calibrated on
+sacrificial objects -- stranger-positive control proves the operation
+exists before any verdict, an unsupported candidate abstains.  Each
+delete cell records its full disposable lifecycle (manufacture ->
+owner pre-state -> stranger/anon attempt -> owner post-state
+gone/survives + collection-list verify) with rollback/residue
+accounting finalised after the sweep.
 
 The Wave 9 auto model mainly proved reads: update rode the multi-op
 engine only when the budget cleared its threshold, a server-assigned-id
@@ -80,13 +93,20 @@ _CELL_ORDER = (("update", "stranger"), ("delete", "stranger"),
 _DENIED = (401, 403, 404, 410)
 
 
+def pricing_shape(resource: Any) -> str:
+    from .counterfactual_delete import delete_discovery
+    d = delete_discovery(resource)
+    return f"{d['shape']} ({d['operation']})"
+
+
 def _write_operations(resource: Any) -> List[str]:
+    from .counterfactual_delete import effective_delete_operation
     ops = []
     if resource.create is not None:
         ops.append("create")
     if resource.update is not None:
         ops.append("update")
-    if resource.delete is not None:
+    if effective_delete_operation(resource)[0] is not None:
         ops.append("delete")
     return ops
 
@@ -130,7 +150,10 @@ def price_write_experiments(resource: Any, has_stranger: bool = True,
     # nonexistent) x write ops, a read-back per mutation, plus
     # manufacture and cleanup of the four objects.
     matrix = 3 * 4 * n_ops * 2 + 8
+    from .counterfactual_delete import price_delete_experiments
     return {
+        "delete": price_delete_experiments(
+            resource, has_stranger, covered="delete" in covered),
         "operations": operations,
         "covered_operations": sorted(covered & set(
             _write_operations(resource))),
@@ -166,6 +189,7 @@ def plan_write_experiment(model: Any, resource: Any,
         "leaked_to": [], "observations": [], "replay": [],
         "controls_satisfied": [], "cells": [],
         "joint_operations": _write_operations(resource),
+        "delete_discovery": pricing["delete"]["discovery"],
         "pricing": pricing,
         "requests_sent": 0,
         "spec": {"method": "POST/PUT/PATCH/DELETE",
@@ -205,7 +229,9 @@ class _WriteRunner:
         self.residue: List[Dict[str, Any]] = []
         self.rollback_restored = 0
         self.rollback_failed = 0
+        self.lifecycle: List[Dict[str, Any]] = []
         self._control_ok: Dict[str, bool] = {}
+        self.control_failures: Dict[str, str] = {}
 
     # -- plumbing ------------------------------------------------------
     def _item_url(self, object_id: str) -> str:
@@ -215,9 +241,16 @@ class _WriteRunner:
                 urllib.parse.quote(object_id, safe=""))
 
     def _send(self, purpose: str, actor: str, method: str, url: str,
-              body: Optional[Dict[str, Any]] = None):
+              body: Optional[Dict[str, Any]] = None,
+              content_type: str = "json"):
         return self.runner.send(purpose, actor, method, url,
-                                self.headers.get(actor, {}), body=body)
+                                self.headers.get(actor, {}), body=body,
+                                content_type=content_type)
+
+    def _delete_request(self, object_id: str):
+        from .counterfactual_delete import delete_request
+        return delete_request(self.resource, self.model.base_url,
+                              object_id)
 
     def _observe(self, actor: str, operation: str, phase: str,
                  status: int, body: str, needle: str = "") -> str:
@@ -278,8 +311,9 @@ class _WriteRunner:
 
     def _delete_entry(self, entry: Dict[str, Any], actor: str,
                       purpose: str = "write-cleanup") -> int:
-        status, _, _, _ = self._send(
-            purpose, actor, "DELETE", self._item_url(entry["object_id"]))
+        method, url, body, ct = self._delete_request(entry["object_id"])
+        status, _, _, _ = self._send(purpose, actor, method, url,
+                                     body=body, content_type=ct)
         return status
 
     # -- calibration controls ------------------------------------------
@@ -304,21 +338,30 @@ class _WriteRunner:
                 self._item_url(ghost["object_id"]),
                 body=self._update_payload(ghost, marker))
         else:
+            _m, _u, _b, _ct = self._delete_request(ghost["object_id"])
             status, body, _, _ = self._send(
                 "write-negative-twin", "stranger" if has_stranger
-                else "anon", "DELETE", self._item_url(ghost["object_id"]))
+                else "anon", _m, _u, body=_b, content_type=_ct)
         self._observe("stranger" if has_stranger else "anon", operation,
                       "negative-twin", status, body)
         if status in _DENIED:
             self.controls.add(f"negative-twin-{operation}")
         else:
             ok = False        # upsert / soft-accept: calibration fails
+            self.control_failures[operation] = (
+                f"negative-twin {operation} -> HTTP {status}"
+                + (" (operation unsupported/absent; inferred "
+                   "candidate refuted as existing)"
+                   if status in (404, 405, 501) and operation == "delete"
+                   else " (upsert/soft-accept calibration failure)"))
         # Stranger-positive: the stranger session mutates its own twin.
         if ok and has_stranger:
             entry, canary = self._manufacture(
                 "stranger", f"stranger-positive-{operation}")
             if entry is None:
                 ok = False
+                self.control_failures[operation] = (
+                    "stranger-positive twin manufacture failed")
             elif operation == "update":
                 status, body, _, _ = self._send(
                     "write-stranger-positive", "stranger",
@@ -337,6 +380,9 @@ class _WriteRunner:
                                body=self._update_payload(entry, canary))
                 else:
                     ok = False
+                    self.control_failures[operation] = (
+                        "stranger-positive update did not persist "
+                        "on its own twin")
             else:
                 status = self._delete_entry(
                     entry, "stranger", "write-stranger-positive")
@@ -349,6 +395,10 @@ class _WriteRunner:
                     self.cleanup_deleted += 1
                 else:
                     ok = False
+                    self.control_failures[operation] = (
+                        f"stranger-positive delete -> HTTP {status} "
+                        "and/or twin survived (delete operation "
+                        "unsupported or owner-delete denied)")
         self._control_ok[operation] = ok
         return ok
 
@@ -391,26 +441,65 @@ class _WriteRunner:
         return outcome
 
     def _delete_cell(self, actor: str) -> str:
+        """Disposable lifecycle: create -> owner pre-state ->
+        stranger/anon delete attempt -> owner verify gone/survives
+        (+ collection-list verify against soft-delete)."""
+        from .counterfactual_delete import delete_discovery
+        discovery = delete_discovery(self.resource)
+        record: Dict[str, Any] = {
+            "actor": actor, "shape": discovery["shape"],
+            "discovered": discovery["discovered"],
+            "inferred": discovery["inferred"],
+            "operation": discovery["operation"],
+            "manufactured": False, "prestate_verified": False,
+            "delete_status": 0, "owner_post_state": "unknown",
+            "list_verify": "not-modelled",
+            "rollback": "sweep-pending", "residue": True,
+            "_label": f"delete-{actor}"}
+        self.lifecycle.append(record)
         entry, canary = self._manufacture("owner", f"delete-{actor}")
         if entry is None:
             return "inconclusive"
+        record["manufactured"] = True
         _, _, obs = self._read("owner", entry, "delete", "prestate",
                                canary)
         if obs != "canary":
             return "inconclusive"
+        record["prestate_verified"] = True
         self.controls.add("owner-positive-prestate")
+        method, url, del_body, del_ct = self._delete_request(
+            entry["object_id"])
         status, body, _, _ = self._send(
-            "write-delete", actor, "DELETE",
-            self._item_url(entry["object_id"]))
+            "write-delete", actor, method, url, body=del_body,
+            content_type=del_ct)
+        record["delete_status"] = status
         self._observe(actor, "delete", "mutation", status, body)
         status, readback, obs = self._read("owner", entry, "delete",
                                            "owner-readback", canary)
         if obs == "canary":
+            record["owner_post_state"] = "survives"
             return "refuted"
-        if status in _DENIED:
-            entry["gone"] = True
-            return "confirmed"
-        return "inconclusive"
+        if status not in _DENIED:
+            return "inconclusive"
+        record["owner_post_state"] = "gone"
+        if self.resource.list_op:
+            # Soft-delete trap: item read denies but the canary is
+            # still in the owner's collection listing.  That is not
+            # a proven delete; abstain and let the sweep retry.
+            lstatus, lbody, _, _ = self._send(
+                "write-delete-list-verify", "owner", "GET",
+                self.model.base_url + self.resource.collection)
+            self._observe("owner", "delete", "list-verify", lstatus,
+                          lbody, canary)
+            if canary in lbody:
+                record["list_verify"] = "canary-still-listed"
+                record["owner_post_state"] = "soft-deleted"
+                return "inconclusive"
+            record["list_verify"] = "canary-absent"
+        entry["gone"] = True
+        record["rollback"] = "sacrificial-destroyed"
+        record["residue"] = False
+        return "confirmed"
 
     def _create_cell(self) -> str:
         slug = "wr-obj-" + _secrets.token_hex(5)
@@ -467,13 +556,15 @@ class _WriteRunner:
         for entry in self.objects:
             if entry["gone"]:
                 continue
-            if not self.resource.delete:
+            from .counterfactual_delete import effective_delete_operation
+            if effective_delete_operation(self.resource)[0] is None:
                 self.residue.append({
                     "kind": "object",
                     "resource": self.resource.collection,
                     "label": entry["label"],
                     "object_id_sha256": _hash(entry["object_id"])[:16],
-                    "reason": "no delete operation modelled"})
+                    "reason": "no delete operation modelled or "
+                              "inferable for this collection"})
                 continue
             if self.runner.remaining <= self.cleanup_reserve:
                 self.residue.append({
@@ -545,7 +636,10 @@ class _WriteRunner:
                 "verified effective by exact-canary/marker owner "
                 "read-back under stranger-positive and negative-twin "
                 "calibration. Object-level authorization is not "
-                "enforced on this write operation."),
+                "enforced on this write operation."
+                + (f" Delete shape: "
+                   f"{pricing_shape(self.resource)}."
+                   if operation == "delete" else "")),
             evidence=f"resource={self.resource.collection} "
                      f"operation={operation} actor={actor}",
             url=self.model.base_url + self.resource.collection,
@@ -584,6 +678,8 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
         "leaked_to": [], "observations": [], "replay": [],
         "controls_satisfied": [], "cells": [],
         "joint_operations": _write_operations(resource),
+        "delete_discovery": pricing["delete"]["discovery"],
+        "lifecycle": [],
         "pricing": pricing, "requests_sent": 0,
         "cleanup": {"deleted": 0, "residue": [], "swept": 0},
         "objects_manufactured": 0,
@@ -612,8 +708,7 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
         for cell in pricing["cells"]:
             operation, actor = cell["operation"], cell["actor"]
             pending_sweep = 2 * len([o for o in worker.objects
-                                     if not o["gone"]]) \
-                if resource.delete else 0
+                                     if not o["gone"]])
             need = _CELL_COST[operation] + cleanup_reserve + pending_sweep
             if operation not in worker._control_ok:
                 need += _CONTROL_COST[operation]
@@ -628,9 +723,11 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
             if not worker._controls_for(operation, has_stranger):
                 exp["cells"].append({
                     **cell, "outcome": "inconclusive",
-                    "reason": "twin calibration failed (stranger-"
-                              "positive or negative twin); oracle "
-                              "abstains"})
+                    "reason": "twin calibration failed: "
+                              + worker.control_failures.get(
+                                  operation, "stranger-positive or "
+                                  "negative twin")
+                              + "; oracle abstains (not clean)"})
                 continue
             if operation == "update":
                 outcome = worker._update_cell(actor)
@@ -652,6 +749,16 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
             swept = 0
         exp["cleanup"] = {"deleted": worker.cleanup_deleted,
                           "residue": worker.residue, "swept": swept}
+        gone_labels = {o["label"] for o in worker.objects if o["gone"]}
+        for record in worker.lifecycle:
+            label = record.pop("_label", "")
+            if label in gone_labels:
+                record["residue"] = False
+                if record["rollback"] == "sweep-pending":
+                    record["rollback"] = "swept-by-owner"
+            else:
+                record["residue"] = True
+        exp["lifecycle"] = worker.lifecycle
         exp["objects_manufactured"] = worker.objects_manufactured
         exp["observations"] = worker.observations
         exp["controls_satisfied"] = sorted(worker.controls)

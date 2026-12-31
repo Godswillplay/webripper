@@ -1,4 +1,14 @@
-"""Live recon auto-discovery for the counterfactual lane (Wave 13).
+"""Live recon auto-discovery for the counterfactual lane (Waves 13+16).
+
+Wave 16 delete-op auto: recon no longer early-stops at read
+sufficiency.  Delete-shaped operations (DELETE method, action
+suffix/prefix, body-id forms/links) are admitted for *modelling*
+from shell HTML, JS and catalog content -- never fetched -- and the
+walk continues through the remaining phases (OpenAPI spec first when
+only the delete op is missing) inside the same recon cap until a
+delete operation is discovered for a usable resource or the phases
+are exhausted.  If none is discovered, the write lane twin-calibrates
+an inferred REST candidate instead of abstaining outright.
 
 Waves 9-12 modelled the universe from whatever recon had already
 captured (OpenAPI document, endpoint findings, captured session,
@@ -103,7 +113,9 @@ def price_live_recon(budget: int,
         "js_cap": _MAX_JS,
         "reason": "JS-derived catalog candidate first, content walk "
                   "prioritised by access/profile hints and stopped "
-                  "as soon as the universe model is sufficient; the "
+                  "as soon as the universe is sufficient AND a delete "
+                  "operation is discovered (spec first when only "
+                  "delete is missing); the "
                   "matrix fetches every spec path, JS file, catalog "
                   "pattern and content page",
     }
@@ -168,7 +180,8 @@ class _LiveRecon:
                  build_model: Callable, is_sufficient: Callable,
                  manufacture_owner: Callable,
                  owner_headers: Dict[str, str],
-                 budget: int) -> None:
+                 budget: int,
+                 is_delete_sufficient: Optional[Callable] = None) -> None:
         from .counterfactual_auto import Field, Operation
         self._Field = Field
         self._Operation = Operation
@@ -181,6 +194,7 @@ class _LiveRecon:
         self._seen = {(op.method, op.path) for op in self.ops}
         self.build_model = build_model
         self.is_sufficient = is_sufficient
+        self.is_delete_sufficient = is_delete_sufficient
         self.manufacture_owner = manufacture_owner
         self.owner_headers = dict(owner_headers or {})
         self.owner_session_body = ""
@@ -210,6 +224,15 @@ class _LiveRecon:
 
     def sufficient(self) -> bool:
         return self.is_sufficient(self.model())
+
+    def delete_sufficient(self) -> bool:
+        if self.is_delete_sufficient is None:
+            return True
+        return bool(self.is_delete_sufficient(self.model()))
+
+    def complete(self) -> bool:
+        """Read universe sufficient AND delete op discovered."""
+        return self.sufficient() and self.delete_sufficient()
 
     def _send(self, phase: str, method: str, url: str,
               headers: Optional[Dict[str, str]] = None):
@@ -271,7 +294,15 @@ class _LiveRecon:
             # The shell itself is not an operation; auth/catalog/
             # content paths under it are.
             return False
-        if _DESTRUCTIVE_RE.search(path):
+        from .counterfactual_delete import (is_delete_shaped,
+                                            template_delete_path)
+        path = template_delete_path(path)
+        if _DESTRUCTIVE_RE.search(path) and not is_delete_shaped(
+                method, path, fields):
+            # Modelling a delete-shaped operation is not fetching
+            # it: admission here only records the shape.  Logout /
+            # admin / reset / shutdown shapes stay excluded, and
+            # recon never requests a destructive URL.
             return False
         if re.search(r"\.(?:js|css|png|jpe?g|gif|svg|ico|woff2?|map)$",
                      path, re.I):
@@ -318,6 +349,12 @@ class _LiveRecon:
             if path and (_AUTH_LINK_RE.search(path)
                          or _CATALOG_EVIDENCE_RE.search(path)):
                 links.append(link)
+            elif path:
+                # Delete-shaped link (e.g. /notes/123/delete): model
+                # the operation, never fetch the link.
+                from .counterfactual_delete import is_delete_shaped
+                if is_delete_shaped("GET", path):
+                    self._add_op("GET", path, source=source)
         scripts = [s for s in surface["scripts"]
                    if self._rel_path(s)]
         return scripts, links
@@ -348,7 +385,7 @@ class _LiveRecon:
             dict.fromkeys(script_urls),
             key=lambda u: any(h in u.lower() for h in _LIB_HINTS))
         for url in ordered[:_MAX_JS]:
-            if self.exhausted or self.sufficient():
+            if self.exhausted or self.complete():
                 return
             status, body, _ = self._send("js", "GET", url,
                                          self.owner_headers or None)
@@ -381,7 +418,7 @@ class _LiveRecon:
                                                 "live-shell")
         # Auth pages linked from the shell carry the register form.
         for link in links[:3]:
-            if self.exhausted or self.sufficient():
+            if self.exhausted or self.complete():
                 break
             path = self._rel_path(link)
             if not _AUTH_LINK_RE.search(path or ""):
@@ -442,7 +479,7 @@ class _LiveRecon:
         for entry in ordered:
             if self.exhausted or self.content_fetched >= _MAX_CONTENT:
                 return
-            if self.sufficient():
+            if self.complete():
                 return
             urls = [u for u in (entry.get("content_url"),
                                 entry.get("content_url_alt")) if u]
@@ -466,9 +503,12 @@ class _LiveRecon:
                 break
 
     def _spec_phase(self) -> None:
+        if getattr(self, "_spec_done", False):
+            return
+        self._spec_done = True
         from .counterfactual_auto import _SPEC_PATHS, model_from_openapi
         for spec_path in _SPEC_PATHS:
-            if self.exhausted or self.sufficient():
+            if self.exhausted or self.complete():
                 return
             self.spec_tried += 1
             status, body, _ = self._send(
@@ -497,15 +537,30 @@ class _LiveRecon:
                                 by_name[fld.name].enum = fld.enum
                                 by_name[fld.name].format = fld.format
                         break
-            if self.sufficient():
+            if self.complete() or self.sufficient():
+                # A fetched spec that models a sufficient universe is
+                # the delete evidence too: if it declares no delete
+                # operation, walking the remaining spec locations
+                # (aliases of the same document) only burns budget.
                 return
 
     def run(self) -> ReconResult:
         seed_count = len(self.ops)
-        if not self.sufficient():
+        if not self.complete():
             self._shell_phase()
-        if not self.sufficient() and (self.catalog_candidates
-                                      or self.shell_seen):
+        if self.sufficient() and not self.delete_sufficient() \
+                and not self.catalog_candidates:
+            # Only the delete operation is missing and no catalog
+            # candidate is known: the OpenAPI spec is the cheapest
+            # place it can hide.  With a known catalog candidate the
+            # catalog/content walk goes first (delete forms live in
+            # content), spec afterwards if still missing.  Generic
+            # catalog-pattern guessing is not repeated for delete
+            # alone -- the inferred REST candidate is cheaper.
+            self._spec_phase()
+        if not self.complete() and (self.catalog_candidates
+                                    or (self.shell_seen
+                                        and not self.sufficient())):
             anon_limit = len(self.catalog_candidates) or 4
             entries = self._catalog_entries(self.owner_headers or None,
                                             limit=anon_limit)
@@ -524,17 +579,25 @@ class _LiveRecon:
                 entries = self._catalog_entries(self.owner_headers)
             if entries:
                 self._content_phase(entries)
-        if not self.sufficient():
+        if not self.complete():
             self._spec_phase()
         sufficient = self.sufficient()
+        delete_discovered = bool(sufficient
+                                 and self.delete_sufficient())
         self.reason = (
-            "live surface modelled a sufficient universe"
+            "live surface modelled a sufficient universe with a "
+            "discovered delete operation"
+            if delete_discovered else
+            "live surface modelled a sufficient universe; no delete "
+            "operation discovered (inferred REST candidate will be "
+            "twin-calibrated on sacrificial objects)"
             if sufficient else
             "live recon exhausted its cap/phases without modelling "
             "a sufficient universe; oracle abstains (not clean)")
         stats = {
             "live": True,
             "sufficient": sufficient,
+            "delete_discovered": delete_discovered,
             "requests": self.spent,
             "by_phase": dict(self.by_phase),
             "operations_discovered": max(0, len(self.ops) - seed_count),
@@ -564,9 +627,13 @@ def discover_live_surface(runner: Any, base_url: str,
                           is_sufficient: Callable,
                           manufacture_owner: Callable,
                           owner_headers: Optional[Dict[str, str]] = None,
-                          budget: int = 0) -> ReconResult:
+                          budget: int = 0,
+                          is_delete_sufficient: Optional[Callable] = None,
+                          ) -> ReconResult:
     """Walk the live surface until the universe model is sufficient
-    or the recon cap is spent.  Caller owns rails/budget gating."""
+    and a delete operation is discovered, or the recon cap is spent.
+    Caller owns rails/budget gating."""
     return _LiveRecon(runner, base_url, seed_ops, build_model,
                       is_sufficient, manufacture_owner,
-                      owner_headers or {}, budget).run()
+                      owner_headers or {}, budget,
+                      is_delete_sufficient=is_delete_sufficient).run()

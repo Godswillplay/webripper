@@ -42,7 +42,21 @@ _CONCAT_ROUTE = re.compile(
 _CONCAT_API = re.compile(
     r"""\b(?:fetch|axios(?:\.(get|post|put|patch|delete|head|options))?|"""
     r"""(?:http|api|client|request)\.(get|post|put|patch|delete|head|options))"""
-    r"""\s*\(\s*['"`]([^'"`]{1,300})['"`]\s*\+\s*([A-Za-z_$][\w$.]*)""",
+    r"""\s*\(\s*['"`]([^'"`]{1,300})['"`]\s*\+\s*([A-Za-z_$][\w$.]*)"""
+    # Optional literal suffix after the id: '/api/notes/' + id + '/delete'
+    r"""(?:\s*\+\s*['"`]([^'"`]{1,100})['"`])?""",
+    re.IGNORECASE)
+# jQuery concatenated urls: $.post('/api/notes/' + id + '/delete', ...)
+# and $.ajax({url: '/api/notes/' + id, type: 'DELETE'})
+_CONCAT_JQUERY = re.compile(
+    r"""\$\s*\.\s*(getJSON|get|post)\s*\(\s*['"`]([^'"`]{1,300})['"`]"""
+    r"""\s*\+\s*([A-Za-z_$][\w$.]*)"""
+    r"""(?:\s*\+\s*['"`]([^'"`]{1,100})['"`])?""",
+    re.IGNORECASE)
+_CONCAT_AJAX_URL = re.compile(
+    r"""\burl\s*:\s*['"`]([^'"`]{1,300})['"`]\s*\+\s*"""
+    r"""([A-Za-z_$][\w$.]*)"""
+    r"""(?:\s*\+\s*['"`]([^'"`]{1,100})['"`])?""",
     re.IGNORECASE)
 _PATH_KEY = re.compile(r"""\bpath\s*:\s*['"`]([^'"`]{0,200})['"`]""")
 _CHILDREN_KEY = re.compile(r"""\bchildren\s*:\s*\[""")
@@ -437,12 +451,30 @@ def _analyze_client_code_uncached(text: str, *,
     for m in _API_CALL.finditer(content):
         method = m.group(1) or m.group(2) or "GET"
         _add_call(method, m.group(3), content[m.end():m.end() + 1500])
+    def _concat_url(base: str, var: str, suffix: str) -> str:
+        param = ":" + var.rsplit(".", 1)[-1]
+        url = base + param if base.endswith("/") else \
+            base.rstrip("/") + "/" + param
+        if suffix:
+            url += suffix if suffix.startswith("/") else "/" + suffix
+        return url
+
     for m in _CONCAT_API.finditer(content):
         method = m.group(1) or m.group(2) or "GET"
-        base = m.group(3)
-        param = ":" + m.group(4).rsplit(".", 1)[-1]
-        url = base + param if base.endswith("/") else base.rstrip("/") + "/" + param
-        _add_call(method, url, content[m.end():m.end() + 1500])
+        _add_call(method,
+                  _concat_url(m.group(3), m.group(4), m.group(5) or ""),
+                  content[m.end():m.end() + 1500])
+    for m in _CONCAT_JQUERY.finditer(content):
+        method = "POST" if m.group(1).lower() == "post" else "GET"
+        _add_call(method,
+                  _concat_url(m.group(2), m.group(3), m.group(4) or ""),
+                  content[m.end():m.end() + 1000])
+    if "$.ajax" in content.replace(" ", ""):
+        for m in _CONCAT_AJAX_URL.finditer(content):
+            _add_call("GET",
+                      _concat_url(m.group(1), m.group(2),
+                                  m.group(3) or ""),
+                      content[m.start():m.start() + 2000])
     for m in _XHR_OPEN.finditer(content):
         _add_call(m.group(1), m.group(2))
     for m in _JQUERY_CALL.finditer(content):

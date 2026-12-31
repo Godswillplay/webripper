@@ -974,7 +974,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-access", dest="scan_access", action="store_false", help="Disable forwarding-header trust and SSRF canary checks")
     p.add_argument("--cold-proof", dest="scan_cold_proof", action="store_true", default=True, help="Enable bounded unauthenticated cold-proof checks (robots/security chains, exposed file dirs, excessive data, metrics, error disclosure; default: on, skipped in quick profile)")
     p.add_argument("--no-cold-proof", dest="scan_cold_proof", action="store_false", help="Disable cold-proof checks")
-    p.add_argument("--business-logic", dest="scan_business_logic", action="store_true", help="Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in)")
+    p.add_argument("--business-logic", dest="scan_business_logic", action="store_true", help="Enable business-logic checks (coupon reuse, negative values, price/total tampering, mass assignment; state-changing, opt-in)")
     p.add_argument("--hypothesis-max", dest="hypothesis_max", type=_int_range(1, 100000, "--hypothesis-max"), default=250, help="Cap on tracked planner hypotheses (default: 250)")
     p.add_argument("--budget-requests", dest="hypothesis_request_budget", type=_int_range(0, 10000000, "--budget-requests"), default=0, help="Hard HTTP request cap enforced in the HTTP layer incl. discovery (0 = unlimited); external tools/browser capture disabled while set")
     p.add_argument("--budget-discovery-requests", dest="budget_discovery_requests", type=_int_range(0, 10000000, "--budget-discovery-requests"), default=0, help="Hard discovery sub-cap within --budget-requests (0 = global cap only)")

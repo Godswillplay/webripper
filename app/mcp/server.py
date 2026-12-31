@@ -101,7 +101,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "scan_business_logic": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in, requires authorized)"
+                    "description": "Enable business-logic checks (coupon reuse, negative values, price/total tampering, mass assignment; state-changing, opt-in, requires authorized)"
                 },
                 "scan_graphql": {
                     "type": "boolean",

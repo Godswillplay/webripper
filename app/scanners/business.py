@@ -13,6 +13,12 @@ quantities/prices, or update a configured test account's profile.
    (the negative-quantity check needs no code and still runs).
 2. Negative/zero quantity or price: VERIFIED only when the resulting
    total goes negative; a mere drop stays POSSIBLE.
+2b. Client-supplied price/total tampering: an observed positive price
+   or total field is lowered to ~1% of its value. VERIFIED only when
+   the total collapses by at least half while a repeat-baseline
+   control (before) and a restore control (after, original value
+   re-sent) both hold the baseline total; an unstable repeat control
+   suppresses the finding, a failed restore downgrades to POSSIBLE.
 3. Mass assignment: role/is_admin/verified fields sent to a profile
    update endpoint. Skipped without a configured test session.
    VERIFIED only when a follow-up read shows the value persisted.
@@ -48,6 +54,11 @@ _COUPON_FIELDS = frozenset({
 })
 _QTY_FIELDS = frozenset({"qty", "quantity", "count", "units", "item_count"})
 _PRICE_FIELDS = frozenset({"price", "unit_price", "amount", "item_price", "cost"})
+# Client-supplied order-total fields: trusting these is price tampering too.
+_TOTAL_FIELDS = frozenset({
+    "total", "grand_total", "total_due", "amount_due", "subtotal",
+    "discounted_total", "order_total", "cart_total",
+})
 _CHECKOUT_HINTS = ("checkout", "cart", "basket", "order", "payment", "coupon", "promo")
 # Never submit anything to endpoints that complete a purchase.
 _COMPLETION_RE = re.compile(
@@ -234,7 +245,7 @@ class BusinessLogicScanner(BaseScanner):
 
     @property
     def description(self) -> str:
-        return "Tests coupon reuse, negative quantity/price, and mass assignment (opt-in)"
+        return "Tests coupon reuse, negative quantity/price, price/total tampering, and mass assignment (opt-in)"
 
     # -- guards / helpers (mirrors access.py) ------------------------------
 
@@ -436,7 +447,7 @@ class BusinessLogicScanner(BaseScanner):
             elif c.source == "discovered":
                 score -= 2
             keys = {k.lower() for k in c.params}
-            if keys & (_COUPON_FIELDS | _QTY_FIELDS | _PRICE_FIELDS):
+            if keys & (_COUPON_FIELDS | _QTY_FIELDS | _PRICE_FIELDS | _TOTAL_FIELDS):
                 score -= 2
             if c.method in ("POST", "PUT", "PATCH"):
                 score -= 1
@@ -474,7 +485,8 @@ class BusinessLogicScanner(BaseScanner):
     def _is_checkout(self, c: _Candidate) -> bool:
         path = urlparse(c.url).path.lower()
         keys = {k.lower() for k in c.params}
-        return bool(keys & (_COUPON_FIELDS | _QTY_FIELDS | _PRICE_FIELDS)) or \
+        return bool(keys & (_COUPON_FIELDS | _QTY_FIELDS | _PRICE_FIELDS
+                            | _TOTAL_FIELDS)) or \
             any(h in path for h in _CHECKOUT_HINTS)
 
     def _is_profile(self, c: _Candidate) -> bool:
@@ -498,6 +510,8 @@ class BusinessLogicScanner(BaseScanner):
                 await self._check_coupon(session, cand)
             async with self._session(timeout) as session:
                 await self._check_negative(session, cand)
+            async with self._session(timeout) as session:
+                await self._check_price_tamper(session, cand)
         if profile:
             if not self._has_test_session():
                 self._log("Mass-assignment check skipped: no configured test session")
@@ -683,6 +697,109 @@ class BusinessLogicScanner(BaseScanner):
                     },
                 ))
                 break  # one finding per field is enough
+
+    # -- 2b. client-supplied price/total tampering -------------------------------
+
+    async def _check_price_tamper(
+            self, session: aiohttp.ClientSession, cand: _Candidate) -> None:
+        # A bare price param is often a search filter, not a charge: only
+        # probe in a checkout context (checkout-shaped path, or a sibling
+        # quantity/coupon field tying it to a cart/order).
+        keys = {k.lower() for k in cand.params}
+        if not (any(h in urlparse(cand.url).path.lower()
+                    for h in _CHECKOUT_HINTS)
+                or keys & (_QTY_FIELDS | _COUPON_FIELDS)):
+            return
+        fields = []
+        for k, v in cand.params.items():
+            if k.lower() not in (_PRICE_FIELDS | _TOTAL_FIELDS):
+                continue
+            try:
+                orig = float(str(v).replace("$", "").replace(",", "").strip())
+            except (TypeError, ValueError):
+                continue
+            tamper = round(max(0.01, orig * 0.01), 2)
+            if orig > 0 and tamper < orig * 0.5:
+                fields.append((k, orig, tamper))
+        if not fields:
+            return
+        path = urlparse(cand.url).path or "/"
+        for field_name, orig, tamper in fields[:3]:
+            async def _total(params: Dict[str, Any]) -> Optional[float]:
+                resp = await self._send(session, cand, params)
+                if not resp or not (200 <= resp[0] < 300):
+                    return None
+                return _extract_total(resp[1])
+
+            t0 = await _total(dict(cand.params))
+            if t0 is None or t0 <= 0:
+                return
+            tol = max(0.02, 0.02 * t0)
+            # Negative control 1: identical repeat must hold the baseline,
+            # else totals drift on their own and no differential is sound.
+            t_ctrl = await _total(dict(cand.params))
+            if t_ctrl is None or abs(t_ctrl - t0) > tol:
+                return
+            probe = dict(cand.params)
+            probe[field_name] = tamper if cand.content_type == "json" else str(tamper)
+            t1 = await _total(probe)
+            if t1 is None or t1 > t0 * 0.5:
+                continue  # server-priced (or drop too small to attribute)
+            # Negative control 2: restoring the original value must restore
+            # the baseline, ruling out a one-time discount/expiry artefact.
+            t_restore = await _total(dict(cand.params))
+            restored = t_restore is not None and abs(t_restore - t0) <= tol
+            self._add_finding(Finding(
+                severity=Severity.HIGH if restored else Severity.MEDIUM,
+                confidence="VERIFIED" if restored else "POSSIBLE",
+                category="business_logic",
+                title=f"Client-supplied {field_name} tampering accepted, "
+                      f"total {t0:.2f} -> {t1:.2f}: {path}",
+                description=(
+                    f"Lowering the client-supplied {field_name} from {orig:.2f} "
+                    f"to {tamper:.2f} collapsed the order total from {t0:.2f} "
+                    f"to {t1:.2f}; the server trusts a client-provided price/"
+                    "total instead of recomputing it."
+                    + (" Repeat-baseline and restore controls both held "
+                       f"{t0:.2f}." if restored else
+                       " The restore control did not return to baseline, so "
+                       "state drift cannot be fully excluded.")
+                    + " No order was completed."),
+                evidence=(
+                    f"Baseline total={t0:.2f}\n"
+                    f"Repeat-baseline control total={t_ctrl:.2f}\n"
+                    f"Probe {field_name}={tamper:.2f} (was {orig:.2f}) "
+                    f"-> total={t1:.2f}\n"
+                    f"Restore control total="
+                    f"{t_restore:.2f}" if t_restore is not None else
+                    f"Baseline total={t0:.2f}\nProbe total={t1:.2f}\n"
+                    "Restore control unavailable"),
+                url=cand.url,
+                remediation="Never accept price/total from the client; recompute "
+                            "totals server-side from catalogue prices and "
+                            "validated quantities.",
+                metadata={
+                    "cwe": "CWE-472", "owasp": "A04:2021 Insecure Design",
+                    "field": field_name, "original_value": orig,
+                    "probe_value": tamper,
+                    "proof": {
+                        "validator": "business_price_tamper",
+                        "verified_at": datetime.now(timezone.utc).isoformat(),
+                        "request": {"method": cand.method, "url": cand.url,
+                                    "verification_type":
+                                        "differential_price_tamper_controls"},
+                        "response": {"baseline_total": t0,
+                                     "control_total": t_ctrl,
+                                     "probe_total": t1,
+                                     "restore_total": t_restore},
+                        "observed_delta": (
+                            f"{field_name} {orig:.2f}->{tamper:.2f}: total "
+                            f"{t0:.2f} -> {t1:.2f}, controls "
+                            f"{t_ctrl:.2f}/{t_restore}"),
+                    },
+                },
+            ))
+            return  # one tamper finding per endpoint is enough
 
     # -- 3. mass assignment -------------------------------------------------------
 

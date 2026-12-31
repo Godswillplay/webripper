@@ -490,7 +490,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--bola` | — | Enable BOLA/IDOR and BFLA authorization scanner (adjacent-ID checks run even without identities) |
 | `--access` | `on` | Enable forwarding-header trust and SSRF canary checks (default: on, skipped in quick profile) |
 | `--no-access` | `on` | Disable forwarding-header trust and SSRF canary checks |
-| `--business-logic` | — | Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in) |
+| `--business-logic` | — | Enable business-logic checks (coupon reuse, negative values, price/total tampering, mass assignment; state-changing, opt-in) |
 | `--graphql` | — | Enable GraphQL schema and authorization auditor |
 | `--api-security` | — | Enable API security scanner (excessive data exposure / BOPLA, rate-limit absence, login enumeration oracle, login rate-limit burst on a synthetic account, and unauthorized other-user password-change verification with restore; active auth probes require `--authorized`, password change also needs `--auth-test-user`/`--auth-test-password` + state-changing approval; also `--scanners api_security`) |
 | `--cold-proof`, `--no-cold-proof` | — | Bounded unauthenticated cold-proof checks (default on, skipped in quick) |

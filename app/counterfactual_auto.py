@@ -1280,8 +1280,11 @@ def _estimate_requests(model: UniverseModel, max_resources: int,
     per_identity = 4 if (model.register is not None
                          and model.register.content_type == "form") else 2
     total = identities_to_manufacture * per_identity
-    if _lesson(model) is not None:
-        total += 8                                  # lesson-profile tree
+    lesson = _lesson(model)
+    if lesson is not None:
+        # lesson-profile tree; seeded fallback (priming + lesson
+        # login + capped neighbour search + controls) prices higher
+        total += 33 if lesson.lesson_login_path else 8
     for resource in [r for r in model.resources if r.usable][:max_resources]:
         total += 6                                  # create x2-3 + verify
         total += 6                                  # decisive probe tree
@@ -1730,8 +1733,13 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         if lesson is not None:
             if runner.remaining >= 6:
                 from .counterfactual_lesson import run_lesson_experiment
-                experiments.append(run_lesson_experiment(
-                    runner, model, lesson, headers_by_label, findings))
+                lesson_exp = run_lesson_experiment(
+                    runner, model, lesson, headers_by_label, findings)
+                experiments.append(lesson_exp)
+                # Lesson residue (disposable profiles, lesson-local
+                # session state) belongs in the summary cleanup too.
+                residue.extend(
+                    lesson_exp.get("cleanup", {}).get("residue", []))
                 objects_manufactured += 2
             else:
                 experiments.append(inconclusive(

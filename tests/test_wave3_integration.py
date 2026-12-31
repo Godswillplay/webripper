@@ -83,7 +83,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1743  # Wave16 juice (+19) + identity D4 (+35)
+    assert len(list_checks()) == 1746  # Wave17 juice (+3)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):

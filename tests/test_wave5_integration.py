@@ -54,7 +54,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 1743  # Wave16 juice (+19) + identity D4 (+35)
+    assert len(list_checks()) == 1746  # Wave17 juice (+3)
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

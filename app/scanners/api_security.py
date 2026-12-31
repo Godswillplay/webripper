@@ -92,6 +92,7 @@ _BULK_PII_KEYS = frozenset({
     "email", "phone", "phonenumber", "mobile",
     "address", "streetaddress", "homeaddress",
     "dob", "birthdate", "dateofbirth", "ipaddress",
+    "lastloginip", "role", "isadmin", "permissions",
 })
 
 _INTERNAL_KEYS = frozenset({
@@ -336,6 +337,7 @@ class APISecurityScanner(BaseScanner):
     def _collect_candidate_urls(self) -> List[str]:
         target = self._get_target_url()
         raw_items: List[str] = []
+        meta_by_url: Dict[str, Dict[str, Any]] = {}
 
         for req in getattr(self._report, "captured_requests", None) or []:
             u = req.get("url", "") if isinstance(req, dict) else getattr(req, "url", "")
@@ -346,6 +348,7 @@ class APISecurityScanner(BaseScanner):
         for entry in iter_discovered(self._recon, target or ""):
             if entry.get("method", "GET") == "GET":
                 raw_items.append(entry["url"])
+                meta_by_url.setdefault(entry["url"], entry)
 
         for f in getattr(self._report, "files", None) or []:
             if not getattr(f, "error", ""):
@@ -371,7 +374,12 @@ class APISecurityScanner(BaseScanner):
             if u not in seen:
                 seen.add(u)
                 out.append(u)
-        return out
+        # Request economy: capped exposure checks must reach API
+        # collections/search first, not SPA client routes that cold
+        # bundle discovery floods the list with. Shape dedup also
+        # collapses /api/Users vs /api/Users/ repeats.
+        from .discovery import prioritize_urls
+        return prioritize_urls(out, meta_by_url)
 
     def scan(self) -> ScanResult:
         start = time.time()

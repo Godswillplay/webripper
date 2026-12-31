@@ -1912,6 +1912,14 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        if getattr(cfg, "scan_cold_proof", True) and \
+                (profile != "quick" or active_set & {"cold_proof", "cold-proof"}):
+            try:
+                from .scanners.cold_proof import ColdProofScanner
+                scanners.append(ColdProofScanner(rip_report, cfg, self._on_progress))
+            except ImportError:
+                pass
+
         if getattr(cfg, "scan_access", True) and (profile != "quick" or "access" in active_set):
             try:
                 from .scanners.access import AccessScanner
@@ -2424,6 +2432,7 @@ class RipperWorker(threading.Thread):
                 "source": "whitebox",
                 "apk": "mobile",
                 "ipa": "mobile",
+                "cold-proof": "cold_proof",
                 "client": "client_discovery",
                 "client-discovery": "client_discovery",
                 "supply-chain": "supply_chain",

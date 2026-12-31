@@ -246,6 +246,7 @@ class RipperSettings:
     scan_paths: bool = True
     scan_cors: bool = True
     scan_access: bool = True   # forwarding-header trust / SSRF canary
+    scan_cold_proof: bool = True  # bounded unauthenticated cold proofs
     scan_business_logic: bool = False  # coupon/negative-value/mass-assignment (state-changing, opt-in)
     scan_javascript: bool = True
     scan_client_discovery: bool = True  # SPA routes/API/flags/keys from JS + source maps

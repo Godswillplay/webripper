@@ -36,7 +36,7 @@ from urllib.parse import parse_qsl, urlparse
 # excludes the seeded path; a changed surface fingerprint re-runs them.
 SURFACE_SCANNERS = frozenset({
     "secrets", "javascript", "client_discovery", "emails", "forms",
-    "subdomains", "endpoints", "scenarios",
+    "subdomains", "endpoints", "scenarios", "cold_proof",
 })
 
 # Origin-level active/discovery scanners: the seeded path can matter
@@ -73,7 +73,7 @@ OFFLINE_SCANNERS = frozenset({
 # are deliberately absent: they still extract value offline, and
 # their optional fetches are denied pre-send by the budget itself.
 NETWORK_SCANNERS = frozenset({
-    "paths", "cors", "access", "business_logic", "vulns",
+    "paths", "cors", "access", "business_logic", "vulns", "cold_proof",
     "scenarios", "bola", "graphql", "api_security", "oauth",
     "auth_session", "llmapp", "mcptarget", "templates",
     "tls", "waf", "dns", "portscan", "jwt",

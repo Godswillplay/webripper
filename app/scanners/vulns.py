@@ -294,7 +294,10 @@ class VulnScanner(BaseScanner):
                     r"(?:[/_\-]|$)",
                     urlparse(base_url).path or "", re.IGNORECASE):
                 return
-            key = f"{method.upper()}:{content_type}:{base_url}|{param}"
+            # Shape dedup: /rest/products/search and .../search/ are
+            # one test surface, not two capped slots.
+            norm_base = base_url.rstrip("/") or base_url
+            key = f"{method.upper()}:{content_type}:{norm_base}|{param}"
             if key in seen:
                 # Upgrade an earlier inferred candidate when an explicit observation arrives
                 if not inferred and key in inferred_by_key:
@@ -653,6 +656,45 @@ class VulnScanner(BaseScanner):
                     # parameter, in which case it is already wired above.
 
         combined = targets + inferred_targets
+        # Request economy: the 100-target cap must be spent on
+        # high-value surfaces (API search/collections, observed
+        # inputs) before inferred SPA-route params that cold bundle
+        # discovery floods the list with.
+        from .discovery import endpoint_value_score
+
+        def _target_score(t: Dict) -> float:
+            meta = {"params": [t.get("param", "")],
+                    "param_sources": {t.get("param", ""): t.get("source", "")}}
+            score = endpoint_value_score(
+                f"{t.get('base_url', '')}?{t.get('param', '')}=", meta)
+            if t.get("inferred"):
+                score -= 25
+            # A target carrying dozens of inferred params is bundle
+            # noise (every identifier in a JS chunk), not a real form:
+            # deprioritize so the cap reaches genuine inputs first.
+            n_params = len(t.get("all_params") or {})
+            if n_params > 20:
+                score -= 60
+            elif n_params > 10:
+                score -= 20
+            if str(t.get("method", "GET")).upper() == "POST":
+                score += 5
+            return score
+
+        combined.sort(key=_target_score, reverse=True)
+        # Per-endpoint cap: one error page reflecting every query
+        # param otherwise yields dozens of near-duplicate candidates
+        # (and validator probes). Keep the best-scored few params
+        # per endpoint; coverage of other endpoints wins.
+        per_endpoint: Dict[str, int] = {}
+        capped: List[Dict] = []
+        for t in combined:
+            key = f"{t.get('method', 'GET')}:{t.get('base_url', '')}"
+            if per_endpoint.get(key, 0) >= 3:
+                continue
+            per_endpoint[key] = per_endpoint.get(key, 0) + 1
+            capped.append(t)
+        combined = capped
         # Seeded mode collects wider; the capped candidate filter in
         # scan() enforces the same 100-target testing cap on new work.
         cap = 1000 if getattr(self, "_perf_cache", None) else 100
@@ -865,6 +907,8 @@ class VulnScanner(BaseScanner):
 
         async def _body() -> None:
             nonlocal stored_recorded
+            _identical_bodies = 0
+            _prev_body = None
             for idx, payload in enumerate(_XSS_PAYLOADS):
                 probe_canary = _XSS_CANARY
                 probe_payload = payload
@@ -896,8 +940,23 @@ class VulnScanner(BaseScanner):
 
                     if 300 <= status < 400:
                         continue
+                    # Ignored parameter: identical body, no canary,
+                    # twice in a row -- remaining contexts cannot
+                    # reflect either. Stop burning capped requests.
+                    if not is_stored_candidate and probe_canary not in body:
+                        if _prev_body is not None and body == _prev_body:
+                            _identical_bodies += 1
+                            if _identical_bodies >= 1:
+                                return
+                        _prev_body = body
                     ct = resp_headers.get("content-type", "").lower()
                     if ct and not any(t in ct for t in ("html", "xhtml", "xml", "svg")):
+                        # JSON/plain API: reflection is not executable
+                        # here; remaining XSS payloads would only burn
+                        # capped requests. Stored candidates keep going
+                        # (the canary may render elsewhere later).
+                        if not is_stored_candidate:
+                            return
                         continue
 
                     # Check if our canary appears in response body
@@ -1157,12 +1216,21 @@ class VulnScanner(BaseScanner):
 
             # Test error-based SQLi (incl. UNION column-count oracle)
             status_oracle: Optional[Tuple[str, int, str]] = None
+            _identical_to_baseline = 0
             for payload, desc_name in _SQLI_ERROR_PAYLOADS:
                 try:
                     p_status, _, body, url = await self._dispatch_target_probe(
                         session, target, payload, proxy, allow_redirects=True,
                     )
 
+                    # Ignored/parameterized parameter: quote breakers
+                    # change nothing at all. After three identical
+                    # responses the UNION/boolean families cannot
+                    # diverge either -- stop here.
+                    if p_status == baseline_status and body == baseline_body:
+                        _identical_to_baseline += 1
+                        if _identical_to_baseline >= 3:
+                            return
                     match = _SQLI_ERROR_PATTERNS.search(body)
                     if match and not _SQLI_ERROR_PATTERNS.search(baseline_body):
                         if await _control_has_sql_error():
@@ -1582,6 +1650,8 @@ class VulnScanner(BaseScanner):
                     continue
                 if status1 == 0 or expected1 in baseline_body:
                     continue
+                if body1 == baseline_body and payload1 not in body1:
+                    return  # parameter ignored: no syntax will evaluate
                 if expected1 not in body1.replace(payload1, ""):
                     continue
 
@@ -1759,6 +1829,8 @@ class VulnScanner(BaseScanner):
                     continue
                 if status == 0:
                     continue
+                if body == baseline_body and payload not in body:
+                    return  # parameter ignored: no style will evaluate
                 if expected in body.replace(payload, ""):
                     self._add_finding(Finding(
                         severity=Severity.CRITICAL,

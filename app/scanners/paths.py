@@ -450,6 +450,9 @@ def _get_severity(path: str) -> Severity:
         return Severity.CRITICAL
     if any(p in clean for p in ("admin", "debug", "phpinfo", ".log", ".bak", "application.yml", "application.properties", "settings.py", ".aws/config")):
         return Severity.HIGH
+    if clean in ("metrics", "actuator/prometheus", "prometheus") or \
+            clean.endswith("/metrics"):
+        return Severity.MEDIUM
     if any(p in clean for p in ("swagger", "api-docs", "config.", "package.json")):
         return Severity.MEDIUM
     return Severity.LOW
@@ -500,6 +503,12 @@ _RE_INDEX_OF_PLAIN = re.compile(
     r"\bIndex of\s+/[^\r\n<\"']{0,200}",
     re.IGNORECASE,
 )
+# express serve-index (and similar) listing format
+_RE_SERVE_INDEX = re.compile(
+    r"<title>\s*listing directory\s+/[^<]*</title>|"
+    r"<h1>\s*listing directory\s+/[^<]*</h1>",
+    re.IGNORECASE,
+)
 _RE_PARENT_DIR_PLAIN = re.compile(
     r"(?:\bParent Directory\b|href\s*=\s*[\"']\.\./?[\"']|\bLast modified\b)",
     re.IGNORECASE,
@@ -533,6 +542,10 @@ def detect_directory_listing(body: bytes | str) -> Optional[str]:
         return None
 
     m = _RE_DIR_LISTING_HEADING.search(text)
+    if m:
+        return _extract_proof_snippet(text, m)
+
+    m = _RE_SERVE_INDEX.search(text)
     if m:
         return _extract_proof_snippet(text, m)
 

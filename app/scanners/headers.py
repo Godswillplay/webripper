@@ -635,7 +635,13 @@ class HeaderScanner(BaseScanner):
                     "owasp": "A05:2021",
                     "time_to_exploit": "~10 minutes",
                 },
-            ), seen, dedup_key=("Wildcard CORS policy", target_url))
+            # One finding per origin+policy: cold SPA scans download
+            # hundreds of assets all carrying ACAO:*; per-URL findings
+            # flood the report and each one re-validates with probes.
+            ), seen, dedup_key=("Wildcard CORS policy",
+                                f"{urlparse(target_url).scheme}://"
+                                f"{urlparse(target_url).netloc}",
+                                acao.strip()))
 
     @staticmethod
     def _calculate_grade(issue_count: int) -> str:

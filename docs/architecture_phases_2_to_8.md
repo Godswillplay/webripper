@@ -41,7 +41,7 @@ flowchart TD
         DiffReplay --> AuthFindings[IDOR / BOLA / BFLA Findings]
     end
 
-    subgraph SCAN_MATRIX [Standard 35-Module Scanner Matrix]
+    subgraph SCAN_MATRIX [Standard 36-Module Scanner Matrix]
         StaticScanners[Static & Passive Scanners]
         ActiveScanners[Active Probes & Scenario Canary Probes]
     end

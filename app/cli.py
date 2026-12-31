@@ -972,6 +972,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bola", action="store_true", help="Enable BOLA/IDOR and BFLA authorization scanner (adjacent-ID checks run even without identities)")
     p.add_argument("--access", dest="scan_access", action="store_true", default=True, help="Enable forwarding-header trust and SSRF canary checks (default: on, skipped in quick profile)")
     p.add_argument("--no-access", dest="scan_access", action="store_false", help="Disable forwarding-header trust and SSRF canary checks")
+    p.add_argument("--cold-proof", dest="scan_cold_proof", action="store_true", default=True, help="Enable bounded unauthenticated cold-proof checks (robots/security chains, exposed file dirs, excessive data, metrics, error disclosure; default: on, skipped in quick profile)")
+    p.add_argument("--no-cold-proof", dest="scan_cold_proof", action="store_false", help="Disable cold-proof checks")
     p.add_argument("--business-logic", dest="scan_business_logic", action="store_true", help="Enable business-logic checks (coupon reuse, negative values, mass assignment; state-changing, opt-in)")
     p.add_argument("--hypothesis-max", dest="hypothesis_max", type=_int_range(1, 100000, "--hypothesis-max"), default=250, help="Cap on tracked planner hypotheses (default: 250)")
     p.add_argument("--budget-requests", dest="hypothesis_request_budget", type=_int_range(0, 10000000, "--budget-requests"), default=0, help="Hard HTTP request cap enforced in the HTTP layer incl. discovery (0 = unlimited); external tools/browser capture disabled while set")
@@ -2543,6 +2545,7 @@ def _specialist_settings(opts) -> RipperSettings:
         cloud_ciem_paths=list(getattr(opts, "cloud_ciem_paths", []) or []),
         container_image_paths=list(getattr(opts, "container_image_paths", []) or []),
         scan_api_security=bool(getattr(opts, "scan_api_security", False)),
+        scan_cold_proof=bool(getattr(opts, "scan_cold_proof", True)),
         scan_auth_flow=getattr(opts, "auth_flow", None) is not False,
         auth_flow_explicit=getattr(opts, "auth_flow", None) is True,
         scan_supply_chain=bool(getattr(opts, "scan_supply_chain", False))
@@ -3842,6 +3845,7 @@ def _scan_target(
             or getattr(opts, "identity_b_token", "")
         ),
         scan_access=bool(getattr(opts, "scan_access", True)),
+        scan_cold_proof=bool(getattr(opts, "scan_cold_proof", True)),
         scan_business_logic=bool(getattr(opts, "scan_business_logic", False)),
         hypothesis_planner_enabled=not bool(getattr(opts, "no_planner", False)),
         hypothesis_max=max(1, int(getattr(opts, "hypothesis_max", 250) or 250)),

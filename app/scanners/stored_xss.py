@@ -31,7 +31,7 @@ from ..ledger import aiohttp_trace_configs
 from .base import BaseScanner
 
 
-_MAX_RENDER_PAGES = 50
+_MAX_RENDER_PAGES = 140
 _STATIC_EXTENSIONS = (
     ".js", ".mjs", ".cjs", ".css", ".png", ".jpg", ".jpeg", ".gif",
     ".svg", ".webp", ".avif", ".ico", ".woff", ".woff2", ".ttf",
@@ -133,8 +133,12 @@ def collect_render_pages(
         for hint in p.get("render_urls") or []:
             _add(str(hint or ""))
 
-    # 3. Submission URLs themselves (revisited via GET)
-    for p in probes:
+    # 3. Submission URLs themselves (revisited via GET). Probes
+    # whose submit response already carried the canary render
+    # first: persistent endpoints answer with the stored content,
+    # reflected-only ones are likelier to be noise under the cap.
+    for p in sorted(probes, key=lambda p: not p.get(
+            "submit_body_had_canary")):
         _add(str(p.get("submit_url") or ""))
 
     # 4. Crawled pages from RipReport

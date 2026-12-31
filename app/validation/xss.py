@@ -44,6 +44,18 @@ _NON_EXEC_HTML_TAGS = frozenset({
     "textarea", "title", "style", "noscript", "xmp", "noembed", "noframes",
 })
 
+
+def is_html_fragment(body: str) -> bool:
+    """True when a body is an HTML fragment despite its Content-Type.
+
+    Fragment endpoints return markup the client inserts via
+    innerHTML, frequently mislabeled text/plain. Unencoded payload
+    markup inside such a fragment is executable in the app's DOM;
+    JSON/plain-text bodies (starting with {/[ or prose) are not.
+    """
+    stripped = (body or "").lstrip()
+    return bool(re.match(r"<[A-Za-z][A-Za-z0-9\-]*(?:\s|>|/>)", stripped))
+
 _JS_URI_ATTRS = frozenset({
     "href", "src", "action", "formaction", "data", "xlink:href",
 })
@@ -327,7 +339,8 @@ class XSSValidator(BaseValidator):
             if probe_resp.error or probe_resp.status == 0 or (300 <= probe_resp.status < 400):
                 continue
             ct = probe_resp.header("content-type").lower()
-            if ct and not any(t in ct for t in ("html", "xhtml", "xml", "svg")):
+            if ct and not any(t in ct for t in ("html", "xhtml", "xml", "svg")) \
+                    and not is_html_fragment(probe_resp.body):
                 continue
             if canary not in probe_resp.body or canary in baseline_resp.body:
                 continue

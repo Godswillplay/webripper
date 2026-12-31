@@ -661,6 +661,23 @@ def parse_endpoint_response(
             params.append(jk)
             param_sources[jk] = "json_response"
 
+    # Inline scripts build requests against a dynamic base
+    # (fetch(base + "?fileName=" + el.value)): the query names are
+    # inputs of this page's endpoint even though no form/link shows
+    # them. Mine them instead of discarding the script bodies.
+    if is_html and not is_json and "<script" in text.lower():
+        for sm in re.finditer(
+                r"<script\b[^>]*>(.*?)</script>", text,
+                re.IGNORECASE | re.DOTALL):
+            body_js = sm.group(1) or ""
+            if not body_js.strip():
+                continue
+            for req in extract_js_template_requests(body_js, {}):
+                for pname in req.get("params") or []:
+                    if pname and pname not in param_sources:
+                        params.append(pname)
+                        param_sources[pname] = "js_template"
+
     # Framework error bodies name required inputs; those outrank
     # response-JSON keys (which are outputs, not inputs).
     for pname in extract_required_params(text):
@@ -1586,10 +1603,23 @@ def _wrapper_shape(url_expr: str, params: List[str], method: str,
         ctype = "form"
     if method == "GET" and not ctype:
         ctype = "query"
+    # Which call-site argument carries the URL? Generic ajax helpers
+    # are not always url-first: doGetAjaxCall(callback, url, isJson)
+    # puts it second, and assuming args[0] silently drops every
+    # call site of such wrappers.
+    url_idx = -1
+    if url_expr in params:
+        url_idx = params.index(url_expr)
+    else:
+        m_ph = re.fullmatch(
+            r"\{([A-Za-z_$][A-Za-z0-9_$]*)\}", url_template or "")
+        if m_ph and m_ph.group(1) in params:
+            url_idx = params.index(m_ph.group(1))
     return {
         "method": method, "content_type": ctype,
         "url_template": url_template,
         "url_from_dataset": url_from_dataset,
+        "url_idx": url_idx,
         "data_idx": data_idx, "body_params": list(body_params),
         "params": list(params), "csrf_header": csrf_header,
     }
@@ -1666,6 +1696,318 @@ def _extract_js_wrappers_uncached(content: str) -> Dict[str, Dict[str, Any]]:
     return wrappers
 
 
+# ---------------------------------------------------------------------------
+# JS template requests: parameters built against a dynamic base URL
+#
+# Template-driven apps load per-module scripts that build requests
+# against a helper-supplied base:  let url = getUrlForLevel();
+# doGetAjaxCall(cb, url + "?id=" + el.value, true). The concrete
+# endpoint is unknowable from the template alone, but the parameter
+# names, method, body encoding and literal value prefixes are real
+# attack surface. Extract them as template requests; the scanner
+# associates them with discovered endpoints by path-segment affinity
+# (template URL shares the module segment with its endpoints).
+# ---------------------------------------------------------------------------
+
+_JS_QUERY_LITERAL = re.compile(
+    r"[?&]([A-Za-z_][A-Za-z0-9_.\-]{0,63})=([^&\"'`$\s]*)")
+
+
+def _js_var_assignments(content: str) -> Dict[str, List[str]]:
+    """var name -> assigned expressions (``=`` and ``+=``), in order."""
+    assigns: Dict[str, List[str]] = {}
+    for m in re.finditer(
+            r"(?:^|[;{}\n])\s*(?:let|var|const)?\s*"
+            r"([A-Za-z_$][A-Za-z0-9_$]*)\s*(\+?=)\s*([^;]{1,600});",
+            content or ""):
+        name, op, expr = m.group(1), m.group(2), m.group(3).strip()
+        if op == "+=" and name in assigns:
+            assigns[name].append(expr)
+        elif op == "=":
+            assigns.setdefault(name, []).append(expr)
+    return assigns
+
+
+def _js_push_params(content: str) -> Dict[str, List[str]]:
+    """Array vars collecting ``"name=" + value`` fragments for join("&")."""
+    out: Dict[str, List[str]] = {}
+    for m in re.finditer(
+            r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*push\s*\(\s*"
+            r"['\"]([A-Za-z_][A-Za-z0-9_.\-]{0,63})=",
+            content or ""):
+        out.setdefault(m.group(1), [])
+        if m.group(2) not in out[m.group(1)]:
+            out[m.group(1)].append(m.group(2))
+    return out
+
+
+def _js_append_params(content: str) -> Dict[str, List[str]]:
+    """FormData/URLSearchParams vars: var -> appended field names."""
+    out: Dict[str, List[str]] = {}
+    for m in re.finditer(
+            r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*append\s*\(\s*"
+            r"['\"]([A-Za-z_][A-Za-z0-9_.\-]{0,63})['\"]",
+            content or ""):
+        out.setdefault(m.group(1), [])
+        if m.group(2) not in out[m.group(1)]:
+            out[m.group(1)].append(m.group(2))
+    return out
+
+
+def _js_string_literals(expr: str) -> List[str]:
+    lits: List[str] = []
+    for m in re.finditer(r"'([^'\\]{0,300})'|\"([^\"\\]{0,300})\"|`([^`]{0,300})`",
+                         expr or ""):
+        lits.append(next(g for g in m.groups() if g is not None))
+    return lits
+
+
+def _js_ternary_branches(expr: str) -> List[str]:
+    """Split a top-level ternary into its value branches (else [expr])."""
+    depth = 0
+    in_str = ""
+    qpos = -1
+    for i, ch in enumerate(expr):
+        if in_str:
+            if ch == in_str:
+                in_str = ""
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        elif ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == "?" and depth == 0 and expr[i + 1:i + 2] not in (".", "?"):
+            qpos = i
+            break
+    if qpos < 0:
+        return [expr]
+    depth = 0
+    in_str = ""
+    nested = 0
+    for i in range(qpos + 1, len(expr)):
+        ch = expr[i]
+        if in_str:
+            if ch == in_str:
+                in_str = ""
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        elif ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == "?" and depth == 0:
+            nested += 1
+        elif ch == ":" and depth == 0:
+            if nested:
+                nested -= 1
+                continue
+            return [expr[qpos + 1:i].strip(), expr[i + 1:].strip()]
+    return [expr]
+
+
+def _js_expand_expr(expr: str, assigns: Dict[str, List[str]],
+                    depth: int = 0) -> List[str]:
+    """Expand an expression through local var assignments/ternaries.
+
+    Returns candidate expression texts (ternary branches, assigned
+    values). Bounded; unknown identifiers stay as-is (dynamic base).
+    """
+    expr = (expr or "").strip()
+    if depth > 3 or not expr:
+        return [expr] if expr else []
+    branches = _js_ternary_branches(expr)
+    if len(branches) > 1:
+        out: List[str] = []
+        for b in branches:
+            out.extend(_js_expand_expr(b, assigns, depth + 1))
+        return out
+    if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", expr) and expr in assigns:
+        out = []
+        for assigned in assigns[expr][-3:]:
+            out.extend(_js_expand_expr(assigned, assigns, depth + 1))
+        # ``url += "?x=" + ...`` appends ride on the base assignment:
+        # also offer the concatenation of all assigned fragments.
+        if len(assigns[expr]) > 1:
+            out.append(" + ".join(f"({a})" for a in assigns[expr][-4:]))
+        return out
+    return [expr]
+
+
+def _js_query_mine(expr: str, push_vars: Dict[str, List[str]],
+                   append_vars: Dict[str, List[str]]
+                   ) -> Tuple[List[str], Dict[str, str]]:
+    """Query parameter names + literal value prefixes from a URL expr."""
+    params: List[str] = []
+    values: Dict[str, str] = {}
+    for lit in _js_string_literals(expr):
+        for m in _JS_QUERY_LITERAL.finditer(lit):
+            name, prefix = m.group(1), m.group(2)
+            if name not in params:
+                params.append(name)
+            if prefix and "{" not in prefix and name not in values:
+                values[name] = prefix
+    # params.join("&") / q.toString() carry names collected elsewhere
+    for var, names in list(push_vars.items()) + list(append_vars.items()):
+        if re.search(rf"\b{re.escape(var)}\s*\.\s*(?:join|toString)\s*\(",
+                     expr):
+            for name in names:
+                if name not in params:
+                    params.append(name)
+    return params[:25], values
+
+
+def _js_xml_builders(content: str) -> Dict[str, List[str]]:
+    """Functions building an XML document via createElement: name -> tags."""
+    builders: Dict[str, List[str]] = {}
+    for m in _JS_WRAPPER_DEF.finditer(content or ""):
+        name = (m.group("fname") or m.group("vname")
+                or m.group("oname") or "")
+        name = re.sub(r"\s+", "", name).split(".")[-1]
+        if not name:
+            continue
+        body, _ = _js_balanced(content, m.end() - 1, limit=16384)
+        if "createElement" not in body:
+            continue
+        tags: List[str] = []
+        for tm in re.finditer(
+                r"createElement\s*\(\s*['\"]([A-Za-z_][A-Za-z0-9_.\-]*)['\"]",
+                body):
+            if tm.group(1) not in tags:
+                tags.append(tm.group(1))
+        if tags:
+            builders[name] = tags[:20]
+    return builders
+
+
+def extract_js_template_requests(
+        content: str,
+        wrappers: Optional[Dict[str, Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    """Requests built in JS against a dynamic/helper base URL.
+
+    Returns [{url, method, params, content_type, param_values,
+    dynamic_base, xml_elements}] covering wrapper call sites (URL
+    argument at the learned index), direct fetch/XHR, var-assigned
+    and ternary URL expressions, ``params.push("k=" + v)`` joins,
+    FormData/URLSearchParams bodies and DOM XML builders.
+    """
+    if not content:
+        return []
+    wrappers = wrappers or {}
+    assigns = _js_var_assignments(content)
+    push_vars = _js_push_params(content)
+    append_vars = _js_append_params(content)
+    xml_builders = _js_xml_builders(content)
+    results: List[Dict[str, Any]] = []
+    seen: Set[Tuple] = set()
+
+    def _emit(url_expr: str, method: str, data_expr: str = "",
+              shape: Optional[Dict[str, Any]] = None) -> None:
+        shape = shape or {}
+        for expanded in _js_expand_expr(url_expr, assigns):
+            concrete = _js_url_from_expr(expanded)
+            params, values = _js_query_mine(
+                expanded, push_vars, append_vars)
+            if concrete and "?" in concrete:
+                for qname in parse_qs(
+                        concrete.split("?", 1)[1],
+                        keep_blank_values=True):
+                    if qname and qname not in params:
+                        params.append(qname)
+            ctype = shape.get("content_type", "") or (
+                "query" if method == "GET" else "form")
+            xml_elements: List[str] = []
+            body_params: List[str] = list(shape.get("body_params") or [])
+            data = (data_expr or "").strip()
+            if data:
+                if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", data) \
+                        and data in append_vars:
+                    for p in append_vars[data]:
+                        if p not in body_params:
+                            body_params.append(p)
+                for dexp in _js_expand_expr(data, assigns):
+                    bp, bc = _js_body_params(
+                        dexp, append_vars, append_vars)
+                    for p in bp:
+                        if p not in body_params:
+                            body_params.append(p)
+                    if bc:
+                        ctype = bc
+                    call_m = re.match(
+                        r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\(", dexp)
+                    if call_m and call_m.group(1) in xml_builders:
+                        xml_elements = list(xml_builders[call_m.group(1)])
+                        ctype = "xml"
+                    if "createElement" in dexp:
+                        ctype = "xml"
+            if xml_elements:
+                params = ["__xml__"]
+            elif body_params:
+                params = body_params + [p for p in params
+                                        if p not in body_params]
+            if not params and not concrete:
+                continue
+            if not params and concrete and "{" in concrete:
+                continue
+            key = (method, concrete, tuple(params), ctype)
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({
+                "url": concrete,
+                "method": method,
+                "params": params[:25],
+                "content_type": ctype,
+                "param_values": values,
+                "dynamic_base": not bool(concrete),
+                "xml_elements": xml_elements,
+            })
+
+    for name, shape in wrappers.items():
+        if "." in name:
+            pat = re.compile(rf"\b{re.escape(name)}\s*\(")
+        else:
+            pat = re.compile(rf"(?<![\w$.]){re.escape(name)}\s*\(")
+        for m in list(pat.finditer(content))[:100]:
+            prefix = content[max(0, m.start() - 40):m.start()]
+            if re.search(r"(?:function|const|let|var)\s*$", prefix):
+                continue
+            args_text, _ = _js_balanced(content, m.end() - 1)
+            args = _js_split_top(args_text)
+            url_idx = int(shape.get("url_idx", -1))
+            if url_idx < 0:
+                url_idx = 0
+            if url_idx >= len(args):
+                continue
+            data_idx = int(shape.get("data_idx", -1))
+            data_expr = args[data_idx] if 0 <= data_idx < len(args) else ""
+            _emit(args[url_idx], shape.get("method", "GET"),
+                  data_expr, shape)
+
+    # Direct fetch/axios with a dynamic base: fetch(base + "?k=" + v)
+    for m in list(re.finditer(r"\b(?:fetch|axios)\s*\(", content))[:100]:
+        args_text, _ = _js_balanced(content, m.end() - 1)
+        args = _js_split_top(args_text)
+        if not args:
+            continue
+        method = "GET"
+        data_expr = ""
+        if len(args) > 1 and args[1].strip().startswith("{"):
+            block, _ = _js_balanced(args[1].strip(), 0)
+            entries = dict(_js_object_entries(block))
+            mm = re.search(
+                r"['\"](GET|POST|PUT|PATCH|DELETE)['\"]",
+                entries.get("method", ""), re.IGNORECASE)
+            if mm:
+                method = mm.group(1).upper()
+            data_expr = entries.get("body", "") or entries.get("data", "")
+        _emit(args[0], method, data_expr)
+    return results[:200]
+
+
 def extract_wrapper_calls(
         content: str,
         wrappers: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1690,11 +2032,18 @@ def extract_wrapper_calls(
             template = shape.get("url_template", "")
             url = ""
             data_idx = int(shape.get("data_idx", -1))
+            url_arg_expr = ""
             if re.fullmatch(r"\{[A-Za-z_$][A-Za-z0-9_$]*\}", template or ""):
-                # Call site supplies the whole URL as first argument.
-                url = _js_url_from_expr(args[0])
-                if data_idx < 0 and len(args) > 1:
-                    data_idx = 1
+                # Call site supplies the whole URL — at the learned
+                # argument index, not necessarily first
+                # (doGetAjaxCall(callback, url, isJson)).
+                url_idx = int(shape.get("url_idx", -1))
+                if url_idx < 0 or url_idx >= len(args):
+                    url_idx = 0
+                url_arg_expr = args[url_idx]
+                url = _js_url_from_expr(url_arg_expr)
+                if data_idx < 0 and len(args) > url_idx + 1:
+                    data_idx = url_idx + 1
             elif template:
                 url = template
                 # Substitute literal segment arguments: {kind} <- 'sql'
@@ -1713,6 +2062,19 @@ def extract_wrapper_calls(
                 continue
             params: List[str] = list(shape.get("body_params") or [])
             param_values: Dict[str, str] = {}
+            # Query names built into the URL expression itself:
+            # '/app/item?id=' + x, url + "?src=/img/" + y.
+            if url_arg_expr:
+                qparams, qvalues = _js_query_mine(url_arg_expr, {}, {})
+                for qp in qparams:
+                    if qp not in params:
+                        params.append(qp)
+                param_values.update(qvalues)
+            if "?" in url:
+                for qname in parse_qs(url.split("?", 1)[1],
+                                      keep_blank_values=True):
+                    if qname and qname not in params:
+                        params.append(qname)
             if 0 <= data_idx < len(args):
                 arg = args[data_idx].strip()
                 if arg.startswith("{"):
@@ -2480,7 +2842,7 @@ class EndpointScanner(BaseScanner):
     def fetch_and_parse_endpoints(
         self,
         urls: Optional[List[str]] = None,
-        max_endpoints: int = 30,
+        max_endpoints: int = 160,
         options_only_urls: Optional[Set[str]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """Boundedly fetch discovered in-scope endpoints and parse forms, links, JSON keys, and Allow verbs."""
@@ -2502,11 +2864,33 @@ class EndpointScanner(BaseScanner):
                 continue
             seen_norm.add(norm)
             target_urls.append(norm)
-            if len(target_urls) >= max_endpoints:
+            if len(target_urls) >= max_endpoints * 8:
                 break
 
         if not target_urls:
             return {}
+        if len(target_urls) > max_endpoints:
+            # Round-robin by module segment: first-come selection
+            # starves whole modules when discovery order clusters
+            # (one module's levels fill the cap, later modules are
+            # never fetched). Interleaving keeps every module
+            # represented within the same budget.
+            def _module_key(u: str) -> str:
+                segs = [s for s in urlparse(u).path.split("/") if s]
+                return segs[1] if len(segs) > 2 else (segs[0] if segs else "")
+            buckets: Dict[str, List[str]] = {}
+            for u in target_urls:
+                buckets.setdefault(_module_key(u), []).append(u)
+            interleaved: List[str] = []
+            while len(interleaved) < max_endpoints and buckets:
+                for key in list(buckets):
+                    if buckets[key]:
+                        interleaved.append(buckets[key].pop(0))
+                        if len(interleaved) >= max_endpoints:
+                            break
+                    if not buckets[key]:
+                        del buckets[key]
+            target_urls = interleaved
 
         # Seeded mode: parsed discovery responses are shared across
         # seeded URLs (same origin+auth), not re-fetched per target.
@@ -3297,6 +3681,217 @@ class EndpointScanner(BaseScanner):
         return wrappers, fetched, verified_hints
 
 
+    def _discover_dynamic_templates(self, endpoints, record_fn, wrappers,
+                                    html_texts, js_texts) -> int:
+        """Fetch data-driven JS templates and attach their parameters.
+
+        Template-driven apps build template URLs by concatenation
+        (``"/app/templates/" + module + "/" + tpl + ".js"``) where
+        the fragments come from a JSON feed the page loads. Neither
+        the templates nor the parameters inside them
+        (``url + "?id=" + el.value``) are reachable by link crawling.
+        Generic recovery: learn the literal prefix + suffix shape
+        from JS, fetch same-origin JSON feeds referenced by page
+        handlers/fetch literals, pair path fragments structurally
+        (a fragment value nested under an object that also carries a
+        single-segment value), probe the bounded candidate set, and
+        attach extracted template parameters to discovered endpoints
+        sharing a distinctive path segment with the template URL.
+        Feed values are used only as URL fragments, never as
+        semantic labels. Returns templates fetched.
+        """
+        prefixes: List[str] = []
+        for _url, text in js_texts:
+            if ".html" not in text and ".js" not in text:
+                continue
+            for m in re.finditer(
+                    r"""['"`](/(?:[A-Za-z0-9_.\-]+/)+)['"`]\s*\+""", text):
+                prefix = m.group(1)
+                if prefix not in prefixes and (
+                        "template" in prefix.lower()
+                        or prefix.count("/") >= 3):
+                    prefixes.append(prefix)
+        prefixes = prefixes[:4]
+        if not prefixes or not endpoints:
+            return 0
+
+        target_url = getattr(self._settings, "url", "") or ""
+        feed_urls: List[str] = []
+        for page_url, text in list(html_texts) + list(js_texts):
+            for m in re.finditer(
+                    r"""(?:\(|,)\s*['"]([A-Za-z][A-Za-z0-9_.\-/]{1,60})['"]""",
+                    text):
+                token = m.group(1)
+                low = token.lower()
+                if low.endswith((".js", ".css", ".html", ".png", ".svg",
+                                 ".ico", ".woff", ".woff2")):
+                    continue
+                if not any(k in low for k in
+                           ("json", "feed", "data", "endpoint")) \
+                        and "/" in token:
+                    continue
+                resolved = urljoin(page_url or target_url, token)
+                if resolved.startswith(("http://", "https://")) \
+                        and self._is_in_scope_url(resolved) \
+                        and resolved not in feed_urls:
+                    feed_urls.append(resolved)
+            if len(feed_urls) >= 6:
+                break
+        if not feed_urls:
+            return 0
+        try:
+            feeds = self._run_coro_sync(self._fetch_scripts_async(
+                feed_urls[:6], max_count=6, max_bytes=2_000_000,
+                content_types=("json", "text/plain", "text/html")))
+        except Exception as exc:
+            self._log(f"Template feed fetch error: {exc}")
+            return 0
+
+        seg_re = re.compile(r"^[A-Za-z][A-Za-z0-9_\-]{2,60}$")
+        frag_re = re.compile(
+            r"^[A-Za-z][A-Za-z0-9_\-]*(?:/[A-Za-z][A-Za-z0-9_\-]*)+$")
+        pairs: Set[Tuple[str, str]] = set()
+        frags: Set[str] = set()
+
+        def _walk(node, inherited_segs, depth=0):
+            if depth > 6 or len(pairs) > 400:
+                return
+            if isinstance(node, dict):
+                own_segs = [v for v in node.values()
+                            if isinstance(v, str) and seg_re.match(v)]
+                # Inherited (parent) segments name the module that
+                # owns the template; the child dict's own short
+                # values (LEVEL_1, GET, HTTP) must not crowd them
+                # out of the pairing cap. Longest first.
+                segs = sorted(inherited_segs + own_segs,
+                              key=len, reverse=True)
+                for v in node.values():
+                    if isinstance(v, str) and frag_re.match(v):
+                        frags.add(v)
+                        for seg in segs[:6]:
+                            pairs.add((seg, v))
+                    else:
+                        _walk(v, segs, depth + 1)
+            elif isinstance(node, list):
+                for item in node[:300]:
+                    _walk(item, inherited_segs, depth + 1)
+
+        for _feed_url, feed_text in feeds:
+            try:
+                doc = json.loads(feed_text)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            _walk(doc, [])
+        if not frags:
+            return 0
+
+        origin = ""
+        parsed_target = urlparse(target_url)
+        if parsed_target.scheme and parsed_target.netloc:
+            origin = f"{parsed_target.scheme}://{parsed_target.netloc}"
+        candidates: List[str] = []
+        for prefix in prefixes:
+            # Longest segment first: module names outrank level /
+            # variant / method tokens under the probe cap.
+            for seg, frag in sorted(
+                    pairs, key=lambda p: (-len(p[0]), p[0], p[1])):
+                for ext in (".js", ".html"):
+                    cand = f"{origin}{prefix}{seg}/{frag}{ext}"
+                    if cand not in candidates:
+                        candidates.append(cand)
+            for frag in sorted(frags):
+                for ext in (".js", ".html"):
+                    cand = f"{origin}{prefix}{frag}{ext}"
+                    if cand not in candidates:
+                        candidates.append(cand)
+        candidates = [c for c in candidates
+                      if self._is_in_scope_url(c)][:220]
+        if not candidates:
+            return 0
+        try:
+            fetched = self._run_coro_sync(self._fetch_scripts_async(
+                candidates, max_count=len(candidates),
+                max_bytes=512_000,
+                content_types=("javascript", "ecmascript", "text/plain",
+                               "text/html", "application/octet-stream")))
+        except Exception as exc:
+            self._log(f"Dynamic template fetch error: {exc}")
+            return 0
+
+        # Distinctive endpoint path segments for association. A
+        # segment present on most endpoints is the context path
+        # (/VulnerableApp/...), not a module name: associating on
+        # it would attach every template to every endpoint.
+        endpoint_segments: Dict[str, List[str]] = {}
+        for path in endpoints:
+            for seg in urlparse(path).path.split("/"):
+                if len(seg) >= 5 and not re.fullmatch(
+                        r"LEVEL_\d+|templates?|common|static", seg,
+                        re.IGNORECASE):
+                    endpoint_segments.setdefault(seg, []).append(path)
+        freq_cap = max(20, len(endpoints) // 4)
+        endpoint_segments = {
+            seg: paths for seg, paths in endpoint_segments.items()
+            if len(paths) <= freq_cap}
+
+        defaults_by_template: Dict[str, Dict[str, str]] = {}
+        requests_by_template: Dict[str, List[Dict[str, Any]]] = {}
+        fetched_count = 0
+        for tpl_url, tpl_text in fetched:
+            path = urlparse(tpl_url).path
+            if path.endswith(".html"):
+                if "<" not in tpl_text:
+                    continue
+                defaults: Dict[str, str] = {}
+                for sm in re.finditer(
+                        r"<(?:select|input)\b[^>]*\bname\s*=\s*"
+                        r"['\"]([A-Za-z_][A-Za-z0-9_.\-]*)['\"][^>]*>"
+                        r"(?:\s*<option\b[^>]*\bvalue\s*=\s*"
+                        r"['\"]([^'\"]*)['\"])?",
+                        tpl_text, re.IGNORECASE):
+                    if sm.group(2):
+                        defaults[sm.group(1)] = sm.group(2)
+                base = path.rsplit(".", 1)[0]
+                defaults_by_template[base] = defaults
+                fetched_count += 1
+            elif path.endswith(".js"):
+                reqs = extract_js_template_requests(tpl_text, wrappers)
+                if reqs:
+                    requests_by_template[path] = reqs
+                    fetched_count += 1
+
+        attached = 0
+        for tpl_path, reqs in requests_by_template.items():
+            tpl_segs = [s for s in tpl_path.split("/")
+                        if s in endpoint_segments]
+            if not tpl_segs:
+                continue
+            defaults = defaults_by_template.get(
+                tpl_path.rsplit(".", 1)[0], {})
+            for seg in tpl_segs:
+                for ep_path in endpoint_segments[seg]:
+                    for req in reqs:
+                        values = dict(req.get("param_values") or {})
+                        for pname in req.get("params") or []:
+                            if pname in defaults:
+                                values.setdefault(pname, defaults[pname])
+                        record_fn(
+                            ep_path, "js_template",
+                            method=req.get("method", "GET"),
+                            params=list(req.get("params") or []) or None,
+                            param_source="js_template",
+                            content_type=req.get("content_type", ""),
+                            param_values=values or None,
+                            xml_elements=req.get("xml_elements") or None,
+                        )
+                        attached += 1
+        if fetched_count:
+            self._log(
+                f"Dynamic templates: {fetched_count} fetched, "
+                f"template parameters attached to {attached} "
+                f"endpoint record(s)")
+        return fetched_count
+
     def _execute_lab_starts(self, endpoints, record_fn, graphql_ops,
                             base_urls, wrappers) -> Set[str]:
         """Execute discovered lab-start flows; crawl returned lab origins."""
@@ -3580,6 +4175,7 @@ class EndpointScanner(BaseScanner):
             param_values: Optional[Dict[str, str]] = None,
             page_url: str = "",
             via_lab_start: bool = False,
+            xml_elements: Optional[List[str]] = None,
         ) -> None:
             key = _sanitize_endpoint_path(key)
             if not key:
@@ -3612,6 +4208,7 @@ class EndpointScanner(BaseScanner):
                     "lab_url": "",
                     "lab_origin": "",
                     "lab_status": 0,
+                    "xml_elements": [],
                 }
             elif full_url and (not endpoints[key]["full_url"].startswith(("http://", "https://", "ws://", "wss://"))):
                 endpoints[key]["full_url"] = full_url
@@ -3625,6 +4222,8 @@ class EndpointScanner(BaseScanner):
                 entry["page_url"] = page_url
             if via_lab_start:
                 entry["via_lab_start"] = True
+            if xml_elements and not entry.get("xml_elements"):
+                entry["xml_elements"] = list(xml_elements)
             if protocol and not entry["protocol"]:
                 entry["protocol"] = protocol
             if grpc_service and not entry["grpc_service"]:
@@ -3839,6 +4438,37 @@ class EndpointScanner(BaseScanner):
         for hint_path in verified_hints:
             _record_endpoint(
                 hint_path, "bundle_hint:verified", method="GET")
+
+        # Data-driven JS templates: per-module scripts loaded from a
+        # JSON feed carry the request parameters (url + "?id=" + ...)
+        # that link crawling never sees. Fetch them bounded and
+        # attach their parameters to segment-matching endpoints.
+        if self._fetch_discovered_enabled and endpoints:
+            try:
+                _html_texts: List[Tuple[str, str]] = []
+                _js_texts: List[Tuple[str, str]] = [
+                    (u, t) for u, t, _s in fetched_scripts]
+                for _fr in all_files:
+                    _kind = self._classify_file_kind(_fr)
+                    if _kind not in ("html", "js"):
+                        continue
+                    try:
+                        with open(_fr.local_path, "r", encoding="utf-8",
+                                  errors="ignore") as _fh:
+                            _text = _fh.read(1_000_000)
+                    except (OSError, IOError):
+                        continue
+                    if _kind == "html":
+                        _html_texts.append(
+                            (getattr(_fr, "url", "") or "", _text))
+                    else:
+                        _js_texts.append(
+                            (getattr(_fr, "url", "") or "", _text))
+                self._discover_dynamic_templates(
+                    endpoints, _record_endpoint, js_wrappers,
+                    _html_texts, _js_texts)
+            except Exception as exc:
+                self._log(f"Dynamic template discovery error: {exc}")
 
         # Ingest dynamic network requests recorded during stealth crawl
         captured = (getattr(self._report, "captured_requests", None) or []) if self._report else []
@@ -4239,6 +4869,8 @@ class EndpointScanner(BaseScanner):
                     ep_meta["lab_origin"] = info.get("lab_origin", "")
                 if info.get("lab_status"):
                     ep_meta["lab_status"] = info["lab_status"]
+                if info.get("xml_elements"):
+                    ep_meta["xml_elements"] = list(info["xml_elements"])
 
                 self._add_finding(Finding(
                     severity=Severity.INFO,

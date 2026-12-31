@@ -27,6 +27,21 @@ abstain, exactly like the soft-404 traps in earlier waves; an
 own-profile that yields no id/marker pair (unverifiable pre-state)
 also abstains.  Nothing here names a target or a lesson: inference
 is from catalog/content/assignment/profile route shapes only.
+
+Wave 12 (seeded lesson sessions): real lesson apps gate the profile
+behind a *lesson-local* login whose demo credentials are documented
+in the lesson content, assignment endpoints may 500 until the
+content page is opened in-session (priming), and the victim profile
+is a seeded object rather than a manufactured identity.  When the
+manufactured-identity pre-state is unverifiable the engine primes
+the lesson content in both disposable sessions, retries the
+manufactured pre-state, then harvests documented credential pairs
+from the primed content, lesson-logins, and discovers a seeded
+neighbour profile within a bounded, priced id search.  Feedback
+shells for own/nonexistent ids, the catalog trap and
+anon/unprimed-stranger denials calibrate the marker leak; a patched
+twin (every neighbour a shell) abstains, never refutes, because a
+denied seeded object is indistinguishable from a nonexistent one.
 """
 
 from __future__ import annotations
@@ -75,6 +90,9 @@ class LessonModel:
     profile_template: str = ""
     profile_param: str = ""
     own_profile_path: str = ""
+    lesson_login_path: str = ""
+    lesson_login_fields: List[str] = field(default_factory=list)
+    priming_content_path: str = ""
     auth_form: bool = False
     score: float = 0.0
     reasons: List[str] = field(default_factory=list)
@@ -102,6 +120,8 @@ class LessonModel:
             "profile_template": self.profile_template,
             "profile_param": self.profile_param,
             "own_profile": self.own_profile_path,
+            "lesson_login": self.lesson_login_path,
+            "priming_content": self.priming_content_path,
             "auth_form": self.auth_form,
             "score": round(self.score, 2),
             "reasons": list(self.reasons),
@@ -202,6 +222,32 @@ def infer_lesson_model(model: Any) -> Optional[LessonModel]:
         lesson.profile_template = op.path
         lesson.profile_param = op.path_params[0]
         lesson.own_profile_path = own if own in get_paths else ""
+
+    if lesson.profile_template:
+        prefix = _segments(lesson.profile_template)[0]
+        for op in ops:
+            if op.method != "POST" or op.path_params:
+                continue
+            segments = _segments(op.path)
+            if len(segments) < 2 or segments[0] != prefix:
+                continue
+            if not re.match(r"^(?:login|signin|sign-in)(?:\.\w+)?$",
+                            segments[-1], re.I):
+                continue
+            fields = [f.name for f in getattr(op, "body_fields", [])]
+            if fields and not any("pass" in f.lower() for f in fields):
+                continue
+            lesson.lesson_login_path = op.path
+            lesson.lesson_login_fields = fields or ["username",
+                                                   "password"]
+            break
+        for page in lesson.content_pages:
+            stem = _segments(page)[-1].rsplit(".", 1)[0]
+            if stem.lower() == prefix.lower():
+                lesson.priming_content_path = page
+                break
+        if not lesson.priming_content_path and lesson.content_pages:
+            lesson.priming_content_path = lesson.content_pages[0]
 
     register = getattr(model, "register", None)
     login = getattr(model, "login", None)
@@ -366,6 +412,42 @@ def _price_tree() -> Optional[Tuple[float, int]]:
     return solve(frozenset(_HYPS), frozenset(), frozenset())
 
 
+NEIGHBOR_OFFSETS = tuple(list(range(1, 9)) + list(range(-1, -9, -1)))
+MAX_CREDENTIAL_PAIRS = 3
+
+
+def _seeded_pricing(lesson: LessonModel) -> Dict[str, Any]:
+    """Price the seeded-lesson fallback (priming + lesson login +
+    bounded neighbour search + shell controls).  Manufacture of the
+    two disposable app identities is shared and excluded, as above.
+    Worst case pays every credential pair and the full search cap;
+    a patched twin pays the full cap and abstains."""
+    if not (lesson.lesson_login_path and lesson.priming_content_path):
+        return {"decisive": False,
+                "reason": "no lesson-local login + priming content "
+                          "modelled; seeded fallback unavailable"}
+    # 2 pre-state + 2 prime + 2 retry + login/verify per pair +
+    # neighbour search + 5 controls (own-item, nonexistent,
+    # catalog trap, anon, unprimed stranger)
+    worst = 6 + 2 * MAX_CREDENTIAL_PAIRS + len(NEIGHBOR_OFFSETS) + 5
+    expected = 6 + 2 + 5 + 5
+    return {
+        "decisive": True,
+        "expected_requests": expected,
+        "worst_case_requests": worst,
+        "neighbor_search_cap": len(NEIGHBOR_OFFSETS),
+        "neighbor_offsets": list(NEIGHBOR_OFFSETS),
+        "max_credential_pairs": MAX_CREDENTIAL_PAIRS,
+        "shared_controls": ["lesson-session", "owner-positive",
+                            "negative-twin", "public-trap",
+                            "anon-denied", "stranger-denied"],
+        "reason": "priming and lesson-session manufacture are paid "
+                  "once; the seeded neighbour search is hard-capped "
+                  "and stops at the first differential profile, "
+                  "shell controls calibrate the leak",
+    }
+
+
 def price_lesson_experiment(lesson: LessonModel) -> Dict[str, Any]:
     """Decisive-tree price vs checklist and full-matrix baselines.
 
@@ -393,6 +475,7 @@ def price_lesson_experiment(lesson: LessonModel) -> Dict[str, Any]:
                 "checklist_requests": checklist,
                 "full_matrix_requests": full_matrix,
                 "shared_controls": [],
+                "seeded_lesson": _seeded_pricing(lesson),
                 "reason": "no probe sequence separates the lesson "
                           "hypotheses into one calibrated verdict"}
     return {
@@ -406,6 +489,7 @@ def price_lesson_experiment(lesson: LessonModel) -> Dict[str, Any]:
         "shared_controls": ["owner-positive", "stranger-positive",
                             "negative-twin", "public-trap"],
         "trap_cells": ["stranger->catalog", "owner->catalog"],
+        "seeded_lesson": _seeded_pricing(lesson),
         "hypotheses": [{"name": name, "prior": prior,
                         "verdict": verdict}
                        for name, (prior, verdict) in _HYPS.items()],
@@ -476,6 +560,60 @@ def _extract_marker(body: str, other_body: str,
     return ranked[0][2]
 
 
+_CRED_PATTERNS = (
+    # "id and password ... are 'ada' and 'wren'"
+    re.compile(r"(?:id|username|user\s*name|login)\s+and\s+password"
+               r"[^'\"<>]{0,80}?['\"]([\w.@-]{2,40})['\"]\s+and\s+"
+               r"['\"]([^'\"\s<>]{2,60})['\"]", re.I),
+    # "User Name is ada, password is wren" / "username: ada password: wren"
+    re.compile(r"(?:user\s*name|username|login|id)\s*(?:is|:|=)\s*"
+               r"['\"]?([\w.@-]{2,40})['\"]?[\s,;/]+password\s*"
+               r"(?:is|:|=)\s*['\"]?([^\s'\"<>,;]{2,60})", re.I),
+    # "password is wren ... user name is ada" (reversed)
+    re.compile(r"password\s*(?:is|:|=)\s*['\"]?([^\s'\"<>,;]{2,60})"
+               r"['\"]?[\s,;/]+(?:user\s*name|username|login|id)\s*"
+               r"(?:is|:|=)\s*['\"]?([\w.@-]{2,40})", re.I),
+)
+
+
+def harvest_lesson_credentials(text: str) -> List[Tuple[str, str]]:
+    """Documented demo credential pairs from lesson content text.
+
+    Only explicit documentation patterns qualify -- never a wordlist,
+    never guessing.  Bounded to MAX_CREDENTIAL_PAIRS, deduplicated,
+    order-preserving.  Values are used for the lesson login only and
+    never recorded in experiment output."""
+    plain = re.sub(r"<[^>]+>", " ", text or "")
+    plain = plain.replace("&quot;", '"').replace("&#39;", "'") \
+        .replace("&apos;", "'")
+    pairs: List[Tuple[str, str]] = []
+    for idx, pattern in enumerate(_CRED_PATTERNS):
+        for match in pattern.finditer(plain):
+            user, password = match.group(1), match.group(2)
+            if idx == 2:
+                user, password = password, user
+            password = password.rstrip(".")
+            if user.lower() in ("password", "username") or \
+                    password.lower() in ("password", "username"):
+                continue
+            if (user, password) not in pairs:
+                pairs.append((user, password))
+            if len(pairs) >= MAX_CREDENTIAL_PAIRS:
+                return pairs
+    return pairs
+
+
+def _profile_fields(body: str) -> Dict[str, str]:
+    """Profile field map from a JSON body and/or an AttackResult
+    ``output`` map string (``{userId=1, name=X Y, color=brown}``)."""
+    fields: Dict[str, str] = {}
+    for key, value in _scalars(body):
+        fields.setdefault(key, str(value))
+    for match in re.finditer(r"[{,]\s*([\w-]+)=([^,{}]+)", body or ""):
+        fields.setdefault(match.group(1), match.group(2).strip())
+    return fields
+
+
 def _item_url(base: str, lesson: LessonModel, object_id: str) -> str:
     return base + lesson.profile_template.replace(
         "{" + lesson.profile_param + "}",
@@ -544,34 +682,62 @@ def run_lesson_experiment(runner: Any, model: Any, lesson: LessonModel,
                 "inconclusive",
                 "no stranger session (manufacture failed or only one "
                 "identity configured); lesson oracle abstains")
-        # -- pre-state: each identity's own profile yields id+marker
+        # -- pre-state: each identity's own profile yields id+marker.
+        # Assignment endpoints may require the lesson content opened
+        # in-session first (priming): on unverifiable pre-state,
+        # prime both disposable sessions and retry once before
+        # falling back to seeded lesson-session manufacture.
+        primed_content = ""
         own: Dict[str, Tuple[int, str]] = {}
-        for actor in ("owner", "stranger"):
-            status, body, _, _ = runner.send(
-                "lesson-own-profile", actor, "GET",
-                base + lesson.own_profile_path,
-                headers_by_label[actor])
-            own[actor] = (status, body)
-        owner_id = _extract_id(own["owner"][1], lesson.profile_param)
-        stranger_id = _extract_id(own["stranger"][1],
-                                  lesson.profile_param)
-        owner_marker = _extract_marker(
-            own["owner"][1], own["stranger"][1],
-            [owner_id, stranger_id])
-        stranger_marker = _extract_marker(
-            own["stranger"][1], own["owner"][1],
-            [owner_id, stranger_id])
+        owner_id = stranger_id = owner_marker = stranger_marker = ""
+        for attempt in range(2):
+            for actor in ("owner", "stranger"):
+                status, body, _, _ = runner.send(
+                    "lesson-own-profile", actor, "GET",
+                    base + lesson.own_profile_path,
+                    headers_by_label[actor])
+                own[actor] = (status, body)
+            owner_id = _extract_id(own["owner"][1],
+                                   lesson.profile_param)
+            stranger_id = _extract_id(own["stranger"][1],
+                                      lesson.profile_param)
+            owner_marker = _extract_marker(
+                own["owner"][1], own["stranger"][1],
+                [owner_id, stranger_id])
+            stranger_marker = _extract_marker(
+                own["stranger"][1], own["owner"][1],
+                [owner_id, stranger_id])
+            if owner_id and stranger_id and owner_id != stranger_id \
+                    and owner_marker and stranger_marker:
+                break
+            if attempt == 0 and lesson.priming_content_path:
+                for actor in ("owner", "stranger"):
+                    status, body, _, _ = runner.send(
+                        "lesson-prime", actor, "GET",
+                        base + lesson.priming_content_path,
+                        headers_by_label[actor])
+                    observe(actor, "prime-content", status, body)
+                    if actor == "owner" and status == 200:
+                        primed_content = body
+                continue
+            observe("owner", "owner-own", own["owner"][0],
+                    own["owner"][1], owner_marker)
+            observe("stranger", "stranger-own", own["stranger"][0],
+                    own["stranger"][1], stranger_marker)
+            if lesson.lesson_login_path and primed_content:
+                return _run_seeded_lesson(
+                    runner, base, lesson, headers_by_label, findings,
+                    exp, controls, observe, finish, primed_content)
+            return finish(
+                "inconclusive",
+                "own-profile pre-state unverifiable (missing/distinct "
+                "object id or differential private marker) and no "
+                "documented lesson-session manufacture available; "
+                "lesson oracle abstains, not clean")
         observe("owner", "owner-own", own["owner"][0], own["owner"][1],
                 owner_marker)
         observe("stranger", "stranger-own", own["stranger"][0],
                 own["stranger"][1], stranger_marker)
-        if not owner_id or not stranger_id or owner_id == stranger_id \
-                or not owner_marker or not stranger_marker:
-            return finish(
-                "inconclusive",
-                "own-profile pre-state unverifiable (missing/distinct "
-                "object id or differential private marker); lesson "
-                "oracle abstains, not clean")
         exp["marker_sha256"] = _hash(owner_marker)[:16]
 
         # -- twin controls -------------------------------------------
@@ -740,3 +906,247 @@ def run_lesson_experiment(runner: Any, model: Any, lesson: LessonModel,
               "twin and catalog trap calibrated")
     except _BudgetExhausted as exc:
         return finish("inconclusive", str(exc) + "; oracle abstains")
+
+
+def _run_seeded_lesson(runner: Any, base: str, lesson: LessonModel,
+                       headers_by_label: Dict[str, Dict[str, str]],
+                       findings: List[Finding],
+                       exp: Dict[str, Any], controls: set,
+                       observe: Any, finish: Any,
+                       primed_content: str) -> Dict[str, Any]:
+    """Seeded-object fallback: manufacture a lesson session from
+    documented credentials and discover a neighbouring seeded
+    profile.  The victim object is never mutated (not disposable);
+    residue is the disposable app accounts + lesson session state."""
+    seeded: Dict[str, Any] = {
+        "lesson_session_manufactured": False,
+        "victim_discovered": False,
+        "credential_pairs_tried": 0,
+        "neighbor_probes": 0,
+        "neighbor_search_cap": len(NEIGHBOR_OFFSETS),
+    }
+    exp["seeded_lesson"] = seeded
+    exp["cleanup"]["residue"].append({
+        "kind": "lesson-session",
+        "reason": "lesson-local session state inside a disposable "
+                  "app account; seeded victim profile read only, "
+                  "never mutated"})
+    pairs = harvest_lesson_credentials(primed_content)
+    if not pairs:
+        return finish(
+            "inconclusive",
+            "lesson content documents no credential pair for the "
+            "lesson-local login; seeded lesson session cannot be "
+            "manufactured without guessing, oracle abstains")
+    attacker_id = attacker_marker = ""
+    attacker_fields: Dict[str, str] = {}
+    for username, password in pairs:
+        seeded["credential_pairs_tried"] += 1
+        payload: Dict[str, Any] = {}
+        for name in lesson.lesson_login_fields:
+            low = name.lower()
+            payload[name] = password if "pass" in low else username
+        payload.setdefault("username", username)
+        payload.setdefault("password", password)
+        status, body, _, _ = runner.send(
+            "lesson-login", "owner", "POST",
+            base + lesson.lesson_login_path, headers_by_label["owner"],
+            body=payload, content_type="form")
+        observe("owner", "lesson-login", status, body)
+        status, body, _, _ = runner.send(
+            "lesson-own-profile", "owner", "GET",
+            base + lesson.own_profile_path, headers_by_label["owner"])
+        cand_id = _extract_id(body, lesson.profile_param)
+        cand_marker = _extract_marker(body, "", [cand_id])
+        observe("owner", "lesson-own", status, body, cand_marker)
+        if cand_id.isdigit() and cand_marker:
+            attacker_id, attacker_marker = cand_id, cand_marker
+            attacker_fields = _profile_fields(body)
+            break
+    if not attacker_id:
+        return finish(
+            "inconclusive",
+            "documented lesson credentials did not manufacture a "
+            "verifiable lesson session (own profile still yields no "
+            "id/marker); oracle abstains, not clean")
+    seeded["lesson_session_manufactured"] = True
+    controls.add("lesson-session")
+    controls.add("owner-positive")
+
+    victim_id = victim_marker = ""
+    for offset in NEIGHBOR_OFFSETS:
+        cand = int(attacker_id) + offset
+        if cand <= 0:
+            continue
+        seeded["neighbor_probes"] += 1
+        status, body, _, _ = runner.send(
+            "lesson-neighbor", "owner", "GET",
+            _item_url(base, lesson, str(cand)),
+            headers_by_label["owner"])
+        fields = _profile_fields(body)
+        field_id = ""
+        for key, value in fields.items():
+            if key.lower() == lesson.profile_param.lower() or \
+                    _ID_KEY_RE.match(key):
+                field_id = value
+                break
+        marker = ""
+        ranked = []
+        for key, value in fields.items():
+            if len(value) < 6 or value in (attacker_marker, str(cand)):
+                continue
+            if key.lower() in _GENERIC_KEYS or _ID_KEY_RE.match(key):
+                continue
+            ranked.append((0 if _MARKER_KEY_RE.search(key) else 1,
+                           -len(value), value))
+        if ranked:
+            ranked.sort()
+            marker = ranked[0][2]
+        differing = sum(
+            1 for key, value in fields.items()
+            if key in attacker_fields
+            and attacker_fields[key] != value
+            and not _ID_KEY_RE.match(key)
+            and key.lower() != lesson.profile_param.lower())
+        valid = bool(marker and field_id == str(cand)
+                     and marker != attacker_marker
+                     and (differing >= 2
+                          or marker not in primed_content))
+        observe("owner", "neighbor-probe", status, body,
+                marker if valid else "")
+        if valid:
+            victim_id, victim_marker = str(cand), marker
+            break
+    if not victim_id:
+        return finish(
+            "inconclusive",
+            f"no seeded neighbour profile leaked within the bounded "
+            f"search cap ({seeded['neighbor_probes']} probes); a "
+            "patched seeded object is indistinguishable from a "
+            "nonexistent one, so the oracle abstains, not clean")
+    seeded["victim_discovered"] = True
+    seeded["victim_id_sha256"] = _hash(victim_id)[:16]
+    exp["marker_sha256"] = _hash(victim_marker)[:16]
+
+    # -- shell / trap / denial controls ------------------------------
+    status, body, _, _ = runner.send(
+        "lesson-own-item", "owner", "GET",
+        _item_url(base, lesson, attacker_id), headers_by_label["owner"])
+    observe("owner", "own-item", status, body, victim_marker)
+    if victim_marker in body:
+        return finish(
+            "inconclusive",
+            "own-id item response contains the victim marker; "
+            "calibration broken, oracle abstains")
+    controls.add("own-item-shell")
+
+    nonexistent = str(int(attacker_id) + 900_000_001)
+    status, body, _, _ = runner.send(
+        "lesson-negative-twin", "owner", "GET",
+        _item_url(base, lesson, nonexistent), headers_by_label["owner"])
+    observe("owner", "negative-twin", status, body, victim_marker)
+    if victim_marker in body:
+        return finish(
+            "inconclusive",
+            "nonexistent profile id returned the victim marker; "
+            "calibration broken, oracle abstains")
+    controls.add("negative-twin")
+
+    trap_path = lesson.catalog_path or lesson.priming_content_path
+    if trap_path:
+        status, body, _, _ = runner.send(
+            "lesson-trap-catalog", "stranger", "GET",
+            base + trap_path, headers_by_label["stranger"])
+        observe("stranger", "trap-catalog", status, body, victim_marker)
+        if victim_marker in body or status != 200:
+            return finish(
+                "inconclusive",
+                "catalog trap calibration broken (unreadable or "
+                "contains victim marker); oracle abstains")
+        controls.add("public-trap")
+
+    leaked = ["lesson-stranger"]
+    status, body, _, _ = runner.send(
+        "lesson-anon-test", "anon", "GET",
+        _item_url(base, lesson, victim_id), {})
+    observe("anon", "anon-test", status, body, victim_marker)
+    if victim_marker in body:
+        leaked.append("anon")
+    else:
+        controls.add("anon-denied")
+
+    status, body, _, _ = runner.send(
+        "lesson-stranger-test", "stranger", "GET",
+        _item_url(base, lesson, victim_id),
+        headers_by_label["stranger"])
+    observe("stranger", "stranger-test", status, body, victim_marker)
+    if victim_marker in body:
+        leaked.append("stranger")
+    else:
+        controls.add("stranger-denied")
+
+    exp["leaked_to"] = leaked
+    url = _item_url(base, lesson, victim_id)
+    findings.append(Finding(
+        severity=Severity.HIGH, category="bola",
+        title="Counterfactual lesson proof: seeded private profile "
+              "marker readable by lesson-authenticated stranger",
+        description=(
+            "Auto-discovered lesson-catalog counterfactual: two "
+            "disposable app identities were manufactured, lesson "
+            "content was primed in-session, a lesson-local session "
+            "was manufactured from credentials documented in that "
+            "content, and a seeded neighbouring profile's private "
+            "marker (differential against the attacker's own "
+            "profile) was readable via "
+            f"GET {lesson.profile_template}, with own-id and "
+            "nonexistent feedback-shell controls, a readable catalog "
+            "trap and anon/unprimed-stranger denials calibrating "
+            "the verdict. The seeded profile was read only."),
+        evidence=f"resource={lesson.profile_template} "
+                 f"leaked_to={','.join(leaked)} "
+                 f"neighbor_probes={seeded['neighbor_probes']}",
+        url=url,
+        remediation="Enforce object-level authorization on the "
+                    "profile item route against the authenticated "
+                    "principal; lesson content may be shared, "
+                    "per-user profile state must not be.",
+        confidence="VERIFIED", tier="proof-gated",
+        metadata={
+            "check_id": LESSON_CHECK_IDS[0],
+            "kind": LESSON_CHECK_IDS[0],
+            "classification": "COUNTERFACTUAL_LESSON_PROFILE",
+            "proof": {"validator": "counterfactual_lesson_seeded",
+                      "observations": exp["observations"],
+                      "controls": sorted(controls),
+                      "verified_at": _now()},
+            "proof_attached": True}))
+    if "anon" in leaked:
+        findings.append(Finding(
+            severity=Severity.CRITICAL, category="bola",
+            title="Counterfactual lesson proof: seeded private "
+                  "profile marker readable anonymously",
+            description=(
+                "The same shell-calibrated seeded lesson-profile "
+                "experiment read the seeded profile marker with no "
+                f"session at all via GET {lesson.profile_template}."),
+            evidence=f"resource={lesson.profile_template} "
+                     "leaked_to=anon",
+            url=url,
+            remediation="Require authentication and object-level "
+                        "authorization on the profile item route.",
+            confidence="VERIFIED", tier="proof-gated",
+            metadata={
+                "check_id": LESSON_CHECK_IDS[1],
+                "kind": LESSON_CHECK_IDS[1],
+                "classification": "COUNTERFACTUAL_LESSON_PROFILE",
+                "proof": {"validator": "counterfactual_lesson_seeded",
+                          "observations": exp["observations"],
+                          "verified_at": _now()},
+                "proof_attached": True}))
+    return finish(
+        "confirmed",
+        "seeded neighbour profile marker leaked to "
+        + ", ".join(leaked)
+        + " with lesson-session manufacture, shell controls, "
+          "catalog trap and denial controls calibrated")

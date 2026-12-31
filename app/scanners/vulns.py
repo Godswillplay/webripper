@@ -683,8 +683,11 @@ class VulnScanner(BaseScanner):
 
         proxy = self._get_proxy()
 
+        # DummyCookieJar: auth rides in headers. A real jar adopts the
+        # fresh anonymous session cookie that login/register probes
+        # set, silently logging every later authenticated probe out.
         async with aiohttp.ClientSession(
-            cookie_jar=aiohttp.CookieJar(unsafe=True),
+            cookie_jar=aiohttp.DummyCookieJar(),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,

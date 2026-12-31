@@ -285,3 +285,66 @@ def test_refresh_isolates_identity_sessions():
                 assert resp.status == 200, cookie
     finally:
         srv.shutdown(); srv.server_close()
+
+
+def test_vulns_probes_do_not_poison_auth_session():
+    """Probing login/register forms sets a fresh anonymous session
+    cookie; if the scanner's jar adopts it, every later authenticated
+    probe is logged out. Auth must ride in headers only."""
+    from app.models import Finding, ScanResult, Severity
+    from app.scanners.vulns import VulnScanner
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode()
+            if self.path == "/ctx/login":
+                payload = b"login failed"
+                self.send_response(200)
+                self.send_header("Set-Cookie", "JSESSIONID=anon; Path=/ctx")
+            elif self.path == "/ctx/app/attack":
+                if "JSESSIONID=good" in (self.headers.get("Cookie") or ""):
+                    payload = (b'{"output":"malformed string"}'
+                               if "%27" in body or "'" in body
+                               else b'{"output":"ok"}')
+                    self.send_response(200)
+                else:
+                    payload = b"<html>login</html>"
+                    self.send_response(200)
+            else:
+                payload = b"nope"; self.send_response(404)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers(); self.wfile.write(payload)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_port}/ctx"
+        settings = RipperSettings(url=base, auth_cookie="JSESSIONID=good",
+                                  authorized=True, timeout=5, delay=0.01)
+        scanner = VulnScanner(RipReport(url=base), settings)
+        recon = ReconReport(url=base)
+        sr = ScanResult(scanner_name="spa_catalog", description="",
+                        scan_time=0)
+        for path, param in (("/login", "username"), ("/app/attack", "q")):
+            sr.findings.append(Finding(
+                severity=Severity.INFO, category="endpoints",
+                title=path, description="x", url=base + path,
+                metadata={"method": "POST", "params": [param],
+                          "content_type": "form", "discovery_priority": 10,
+                          "forms": [{"action": base + path,
+                                     "method": "POST",
+                                     "fields": [{"name": param,
+                                                 "type": "text",
+                                                 "value": ""}]}]}))
+        recon.scan_results.append(sr)
+        scanner._recon = recon
+        result = scanner.scan()
+        sqli = [f for f in result.findings
+                if f.title.startswith("SQLi: q @")]
+        assert sqli, [f.title for f in result.findings]
+    finally:
+        srv.shutdown(); srv.server_close()

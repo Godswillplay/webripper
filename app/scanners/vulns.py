@@ -1911,6 +1911,7 @@ class VulnScanner(BaseScanner):
                 baseline_elapsed = time.monotonic() - _t0
             except Exception:
                 baseline_body = ""
+            ignored_styles = set()
             tok = secrets.token_hex(3)
             a = secrets.randbelow(700) + 300
             b = secrets.randbelow(700) + 300
@@ -1928,7 +1929,13 @@ class VulnScanner(BaseScanner):
                 if status == 0:
                     continue
                 if body == baseline_body and payload not in body:
-                    return  # parameter ignored: no style will evaluate
+                    # Ignored for this syntax class only: a quoted-context
+                    # sink ignores unquoted styles yet evaluates later
+                    # ones. Bail only once every class is ignored.
+                    ignored_styles.add(style)
+                    if {"shell", "quoted", "windows", "eval"} <= ignored_styles:
+                        break  # output classes ignored; time may still fire
+                    continue
                 if cmdi_marker_present(body, payload, expected):
                     self._add_finding(Finding(
                         severity=Severity.CRITICAL,

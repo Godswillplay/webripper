@@ -195,19 +195,22 @@ def cmdi_payloads(original: str, tok: str, a: int, b: int):
     expected = f"wrcmd{tok}{a * b}"
     echo = f"echo wrcmd{tok}$(( {a} * {b} ))"
     marker = f"wrcmd{tok}win"
+    # One representative per syntax class first: an ignored parameter
+    # can then bail after 4 probes instead of burning every style,
+    # while a quoted-context sink still gets its class early.
     return [
         ("shell", f"{base}; {echo}", expected),
+        ("quoted", f"{base}'; {echo}; echo '", expected),
+        ("windows", f"{base} & echo {marker}", marker),
+        ("eval", f"'wrcmd{tok}'+str({a}*{b})", expected),
         ("shell", f"{base} && {echo}", expected),
         ("shell", f"{base} | {echo}", expected),
         ("shell", f"$({echo})", expected),
         ("shell", f"`{echo}`", expected),
         ("shell", f"{base}\n{echo}", expected),
-        ("quoted", f"{base}'; {echo}; echo '", expected),
         ("quoted", f'{base}"; {echo}; echo "', expected),
         ("quoted", f"'; {echo}; echo '", expected),
-        ("windows", f"{base} & echo {marker}", marker),
         ("windows", f"{base} && echo {marker}", marker),
-        ("eval", f"'wrcmd{tok}'+str({a}*{b})", expected),
         ("eval", f"'wrcmd{tok}'+({a}*{b})", expected),
     ]
 

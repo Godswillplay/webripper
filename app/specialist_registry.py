@@ -297,7 +297,7 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                    "--live-api-security-target"),
         settings_fields=("scan_api_security", "api_security_paths",
                          "live_api_security_targets"),
-        report_field="api_security", scanner_names=("api_security",),
+        report_field="api_security", scanner_names=("api_security", "cold_proof", "spa_catalog"),
         aliases=("api-security", "api-schema", "openapi"),
         universal_keys=("api_security",),
     ),

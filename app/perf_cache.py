@@ -36,7 +36,7 @@ from urllib.parse import parse_qsl, urlparse
 # excludes the seeded path; a changed surface fingerprint re-runs them.
 SURFACE_SCANNERS = frozenset({
     "secrets", "javascript", "client_discovery", "emails", "forms",
-    "subdomains", "endpoints", "scenarios", "cold_proof",
+    "subdomains", "endpoints", "scenarios", "cold_proof", "spa_catalog",
 })
 
 # Origin-level active/discovery scanners: the seeded path can matter
@@ -248,7 +248,8 @@ class SeededPerfCache:
             # Fingerprint only what the scanner actually consumes, so
             # scanner ordering cannot bust the memo between seeded URLs.
             if name in ("secrets", "javascript", "client_discovery",
-                        "emails", "subdomains"):
+                        "emails", "subdomains", "cold_proof",
+                        "spa_catalog"):
                 categories: Tuple[str, ...] = ()
             elif name == "endpoints":
                 categories = ("paths",)

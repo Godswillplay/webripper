@@ -11,7 +11,7 @@
  [>] AGENT-NATIVE AUTOMATED RECONNAISSANCE ENGINE // PURE-CLI CYBER DEFENSE PLATFORM // PYTHON 3.11+
 ========================================================================================================
  ┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │  CORE: Pure Python 3.11+       AUDIT: 36 Scanner Modules       INTELLIGENCE: 30,380 FTS5 Recs   │
+ │  CORE: Pure Python 3.11+       AUDIT: 37 Scanner Modules       INTELLIGENCE: 30,380 FTS5 Recs   │
  │  RUNTIME: Headless / Zero-GUI  CHAINS: 17 Attack Path Correlators PROTOCOL: MCP JSON-RPC 2.0 Stdio│
  └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -30,7 +30,7 @@
 
 **WebRipper Recon 5.0** is an agent-native web security reconnaissance and attack-surface auditing engine built in Python 3.11+, for use only on systems you own or are authorized to test. Default probes are designed to be non-destructive; state-changing checks are opt-in and gated (see §7). 
 
-Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 36-scanner-module vulnerability auditing, local bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
+Designed for DevSecOps engineers, security researchers, and autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**), WebRipper Recon consolidates asset discovery, stealth scraping, 37-scanner-module vulnerability auditing, local bug bounty scenario intelligence, and multi-stage attack chain correlation into a high-performance headless architecture.
 
 ### Key Capabilities
 * **Pure CLI & Agent-Native Architecture**: Completely headless with zero desktop GUI dependencies. Run interactively with the terminal wizard (`--wizard`) or non-interactively in CI/CD pipelines and AI agent tool loops.
@@ -85,7 +85,7 @@ flowchart TD
         Recorder --> Mirror[Mirrored Asset Filesystem]
     end
 
-    subgraph AUDIT [03. 36-Module Scanner Audit Matrix]
+    subgraph AUDIT [03. 37-Module Scanner Audit Matrix]
         Mirror --> StaticAudit[Static: Secrets, Endpoints, DOM XSS, Forms, Cookies, CVEs, Emails]
         Mirror --> InfraAudit[Perimeter: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
         Mirror --> ActiveAudit[Active: Injections, BOLA, GraphQL, LLM, MCP Target, GitHub Dorks, Screenshots]
@@ -109,9 +109,9 @@ flowchart TD
 
 ---
 
-## 3. The Scanner Matrix (36 scanners)
+## 3. The Scanner Matrix (37 scanners)
 
-`app/scanners/` contains 36 scanner modules plus the `discovery.py` helper and `base.py` (37 module files besides `__init__.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. The table below lists those scanner modules first, then the provided-data specialist modules that live directly under `app/` (`cloud.py`, `mobile.py`, `container_k8s.py`, `crypto_tls.py`, `network_ad.py`, `forensics.py`, `iot_ot.py`, `wireless.py`, `osint_defense.py`, `physical.py`, `privacy.py`, `web3.py`, `database.py`, `email_security.py`, `identity_sso.py`, `host_endpoint.py`, `cicd_pipeline.py`, `api_security_lane.py`, `saas_posture.py`, `iac.py`, `sast_whitebox.py`, `network_infra.py`, `detection_soc.py`, `binary_malware.py`, `backup_resilience.py`, `ai_llm_mcp.py`, `voip_uc.py`, `counterfactual.py` + `counterfactual_auto.py`, plus deepening modules `cloud_ciem.py` (cloud lane), `container_image.py` (container_k8s lane), `mobile_deep.py` (mobile lane), `database_graph.py` (database lane), `supply_reachability.py` (supply_chain lane) and `web3_sim.py` (web3 lane); the supply-chain specialist is `app/supply_chain.py`, dispatched via the `supply_chain.py` scanner row) — together the 29 specialist lanes registered in `app/specialist_registry.py` (`cloud`, `mobile`, `supply_chain`, `network_ad`, `container_k8s`, `crypto_tls`, `forensics`, `iot_ot`, `wireless`, `osint_defense`, `physical`, `privacy`, `web3`, `database`, `email_security`, `identity_sso`, `host_endpoint`, `cicd_pipeline`, `api_security`, `saas_posture`, `iac`, `sast_whitebox`, `network_infra`, `detection_soc`, `binary_malware`, `backup_resilience`, `ai_llm_mcp`, `voip_uc`, `counterfactual`). Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`, `--supply-chain`); external CLI tool orchestration runs on top unless `--no-tools`:
+`app/scanners/` contains 37 scanner modules plus the `discovery.py` helper and `base.py` (38 module files besides `__init__.py`); `discovery.py` is a shared discovery-metadata helper consumed by other scanners rather than a dispatched scanner, and the template and white-box lanes are dispatched alongside them. The table below lists those scanner modules first, then the provided-data specialist modules that live directly under `app/` (`cloud.py`, `mobile.py`, `container_k8s.py`, `crypto_tls.py`, `network_ad.py`, `forensics.py`, `iot_ot.py`, `wireless.py`, `osint_defense.py`, `physical.py`, `privacy.py`, `web3.py`, `database.py`, `email_security.py`, `identity_sso.py`, `host_endpoint.py`, `cicd_pipeline.py`, `api_security_lane.py`, `saas_posture.py`, `iac.py`, `sast_whitebox.py`, `network_infra.py`, `detection_soc.py`, `binary_malware.py`, `backup_resilience.py`, `ai_llm_mcp.py`, `voip_uc.py`, `counterfactual.py` + `counterfactual_auto.py`, plus deepening modules `cloud_ciem.py` (cloud lane), `container_image.py` (container_k8s lane), `mobile_deep.py` (mobile lane), `database_graph.py` (database lane), `supply_reachability.py` (supply_chain lane) and `web3_sim.py` (web3 lane); the supply-chain specialist is `app/supply_chain.py`, dispatched via the `supply_chain.py` scanner row) — together the 29 specialist lanes registered in `app/specialist_registry.py` (`cloud`, `mobile`, `supply_chain`, `network_ad`, `container_k8s`, `crypto_tls`, `forensics`, `iot_ot`, `wireless`, `osint_defense`, `physical`, `privacy`, `web3`, `database`, `email_security`, `identity_sso`, `host_endpoint`, `cicd_pipeline`, `api_security`, `saas_posture`, `iac`, `sast_whitebox`, `network_infra`, `detection_soc`, `binary_malware`, `backup_resilience`, `ai_llm_mcp`, `voip_uc`, `counterfactual`). Which scanners actually run depends on profile, `--scanners`, and the opt-in flags in §7 (e.g. `--bola`, `--graphql`, `--llm`, `--mcp-target`, `--business-logic`, `--auth-session`, `--supply-chain`); external CLI tool orchestration runs on top unless `--no-tools`:
 
 | | Module | Category | Capabilities & Detection Logic |
 | :--- | :--- | :--- | :--- |
@@ -142,6 +142,8 @@ flowchart TD
 | — | `llmapp.py` | AI Security | Prompt injection canary verification (`WR_CANARY_*`) on LLM/chat endpoints (`--llm`). |
 | — | `mcptarget.py` | Agent Sec | Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`). |
 | — | `cold_proof.py` | Cold Proof | Bounded unauthenticated GET-only proof conversion from discovered surface: robots.txt/security.txt chains to exposed file directories (listing + listed-file download + extension-allowlist NUL bypass), excessive-data exposure when `--api-security` is off, Prometheus metrics, stack-trace error disclosure (`--cold-proof`/`--no-cold-proof`; on by default, skipped in `quick`; hard 45-request cap, no auth headers sent). |
+| — | `spa_catalog.py` | SPA Catalog | Authenticated SPA catalog/menu enumeration: catalog JSON walk, content-page form/API extraction (`--no-spa-catalog`). |
+| `--no-spa-catalog` | — | Disable authenticated SPA catalog/menu enumeration |
 | — | `access.py` | Access Control | Forwarding-header trust and SSRF canary checks (`--access`/`--no-access`; on by default, skipped in `quick`). |
 | — | `business.py` | Business Logic | Coupon reuse, negative values, mass assignment (`--business-logic`; state-changing, opt-in only). |
 | — | `client_discovery.py` | Client-Side | Client-side JS/source-map discovery feeding the scan surface: Angular/React/Vue route tables incl. nested `children`, hash routes (`#/…`, `#!/…`), `routerLink` arrays, template-literal/concatenated routes and API calls normalized to `:param` (`--no-client-discovery` opts out). |
@@ -1051,7 +1053,7 @@ cannot silently go stale.
 | `backup_resilience` | D2 | 26 | 26 | 3 | Backup/DR posture (immutability, isolation, restore-test evidence); structured config checks, no restore execution. |
 | `ai_llm_mcp` | D2.5 | 27 | 27 | 3 | MCP tool/server config, RAG, prompt-injection and guardrail posture; live probing stays in the llm/mcp-target lanes. |
 | `voip_uc` | D2.5 | 34 | 34 | 3 | SIP/RTP/SRTP, registrar/proxy and SBC posture, PBX dialplan/toll-fraud, voicemail and phone provisioning, Teams/Zoom/Webex UC policy and emergency calling on provided data; never registers, calls or probes live SIP. |
-| `counterfactual` | D3 | 9 | 9 | 10 | Twin-calibrated counterfactual authorization experiments: universe auto-discovered from OpenAPI/captured surface and manufactured canaried (or operator spec), manufactured expected access matrix per operation kind (read/write/delete) over a disposable identity universe, exact decision-tree probe pricing with shared session calibration and measured request economy vs baselines, write/delete proofs verified by owner read-back with guaranteed rollback, patched-twin negative control gating proof tier; GT corpus still thin for D4. |
+| `counterfactual` | D3 | 11 | 11 | 12 | Twin-calibrated counterfactual authorization experiments: universe auto-discovered from OpenAPI/captured surface and manufactured canaried (or operator spec), manufactured expected access matrix per operation kind (read/write/delete) over a disposable identity universe, exact decision-tree probe pricing with shared session calibration and measured request economy vs baselines, write/delete proofs verified by owner read-back with guaranteed rollback, patched-twin negative control gating proof tier; GT corpus still thin for D4. |
 
 Benchmark mapping (`app/benchmark_mapping.py`): every catalogued check
 names the framework family its lane is audited against (CIS, OWASP,

@@ -75,7 +75,7 @@ def _default_lanes() -> List[SpecialistLane]:
             frozenset({"cors", "graphql"}),
             frozenset({"cors", "graphql", "endpoints", "templates",
                        "llmapp", "mcptarget", "ai_llm_mcp", "scenarios", "whitebox",
-                       "api_security"})),
+                       "api_security", "cold_proof", "spa_catalog"})),
         SpecialistLane(
             "injection", "Server-side injection and request forgery",
             frozenset({"sqli", "command-injection", "deserialization",

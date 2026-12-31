@@ -19,6 +19,9 @@ quantities/prices, or update a configured test account's profile.
    control (before) and a restore control (after, original value
    re-sent) both hold the baseline total; an unstable repeat control
    suppresses the finding, a failed restore downgrades to POSSIBLE.
+2c. Stateful cart differential (cart_stateful.py): authorized +
+   disposable session only; own item, controls, persistence read-back,
+   restore/delete, never checkout.
 3. Mass assignment: role/is_admin/verified fields sent to a profile
    update endpoint. Skipped without a configured test session.
    VERIFIED only when a follow-up read shows the value persisted.
@@ -488,7 +491,7 @@ class BusinessLogicScanner(BaseScanner):
         self._log(
             f"Business-logic checks: {len(checkout)} checkout, {len(profile)} profile candidates")
         try:
-            self._run_coro_sync(self._run(checkout, profile))
+            self._run_coro_sync(self._run(checkout, profile, candidates))
         except Exception as exc:
             self._log(f"Business-logic check error: {exc}")
         self._log(f"Business-logic scan complete: {len(self._findings)} findings")
@@ -515,13 +518,19 @@ class BusinessLogicScanner(BaseScanner):
         return any(h in path for h in _PROFILE_HINTS) and \
             not any(h in path for h in ("login", "logout", "register", "signup"))
 
-    async def _run(self, checkout: List[_Candidate], profile: List[_Candidate]) -> None:
+    async def _run(self, checkout: List[_Candidate], profile: List[_Candidate],
+                   candidates: Optional[List[_Candidate]] = None) -> None:
         timeout = aiohttp.ClientTimeout(
             total=float(getattr(self._settings, "timeout", 30) or 30))
         # Fresh session per check family so cart state does not contaminate.
         for cand in checkout:
             if cand.template:
                 continue  # stateful cart check owns templates
+            if urlparse(cand.url).path.rstrip("/").rsplit("/", 1)[-1] \
+                    .lower().replace("-", "").replace("_", "") \
+                    in ("basketitems", "cartitems"):
+                continue  # add-item collection: stateful check owns it;
+                # stateless probes would only pollute the own cart
             async with self._session(timeout) as session:
                 await self._check_coupon(session, cand)
             async with self._session(timeout) as session:
@@ -535,6 +544,7 @@ class BusinessLogicScanner(BaseScanner):
                 async with self._session(timeout) as session:
                     for cand in profile:
                         await self._check_mass_assignment(session, cand)
+        await self._check_stateful_cart(timeout, candidates or checkout)
 
     def _session(self, timeout: aiohttp.ClientTimeout) -> aiohttp.ClientSession:
         return aiohttp.ClientSession(
@@ -569,7 +579,7 @@ class BusinessLogicScanner(BaseScanner):
         if delay > 0:
             await asyncio.sleep(delay)
         verb = (method or cand.method or "GET").upper()
-        if verb not in ("GET", "POST", "PUT", "PATCH"):
+        if verb not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
             verb = "POST"
         ctype = content_type_override or cand.content_type
         url, kwargs = cand.url, {}
@@ -816,6 +826,68 @@ class BusinessLogicScanner(BaseScanner):
                 },
             ))
             return  # one tamper finding per endpoint is enough
+
+
+    # -- 2c. stateful cart differential -------------------------------------
+
+    def _cart_gate(self) -> Tuple[bool, str]:
+        """Authorized + disposable session only; an operator session
+        alone never runs stateful cart probes on a real account."""
+        s = self._settings
+        if not getattr(s, "authorized", False):
+            return False, "--authorized not set"
+        if not (getattr(s, "auto_auth_flow", False)
+                or getattr(s, "auth_test_disposable", False)):
+            return False, "no disposable account/session"
+        if not self._has_test_session():
+            return False, "no session token/cookie"
+        return True, "authorized+disposable"
+
+    async def _check_stateful_cart(self, timeout, candidates) -> None:
+        ok, reason = self._cart_gate()
+        if not ok:
+            self._log(f"Stateful cart check skipped: {reason}")
+            return
+        from .cart_stateful import _CART_ID_KEYS, _find_key, _parse, \
+            run_cart_differential
+
+        async with self._session(timeout) as session:
+            async def send(method, url, params):
+                cand = _Candidate(method, url, {}, "json")
+                return await self._send(session, cand, params, method=method,
+                                        preserve_query=True)
+
+            async def login():
+                """Re-login the disposable account to learn its cart id.
+                Credentials/response are used in memory only."""
+                s = self._settings
+                url = getattr(s, "auth_login_url", "") or \
+                    getattr(s, "auto_auth_login_url", "")
+                user = getattr(s, "auth_test_username", "") or \
+                    getattr(s, "auto_auth_a_username", "")
+                pw = getattr(s, "auth_test_password", "") or \
+                    getattr(s, "auto_auth_a_password", "")
+                if not (url and user and pw):
+                    return None
+                names = [str(n) for n in
+                         (getattr(s, "auto_auth_login_params", []) or [])]
+                params: Dict[str, Any] = {}
+                for name in names:
+                    low = name.lower()
+                    if "pass" in low:
+                        params[name] = pw
+                    elif "mail" in low or "user" in low or "login" in low:
+                        params[name] = user
+                if not params:
+                    params = {"email": user, "password": pw}
+                resp = await send("POST", url, params)
+                if resp and 200 <= resp[0] < 300:
+                    return _find_key(_parse(resp[1]), _CART_ID_KEYS)
+                return None
+
+            for finding in await run_cart_differential(
+                    send, candidates, login=login, log=self._log):
+                self._add_finding(finding)
 
     # -- 3. mass assignment -------------------------------------------------------
 

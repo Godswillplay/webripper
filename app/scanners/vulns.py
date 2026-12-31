@@ -1152,7 +1152,7 @@ class VulnScanner(BaseScanner):
         oracle: List[Dict] = []
         # Fair-share: ~4.5 req/target measured live; a flat 700
         # starved late page groups (group probes skipped).
-        budget = max(700, 5 * len(catalog) + 100)
+        budget = max(800, 6 * len(catalog) + 100)
         groups = self._page_groups(catalog)
         # Orphan catalog pages: every form fieldless (live XXE
         # lesson), so no catalog target carries the page and group
@@ -1269,6 +1269,8 @@ class VulnScanner(BaseScanner):
                             sess, group, proxy, page_body)
                         await self._assignment_hidden_menu_group(
                             sess, group, proxy, page_body)
+                        await self._assignment_upload_group(
+                            sess, group, proxy, page_body)
                     except (aiohttp.ClientError,
                             asyncio.TimeoutError):
                         pass
@@ -1357,7 +1359,7 @@ class VulnScanner(BaseScanner):
         # and the XSS/SQLi differentials would only burn budget.
         if not auth_fields and await self._assignment_gated_classes(
                 session, target, proxy, send, benign, b_body,
-                controls):
+                controls, page_body=page_body):
             target["_assign_proven"] = True
             return True
 
@@ -1518,7 +1520,7 @@ class VulnScanner(BaseScanner):
 
     async def _assignment_gated_classes(self, session, target, proxy,
                                         send, benign, b_body,
-                                        controls) -> bool:
+                                        controls, page_body="") -> bool:
         """SSRF / traversal / auth-bypass / privilege / deserialization
         / CSRF differentials, gated by generic form shape.
 
@@ -1527,9 +1529,14 @@ class VulnScanner(BaseScanner):
         stay silent; traversal requires emerged file signature.
         Returns True when a class was proven for this form.
         """
-        from ..assignment_proof import (is_file_param, is_url_param,
+        from ..assignment_proof import (build_java_serialized,
+                                       delay_seconds, is_file_param,
+                                       is_url_param, java_uid_candidates,
+                                       parse_java_serializable,
                                        privilege_fields,
                                        ssrf_loopback_payloads,
+                                       ssrf_page_urls,
+                                       ssrf_sibling_candidates,
                                        success_quote, success_state,
                                        tamper_serialized,
                                        traversal_payloads,
@@ -1720,6 +1727,78 @@ class VulnScanner(BaseScanner):
                               "Integrity Failures")
                     return True
 
+        # --- Deserialization: gadget class printed in the page.
+        # The form token is often empty and the page token a plain
+        # harmless String; the printed Serializable contract lets
+        # the scanner construct the object generically. Proof is a
+        # harmless sleep differential (action field) and/or oracle
+        # flip, with garbage + echo controls staying fast/silent.
+        # Printed UIDs go stale, so small UID variants are tried.
+        class_info = parse_java_serializable(page_body) \
+            if page_body else None
+        if class_info and not already("deserialization") and (
+                re.search(r"token|data|object|payload|serialized",
+                          param, re.IGNORECASE)
+                or "rO0AB" in (page_body or "")):
+            delay = delay_seconds(page_body)
+            _t0 = time.monotonic()
+            g_status, _h, g_body, _u = await send("wrgarbage123")
+            g_elapsed = time.monotonic() - _t0
+            if success_state(g_body) is not True and g_elapsed < 2:
+                for uid in java_uid_candidates(class_info.get("uid")):
+                    token = build_java_serialized(
+                        class_info, uid, f"sleep {delay}")
+                    _t0 = time.monotonic()
+                    status, _h, body, _u = await send(token)
+                    elapsed = time.monotonic() - _t0
+                    flip = success_state(body) is True
+                    if not flip and elapsed < delay - 1:
+                        continue
+                    echo = build_java_serialized(
+                        class_info, uid, "echo wrtest")
+                    _t0 = time.monotonic()
+                    e_status, _h, e_body, _u = await send(echo)
+                    e_elapsed = time.monotonic() - _t0
+                    if e_elapsed >= delay - 1 or \
+                            success_state(e_body) is True:
+                        continue
+                    if self._assign_dedupe(
+                            f"deserialization:{target['base_url']}"):
+                        return True
+                    self._emit_assignment(
+                        target,
+                        title=f"Deserialization: {param} @ {path}",
+                        severity=Severity.CRITICAL,
+                        vuln_type="Insecure Deserialization "
+                                  "(assignment gadget-construction "
+                                  "proof)",
+                        payload=(f"<serialized {class_info['class']} "
+                                 f"uid={uid} action=sleep {delay}>"),
+                        status=status, body=body,
+                        quote=success_quote(body),
+                        delta=(f"Garbage control {g_elapsed:.1f}s "
+                               f"silent; constructed gadget delayed "
+                               f"{elapsed:.1f}s"
+                               + (" and success=True" if flip else "")
+                               + f"; echo control {e_elapsed:.1f}s "
+                               "silent"),
+                        controls={**base_controls,
+                                  "garbage_status": g_status,
+                                  "garbage_elapsed_s":
+                                      round(g_elapsed, 2),
+                                  "echo_status": e_status,
+                                  "echo_elapsed_s":
+                                      round(e_elapsed, 2),
+                                  "gadget_elapsed_s":
+                                      round(elapsed, 2)},
+                        cwe="CWE-502",
+                        remediation="Never deserialize untrusted "
+                                    "input; use signed, typed data "
+                                    "formats instead.",
+                        owasp="A08:2021 Software and Data "
+                              "Integrity Failures")
+                    return True
+
         # --- SSRF: url-shaped parameter, loopback fetch on own port.
         if is_url_param(param):
             if already("ssrf"):
@@ -1758,6 +1837,59 @@ class VulnScanner(BaseScanner):
                                         "resolution.",
                             owasp="A10:2021 SSRF")
                         return True
+
+                # Whitelisted fetch forms reject loopback but fetch
+                # a sibling resource / page-named URL server-side.
+                siblings = ssrf_sibling_candidates(original, page_body)
+                page_urls = ssrf_page_urls(page_body,
+                                           target["base_url"])
+                if siblings or page_urls:
+                    nonexistent = (
+                        re.sub(r"[^/]+$", "wr-nonexistent123.png",
+                               siblings[0]) if siblings else
+                        "http://127.0.0.1:1/wr-nonexistent123")
+                    n_status, _h, n_body, _u = await send(nonexistent)
+                    if success_state(n_body) is not True:
+                        for payload in siblings + page_urls:
+                            status, _h, body, _u = await send(payload)
+                            if success_state(body) is not True:
+                                continue
+                            if self._assign_dedupe(
+                                    f"ssrf:{target['base_url']}"):
+                                return True
+                            kind = ("sibling-resource"
+                                    if payload in siblings
+                                    else "page-named-url")
+                            self._emit_assignment(
+                                target,
+                                title=f"SSRF: {param} @ {path}",
+                                severity=Severity.HIGH,
+                                vuln_type=f"SSRF (assignment {kind} "
+                                          "fetch proof)",
+                                payload=payload, status=status,
+                                body=body, quote=success_quote(body),
+                                delta=("Benign, closed-port and "
+                                       "nonexistent-resource controls "
+                                       "silent; server fetched "
+                                       f"attacker-chosen {payload} "
+                                       "success=True"),
+                                controls={**base_controls,
+                                          "closed_port_status":
+                                              c_status,
+                                          "closed_port_success":
+                                              success_state(c_body),
+                                          "nonexistent_status":
+                                              n_status,
+                                          "nonexistent_success":
+                                              success_state(n_body)},
+                                cwe="CWE-918",
+                                remediation="Allowlist fetch "
+                                            "destinations; reject "
+                                            "loopback/private "
+                                            "addresses after DNS "
+                                            "resolution.",
+                                owasp="A10:2021 SSRF")
+                            return True
 
         # --- CSRF: state-changing form, foreign Origin, no token.
         has_token = any(h in k.lower() for k in all_params
@@ -2021,6 +2153,157 @@ class VulnScanner(BaseScanner):
                             "on every administrative function; "
                             "hiding links is not access control.",
                 owasp="A01:2021 Broken Access Control")
+
+    async def _assignment_upload_group(self, session, group, proxy,
+                                       page_body) -> None:
+        """Upload path traversal / zip-slip on a catalog page.
+
+        File forms are invisible to per-target differentials (the
+        file field carries no fuzzable value), so multipart shapes
+        are probed here: traversal in a text field the server uses
+        as a path component, traversal in the uploaded filename,
+        and archive entries traversing on extraction. The file
+        part name is differential-tested (input name vs id, pages
+        rename via JS); benign upload must stay silent and a
+        traversal variant must flip the oracle.
+        """
+        from ..assignment_proof import (multipart_forms, success_quote,
+                                       success_state,
+                                       traversal_name_variants,
+                                       zip_bytes, zip_slip_entries)
+
+        if not group or not page_body:
+            return
+        page_url = group[0].get("page_url") or ""
+        png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010806"
+            "0000001f15c4890000000a49444154789c6360000000020001e2"
+            "21bc330000000049454e44ae426082")
+        for form in multipart_forms(page_body, page_url):
+            action = form["action"]
+            if f"upload-traversal:{action}" in getattr(
+                    self, "_assign_emitted", set()):
+                continue
+            file_field = next(f for f in form["fields"]
+                              if f["type"] == "file")
+            text_fields = [f for f in form["fields"]
+                           if f["type"] in ("text", "hidden")
+                           and f["name"] != file_field["name"]]
+            # Dual-send text fields under name and id: pages that
+            # rename the file part via JS may rename text parts
+            # too, and a missing optional field still answers with
+            # an oracle, so a benign differential cannot tell.
+            base_data = {}
+            for f in form["fields"]:
+                if f["type"] == "file":
+                    continue
+                base_data[f["name"]] = f["value"] or "wrtest"
+                if f.get("id") and f["id"] != f["name"]:
+                    base_data[f["id"]] = f["value"] or "wrtest"
+            canary = f"wrprobe{secrets.token_hex(3)}.png"
+
+            async def upload(part_name, data, filename, content,
+                             ctype="image/png"):
+                # Manual multipart: FormData URL-quotes slashes in
+                # filenames, which would hide filename traversal.
+                boundary = "wr" + secrets.token_hex(12)
+                chunks = []
+                for key, value in data.items():
+                    chunks.append(
+                        f"--{boundary}\r\nContent-Disposition: "
+                        f'form-data; name="{key}"\r\n\r\n'
+                        f"{value}\r\n".encode())
+                safe_name = filename.replace('"', "")
+                chunks.append(
+                    f"--{boundary}\r\nContent-Disposition: "
+                    f'form-data; name="{part_name}"; '
+                    f'filename="{safe_name}"\r\n'
+                    f"Content-Type: {ctype}\r\n\r\n".encode()
+                    + content + b"\r\n")
+                chunks.append(f"--{boundary}--\r\n".encode())
+                self._requests_sent = getattr(
+                    self, "_requests_sent", 0) + 1
+                async with session.post(
+                        action, data=b"".join(chunks),
+                        headers={"Content-Type":
+                                 "multipart/form-data; "
+                                 f"boundary={boundary}"},
+                        proxy=proxy, allow_redirects=True) as resp:
+                    return resp.status, await resp.text(
+                        errors="ignore")
+
+            # Part-name differential: id first when it differs
+            # (JS-renamed), fall back to the input name; the benign
+            # upload that answers with an oracle is the control.
+            part_names = []
+            for candidate in (file_field.get("id"),
+                              file_field["name"]):
+                if candidate and candidate not in part_names:
+                    part_names.append(candidate)
+            part_name = b_status = b_body = None
+            for candidate in part_names:
+                status, body = await upload(
+                    candidate, base_data, canary, png)
+                if success_state(body) is not None:
+                    part_name, b_status, b_body = candidate, status, body
+                    break
+            if part_name is None or success_state(b_body) is True:
+                continue
+            controls = {"benign_status": b_status,
+                        "benign_success": success_state(b_body),
+                        "file_part": part_name}
+            variants = []
+            for field in text_fields[:2]:
+                for value in traversal_name_variants(canary)[:4]:
+                    data = {**base_data, field["name"]: value}
+                    if field.get("id"):
+                        data[field["id"]] = value
+                    variants.append((
+                        f"{field['name']}={value}", data,
+                        canary, png, "image/png"))
+            for value in traversal_name_variants(canary)[:3]:
+                variants.append((
+                    f"filename={value}", base_data, value, png,
+                    "image/png"))
+            for entry in zip_slip_entries(page_body, canary):
+                variants.append((
+                    f"zip entry={entry}", base_data, "profile.zip",
+                    zip_bytes(entry, png), "application/zip"))
+            for label, data, filename, content, ctype in variants:
+                status, body = await upload(
+                    part_name, data, filename, content, ctype)
+                if success_state(body) is not True:
+                    continue
+                if self._assign_dedupe(
+                        f"upload-traversal:{action}"):
+                    break
+                is_zip = label.startswith("zip entry=")
+                self._emit_assignment(
+                    {"base_url": action, "param": file_field["name"],
+                     "method": "POST", "page_url": page_url,
+                     "all_params": base_data, "original": "",
+                     "content_type": "multipart"},
+                    title=(f"Zip Slip: {file_field['name']} @ "
+                           f"{urlparse(action).path}" if is_zip else
+                           f"Path Traversal: {file_field['name']} @ "
+                           f"{urlparse(action).path}"),
+                    severity=Severity.CRITICAL,
+                    vuln_type=("Zip Slip (assignment archive-entry "
+                               "traversal proof)" if is_zip else
+                               "Path Traversal (assignment upload "
+                               "proof)"),
+                    payload=label, status=status, body=body,
+                    quote=success_quote(body),
+                    delta=("Benign multipart upload silent; "
+                           f"traversal variant {label!r} "
+                           "success=True"),
+                    controls=controls, cwe="CWE-22",
+                    remediation="Resolve uploaded/extracted paths "
+                                "against an allowlisted base "
+                                "directory; reject traversal in "
+                                "names and archive entries.",
+                    owasp="A01:2021 Broken Access Control")
+                break
 
     async def _assignment_csrf_flag_group(self, session, group, proxy,
                                           page_body) -> None:

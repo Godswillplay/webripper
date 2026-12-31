@@ -111,6 +111,38 @@ def _totp_code(secret_b32: str, when: Optional[float] = None) -> str:
     return f"{code:06d}"
 
 
+_Z85_ALPHABET = ("0123456789abcdefghijklmnopqrstuvwxyz"
+                 "ABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#")
+
+
+def _z85_decode(text: str) -> bytes:
+    """ZeroMQ Z85 decode (5 chars -> 4 bytes)."""
+    if len(text) % 5:
+        raise ValueError("z85 length")
+    out = b""
+    for i in range(0, len(text), 5):
+        value = 0
+        for char in text[i:i + 5]:
+            value = value * 85 + _Z85_ALPHABET.index(char)
+        out += value.to_bytes(4, "big")
+    return out
+
+
+def _z85_encode(raw: bytes) -> str:
+    """ZeroMQ Z85 encode (4 bytes -> 5 chars)."""
+    if len(raw) % 4:
+        raise ValueError("z85 length")
+    out = ""
+    for i in range(0, len(raw), 4):
+        value = int.from_bytes(raw[i:i + 4], "big")
+        chunk = ""
+        for _ in range(5):
+            chunk = _Z85_ALPHABET[value % 85] + chunk
+            value //= 85
+        out += chunk
+    return out
+
+
 def _record_list(body: str) -> Optional[List[Any]]:
     """First JSON record list in a response body (data/items/root)."""
     try:
@@ -491,6 +523,17 @@ class AuthFlowScanner(BaseScanner):
             cookie = headers.get("set-cookie", "")
             if cookie and "=" in cookie:
                 return f"cookie:{cookie.split(';')[0]}", body
+        # Second-factor challenge: password accepted, full token
+        # withheld, tmpToken issued (often HTTP 401 with a nested
+        # tmpToken). Preserve that body for the 2FA proof instead of
+        # overwriting it with the form-login fallback below.
+        try:
+            parsed = json.loads(body or "{}")
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and _find_key_recursive(
+                parsed, {"tmptoken", "tmp_token", "temporarytoken"}):
+            return "", body
         # Form-encoded login: success is usually a redirect away from the
         # login page plus a session cookie (failure redirects back with
         # ?error or re-renders the form with 200).
@@ -2109,29 +2152,46 @@ class AuthFlowScanner(BaseScanner):
             self._log(f"2FA skipped: endpoints={sorted(eps)}")
             return
         password = ident_a["password"]
+        secret = setup_token = None
         if "status" in eps:
             _, _, body = await self._req(
                 session, "GET", eps["status"].url, headers=auth)
             if re.search(r'"(?:setup|enabled|twoFactor|mfa)"\s*:\s*true',
                          body or ""):
                 return  # already enabled: never touch existing 2FA
-        status, _, body = await self._req(
-            session, "POST", eps["setup"].url, headers=auth,
-            json_body={"password": password})
-        if status not in (200, 201):
-            self._log(f"2FA setup rejected: HTTP {status}")
-            return
-        try:
-            data = json.loads(body or "{}")
-        except ValueError:
-            return
-        secret = _find_key_recursive(
-            data, {"secret", "totpsecret", "otpsecret", "totp_secret"})
-        setup_token = _find_key_recursive(
-            data, {"setuptoken", "setup_token", "token"})
-        if not isinstance(secret, str) or not secret:
-            self._log("2FA setup returned no TOTP secret field")
-            return
+            # Status-first enrollment: some apps disclose the TOTP
+            # secret + a signed setupToken from the status endpoint
+            # itself and require password+setupToken+initialToken in
+            # a single setup call (a password-only setup POST is
+            # rejected). Harvest both here when present.
+            try:
+                data = json.loads(body or "{}")
+            except ValueError:
+                data = {}
+            if isinstance(data, dict):
+                secret = _find_key_recursive(
+                    data, {"secret", "totpsecret", "otpsecret",
+                           "totp_secret"})
+                setup_token = _find_key_recursive(
+                    data, {"setuptoken", "setup_token"})
+        if not (isinstance(secret, str) and secret):
+            status, _, body = await self._req(
+                session, "POST", eps["setup"].url, headers=auth,
+                json_body={"password": password})
+            if status not in (200, 201):
+                self._log(f"2FA setup rejected: HTTP {status}")
+                return
+            try:
+                data = json.loads(body or "{}")
+            except ValueError:
+                return
+            secret = _find_key_recursive(
+                data, {"secret", "totpsecret", "otpsecret", "totp_secret"})
+            setup_token = _find_key_recursive(
+                data, {"setuptoken", "setup_token", "token"})
+            if not isinstance(secret, str) or not secret:
+                self._log("2FA setup returned no TOTP secret field")
+                return
         try:
             code = _totp_code(secret)
         except Exception:
@@ -2172,32 +2232,89 @@ class AuthFlowScanner(BaseScanner):
                     bypass = "not_enforced"
             else:
                 bypass = "not_enforced"
-        elif tmp_token and "verify" in eps:
-            wrong = "000000" if _totp_code(secret) != "000000" else "111111"
-            for label, attempt in (("empty", ""), ("wrong", wrong)):
-                v_status, _, v_body = await self._req(
+        replay = False
+        rate_statuses: List[int] = []
+        rate_correct_status = 0
+        if tmp_token and "verify" in eps and not bypass:
+            async def verify(tmp, attempt):
+                return await self._req(
                     session, "POST", eps["verify"].url,
                     headers=self._anon_headers(),
-                    json_body={"tmpToken": tmp_token,
-                               "totpToken": attempt, "token": attempt,
-                               "code": attempt})
+                    json_body={"tmpToken": tmp, "totpToken": attempt,
+                               "token": attempt, "code": attempt})
+
+            def wrong_code():
+                return "000000" if _totp_code(secret) != "000000" \
+                    else "111111"
+
+            for label, attempt in (("empty", ""), ("wrong", wrong_code())):
+                v_status, _, v_body = await verify(tmp_token, attempt)
                 verify_statuses[label] = v_status
                 if v_status in (200, 201) and extract_token(v_body):
                     bypass = f"verify_accepts_{label}"
                     fresh_token = extract_token(v_body)
                     break
             if not bypass:
+                # Token-type confusion: a setup token or a full
+                # session token must not double as the tmpToken.
+                for label, tmp in (
+                        ("setup_token_as_tmp", setup_token),
+                        ("full_token_as_tmp", ident_a.get("token"))):
+                    if not isinstance(tmp, str) or not tmp \
+                            or tmp == tmp_token:
+                        continue
+                    v_status, _, v_body = await verify(
+                        tmp, _totp_code(secret))
+                    verify_statuses[label] = v_status
+                    if v_status in (200, 201) and extract_token(v_body):
+                        bypass = label
+                        fresh_token = extract_token(v_body)
+                        break
+            if not bypass:
                 # Positive control: correct code completes login.
-                v_status, _, v_body = await self._req(
-                    session, "POST", eps["verify"].url,
-                    headers=self._anon_headers(),
-                    json_body={"tmpToken": tmp_token,
-                               "totpToken": _totp_code(secret),
-                               "token": _totp_code(secret),
-                               "code": _totp_code(secret)})
+                code_now = _totp_code(secret)
+                v_status, _, v_body = await verify(tmp_token, code_now)
                 verify_statuses["correct"] = v_status
                 if extract_token(v_body):
                     fresh_token = extract_token(v_body)
+                    # Replay: the same tmpToken + code must be
+                    # single-use; a second full token is a replay.
+                    r_status, _, r_body = await verify(
+                        tmp_token, code_now)
+                    verify_statuses["replay"] = r_status
+                    replay = bool(r_status in (200, 201)
+                                  and extract_token(r_body))
+                    if replay:
+                        fresh_token = extract_token(r_body)
+                # Rate limit: bounded wrong-code burst on a fresh
+                # tmpToken (authorized, disposable account only).
+                # Stop at the first throttling response; if ten
+                # wrong codes draw no 429/lockout and the correct
+                # code still completes, verify is unthrottled.
+                _, login_body2 = await self._login_isolated(
+                    login, ident_a["username"], password,
+                    ident_a["email"])
+                tmp2 = ""
+                try:
+                    found = _find_key_recursive(
+                        json.loads(login_body2 or "{}"),
+                        {"tmptoken", "tmp_token", "temporarytoken"})
+                    tmp2 = found if isinstance(found, str) else ""
+                except ValueError:
+                    pass
+                if tmp2:
+                    for _ in range(10):
+                        v_status, _, _ = await verify(
+                            tmp2, wrong_code())
+                        rate_statuses.append(v_status)
+                        if v_status == 429:
+                            break
+                    if 429 not in rate_statuses:
+                        v_status, _, v_body = await verify(
+                            tmp2, _totp_code(secret))
+                        rate_correct_status = v_status
+                        if extract_token(v_body):
+                            fresh_token = extract_token(v_body)
         # Cleanup: disable 2FA on the disposable account.
         disable_status = 0
         if "disable" in eps:
@@ -2213,6 +2330,70 @@ class AuthFlowScanner(BaseScanner):
                                "token": _totp_code(secret)})
                 if disable_status in (200, 201, 204):
                     break
+        if replay:
+            self._proof_finding(
+                title=f"Two-factor verify replay (tmpToken + code "
+                      f"reusable): {eps['verify'].path}",
+                description=(
+                    "2FA was enrolled on a disposable account (secret "
+                    "in-memory only). The same tmpToken and TOTP code "
+                    "completed the second-factor step twice, issuing "
+                    "a full session token both times; neither the "
+                    "tmpToken nor the code is single-use, so a captured "
+                    "pair can be replayed inside its validity window. "
+                    f"2FA was disabled afterwards (HTTP "
+                    f"{disable_status})."),
+                evidence=(
+                    f"POST {eps['verify'].path} correct code -> "
+                    f"HTTP {verify_statuses.get('correct')}, token\n"
+                    f"POST {eps['verify'].path} same tmpToken+code "
+                    f"again -> HTTP {verify_statuses.get('replay')}, "
+                    "token"),
+                url=eps["verify"].url,
+                remediation="Invalidate the tmpToken after first use "
+                            "and reject reuse of a TOTP code within "
+                            "its window (track last accepted counter).",
+                cwe="CWE-308", check_id="two_factor_replay",
+                validator="two_factor_enrollment_differential",
+                request={"method": "POST", "url": eps["verify"].url,
+                         "identity": "disposable account, replayed "
+                                     "tmpToken+code (redacted)"},
+                response={"verify_statuses": verify_statuses,
+                          "disable_status": disable_status},
+                delta="same tmpToken+code issued two full tokens",
+                severity=Severity.HIGH)
+        if len(rate_statuses) >= 10 and 429 not in rate_statuses \
+                and rate_correct_status in (200, 201):
+            self._proof_finding(
+                title=f"Two-factor verify not rate-limited: "
+                      f"{eps['verify'].path}",
+                description=(
+                    "Ten consecutive wrong TOTP codes against a fresh "
+                    "tmpToken on a disposable account drew no 429 or "
+                    "lockout, and the correct code still completed "
+                    "login immediately afterwards. A 6-digit code "
+                    "space is brute-forceable online without "
+                    "throttling. 2FA was disabled afterwards (HTTP "
+                    f"{disable_status})."),
+                evidence=(
+                    f"POST {eps['verify'].path} wrong code x10 -> "
+                    f"{rate_statuses}\n"
+                    f"POST {eps['verify'].path} correct code -> "
+                    f"HTTP {rate_correct_status}"),
+                url=eps["verify"].url,
+                remediation="Rate-limit and lock out second-factor "
+                            "verify attempts per account/tmpToken "
+                            "(e.g. 5 failures), with alerting.",
+                cwe="CWE-308",
+                check_id="two_factor_rate_limit_absent",
+                validator="two_factor_enrollment_differential",
+                request={"method": "POST", "url": eps["verify"].url,
+                         "attempts": 10},
+                response={"wrong_statuses": rate_statuses,
+                          "correct_status": rate_correct_status,
+                          "disable_status": disable_status},
+                delta="10 wrong codes, no throttling, correct accepted",
+                confidence="LIKELY", severity=Severity.MEDIUM)
         if not bypass:
             return
         titles = {
@@ -2221,6 +2402,10 @@ class AuthFlowScanner(BaseScanner):
                 "Two-factor verify accepts an empty code",
             "verify_accepts_wrong":
                 "Two-factor verify accepts a wrong code",
+            "setup_token_as_tmp":
+                "Two-factor verify accepts a setup token as tmpToken",
+            "full_token_as_tmp":
+                "Two-factor verify accepts a full session token as tmpToken",
         }
         self._proof_finding(
             title=f"{titles[bypass]}: {eps['setup'].path}",
@@ -2268,15 +2453,164 @@ class AuthFlowScanner(BaseScanner):
                 session, login, username, password, email)
 
     # -- Coupon / business logic ----------------------------------------------
-    def _harvest_coupon_codes(self) -> List[str]:
+    def _coupon_finding_urls(self) -> List[str]:
+        """Same-origin exposed-file URLs from coupon findings."""
+        urls: List[str] = []
+        target = self._get_target_url() or ""
+        netloc = urlparse(target).netloc.lower()
+        if self._recon is not None:
+            for sr in getattr(self._recon, "scan_results", []) or []:
+                for f in getattr(sr, "findings", []) or []:
+                    blob = " ".join([
+                        str(getattr(f, "title", "") or ""),
+                        str(getattr(f, "url", "") or ""),
+                        str(getattr(f, "evidence", "") or "")])
+                    if "coupon" not in blob.lower():
+                        continue
+                    url = str(getattr(f, "url", "") or "")
+                    p = urlparse(url)
+                    if p.scheme in ("http", "https") \
+                            and p.netloc.lower() == netloc \
+                            and "{" not in url and "/:" not in url \
+                            and url not in urls:
+                        urls.append(url)
+        return urls[:3]
+
+    def _coupon_dir_urls(self) -> List[str]:
+        """Discovered file-directory URLs (ordering-realistic source).
+
+        auth_flow runs before cold_proof, so no exposed-file finding
+        exists in recon yet; discovery only carries directory
+        endpoints such as ``/ftp/`` and siblings under it (e.g.
+        ``/ftp/legal.md``). Derive the directory prefix from any
+        same-origin discovered URL containing a file-directory
+        segment. Never invents a path discovery did not surface.
+        """
+        urls: List[str] = []
+        target = self._get_target_url() or ""
+        netloc = urlparse(target).netloc.lower()
+        file_segs = {"ftp", "files", "file", "uploads", "upload",
+                     "downloads", "download"}
+        if self._recon is not None:
+            for sr in getattr(self._recon, "scan_results", []) or []:
+                for f in getattr(sr, "findings", []) or []:
+                    url = str(getattr(f, "url", "") or "")
+                    p = urlparse(url)
+                    if p.scheme not in ("http", "https") \
+                            or p.netloc.lower() != netloc \
+                            or "{" in url or "/:" in url:
+                        continue
+                    segs = [s for s in p.path.split("/") if s]
+                    for i, seg in enumerate(segs):
+                        if seg.lower() in file_segs:
+                            dir_url = (f"{p.scheme}://{p.netloc}/"
+                                       + "/".join(segs[:i + 1]) + "/")
+                            if dir_url not in urls:
+                                urls.append(dir_url)
+                            break
+        return urls[:3]
+
+    async def _harvest_coupon_dir(self, session, dir_url, add) -> None:
+        """Codes from coupon-named files in a discovered listing.
+
+        Bounded: one listing GET per directory, at most three
+        coupon/discount/promo/voucher-named files, and -- only when
+        a listed file is blocked directly -- the classic extension
+        allowlist bypass (NUL + an extension the listing itself
+        shows is served, single- then double-encoded), mirroring
+        cold_proof. Codes are read verbatim, never guessed.
+        """
+        status, _, body = await self._req(
+            session, "GET", dir_url, headers=self._anon_headers())
+        if status != 200 or not body:
+            return
+        dir_path = urlparse(dir_url).path.rstrip("/") + "/"
+        files: List[str] = []
+        exts: List[str] = []
+        for href in re.findall(r'href=["\']([^"\']+)["\']', body):
+            # serve-index emits origin-relative hrefs without the
+            # leading slash ("ftp/file.md"); plain relative hrefs
+            # resolve against the directory. Keep whichever lands
+            # directly inside the listed directory.
+            full = urljoin(dir_url, href)
+            alt = urljoin(dir_url, "/" + href.lstrip("/"))
+            for cand in (full, alt):
+                cp = urlparse(cand)
+                if cp.path.startswith(dir_path) and \
+                        "/" not in cp.path[len(dir_path):]:
+                    full = cand
+                    break
+            p = urlparse(full)
+            if p.netloc.lower() != urlparse(dir_url).netloc.lower() \
+                    or not p.path.startswith(dir_path):
+                continue
+            name = p.path[len(dir_path):]
+            if not name or "/" in name or name in ("..", "."):
+                continue
+            if "." in name:
+                exts.append("." + name.rsplit(".", 1)[-1].lower())
+            if re.search(r"coupon|discount|promo|voucher", name,
+                         re.IGNORECASE) and full not in files:
+                files.append(full)
+        allowed = [e for e in (".md", ".txt") if e in exts] or [".md"]
+        for file_url in files[:3]:
+            status, _, body = await self._req(
+                session, "GET", file_url, headers=self._anon_headers())
+            if not (status == 200 and body.strip()
+                    and "<html" not in body[:512].lower()):
+                if status not in (400, 401, 403, 404):
+                    continue
+                body = ""
+                for ext in allowed:
+                    for suffix in (quote("\x00" + ext, safe=""),
+                                   "%2500" + ext):
+                        b_status, _, b_body = await self._req(
+                            session, "GET", file_url + suffix,
+                            headers=self._anon_headers())
+                        if b_status == 200 and b_body.strip() and \
+                                "<html" not in b_body[:512].lower():
+                            body = b_body
+                            break
+                    if body:
+                        break
+            for line in body.splitlines()[:64]:
+                add(line)
+
+    async def _harvest_coupon_codes(self, session=None) -> List[str]:
         """Coupon-like codes already observed in recon findings.
 
         Codes are never guessed: only tokens present in exposed-file
         findings / captured evidence mentioning coupons are tried,
-        plus structured transforms (date/base64) of those tokens.
+        plus structured transforms (date/base64/Z85) of those tokens.
+        Finding evidence often carries only a truncated snippet, so
+        when a session is available the exposed file itself is
+        fetched (same-origin, already proven downloadable by recon)
+        and its lines are taken as codes verbatim -- punctuation
+        included, since encoded codes use it.
         """
         codes: List[str] = []
         seen = set()
+
+        def add(code: str) -> None:
+            code = (code or "").strip()
+            if 6 <= len(code) <= 64 and " " not in code \
+                    and code not in seen:
+                seen.add(code)
+                codes.append(code)
+
+        if session is not None:
+            for url in self._coupon_finding_urls():
+                status, _, body = await self._req(
+                    session, "GET", url, headers=self._anon_headers())
+                if status != 200 or not body or "<html" in body[:512].lower():
+                    continue
+                for line in body.splitlines()[:64]:
+                    add(line)
+            # Ordering: auth_flow runs before cold_proof, so the
+            # exposed coupon file may not be a finding yet; harvest
+            # from discovered file-directory listings instead.
+            for dir_url in self._coupon_dir_urls():
+                await self._harvest_coupon_dir(session, dir_url, add)
         texts: List[str] = []
         if self._recon is not None:
             for sr in getattr(self._recon, "scan_results", []) or []:
@@ -2298,30 +2632,66 @@ class AuthFlowScanner(BaseScanner):
                         "proof", "status", "body", "snippet", "response",
                         "verified", "exposed", "download", "file")):
                     continue
-                if token not in seen:
-                    seen.add(token)
-                    codes.append(token)
-        return codes[:20]
+                add(token)
+        return codes[:24]
 
     @staticmethod
     def _coupon_mutations(code: str) -> List[str]:
-        """Structured transforms of an observed code (future dates)."""
-        out: List[str] = []
-        future_year = str(datetime.now(timezone.utc).year + 3)
+        """Structured transforms of an observed code.
 
-        def date_mutate(text: str) -> Optional[str]:
+        Validity is often encoded in the code itself as a date
+        (YYYY, MMYY, or MMMYY month-name form), optionally wrapped
+        in base64 or Z85. Mutations move that date to the current
+        month (exact-month validity windows reject future dates)
+        and to future dates, and -- for ``MMMYY-DD`` shapes -- raise
+        the encoded discount. Derived only from the observed code;
+        nothing is guessed from scratch.
+        """
+        out: List[str] = []
+        now = datetime.now(timezone.utc)
+        future_year = str(now.year + 3)
+        months = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL",
+                  "AUG", "SEP", "OCT", "NOV", "DEC")
+        current_mmmYY = f"{months[now.month - 1]}{now.year % 100:02d}"
+
+        def date_mutations(text: str) -> List[str]:
+            results: List[str] = []
+            # MMMYY[-DD]: current month first, then discount raise.
+            m = re.search(
+                r"(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)"
+                r"(\d{2})(-\d{1,3})?", text)
+            if m and m.group(0)[:5] != current_mmmYY:
+                base = text[:m.start()] + current_mmmYY \
+                    + (m.group(3) or "") + text[m.end():]
+                results.append(base)
+                if m.group(3):
+                    results.append(text[:m.start()] + current_mmmYY
+                                   + "-99" + text[m.end():])
             mutated = re.sub(r"20\d{2}", future_year, text)
             if mutated != text:
-                return mutated
+                results.append(mutated)
             m = re.search(r"(?<!\d)(0[1-9]|1[0-2])(2[0-9])(?!\d)", text)
-            if m:  # MMYY -> December of a future year
-                return (text[:m.start()] + "12" + future_year[-2:]
-                        + text[m.end():])
-            return None
+            if m:  # MMYY -> current month, then December future year
+                results.append(text[:m.start()]
+                               + f"{now.month:02d}{now.year % 100:02d}"
+                               + text[m.end():])
+                results.append(text[:m.start()] + "12"
+                               + future_year[-2:] + text[m.end():])
+            return results
 
-        plain = date_mutate(code)
-        if plain:
-            out.append(plain)
+        out.extend(date_mutations(code))
+        # Z85-structured codes (5 chars -> 4 bytes): decode, mutate,
+        # re-encode. Only when the plaintext is printable and a date
+        # mutation actually applies.
+        if len(code) % 5 == 0 and all(c in _Z85_ALPHABET for c in code):
+            try:
+                decoded = _z85_decode(code).decode("utf-8")
+            except Exception:
+                decoded = ""
+            if decoded and decoded.isprintable():
+                for mutated in date_mutations(decoded):
+                    if len(mutated.encode()) % 4 == 0:
+                        out.append(_z85_encode(mutated.encode()))
         # Base64-structured codes: decode, mutate date, re-encode.
         padded = code + "=" * (-len(code) % 4)
         for decoder in (base64.b64decode, base64.urlsafe_b64decode):
@@ -2331,8 +2701,7 @@ class AuthFlowScanner(BaseScanner):
                 continue
             if not decoded.isprintable():
                 continue
-            mutated = date_mutate(decoded)
-            if mutated:
+            for mutated in date_mutations(decoded):
                 encoded = base64.b64encode(mutated.encode()).decode()
                 out.append(encoded)
                 out.append(encoded.rstrip("="))
@@ -2413,7 +2782,7 @@ class AuthFlowScanner(BaseScanner):
         if total_before is not None and total_after_random is not None \
                 and total_after_random < total_before - 0.01:
             return  # any code discounts: oracle unreliable for forgery
-        codes = self._harvest_coupon_codes()
+        codes = await self._harvest_coupon_codes(session)
         forged_code = None
         forged_status = 0
         expired_rejected = False
@@ -2549,11 +2918,19 @@ class AuthFlowScanner(BaseScanner):
         # Reuse across accounts.
         if ident_b and ident_b.get("cart_id") is not None:
             b_before = await basket_total(ident_b)
-            b_status, b_total, _ = await apply_code(ident_b, forged_code)
+            b_status, b_total, b_body = await apply_code(
+                ident_b, forged_code)
             b_after = await basket_total(ident_b)
-            if b_status in (200, 201) and b_before is not None and (
-                    (b_after is not None and b_after < b_before - 0.01)
-                    or (b_total is not None and b_total < b_before - 0.01)):
+            # Discount-field oracle counts too: many baskets carry
+            # no total field, but the apply response reports the
+            # discount percentage directly.
+            if b_status in (200, 201) and (
+                    discount_value(b_body) is not None
+                    or (b_before is not None and (
+                        (b_after is not None
+                         and b_after < b_before - 0.01)
+                        or (b_total is not None
+                            and b_total < b_before - 0.01)))):
                 self._proof_finding(
                     title=f"Coupon reuse across accounts: {coupon_ep.path}",
                     description=(

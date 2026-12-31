@@ -223,6 +223,17 @@ class CheckCatalog:
                 ("coupon_discount_tampering", "api_security",
                  "Coupon discount tampering (client-supplied amount)",
                  "HIGH", "CWE-472", "wave16-coupon-tamper"),
+                # Wave17 live-shape conversions: kid null/empty,
+                # 2FA tmpToken/TOTP replay, unthrottled 2FA verify.
+                ("jwt_kid_null", "identity_sso",
+                 "JWT kid null/empty (empty-key HMAC) accepted",
+                 "CRITICAL", "CWE-347", "wave17-jwt-kid-null"),
+                ("two_factor_replay", "identity_sso",
+                 "Two-factor verify replay (tmpToken + code reusable)",
+                 "HIGH", "CWE-308", "wave17-2fa-replay"),
+                ("two_factor_rate_limit_absent", "identity_sso",
+                 "Two-factor verify not rate-limited (wrong-code burst)",
+                 "MEDIUM", "CWE-308", "wave17-2fa-rate"),
             ):
                 self.register(CheckDefinition(
                     id=cid, lane=lane, title=title, severity=severity,

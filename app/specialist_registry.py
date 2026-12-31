@@ -199,7 +199,10 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         input_kind="badge/USB/BIOS/disk-encryption/endpoint export file or directory; "
                    "Wave 6 facility depth: CCTV/NVR, alarm panels, visitor "
                    "management, tailgating/door controls, elevator/HVAC/BMS, "
-                   "key management",
+                   "key management; Wave 17 D4: offline corpus discovery "
+                   "over facility snapshots + badge-event aggregates + "
+                   "snapshot differential (app.physical_diff, "
+                   "corpus-seeded, no site/controller crawl)",
         cli_flags=("--physical",),
         settings_fields=("physical_paths",),
         report_field="physical", scanner_names=("physical",),

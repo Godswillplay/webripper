@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Five lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Six lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -24,7 +24,11 @@ planted GT cases; and identity_sso (Wave 16) -- own offline
 corpus discovery over tenant snapshots + sign-in aggregates, own
 privileged-role/high-privilege-scope/weak-auth intel, snapshot
 differential proof, authorized live OIDC/JWKS/SAML metadata
-checks, and 104 planted GT cases.  Every other lane remains below 100 planted
+checks, and 104 planted GT cases; and physical (Wave 17) -- own
+offline corpus discovery over facility snapshots + badge-event
+aggregates, own weak-credential/zone-classification intel,
+snapshot differential proof, and 104 planted GT cases (no live
+controller/site checks).  Every other lane remains below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
 
@@ -103,12 +107,33 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "plus authorized live DNS/CT checks; defensive only, "
        "nothing generated for deception, discovery is "
        "corpus-seeded offline, not internet-wide."),
-    _d("physical", "D2.5", 54, 7, ("correlation",),
-       "Badge/USB/BIOS/disk-encryption plus facility systems "
-       "(CCTV/NVR, alarm, visitor management, tailgating, elevator/"
-       "HVAC/BMS, key management) with negation-aware key=value "
-       "parsing; provided data only, no "
-       "live controller or site checks."),
+    _d("physical", "D4", 104, 13,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (facility snapshots + "
+       "badge-event aggregates -> site/zone/door/controller graph: "
+       "weak-credential and badge-only restricted doors, "
+       "uncontrolled public-to-restricted paths, controllers in "
+       "public zones or ownerless/unknown, controller credentials "
+       "shared across sites or critical/non-critical, dormant/"
+       "terminated/visitor/clearance-mismatched badges, single-"
+       "controller blast radius, restricted doors without camera "
+       "coverage or with alarms disabled, fail-open restricted "
+       "doors, uncontrolled master keys, wildcard access levels, "
+       "unknown-badge and impossible-travel badge events) with "
+       "weak-credential/zone-classification intel, snapshot "
+       "differential proof (restricted-grant/visitor/terminated-"
+       "badge/door-auth/credential/anti-passback/alarm/schedule/"
+       "fail-mode/camera/master-key/visitor/alarm/CCTV/elevator "
+       "regressions, new shared controller credentials and shadow "
+       "badge events), badge/USB/BIOS/disk-encryption plus facility "
+       "systems (CCTV/NVR, alarm, visitor management, tailgating, "
+       "elevator/HVAC/BMS, key management); discovery is "
+       "corpus-seeded offline, not a site/controller crawl, "
+       "badge-event aggregates are provided data (never VERIFIED), "
+       "doors/badges/controllers absent from supplied snapshots "
+       "are invisible, and there are no live controller or site "
+       "checks."),
     _d("privacy", "D2.5", 22, 3, ("differential",),
        "Checksum-validated PII, tracker/consent differential analysis "
        "and retention checks; no live consent-flow crawling."),

@@ -386,11 +386,23 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(
                 {"secret": _TOTP_SECRET, "setupToken": "setup-1"}))
         if path == "/rest/2fa/verify":
-            email = st.tmp_tokens.get(str(data.get("tmpToken") or ""))
+            tmp = str(data.get("tmpToken") or "")
+            email = st.tmp_tokens.get(tmp)
             if not email:
                 return self._send(401, '{"error":"bad tmp token"}')
+            # Hardened twin: tmpToken single-use + verify lockout.
+            used = getattr(st, "tmp_used", None)
+            if used is None:
+                used = st.tmp_used = {}
+            rec = used.setdefault(tmp, {"used": False, "wrong": 0})
+            if self.hardened and (rec["used"] or rec["wrong"] >= 5):
+                return self._send(429, '{"error":"locked out"}')
             if str(data.get("totpToken") or "") != _totp(_TOTP_SECRET):
+                rec["wrong"] += 1
+                if self.hardened and rec["wrong"] >= 5:
+                    return self._send(429, '{"error":"locked out"}')
                 return self._send(401, '{"error":"bad totp"}')
+            rec["used"] = True
             user = st.users[email]
             token = _jwt({"data": {"id": user["id"], "email": email,
                                    "role": user["role"]},

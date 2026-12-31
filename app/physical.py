@@ -6,7 +6,11 @@ device policy exports (GPO/registry text, udev, USBGuard), BIOS/UEFI
 setup exports, disk-encryption status text (BitLocker/LUKS/FileVault),
 endpoint physical-security policy, and (Wave 6) facility exports:
 CCTV/NVR, alarm panels, visitor management, tailgating/door controls,
-elevator/HVAC/BMS interfaces and physical key management.  Nothing is probed: no device
+elevator/HVAC/BMS interfaces and physical key management, plus
+(Wave 17) offline corpus discovery over facility snapshots +
+badge-event aggregates and snapshot differential proof
+(``app.physical_diff``, corpus-seeded, no site/controller crawl).
+Nothing is probed: no device
 is contacted, no reader/controller/endpoint is interacted with, and
 no credential is tried.  Findings are tiered ``observed`` -- they are
 observations from provided data and are never dressed up as VERIFIED
@@ -49,7 +53,8 @@ TIER = "observed"
 CATEGORY = "physical"
 
 AREAS = ("access-control", "usb", "bios-uefi", "disk-encryption", "endpoint",
-         "cctv", "alarm", "visitor", "tailgating", "bms", "key-management")
+         "cctv", "alarm", "visitor", "tailgating", "bms", "key-management",
+         "discovery", "differential")
 
 _REMEDIATION = {
     "access-control": "Move readers to OSDP Secure Channel with modern "
@@ -1427,12 +1432,16 @@ class PhysicalResult:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "summary": self.summary,
             "sources": list(self.sources),
             "errors": list(self.errors),
+            "discovery": self.discovery,
+            "differential": self.differential,
             "findings": [
                 {"severity": f.severity.value, "category": f.category,
                  "title": f.title, "description": f.description,
@@ -1453,7 +1462,9 @@ class PhysicalResult:
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
-                      "errors": list(self.errors)})
+                      "errors": list(self.errors),
+                      "discovery": self.discovery,
+                      "differential": self.differential})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
@@ -1476,7 +1487,11 @@ _AREA_MARKERS = {
 
 
 def _finalize(findings: List[Finding], lines: List[Line],
-              sources: List[str], errors: List[str]) -> PhysicalResult:
+              sources: List[str], errors: List[str],
+              extra_areas: Any = (),
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None
+              ) -> PhysicalResult:
     unique = _dedupe(findings)
     unique.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9),
                                str(f.metadata.get("area")),
@@ -1491,13 +1506,17 @@ def _finalize(findings: List[Finding], lines: List[Line],
                                 for f in unique)),
         "by_area": dict(Counter(str(f.metadata.get("area"))
                                 for f in unique)),
-        "areas_present": [a for a, pat in _AREA_MARKERS.items()
-                          if _search(pat, doc)],
+        "areas_present": [a for a in AREAS
+                          if a in extra_areas or
+                          (a in _AREA_MARKERS and
+                           _search(_AREA_MARKERS[a], doc))],
         "sources": list(sources),
         "tier": TIER,
     }
     return PhysicalResult(findings=unique, summary=summary,
-                          errors=errors, sources=sources)
+                          errors=errors, sources=sources,
+                          discovery=discovery or {},
+                          differential=differential or {})
 
 
 def _analyze_lines(lines: List[Line], sources: List[str],
@@ -1509,6 +1528,28 @@ def _analyze_lines(lines: List[Line], sources: List[str],
     return _finalize(findings, lines, sources, errors)
 
 
+_CORPUS_KEYS = ("facility_corpus", "facility_snapshots", "sites",
+                "site_corpus", "corpus")
+_EVENT_KEYS = ("badge_events", "access_events",
+               "badge_event_aggregates", "access_logs")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+
+
+def discover_physical_corpus(corpus, *, events=()):
+    """Corpus discovery over facility snapshots + badge events
+    (app.physical_diff, corpus-seeded offline, nothing probed)."""
+    from .physical_diff import discover_physical_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_physical_differential(baseline, current):
+    """Snapshot differential between two facility corpora
+    (app.physical_diff)."""
+    from .physical_diff import analyze_physical_differential as _diff
+    return _diff(baseline, current)
+
+
 def analyze_physical(data: Any) -> PhysicalResult:
     """Analyse a provided bundle.
 
@@ -1517,10 +1558,74 @@ def analyze_physical(data: Any) -> PhysicalResult:
     ``path.key = value`` lines; multiline string values are treated
     as export text).  Section keys such as ``access_control``,
     ``usb``, ``bios``, ``disk_encryption`` and ``endpoint`` are
-    recognised but not required -- detectors key off content.
+    recognised but not required -- detectors key off content.  A dict
+    may also carry ``facility_corpus``/``sites`` (facility snapshots)
+    plus ``badge_events`` aggregates for Wave 17 corpus discovery,
+    and ``baseline_snapshot`` + ``current_snapshot`` for the snapshot
+    differential; those keys are analysed by app.physical_diff and
+    excluded from the line-level export analysis.
     """
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    extra_areas = set()
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = parsed
+    if isinstance(data, dict) and any(
+            k in data for k in _CORPUS_KEYS + _EVENT_KEYS
+            + _BASELINE_KEYS + _CURRENT_KEYS):
+        bundle = dict(data)
+        corpus = None
+        for key in _CORPUS_KEYS:
+            if bundle.get(key):
+                corpus = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        events = []
+        for key in _EVENT_KEYS:
+            if bundle.get(key):
+                events = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        baseline = current = None
+        for key in _BASELINE_KEYS:
+            if bundle.get(key) is not None:
+                baseline = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        for key in _CURRENT_KEYS:
+            if bundle.get(key) is not None:
+                current = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        if corpus is not None or events:
+            extra_areas.add("discovery")
+            found, discovery = discover_physical_corpus(
+                corpus if corpus is not None else [],
+                events=events if isinstance(events, list)
+                else [events])
+            extra_findings.extend(found)
+        if baseline is not None and current is not None:
+            extra_areas.add("differential")
+            found, differential = analyze_physical_differential(
+                baseline, current)
+            extra_findings.extend(found)
+        data = bundle
     lines, errors = _to_lines(data, "provided")
-    return _analyze_lines(lines, ["provided"], errors)
+    _reset_kind_counts()
+    findings = (_access_control_lines(lines) + _usb_lines(lines) +
+                _bios_lines(lines) + _disk_lines(lines) +
+                _endpoint_lines(lines) + _facility_lines(lines) +
+                extra_findings)
+    return _finalize(findings, lines, ["provided"], errors,
+                     extra_areas=extra_areas, discovery=discovery,
+                     differential=differential)
 
 
 def analyze_physical_paths(paths: Sequence[str]) -> PhysicalResult:
@@ -1551,6 +1656,10 @@ def analyze_physical_paths(paths: Sequence[str]) -> PhysicalResult:
             errors.append(f"{path}: not found")
     lines: List[Line] = []
     sources: List[str] = []
+    extra_findings: List[Finding] = []
+    extra_areas = set()
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
     for path in files[:MAX_FILES]:
         name = os.path.basename(path)
         try:
@@ -1563,12 +1672,39 @@ def analyze_physical_paths(paths: Sequence[str]) -> PhysicalResult:
             errors.append(f"{name}: {exc.strerror or exc}")
             continue
         sources.append(name)
+        parsed = None
+        if text.lstrip()[:1] == "{":
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _EVENT_KEYS
+                + _BASELINE_KEYS + _CURRENT_KEYS):
+            bundle_result = analyze_physical(parsed)
+            extra_findings.extend(bundle_result.findings)
+            extra_areas.update(
+                bundle_result.summary.get("areas_present", []))
+            discovery = bundle_result.discovery or discovery
+            differential = bundle_result.differential or differential
+            continue
         file_lines, _ = _to_lines(text, name)
         lines.extend(file_lines)
         if len(lines) > MAX_LINES:
             lines = lines[:MAX_LINES]
             break
-    result = _analyze_lines(lines, sources, errors)
+    if extra_findings or extra_areas:
+        _reset_kind_counts()
+        findings = (_access_control_lines(lines) + _usb_lines(lines) +
+                    _bios_lines(lines) + _disk_lines(lines) +
+                    _endpoint_lines(lines) + _facility_lines(lines) +
+                    extra_findings)
+        result = _finalize(findings, lines, sources, errors,
+                           extra_areas=extra_areas,
+                           discovery=discovery,
+                           differential=differential)
+    else:
+        result = _analyze_lines(lines, sources, errors)
     result.summary["files"] = len(files[:MAX_FILES])
     return result
 

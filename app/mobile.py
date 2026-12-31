@@ -200,14 +200,14 @@ _MOBILE_CODE_INDICATORS: List[Tuple[str, re.Pattern[str], Severity, str, str]] =
     ),
     (
         "webview-universal-access",
-        re.compile(r"\bsetAllowUniversalAccessFromFileURLs\b"),
+        re.compile(r"\bsetAllowUniversalAccessFromFileURLs(?:\s*\(\s*true\s*\)|\s*$)"),
         Severity.HIGH,
         "WebView universal file URL access API referenced",
         "CWE-749",
     ),
     (
         "webview-file-access",
-        re.compile(r"\bsetAllowFileAccessFromFileURLs\b"),
+        re.compile(r"\bsetAllowFileAccessFromFileURLs(?:\s*\(\s*true\s*\)|\s*$)"),
         Severity.MEDIUM,
         "WebView file URL cross-origin access API referenced",
         "CWE-749",

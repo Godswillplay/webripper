@@ -41,7 +41,9 @@ from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 
 from .base import BaseScanner, read_body_capped
-from .discovery import input_params, is_destructive_path, iter_discovered
+from .discovery import (input_params, is_destructive_path,
+                        is_templated_cart_path, iter_discovered,
+                        template_params)
 from ..models import Finding, ScanResult, Severity
 
 _MAX_ENDPOINTS = 15
@@ -118,6 +120,8 @@ class _Candidate:
     content_type: str = "form"  # form | json | query
     allowed_methods: List[str] = field(default_factory=list)
     source: str = ""
+    template: str = ""  # original templated URL; url stays templated
+    # until the stateful cart check substitutes the own cart/item id
 
 
 def _extract_total(body: str) -> Optional[float]:
@@ -320,7 +324,15 @@ class BusinessLogicScanner(BaseScanner):
             if not isinstance(url, str):
                 return
             u = url.strip().split("#")[0]
-            if not u or "${" in u or "{" in u:
+            if not u or "${" in u:
+                return
+            # Keep templated cart/basket endpoints for the stateful
+            # cart differential; every other templated URL is dropped
+            # (no guessed ids). Non-stateful checks skip templates.
+            templated = bool(template_params(u))
+            if templated and not is_templated_cart_path(u):
+                return
+            if "{" in u and not templated:
                 return
             if u.startswith("/") and target:
                 u = urljoin(target, u)
@@ -338,7 +350,8 @@ class BusinessLogicScanner(BaseScanner):
                 return
             seen.add(key)
             out.append(_Candidate(method.upper(), u, dict(params), ctype,
-                                  list(allowed_methods or []), source))
+                                  list(allowed_methods or []), source,
+                                  template=u if templated else ""))
 
         for req in getattr(self._report, "captured_requests", None) or []:
             if isinstance(req, dict):
@@ -391,7 +404,8 @@ class BusinessLogicScanner(BaseScanner):
         # Discovery metadata (endpoints + paths findings): forms, observed /
         # inferred input params, allowed_methods. Response JSON keys are
         # NOT inputs and are never used as candidate fields.
-        for entry in iter_discovered(self._recon, target or ""):
+        for entry in iter_discovered(self._recon, target or "",
+                                     include_templated_cart=True):
             url = entry["url"]
             allowed = entry["allowed_methods"]
             for form in entry["forms"]:
@@ -506,6 +520,8 @@ class BusinessLogicScanner(BaseScanner):
             total=float(getattr(self._settings, "timeout", 30) or 30))
         # Fresh session per check family so cart state does not contaminate.
         for cand in checkout:
+            if cand.template:
+                continue  # stateful cart check owns templates
             async with self._session(timeout) as session:
                 await self._check_coupon(session, cand)
             async with self._session(timeout) as session:

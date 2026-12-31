@@ -163,7 +163,16 @@ _IMDS_SIGNATURES = (
 # covers filters that block absolute/scheme-relative forms but
 # pass backslash-authority (browsers read "\\" as "/"),
 # leading-space absolute URLs, and "@host" against servers that
-# prefix their origin (userinfo flips the host).
+# prefix their origin (userinfo flips the host). Slash-strip
+# compensation: "///host" survives a server that strips one
+# leading slash before reflecting, and "/@host" survives
+# require-slash-then-strip-then-origin-prefix. Tab between
+# slashes and a leading C0 control pass "//" blocklists because
+# WHATWG parsing removes tab and strips leading C0. Scheme-colon
+# forms leave the origin only cross-scheme, so both schemes are
+# sent and proof is base-scheme aware. An origin + "/" prefix
+# is never bypassed by this family: the slash terminates the
+# authority and the rest is path, so it stays silent.
 _REDIRECT_PAYLOADS = [
     "https://evil.com",
     "//evil.com",
@@ -171,7 +180,12 @@ _REDIRECT_PAYLOADS = [
     "\\/evil.com",
     " https://evil.com",
     "@evil.com",
+    "///evil.com",
+    "/@evil.com",
+    "/\t/evil.com",
+    "\x01//evil.com",
     "https:evil.com",
+    "http:evil.com",
 ]
 
 
@@ -2704,7 +2718,10 @@ class VulnScanner(BaseScanner):
                         location = resp_headers.get("location", "")
                         from ..validation.redirect import (
                             browser_redirect_host)
-                        loc_host = browser_redirect_host(location)
+                        loc_host = browser_redirect_host(
+                            location,
+                            base_scheme=urlparse(
+                                target["base_url"]).scheme)
                         if loc_host and (loc_host == "evil.com" or loc_host.endswith(".evil.com")):
                             self._add_finding(Finding(
                                 severity=Severity.MEDIUM,

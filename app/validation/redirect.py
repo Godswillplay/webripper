@@ -27,18 +27,29 @@ _EXTERNAL_HOST = "attacker.example.com"
 _SCHEME_RELATIVE = "//attacker.example.com/defense-proof"
 
 
-def browser_redirect_host(location: str) -> str:
+def browser_redirect_host(location: str, base_scheme: str = "") -> str:
     """Host a browser navigates to for a Location value, or "".
 
     WHATWG URL parsing, the parts filters get wrong: leading
-    C0-control/space is stripped, ASCII tab/LF/CR are removed,
-    and backslash counts as slash for special schemes, so
-    ``/\\evil.com``, ``\\/evil.com`` and `` https://evil.com``
-    all leave the origin while naive prefix checks pass them.
-    An origin-prefixing server (``http://host`` + input) flips
-    host on ``@evil.com`` input via userinfo. Relative
+    C0-control/space is stripped, ASCII tab/LF/CR are removed
+    anywhere, backslash counts as slash for special schemes,
+    and extra slashes before the authority are skipped, so
+    ``/\\evil.com``, ``\\/evil.com``, ``///evil.com``,
+    ``/<TAB>/evil.com`` and `` https://evil.com`` all leave the
+    origin while naive prefix checks pass them. An
+    origin-prefixing server (``http://host`` + input) flips
+    host on ``@evil.com`` input via userinfo, but
+    ``http://host/`` + input never does: the slash terminates
+    the authority, whatever follows is path. Relative
     references (``@evil.com``, ``/@evil.com``, ``/x?url=...``)
     have no host and return "".
+
+    Scheme-colon form (``https:evil.com``, ``https:/evil.com``)
+    is cross-origin only when the scheme differs from the
+    page's: same-scheme it is a relative path. Pass
+    ``base_scheme`` (the request URL's scheme) for proof;
+    without it the form is reported as a host, matching the
+    cross-scheme reading.
     """
     if not location:
         return ""
@@ -49,21 +60,35 @@ def browser_redirect_host(location: str) -> str:
     value = value.replace("\t", "").replace("\r", "").replace("\n", "")
     value = value.replace("\\", "/")
     authority = ""
-    scheme_match = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://", value)
+    scheme_match = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):", value)
     if scheme_match:
-        if scheme_match.group(1).lower() not in ("http", "https",
-                                                 "ws", "wss", "ftp"):
+        scheme = scheme_match.group(1).lower()
+        if scheme not in ("http", "https", "ws", "wss", "ftp"):
             return ""
-        authority = value[scheme_match.end():]
+        rest = value[scheme_match.end():]
+        if rest.startswith("//"):
+            # Extra slashes are skipped: https:///evil.com and
+            # https:////evil.com both navigate to evil.com.
+            authority = rest[2:].lstrip("/")
+        elif base_scheme and base_scheme.lower() == scheme:
+            # Same-scheme "https:evil.com" / "https:/evil.com"
+            # resolve as a relative path on the current origin.
+            return ""
+        else:
+            authority = rest.lstrip("/") if rest.startswith("/") \
+                else rest
     elif value.startswith("//"):
-        authority = value[2:]
+        authority = value[2:].lstrip("/")
     else:
         return ""
     authority = re.split(r"[/?#]", authority, maxsplit=1)[0]
     if "@" in authority:
         authority = authority.rsplit("@", 1)[1]
     host = authority.split(":", 1)[0].strip().lower()
-    return host.rstrip(".")
+    host = urllib.parse.unquote(host).rstrip(".")
+    if not host or " " in host:
+        return ""
+    return host
 
 
 class OpenRedirectValidator(BaseValidator):
@@ -156,16 +181,31 @@ class OpenRedirectValidator(BaseValidator):
 
         param_orig = params.get(param, [""])[0]
         if param_orig and param_orig not in test_payloads and (
-                browser_redirect_host(param_orig)
+                browser_redirect_host(param_orig,
+                                      base_scheme=parsed.scheme)
                 or param_orig.startswith(("/", "\\", "@", " "))):
             test_payloads.append(param_orig)
 
+        # Bypass family: absolute, scheme-relative, backslash
+        # authority, leading-space absolute, "@host" against
+        # origin-prefixing servers, "///host" compensating a
+        # server that strips one leading slash before reflecting,
+        # "/@host" against require-slash-then-strip-then-prefix,
+        # tab-between-slashes and leading-C0 against blocklists
+        # (WHATWG removes tab / strips C0), and scheme-colon
+        # forms (cross-scheme only; proof is base-scheme aware).
         for default_p in (
                 _EXTERNAL_TARGET, _SCHEME_RELATIVE,
                 f"/\\{_EXTERNAL_HOST}/defense-proof",
                 f"\\/{_EXTERNAL_HOST}/defense-proof",
                 f" {_EXTERNAL_TARGET}",
-                f"@{_EXTERNAL_HOST}"):
+                f"@{_EXTERNAL_HOST}",
+                f"///{_EXTERNAL_HOST}/defense-proof",
+                f"/@{_EXTERNAL_HOST}",
+                f"/\t/{_EXTERNAL_HOST}/defense-proof",
+                f"\x01//{_EXTERNAL_HOST}/defense-proof",
+                f"https:{_EXTERNAL_HOST}",
+                f"http:{_EXTERNAL_HOST}"):
             if default_p not in test_payloads:
                 test_payloads.append(default_p)
 
@@ -181,8 +221,10 @@ class OpenRedirectValidator(BaseValidator):
             # Verification: HTTP 3xx and the browser-interpreted
             # Location host is the external target host.
             if probe.status in (301, 302, 303, 307, 308) and probe_loc:
-                loc_host = browser_redirect_host(probe_loc)
-                expected_host = browser_redirect_host(payload)
+                loc_host = browser_redirect_host(
+                    probe_loc, base_scheme=parsed.scheme)
+                expected_host = browser_redirect_host(
+                    payload, base_scheme=parsed.scheme)
                 if not expected_host:
                     m = re.search(
                         r"@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})", payload)

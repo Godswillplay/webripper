@@ -989,7 +989,9 @@ class VulnScanner(BaseScanner):
             # differentials; only param-gated families remain, still
             # primed per page group.
             for group in self._page_groups(oracle_targets):
-                gated = [t for t in group if not t.get("path_template")]
+                gated = [t for t in group
+                         if not t.get("path_template")
+                         and not t.get("_assign_proven")]
                 if not gated:
                     continue
                 await self._prime_page(session, group[0], proxy)
@@ -1069,7 +1071,8 @@ class VulnScanner(BaseScanner):
 
     def _emit_assignment(self, target, *, title, severity, vuln_type,
                          payload, status, body, quote, delta, controls,
-                         cwe, remediation):
+                         cwe, remediation,
+                         owasp="A03:2021 Injection"):
         from ..assignment_proof import build_proof
 
         proof = build_proof(
@@ -1103,7 +1106,7 @@ class VulnScanner(BaseScanner):
                 "proof": proof,
                 "proof_attached": True,
                 "cwe": cwe,
-                "owasp": "A03:2021 Injection",
+                "owasp": owasp,
             }))
 
     async def _assignment_proof_phase(self, session, catalog,
@@ -1201,7 +1204,18 @@ class VulnScanner(BaseScanner):
                     except (aiohttp.ClientError,
                             asyncio.TimeoutError):
                         pass
-                    # JWT issuer/form probes may move page context;
+                    # XXE content-type switch + hidden-admin-link
+                    # probes ride on the same primed page body.
+                    try:
+                        await self._assignment_xxe_group(
+                            sess, group, proxy, page_body)
+                        await self._assignment_admin_group(
+                            sess, group, proxy, page_body,
+                            own_cookie=own_cookie)
+                    except (aiohttp.ClientError,
+                            asyncio.TimeoutError):
+                        pass
+                    # Group probes may move page context;
                     # re-prime before the per-target differentials.
                     await self._prime_page(sess, group[0], proxy)
                 for target in group:
@@ -1210,7 +1224,8 @@ class VulnScanner(BaseScanner):
                     try:
                         if await self._assignment_probe(
                                 sess, target, proxy, group=group,
-                                other_cookie=other_cookie):
+                                other_cookie=other_cookie,
+                                page_body=page_body):
                             oracle.append(target)
                     except (aiohttp.ClientError,
                             asyncio.TimeoutError):
@@ -1230,7 +1245,8 @@ class VulnScanner(BaseScanner):
         return oracle
 
     async def _assignment_probe(self, session, target, proxy,
-                                group=None, other_cookie="") -> bool:
+                                group=None, other_cookie="",
+                                page_body="") -> bool:
         from ..assignment_proof import identity_fields, is_id_param, \
             success_state
         from ..injection_probes import pick_auth_fields
@@ -1254,10 +1270,13 @@ class VulnScanner(BaseScanner):
             if auth_fields[1]:
                 overrides[auth_fields[1]] = "WrWrong1234"
 
-        async def send(value):
+        async def send(value, extra_overrides=None, headers=None):
+            merged = dict(overrides)
+            if extra_overrides:
+                merged.update(extra_overrides)
             result = await self._dispatch_target_probe(
                 session, probe, value, proxy, allow_redirects=True,
-                overrides=overrides or None)
+                overrides=merged or None, headers=headers)
             # Assignment-phase responsiveness, for generic-phase
             # economy gating (dead endpoints need no family matrix).
             target.setdefault("_assign_statuses", []).append(result[0])
@@ -1272,6 +1291,16 @@ class VulnScanner(BaseScanner):
         controls = {"benign_status": b_status,
                     "benign_success": success_state(b_body)}
         proven = False
+
+        # Remaining lesson classes, gated by generic form shape
+        # (url/file/verification/privilege/serialized/state-change).
+        # A gated proof returns early: the form's class is proven
+        # and the XSS/SQLi differentials would only burn budget.
+        if not auth_fields and await self._assignment_gated_classes(
+                session, target, proxy, send, benign, b_body,
+                controls):
+            target["_assign_proven"] = True
+            return True
 
         # Price/total tampering: a client-supplied total the server
         # trusts. Baseline carries the form's own total; a tiny
@@ -1417,6 +1446,512 @@ class VulnScanner(BaseScanner):
                                     "all database access.")
                     proven = True
         return oracle
+
+    def _assign_dedupe(self, key: str) -> bool:
+        """True when this class+form was already proven (skip)."""
+        emitted = getattr(self, "_assign_emitted", None)
+        if emitted is None:
+            emitted = self._assign_emitted = set()
+        if key in emitted:
+            return True
+        emitted.add(key)
+        return False
+
+    async def _assignment_gated_classes(self, session, target, proxy,
+                                        send, benign, b_body,
+                                        controls) -> bool:
+        """SSRF / traversal / auth-bypass / privilege / deserialization
+        / CSRF differentials, gated by generic form shape.
+
+        Flip-based classes require the benign control to be silent
+        (success=False) and a class-specific negative control to
+        stay silent; traversal requires emerged file signature.
+        Returns True when a class was proven for this form.
+        """
+        from ..assignment_proof import (is_file_param, is_url_param,
+                                       privilege_fields,
+                                       ssrf_loopback_payloads,
+                                       success_quote, success_state,
+                                       tamper_serialized,
+                                       traversal_payloads,
+                                       verification_fields)
+
+        param = target["param"]
+        path = urlparse(target["base_url"]).path
+        all_params = dict(target.get("all_params") or {})
+        original = str(target.get("original") or "")
+        benign_silent = success_state(b_body) is False
+        base_controls = dict(controls)
+
+        def already(cls):
+            key = f"{cls}:{target['base_url']}"
+            emitted = getattr(self, "_assign_emitted", set())
+            return key in emitted
+
+        # --- Path traversal: file-shaped parameter, signature proof.
+        if is_file_param(param, original) \
+                and "root:x:0:0:" not in b_body:
+            if already("traversal"):
+                return True
+            c_status, _h, c_body, _u = await send(
+                "../../../../etc/wr-nonexistent123")
+            if "root:x:0:0:" not in c_body:
+                for payload in traversal_payloads():
+                    status, _h, body, _u = await send(payload)
+                    if "root:x:0:0:" in body:
+                        if self._assign_dedupe(
+                                f"traversal:{target['base_url']}"):
+                            return True
+                        self._emit_assignment(
+                            target,
+                            title=f"Path Traversal: {param} @ {path}",
+                            severity=Severity.CRITICAL,
+                            vuln_type="Path Traversal (assignment "
+                                      "file-read proof)",
+                            payload=payload, status=status, body=body,
+                            quote="root:x:0:0:",
+                            delta=("Traversal payload returned passwd "
+                                   "signature; benign and nonexistent-"
+                                   "file controls carried none"),
+                            controls={**base_controls,
+                                      "nonexistent_status": c_status},
+                            cwe="CWE-22",
+                            remediation="Resolve user-supplied paths "
+                                        "against an allowlisted base "
+                                        "directory; reject traversal.",
+                            owasp="A01:2021 Broken Access Control")
+                        return True
+
+        if not benign_silent:
+            return False
+
+        # --- Privilege-field tampering (role/isAdmin/... sibling).
+        priv = privilege_fields(all_params)
+        if priv:
+            if already("privilege"):
+                return True
+            field = priv[0]
+            current = str(all_params.get(field) or "")
+            if current.lower() not in ("admin", "true", "1",
+                                       "role_admin"):
+                value = original if param != field else current
+                g_status, _h, g_body, _u = await send(
+                    value, extra_overrides={field: "wrgarbage123"})
+                if success_state(g_body) is not True:
+                    for attempt in ("admin", "true", "1"):
+                        status, _h, body, _u = await send(
+                            value, extra_overrides={field: attempt})
+                        if success_state(body) is True:
+                            if self._assign_dedupe(
+                                    f"privilege:{target['base_url']}"):
+                                return True
+                            self._emit_assignment(
+                                target,
+                                title=f"Privilege Tampering: {field} "
+                                      f"@ {path}",
+                                severity=Severity.HIGH,
+                                vuln_type="Privilege Escalation "
+                                          "(assignment field-tamper "
+                                          "proof)",
+                                payload=f"{field}={attempt}",
+                                status=status, body=body,
+                                quote=success_quote(body),
+                                delta=(f"Form {field}={current!r} and "
+                                       f"garbage control silent; "
+                                       f"{field}={attempt!r} "
+                                       f"success=True"),
+                                controls={**base_controls,
+                                          "garbage_status": g_status,
+                                          "garbage_success":
+                                              success_state(g_body)},
+                                cwe="CWE-862",
+                                remediation="Derive role/privilege "
+                                            "server-side from the "
+                                            "session; ignore client-"
+                                            "supplied privilege fields.",
+                                owasp="A01:2021 Broken Access Control")
+                            return True
+
+        # --- Auth bypass: verification-field removal.
+        verify = verification_fields(all_params)
+        if verify and len(all_params) > len(verify):
+            if already("authbypass"):
+                return True
+            value = original or benign
+            wrong = {f: "wrwrong123" for f in verify}
+            w_status, _h, w_body, _u = await send(
+                "wrwrong123" if param in verify else value,
+                extra_overrides=wrong)
+            if success_state(w_body) is not True:
+                attempts = [
+                    ("omitted", {f: None for f in verify}),
+                    ("emptied", {f: "" for f in verify}),
+                ]
+                if len(verify) > 1:
+                    attempts.append(
+                        ("one-omitted", {verify[0]: None}))
+                for label, extra in attempts:
+                    status, _h, body, _u = await send(
+                        value, extra_overrides=extra)
+                    if success_state(body) is True:
+                        if self._assign_dedupe(
+                                f"authbypass:{target['base_url']}"):
+                            return True
+                        self._emit_assignment(
+                            target,
+                            title=f"Auth Bypass: {','.join(verify)} "
+                                  f"@ {path}",
+                            severity=Severity.CRITICAL,
+                            vuln_type="Authentication Bypass "
+                                      "(assignment verification-"
+                                      "removal proof)",
+                            payload=f"<{label}: {','.join(verify)}>",
+                            status=status, body=body,
+                            quote=success_quote(body),
+                            delta=(f"Wrong verification answers "
+                                   f"silent; verification fields "
+                                   f"{label} success=True"),
+                            controls={**base_controls,
+                                      "wrong_status": w_status,
+                                      "wrong_success":
+                                          success_state(w_body)},
+                            cwe="CWE-287",
+                            remediation="Require and verify every "
+                                        "verification field server-"
+                                        "side; missing fields must "
+                                        "fail closed.",
+                            owasp="A07:2021 Identification and "
+                                  "Authentication Failures")
+                        return True
+
+        # --- Deserialization: serialized-token value tamper.
+        tampered = tamper_serialized(original)
+        if tampered:
+            if already("deserialization"):
+                return True
+            g_status, _h, g_body, _u = await send("wrgarbage123")
+            if success_state(g_body) is not True:
+                status, _h, body, _u = await send(tampered)
+                if success_state(body) is True:
+                    if self._assign_dedupe(
+                            f"deserialization:{target['base_url']}"):
+                        return True
+                    self._emit_assignment(
+                        target,
+                        title=f"Deserialization: {param} @ {path}",
+                        severity=Severity.CRITICAL,
+                        vuln_type="Insecure Deserialization "
+                                  "(assignment token-tamper proof)",
+                        payload="<serialized token, same-length "
+                                "value tamper>",
+                        status=status, body=body,
+                        quote=success_quote(body),
+                        delta=("Original token and garbage control "
+                               "silent; same-length value-tampered "
+                               "serialized token success=True"),
+                        controls={**base_controls,
+                                  "garbage_status": g_status,
+                                  "garbage_success":
+                                      success_state(g_body)},
+                        cwe="CWE-502",
+                        remediation="Never deserialize untrusted "
+                                    "input; use signed, typed data "
+                                    "formats instead.",
+                        owasp="A08:2021 Software and Data "
+                              "Integrity Failures")
+                    return True
+
+        # --- SSRF: url-shaped parameter, loopback fetch on own port.
+        if is_url_param(param):
+            if already("ssrf"):
+                return True
+            c_status, _h, c_body, _u = await send(
+                "http://127.0.0.1:1/wr-nonexistent123")
+            if success_state(c_body) is not True:
+                for payload in ssrf_loopback_payloads(
+                        target["base_url"],
+                        target.get("page_url", "")):
+                    status, _h, body, _u = await send(payload)
+                    if success_state(body) is True:
+                        if self._assign_dedupe(
+                                f"ssrf:{target['base_url']}"):
+                            return True
+                        self._emit_assignment(
+                            target,
+                            title=f"SSRF: {param} @ {path}",
+                            severity=Severity.HIGH,
+                            vuln_type="SSRF (assignment loopback-"
+                                      "fetch proof)",
+                            payload=payload, status=status, body=body,
+                            quote=success_quote(body),
+                            delta=("Benign and closed-port loopback "
+                                   "controls silent; server fetched "
+                                   f"internal {payload} "
+                                   "success=True"),
+                            controls={**base_controls,
+                                      "closed_port_status": c_status,
+                                      "closed_port_success":
+                                          success_state(c_body)},
+                            cwe="CWE-918",
+                            remediation="Allowlist fetch destinations; "
+                                        "reject loopback/private "
+                                        "addresses after DNS "
+                                        "resolution.",
+                            owasp="A10:2021 SSRF")
+                        return True
+
+        # --- CSRF: state-changing form, foreign Origin, no token.
+        has_token = any(h in k.lower() for k in all_params
+                        for h in self._CSRF_FIELD_HINTS)
+        state_change = bool(re.search(
+            r"/(?:confirm|flag|transfer|payment|delete|update|"
+            r"review|feedback|subscribe|vote)(?:[/_]|$)", path,
+            re.IGNORECASE)) or param.lower() in ("confirm", "flag")
+        if state_change and not has_token:
+            if already("csrf"):
+                return True
+            foreign = {"Origin": "https://foreign.example",
+                       "Referer": "https://foreign.example/attack"}
+            plausible = original or (
+                "true" if param.lower() in ("confirm", "flag")
+                else "wrforeign123")
+            g_status, _h, g_body, _u = await send(
+                "wrgarbage123", headers=foreign)
+            if success_state(g_body) is not True:
+                status, _h, body, _u = await send(
+                    plausible, headers=foreign)
+                if success_state(body) is True:
+                    if self._assign_dedupe(
+                            f"csrf:{target['base_url']}"):
+                        return True
+                    self._emit_assignment(
+                        target,
+                        title=f"CSRF: {param} @ {path}",
+                        severity=Severity.HIGH,
+                        vuln_type="CSRF (assignment foreign-origin "
+                                  "proof)",
+                        payload=f"{param}={plausible} "
+                                f"(foreign Origin, no token)",
+                        status=status, body=body,
+                        quote=success_quote(body),
+                        delta=("Same-origin benign and foreign-origin "
+                               "garbage controls silent; foreign-"
+                               "origin submission without any token "
+                               "success=True"),
+                        controls={**base_controls,
+                                  "foreign_garbage_status": g_status,
+                                  "foreign_garbage_success":
+                                      success_state(g_body)},
+                        cwe="CWE-352",
+                        remediation="Require an unpredictable CSRF "
+                                    "token and verify Origin/Referer "
+                                    "on state-changing requests.",
+                        owasp="A01:2021 Broken Access Control")
+                    return True
+        return False
+
+    async def _assignment_xxe_group(self, session, group, proxy,
+                                    page_body) -> None:
+        """XXE via XML content-type switch on a catalog page form.
+
+        Gated by the content page teaching XML plus a text/comment-
+        shaped POST form. External-entity file signature is the
+        strong proof; internal-entity canary expansion counts only
+        with an oracle flip and silent benign/undefined controls
+        (a hardened parser may expand internal entities safely).
+        """
+        from ..assignment_proof import (page_forms, success_state,
+                                       xxe_bodies, xxe_external_body)
+
+        if not group or not page_body \
+                or not re.search(r"\bxml\b", page_body, re.IGNORECASE):
+            return
+        page_url = group[0].get("page_url") or ""
+        forms = [(m, a, f) for m, a, f in page_forms(page_body, page_url)
+                 if m == "POST" and (
+                     any(re.search(r"text|comment|message|content|"
+                                   r"body|xml", x, re.IGNORECASE)
+                         for x in f)
+                     or re.search(r"comment|xml", urlparse(a).path,
+                                  re.IGNORECASE))]
+        for _method, action, fields in forms[:2]:
+            if f"xxe:{action}" in getattr(self, "_assign_emitted",
+                                          set()):
+                continue
+            field = next((f for f in fields
+                          if re.search(r"text|comment|message|"
+                                       r"content|body|xml", f,
+                                       re.IGNORECASE)), "text")
+            canary = f"wrxxe{secrets.token_hex(5)}"
+            benign_body, entity_body, control_body = xxe_bodies(
+                field, canary)
+
+            async def post_xml(body_text):
+                self._requests_sent = getattr(
+                    self, "_requests_sent", 0) + 1
+                async with session.post(
+                        action, data=body_text.encode(),
+                        headers={"Content-Type": "application/xml"},
+                        proxy=proxy, allow_redirects=True) as resp:
+                    return resp.status, await resp.text(
+                        errors="ignore")
+
+            b_status, b_body = await post_xml(benign_body)
+            # Strong proof first: external entity file read.
+            status, body = await post_xml(xxe_external_body(
+                field, "file:///etc/passwd"))
+            if "root:x:0:0:" in body \
+                    and success_state(body) is True \
+                    and "root:x:0:0:" not in b_body:
+                c_status, c_body = await post_xml(xxe_external_body(
+                    field, "file:///etc/wr-nonexistent123"))
+                if "root:x:0:0:" not in c_body \
+                        and success_state(c_body) is not True:
+                    if self._assign_dedupe(f"xxe:{action}"):
+                        continue
+                    self._emit_assignment(
+                        {"base_url": action, "param": field,
+                         "method": "POST", "page_url": page_url,
+                         "all_params": {}, "original": "",
+                         "content_type": "xml"},
+                        title=f"XXE: {field} @ "
+                              f"{urlparse(action).path}",
+                        severity=Severity.CRITICAL,
+                        vuln_type="XXE (assignment external-entity "
+                                  "proof)",
+                        payload="<!ENTITY wrxxe SYSTEM "
+                                "\"file:///etc/passwd\">",
+                        status=status, body=body,
+                        quote="root:x:0:0:",
+                        delta=("XML external entity returned passwd "
+                               "signature and success=True; benign "
+                               "XML and nonexistent-file controls "
+                               "silent"),
+                        controls={"benign_status": b_status,
+                                  "benign_success":
+                                      success_state(b_body),
+                                  "nonexistent_status": c_status,
+                                  "nonexistent_success":
+                                      success_state(c_body)},
+                        cwe="CWE-611",
+                        remediation="Disable DTD/external entities "
+                                    "in the XML parser.",
+                        owasp="A05:2021 Security Misconfiguration")
+                    continue
+            # Internal-entity canary + flip + silent controls.
+            if success_state(b_body) is True or canary in b_body:
+                continue
+            status, body = await post_xml(entity_body)
+            if canary not in body or success_state(body) is not True:
+                continue
+            c_status, c_body = await post_xml(control_body)
+            if canary in c_body or success_state(c_body) is True:
+                continue
+            if self._assign_dedupe(f"xxe:{action}"):
+                continue
+            self._emit_assignment(
+                {"base_url": action, "param": field,
+                 "method": "POST", "page_url": page_url,
+                 "all_params": {}, "original": "",
+                 "content_type": "xml"},
+                title=f"XXE: {field} @ {urlparse(action).path}",
+                severity=Severity.CRITICAL,
+                vuln_type="XXE (assignment entity-expansion proof)",
+                payload=f'<!ENTITY wrxxe "{canary}">',
+                status=status, body=body, quote=canary,
+                delta=("Internal entity canary expanded and "
+                       "success=True; benign XML and undefined-"
+                       "entity controls silent"),
+                controls={"benign_status": b_status,
+                          "benign_success": success_state(b_body),
+                          "undefined_status": c_status,
+                          "undefined_success": success_state(c_body)},
+                cwe="CWE-611",
+                remediation="Disable DTD processing in the XML "
+                            "parser (disallow DOCTYPE).",
+                owasp="A05:2021 Security Misconfiguration")
+
+    async def _assignment_admin_group(self, session, group, proxy,
+                                      page_body, own_cookie="") -> None:
+        """Missing function-level access: hidden admin link honoured.
+
+        The page hides an admin-ish link from this session, yet the
+        server serves it (oracle flip or a user-record list), while
+        an unauthenticated request and a nonexistent sibling path
+        stay silent -- authorization is enforced by obscurity only.
+        """
+        from ..assignment_proof import (admin_link_candidates,
+                                       identity_fields, success_quote,
+                                       success_state)
+
+        if not group or not page_body:
+            return
+        page_url = group[0].get("page_url") or ""
+        for url in admin_link_candidates(page_body, page_url):
+            if f"admin:{url}" in getattr(self, "_assign_emitted",
+                                         set()):
+                continue
+
+            async def get(target_url, cookie=None):
+                self._requests_sent = getattr(
+                    self, "_requests_sent", 0) + 1
+                headers = {"Cookie": cookie} if cookie else None
+                try:
+                    async with session.get(
+                            target_url, proxy=proxy, headers=headers,
+                            allow_redirects=True) as resp:
+                        return resp.status, await resp.text(
+                            errors="ignore")
+                except (aiohttp.ClientError, asyncio.TimeoutError):
+                    return 0, ""
+
+            def privileged(body):
+                if success_state(body) is True:
+                    return True
+                ids = re.findall(r'"(?:userId|user_id|id)"\s*:',
+                                 body or "")
+                return len(ids) >= 2 and bool(identity_fields(body))
+
+            status, body = await get(url)
+            if not privileged(body):
+                continue
+            u_status, u_body = await get(url, cookie="wr_unauth=1")
+            if privileged(u_body):
+                continue
+            sibling = url.rstrip("/") + "-wr-nonexistent123"
+            c_status, c_body = await get(sibling)
+            if privileged(c_body):
+                continue
+            if self._assign_dedupe(f"admin:{url}"):
+                continue
+            path = urlparse(url).path
+            self._emit_assignment(
+                {"base_url": url,
+                 "param": path.rstrip("/").rsplit("/", 1)[-1],
+                 "method": "GET", "page_url": page_url,
+                 "all_params": {}, "original": "",
+                 "content_type": "query"},
+                title=f"Missing Function-Level Access Control: "
+                      f"{path}",
+                severity=Severity.HIGH,
+                vuln_type="Missing Function-Level Access Control "
+                          "(assignment hidden-link proof)",
+                payload="<hidden admin link, own session>",
+                status=status, body=body,
+                quote=success_quote(body),
+                delta=("Page hides this admin link from the "
+                       "session, yet the server honoured it "
+                       "(success/record list); unauthenticated and "
+                       "nonexistent-sibling controls silent"),
+                controls={"unauth_status": u_status,
+                          "unauth_success": success_state(u_body),
+                          "sibling_status": c_status,
+                          "sibling_success": success_state(c_body)},
+                cwe="CWE-862",
+                remediation="Enforce role authorization server-side "
+                            "on every administrative function; "
+                            "hiding links is not access control.",
+                owasp="A01:2021 Broken Access Control")
 
     async def _assignment_idor(self, session, target, proxy,
                                group=None, other_cookie="") -> bool:
@@ -1846,12 +2381,14 @@ class VulnScanner(BaseScanner):
         proxy: Optional[str],
         allow_redirects: bool = True,
         overrides: Optional[Dict[str, str]] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Dict[str, str], str, str]:
-        status, headers, body, url, _final = \
+        status, headers_out, body, url, _final = \
             await self._dispatch_probe_full(
                 session, target, payload, proxy,
-                allow_redirects=allow_redirects, overrides=overrides)
-        return status, headers, body, url
+                allow_redirects=allow_redirects, overrides=overrides,
+                headers=headers)
+        return status, headers_out, body, url
 
     async def _dispatch_probe_full(
         self,
@@ -1861,6 +2398,7 @@ class VulnScanner(BaseScanner):
         proxy: Optional[str],
         allow_redirects: bool = True,
         overrides: Optional[Dict[str, str]] = None,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, Dict[str, str], str, str, str]:
         """Dispatch a probe; also returns the final URL after redirects.
 
@@ -1877,9 +2415,15 @@ class VulnScanner(BaseScanner):
         all_params = dict(target.get("all_params") or {})
         all_params[target["param"]] = payload
         if overrides:
-            all_params.update(overrides)
+            # A None override removes the field entirely
+            # (verification-field-removal auth-bypass differential).
+            for _k, _v in overrides.items():
+                if _v is None:
+                    all_params.pop(_k, None)
+                else:
+                    all_params[_k] = _v
 
-        req_headers: Dict[str, str] = {}
+        req_headers: Dict[str, str] = dict(headers or {})
         if method == "POST":
             field_values, cookie_token = await self._csrf_context(
                 session, target, proxy)
@@ -1912,7 +2456,7 @@ class VulnScanner(BaseScanner):
                 cm = session.post(base_url, data=all_params, headers=req_headers or None, allow_redirects=allow_redirects, proxy=proxy)
         else:
             effective_url = _inject_param(base_url, all_params, target["param"], payload)
-            cm = session.get(effective_url, allow_redirects=allow_redirects, proxy=proxy)
+            cm = session.get(effective_url, headers=req_headers or None, allow_redirects=allow_redirects, proxy=proxy)
 
         self._requests_sent = getattr(self, "_requests_sent", 0) + 1
         _fam = _FAMILY_CTX.get()

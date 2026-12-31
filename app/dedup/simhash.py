@@ -46,7 +46,29 @@ def _shape_segment(seg: str) -> str:
     return seg.lower()
 
 
+# Pure-function memo: the same URL recurs across findings from
+# different scanners, and shape extraction was a measurable slice
+# of cluster_findings on large sets.
+_SHAPE_URL_CACHE: dict = {}
+_SHAPE_URL_CACHE_LIMIT = 65536
+
+
 def extract_endpoint_shape(url: str) -> str:
+    if not url:
+        return "root"
+    if isinstance(url, str):
+        cached = _SHAPE_URL_CACHE.get(url)
+        if cached is not None:
+            return cached
+        shape = _compute_endpoint_shape(url)
+        if len(_SHAPE_URL_CACHE) > _SHAPE_URL_CACHE_LIMIT:
+            _SHAPE_URL_CACHE.clear()
+        _SHAPE_URL_CACHE[url] = shape
+        return shape
+    return _compute_endpoint_shape(url)
+
+
+def _compute_endpoint_shape(url: str) -> str:
     """
     Normalize a URL into its structural endpoint shape for clustering.
 
@@ -142,9 +164,25 @@ def _normalize_repl(m: "re.Match[str]") -> str:
     return " _id_ "
 
 
+# Fast-path guards for _normalize_text_for_simhash: a UUID needs a
+# hyphen, a hash needs 16 consecutive hex chars.  When neither can
+# be present the combined pattern can only match standalone
+# integers, so a plain-string int substitution (no Python callback
+# per match) is exactly equivalent.
+_RE_HEX16 = re.compile(r"[0-9a-f]{16}")
+_RE_UUID_INLINE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+_RE_INT_INLINE = re.compile(r"\b\d+\b")
+
+
 def _normalize_text_for_simhash(text: str) -> str:
     """Collapse UUIDs, hex hashes, and standalone integer IDs inside titles/evidence."""
-    return _RE_NORMALIZE_INLINE.sub(_normalize_repl, (text or "").lower())
+    lowered = (text or "").lower()
+    if _RE_HEX16.search(lowered) is None and (
+            "-" not in lowered
+            or _RE_UUID_INLINE.search(lowered) is None):
+        return _RE_INT_INLINE.sub(" _id_ ", lowered)
+    return _RE_NORMALIZE_INLINE.sub(_normalize_repl, lowered)
 
 
 _RE_WORD = re.compile(r"\w+")
@@ -186,6 +224,55 @@ def _feature_packed(feat: str) -> int:
     return packed
 
 
+# --- 8-bit lane fast path -------------------------------------------------
+# When total feature weight < 256 every counter lane fits in one
+# byte (lane sum <= total weight), so the accumulator is a 512-bit
+# int with one byte per fingerprint bit instead of 1024-bit with
+# 16-bit lanes: cheaper adds, and the fingerprint is a byte-wise
+# threshold (bytes.translate) plus a SWAR gather of the 0/1 bytes.
+# Feature contributions are cached already weighted, per namespace,
+# keyed by the raw token/shape/shingle instead of a formatted
+# feature string.  Category+title is cached as a partial sum:
+# scanner titles repeat across endpoints, so most findings skip
+# title tokenisation entirely.  All cached values are pure
+# functions of their keys; fingerprints are unchanged (pinned by
+# equivalence tests against the wide implementation).
+def _build_lane8_tables():
+    tables = []
+    for pos in range(8):  # digest byte pos; d[0] is most significant
+        # Hash bit (7-pos)*8+k lives in lane (7-pos)*8+k.
+        contrib = [1 << (8 * ((7 - pos) * 8 + k)) for k in range(8)]
+        table = [0] * 256
+        for b in range(1, 256):
+            lsb = b & -b
+            table[b] = table[b ^ lsb] | contrib[lsb.bit_length() - 1]
+        tables.append(tuple(table))
+    return tuple(tables)
+
+
+_LANE8_TABLES = _build_lane8_tables()
+# Gather bits at byte positions 0..7 (values 0/1) into one byte:
+# the multiplier's set bits are spaced so each product term lands
+# in a distinct position and the top byte is the packed bits.
+_GATHER_MAGIC = 0x0102040810204080
+_THRESH_TABLES: dict = {}
+_RE_WS_BAD = re.compile(r"[^\S ]|\s\s")
+
+_CAT_TITLE_CACHE: dict = {}
+_TITLE_TOKEN_CACHE: dict = {}
+_SHAPE_FEATURE_CACHE: dict = {}
+_EV_SHINGLE_CACHE: dict = {}
+_CAT_TITLE_CACHE_LIMIT = 16384
+
+
+def _packed8(feat: str, weight: int) -> int:
+    d = _SHA256(feat.encode("utf-8")).digest()
+    t = _LANE8_TABLES
+    packed = (t[0][d[0]] | t[1][d[1]] | t[2][d[2]] | t[3][d[3]]
+              | t[4][d[4]] | t[5][d[5]] | t[6][d[6]] | t[7][d[7]])
+    return packed * weight if weight != 1 else packed
+
+
 def compute_finding_simhash(
     category: str,
     title: str,
@@ -193,6 +280,102 @@ def compute_finding_simhash(
     evidence: str,
 ) -> int:
     """
+    Compute a deterministic 64-bit SimHash locality-sensitive fingerprint.
+
+    Weights:
+      - title tokens (ID/UUID/hash normalized): 3
+      - endpoint shape: 3
+      - category: 2
+      - evidence 3-gram shingles (ID/UUID/hash & whitespace normalized, truncated to 200 chars): 1
+    """
+    if (category and not isinstance(category, str)) or (
+            endpoint_shape and not isinstance(endpoint_shape, str)):
+        return _compute_finding_simhash_wide(
+            category, title, endpoint_shape, evidence)
+
+    norm_title = _normalize_text_for_simhash(title)
+    key = (category, norm_title)
+    partial = _CAT_TITLE_CACHE.get(key)
+    if partial is None:
+        if category:
+            acc = _packed8(f"cat:{category.lower().strip()}", 2)
+        else:
+            acc = _packed8("cat:general", 2)
+        total_w = 2
+        token_cache = _TITLE_TOKEN_CACHE
+        for tok in _RE_WORD.findall(norm_title):
+            pw = token_cache.get(tok)
+            if pw is None:
+                pw = _packed8(f"title:{tok}", 3)
+                if len(token_cache) > _FEATURE_CACHE_LIMIT:
+                    token_cache.clear()
+                token_cache[tok] = pw
+            acc += pw
+            total_w += 3
+        partial = (acc, total_w)
+        if total_w < 256:
+            if len(_CAT_TITLE_CACHE) > _CAT_TITLE_CACHE_LIMIT:
+                _CAT_TITLE_CACHE.clear()
+            _CAT_TITLE_CACHE[key] = partial
+    acc, total_w = partial
+
+    clean_ev = _normalize_text_for_simhash(evidence).strip()
+    if _RE_WS_BAD.search(clean_ev):
+        clean_ev = _RE_WS.sub(" ", clean_ev)
+    words = clean_ev.split() if len(clean_ev) <= 200 \
+        else clean_ev[:200].split()
+    n_shingles = len(words) - 2
+    if n_shingles < 0:
+        n_shingles = 0
+    total_w += (3 if endpoint_shape else 0) + n_shingles
+    if total_w >= 256:
+        # 8-bit lanes could overflow; wide path is exact there.
+        return _compute_finding_simhash_wide(
+            category, title, endpoint_shape, evidence)
+
+    if endpoint_shape:
+        pw = _SHAPE_FEATURE_CACHE.get(endpoint_shape)
+        if pw is None:
+            pw = _packed8(f"shape:{endpoint_shape}", 3)
+            if len(_SHAPE_FEATURE_CACHE) > _FEATURE_CACHE_LIMIT:
+                _SHAPE_FEATURE_CACHE.clear()
+            _SHAPE_FEATURE_CACHE[endpoint_shape] = pw
+        acc += pw
+    ev_cache = _EV_SHINGLE_CACHE
+    for a, b, c in zip(words, words[1:], words[2:]):
+        shingle = (a, b, c)
+        pw = ev_cache.get(shingle)
+        if pw is None:
+            pw = _packed8(f"ev:{a}_{b}_{c}", 1)
+            if len(ev_cache) > _FEATURE_CACHE_LIMIT:
+                ev_cache.clear()
+            ev_cache[shingle] = pw
+        acc += pw
+
+    # v[i] > 0  <==>  lane[i] > total_w // 2 (as in the wide path).
+    thresh = total_w >> 1
+    table = _THRESH_TABLES.get(thresh)
+    if table is None:
+        table = bytes(1 if byte > thresh else 0 for byte in range(256))
+        _THRESH_TABLES[thresh] = table
+    gathered = int.from_bytes(
+        acc.to_bytes(64, "little").translate(table), "little")
+    fingerprint = 0
+    for chunk in range(8):
+        fingerprint |= (
+            ((gathered >> (64 * chunk)) & 0xFFFFFFFFFFFFFFFF)
+            * _GATHER_MAGIC >> 56 & 0xFF) << (8 * chunk)
+    return fingerprint
+
+
+def _compute_finding_simhash_wide(
+    category: str,
+    title: str,
+    endpoint_shape: str,
+    evidence: str,
+) -> int:
+    """Original 16-bit-lane implementation (fallback for huge weights).
+
     Compute a deterministic 64-bit SimHash locality-sensitive fingerprint.
 
     Weights:

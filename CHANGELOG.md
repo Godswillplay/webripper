@@ -25,6 +25,15 @@ All notable changes to WebRipper are recorded here. The version below is
   POSSIBLE ceiling holds, never probes a device, broker or
   controller). Catalog 2001 -> 2047 (iot_ot +46), GT 1577 ->
   1647/1647, 0 clean/trap FP.
+- Wave 23 intel refresh (2027-01-01): bundled intel refreshed via
+  `intel update` from official feeds — CISA KEV 1,882 -> 1,883
+  (catalog 2026.12.31, newest `dateAdded` 2026-12-31; snapshot
+  `data/cisa_kev.json` resynced, no drift), FIRST EPSS 10,000
+  scores dated 2026-12-31 (was 2026-12-30; 4 older-dated rows
+  pruned), FTS-indexed records 30,388 -> 30,389, total records
+  40,388 -> 40,389, `intel verify --deep` clean. HackerOne/Nuclei
+  feeds timed out and fell back offline (counts unchanged:
+  15,219 / 11,835). Docs/count parity updated to the new totals.
 
 - Wave 22 (2027-01-01): Eleventh D4 lane: voip_uc GT 34 -> 104
   (offline corpus discovery over voice-system snapshots + call/CDR

@@ -102,7 +102,7 @@ Runs an automated reconnaissance and vulnerability audit against an authorized t
   ```
 
 ### Tool 2: `lookup_vulnerability_intelligence`
-Instantly searches 30,388 records across Nuclei templates, HackerOne bug bounty writeups, CISA KEV entries, and PortSwigger research recipes using SQLite FTS5.
+Instantly searches 30,389 records across Nuclei templates, HackerOne bug bounty writeups, CISA KEV entries, and PortSwigger research recipes using SQLite FTS5.
 
 * **Parameters**:
   ```json

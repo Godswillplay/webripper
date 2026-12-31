@@ -220,7 +220,7 @@ Executes a reconnaissance and vulnerability audit against an authorized target U
 ---
 
 ### 3.2 `lookup_vulnerability_intelligence`
-Queries the 30,388-record SQLite FTS5 database for matching bug bounty scenario recipes, Nuclei signatures, CISA KEV entries, PortSwigger research, and HackerOne disclosures.
+Queries the 30,389-record SQLite FTS5 database for matching bug bounty scenario recipes, Nuclei signatures, CISA KEV entries, PortSwigger research, and HackerOne disclosures.
 
 * **Schema**:
   ```json

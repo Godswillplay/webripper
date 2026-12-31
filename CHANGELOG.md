@@ -6,6 +6,27 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 21 (2027-01-01): Tenth D4 lane: saas_posture GT 35 -> 104
+  (offline corpus discovery over tenant snapshots + sharing/consent
+  activity aggregates in app/saas_posture_diff.py -- tenant/app/
+  credential graph with the real base analyzer run per export:
+  anyone-link/external sharing, unrestricted guests, public invites
+  and marketplace installs in prod tenants, broad-scope OAuth apps
+  shared across tenants, unverified apps in prod, broad domain-wide
+  delegation, app-credential fingerprints shared across tenants or
+  prod/non-prod, consumer domains in critical allowlists, MFA/SSO
+  enforcement off in prod/critical tenants, audit disabled or
+  short-retained, DLP not enforced, retention absent (explicit
+  fields only), admin sprawl in prod, sharing-policy drift
+  outliers, ownerless/terminated-owner/archived-but-enabled
+  tenants, duplicate identities, stale access reviews,
+  unknown-tenant and guest external-share activity events --
+  consumer-domain/broad-scope/system-tenant intel, snapshot
+  differential; discovery corpus-seeded offline, activity
+  aggregates are provided data and never VERIFIED, POSSIBLE
+  ceiling holds, no live tenant collection).
+  Catalog 1909 -> 1953, GT 1438 -> 1507/1507, 0 clean/trap FP.
+
 ## 6.1.0 — 2027-01-01
 
 Waves 15-20 since 6.0.0. Nine D4 lanes (api_security, identity_sso,

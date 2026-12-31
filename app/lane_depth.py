@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Nine lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Ten lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -40,7 +40,11 @@ planted GT cases (no forge crawl); and cicd_pipeline (Wave 20) --
 own offline corpus discovery over pipeline snapshots + run-event
 aggregates, own trusted-action-owner/hosted-runner/system-pipeline
 intel, snapshot differential proof, and 104 planted GT cases (no
-forge crawl).  Every other lane remains
+forge crawl); and saas_posture (Wave 21) -- own offline corpus
+discovery over tenant snapshots + sharing/consent activity
+aggregates, own consumer-domain/broad-scope/system-tenant intel,
+snapshot differential proof, and 104 planted GT cases (no live
+tenant collection).  Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
@@ -269,9 +273,37 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "corpus-seeded offline, not a gateway/internet crawl, "
        "traffic aggregates are provided data (never VERIFIED), "
        "and active API probing stays in the web lane."),
-    _d("saas_posture", "D2.5", 35, 1, (),
-       "M365/Workspace/Salesforce/GitHub-org/Slack tenant posture; "
-       "export-based, no live tenant collection."),
+    _d("saas_posture", "D4", 104, 10,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (tenant snapshots + "
+       "sharing/consent activity aggregates -> tenant/app/"
+       "credential graph, real base analyzer per export: "
+       "anyone-link/external sharing, unrestricted guests, public "
+       "invites and marketplace installs in prod tenants, "
+       "broad-scope OAuth apps shared across tenants, unverified "
+       "apps in prod, broad domain-wide delegation, app-credential "
+       "fingerprints shared across tenants or prod/non-prod, "
+       "consumer domains in critical allowlists, MFA/SSO "
+       "enforcement off in prod/critical tenants, audit disabled "
+       "or short-retained, DLP not enforced, retention absent "
+       "(explicit fields only), admin sprawl in prod, "
+       "sharing-policy drift outliers, ownerless/terminated-owner/"
+       "archived-but-enabled tenants, duplicate identities, stale "
+       "access reviews, unknown-tenant and guest external-share "
+       "activity events) with consumer-domain/broad-scope/"
+       "system-tenant intel, snapshot differential proof "
+       "(anyone-link introduction, sharing/guest broadening, "
+       "marketplace/OAuth/credential/allowlist regressions, "
+       "MFA/SSO/audit removal, audit-retention/DLP/retention/"
+       "admin/owner/archived/review regressions, new shadow "
+       "activity events), M365/Workspace/Salesforce/GitHub-org/"
+       "Slack tenant posture checks; discovery is corpus-seeded "
+       "offline, not a tenant crawl, activity aggregates are "
+       "provided data (never VERIFIED), tenants absent from "
+       "supplied snapshots are invisible, MFA/SSO are export "
+       "enforcement switches (IdP policy stays in identity_sso), "
+       "and there is no live tenant collection."),
     _d("iac", "D2.5", 16, 1, (),
        "Terraform/CFN/ARM/Pulumi/Ansible analysis; smallest catalog "
        "of the newer lanes, no plan/state graph depth yet."),

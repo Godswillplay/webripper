@@ -329,7 +329,12 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="saas_posture", title="SaaS posture (M365/Workspace/Salesforce/GitHub-org/Slack)",
         module="app.saas_posture", entry_point="SaasPostureScanner",
         input_kind="admin API / CIS SaaS benchmark export file or directory "
-                   "(provided data; identity_sso owns auth, email owns mail flow)",
+                   "(provided data; identity_sso owns auth, email owns mail flow); "
+                   "Wave 21 D4: offline corpus discovery over "
+                   "tenant snapshots + sharing/consent activity "
+                   "aggregates + snapshot differential "
+                   "(app.saas_posture_diff, corpus-seeded, no "
+                   "live tenant collection)",
         cli_flags=("--saas-posture", "--saas"),
         settings_fields=("saas_posture_paths",),
         report_field="saas_posture", scanner_names=("saas_posture",),

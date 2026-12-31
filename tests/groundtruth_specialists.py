@@ -9941,6 +9941,542 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 21 D4 push
+# saas_posture was the tenth lane to D4 (35 planted; single-export
+# checks already present, but no cross-tenant graph, snapshot
+# differential or own consumer-domain/broad-scope/system-tenant
+# intel).  This block plants the new offline corpus-discovery organ
+# (tenant snapshots + sharing/consent activity aggregates, real base
+# analyzer per export) and the snapshot differential.  Fixture
+# values differ from the unit-test fixtures.
+# saas_posture 35 -> 104 planted (+69), traps 1 -> 10.
+
+
+def _w21_discovery(corpus, events=()):
+    from app.saas_posture import discover_saas_corpus
+    return lambda: discover_saas_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w21_diff(baseline, current):
+    from app.saas_posture import analyze_saas_differential
+    return lambda: analyze_saas_differential(baseline, current)[0]
+
+
+def _w21_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W21_FP = "fp-harbor-" + "9a" * 16
+
+
+def _w21_tenant(name, **over):
+    tenant = {
+        "tenant": name, "tenant_id": f"hb-{name}",
+        "platform": "google_workspace", "environment": "standard",
+        "criticality": "standard", "status": "active",
+        "owner": "harbor-platform", "owner_status": "active",
+        "anyone_with_link_enabled": False,
+        "external_sharing": "allowlist",
+        "allowed_domains": ["vendor.example"],
+        "guest_access": "allowlist", "invite_link": "restricted",
+        "users_can_install_apps": False,
+        "mfa_enforced": True, "sso_enforced": True,
+        "audit_enabled": True, "audit_retention_days": 400,
+        "dlp_mode": "enforced",
+        "retention_policies": [{"name": "harbor-default"}],
+        "admin_count": 3, "last_access_review_days_ago": 45,
+        "oauth_grants": [{
+            "app_id": f"hb-app-{name}", "verified_publisher": True,
+            "scopes": ["drive.file"],
+            "fingerprint": f"fp-hb-{name}-" + "34" * 8}],
+    }
+    tenant.update(over)
+    return tenant
+
+
+def _w21_bad_corpus():
+    tenants = [
+        _w21_tenant("hb-link", environment="production",
+                    sharing={"default_link_type":
+                             "anyone_with_the_link"}),
+        _w21_tenant("hb-share", criticality="high",
+                    external_sharing="any_domain"),
+        _w21_tenant("hb-guest", environment="prod",
+                    guest_access=None,
+                    guests={"guest_access": "unrestricted"}),
+        _w21_tenant("hb-invite", environment="production",
+                    platform="slack", invite_link="public"),
+        _w21_tenant("hb-market", environment="production",
+                    marketplace={"policy": "unrestricted"}),
+        _w21_tenant("hb-app-a", connected_apps=[{
+            "name": "HarborSync", "verified_publisher": True,
+            "scopes": ["https://www.googleapis.com/auth/drive"]}]),
+        _w21_tenant("hb-app-b", oauth_grants=[{
+            "app_id": "HarborSync", "verified_publisher": True,
+            "scopes": ["Files.ReadWrite.All"]}]),
+        _w21_tenant("hb-unverified", environment="production",
+                    oauth_grants=[{
+                        "app_id": "HarborMystery",
+                        "publisher_verified": False,
+                        "scopes": ["User.Read"]}]),
+        _w21_tenant("hb-dwd", environment="production",
+                    domain_wide_delegation=[{
+                        "client": "HarborBackup",
+                        "scopes": ["https://www.googleapis.com"
+                                   "/auth/gmail.modify"]}]),
+        _w21_tenant("hb-cred-prod", environment="production",
+                    oauth_grants=[],
+                    credential_fingerprints=[_W21_FP]),
+        _w21_tenant("hb-cred-qa", environment="qa",
+                    oauth_grants=[],
+                    credential_fingerprints=[_W21_FP]),
+        _w21_tenant("hb-consumer", criticality="critical",
+                    allowed_domains=None,
+                    sharing={"allowed_domains": ["yahoo.com"],
+                             "external_sharing": "allowlist"}),
+        _w21_tenant("hb-mfa", environment="production",
+                    mfa_enforced=None,
+                    settings={"mfa_enforced": False}),
+        _w21_tenant("hb-sso", criticality="critical",
+                    sso_enforced="optional"),
+        _w21_tenant("hb-audit", environment="production",
+                    audit_enabled=None,
+                    audit={"enabled": False, "retention_days": 400}),
+        _w21_tenant("hb-audit-ret", criticality="critical",
+                    audit_retention_days=None,
+                    audit={"enabled": True, "retention_days": 90}),
+        _w21_tenant("hb-dlp", criticality="critical",
+                    dlp_mode=None,
+                    dlp={"enabled": True, "mode": "audit_only"}),
+        _w21_tenant("hb-retention", criticality="critical",
+                    retention_policies=[]),
+        _w21_tenant("hb-admins", environment="production",
+                    admin_count=None, global_admin_count=9),
+        _w21_tenant("hb-ownerless", environment="production",
+                    owner=""),
+        _w21_tenant("hb-legacy", owner_status="leaver"),
+        _w21_tenant("hb-archived", status="deprecated",
+                    enabled=True),
+        _w21_tenant("hb-twin-a", tenant_id="hb-duplicate"),
+        _w21_tenant("hb-twin-b", tenant_id="hb-duplicate"),
+        _w21_tenant("hb-stale", criticality="critical",
+                    last_access_review_days_ago=720),
+    ]
+    for i in range(4):
+        tenants.append(_w21_tenant(
+            f"hb-drift-{i}", policy_group="hb-drift-policy",
+            external_sharing="unrestricted" if i == 2
+            else "allowlist"))
+    events = [
+        {"tenant": "hb-shadow", "action": "consent_grant",
+         "actor": "external", "status": "success"},
+        {"tenant": "hb-link", "action": "share",
+         "actor_type": "external_user", "actor": "guest-9",
+         "external": True, "target_domain": "yahoo.com",
+         "status": "success"},
+    ]
+    return tenants, events
+
+
+_W21_VARIANT = [
+    {"tenant": "east-prod", "environment": "production",
+     "owner": "east-team",
+     "export": {"platform": "microsoft365",
+                "sharepoint": {
+                    "default_link_type": "anyone_with_the_link"},
+                "audit": {"unified_audit_log_enabled": False}}},
+    {"workspace": "east-chat", "environment": "prod",
+     "platform": "slack", "owner": "east-team",
+     "invite_link": "public", "users_can_install_apps": True},
+    {"org": "east-a", "owner": "east-team",
+     "connected_apps": [{"name": "EastSync",
+                         "verified_publisher": True,
+                         "scopes": ["Mail.ReadWrite"]}]},
+    {"org": "east-b", "owner": "east-team",
+     "oauth_grants": [{"app_id": "EastSync",
+                       "verified_publisher": True,
+                       "scopes": ["Sites.ReadWrite.All"]}]},
+    {"tenant": "east-cred-prod", "environment": "production",
+     "owner": "east-team", "credential_fingerprints": [_W21_FP]},
+    {"tenant": "east-cred-dev", "environment": "dev",
+     "owner": "east-team", "credential_fingerprints": [_W21_FP]},
+    {"tenant": "east-consumer", "criticality": "critical",
+     "owner": "east-team",
+     "sharing": {"allowed_domains": ["hotmail.com"],
+                 "external_sharing": "allowlist"}},
+    {"tenant": "east-mfa", "environment": "production",
+     "owner": "east-team", "settings": {"mfa_enforced": False}},
+    {"tenant": "east-ownerless", "environment": "production",
+     "owner": ""},
+]
+
+
+def _w21_by_name(tenants, name):
+    return next(t for t in tenants if t["tenant"] == name)
+
+
+def _copy_w21(value):
+    import copy as _copy
+    return _copy.deepcopy(value)
+
+
+def _w21_diff_pair():
+    baseline_tenants = [
+        _w21_tenant("hb-link", environment="production"),
+        _w21_tenant("hb-share"), _w21_tenant("hb-guest"),
+        _w21_tenant("hb-market"),
+        _w21_tenant("hb-oauth", environment="production"),
+        _w21_tenant("hb-cred-a", oauth_grants=[],
+                    credential_fingerprints=["fp-hb-a-" + "55" * 8]),
+        _w21_tenant("hb-cred-b", oauth_grants=[],
+                    credential_fingerprints=["fp-hb-b-" + "66" * 8]),
+        _w21_tenant("hb-consumer"),
+        _w21_tenant("hb-controls", criticality="critical"),
+        _w21_tenant("hb-owner"),
+        _w21_tenant("hb-archived", status="archived",
+                    enabled=False),
+    ]
+    baseline = {"tenants": baseline_tenants,
+                "activity_events": [{
+                    "tenant": "hb-link", "action": "share",
+                    "status": "success"}]}
+    current = _copy_w21(baseline)
+    tenants = current["tenants"]
+    _w21_by_name(tenants, "hb-link")[
+        "anyone_with_link_enabled"] = True
+    _w21_by_name(tenants, "hb-share")["external_sharing"] = \
+        "unrestricted"
+    _w21_by_name(tenants, "hb-guest")["guest_access"] = \
+        "unrestricted"
+    _w21_by_name(tenants, "hb-market")["users_can_install_apps"] = \
+        True
+    _w21_by_name(tenants, "hb-oauth")["oauth_grants"].append({
+        "app_id": "HarborBroad", "verified_publisher": True,
+        "scopes": ["Directory.ReadWrite.All"]})
+    _w21_by_name(tenants, "hb-cred-a")[
+        "credential_fingerprints"] = [_W21_FP]
+    _w21_by_name(tenants, "hb-cred-b")[
+        "credential_fingerprints"] = [_W21_FP]
+    _w21_by_name(tenants, "hb-consumer")["allowed_domains"] = [
+        "vendor.example", "outlook.com"]
+    controls = _w21_by_name(tenants, "hb-controls")
+    controls.update(mfa_enforced=False, sso_enforced=False,
+                    audit_enabled=False, audit_retention_days=60,
+                    dlp_mode="monitor_only", retention_policies=[],
+                    admin_count=11, last_access_review_days_ago=640)
+    _w21_by_name(tenants, "hb-owner")["owner"] = ""
+    _w21_by_name(tenants, "hb-archived")["enabled"] = True
+    current["activity_events"].append({
+        "tenant": "hb-shadow", "action": "external_share",
+        "status": "success"})
+    return baseline, current
+
+
+_W21_DIFF_BASE, _W21_DIFF_CURRENT = _w21_diff_pair()
+
+
+def _w21_diff_variant():
+    baseline_tenants = [
+        _w21_tenant("ew-link", environment="production",
+                    default_link_type="organization"),
+        _w21_tenant("ew-share", external_sharing="disabled"),
+        _w21_tenant("ew-guest", guest_access="disabled"),
+        _w21_tenant("ew-market",
+                    app_install_policy="admin_approval"),
+        _w21_tenant("ew-oauth", environment="production"),
+        _w21_tenant("ew-cred-a", oauth_grants=[],
+                    credential_fingerprints=["fp-ew-a-" + "77" * 8]),
+        _w21_tenant("ew-cred-b", oauth_grants=[],
+                    credential_fingerprints=["fp-ew-b-" + "88" * 8]),
+        _w21_tenant("ew-consumer"),
+        _w21_tenant("ew-controls"),
+        _w21_tenant("ew-owner"),
+    ]
+    baseline = {"tenants": baseline_tenants, "activity_events": []}
+    current = _copy_w21(baseline)
+    tenants = current["tenants"]
+    _w21_by_name(tenants, "ew-link")["default_link_type"] = \
+        "anyone_with_the_link"
+    _w21_by_name(tenants, "ew-share")["external_sharing"] = \
+        "allowlist"
+    _w21_by_name(tenants, "ew-guest")["guest_access"] = "allowlist"
+    _w21_by_name(tenants, "ew-market")["app_install_policy"] = \
+        "unrestricted"
+    _w21_by_name(tenants, "ew-oauth")["connected_apps"] = [{
+        "name": "EastBroad", "verified_publisher": True,
+        "scopes": ["full_access"]}]
+    _w21_by_name(tenants, "ew-cred-a")[
+        "credential_fingerprints"] = [_W21_FP]
+    _w21_by_name(tenants, "ew-cred-b")[
+        "credential_fingerprints"] = [_W21_FP]
+    _w21_by_name(tenants, "ew-consumer")["allowed_domains"] = [
+        "vendor.example", "icloud.com"]
+    controls = _w21_by_name(tenants, "ew-controls")
+    controls.update(mfa_enforced=None,
+                    settings={"mfa_enforced": False},
+                    audit_enabled=None,
+                    audit={"enabled": False},
+                    dlp_enabled=False, retention_policies=[],
+                    admin_count=6)
+    # Baseline admin count sits on the threshold; crossing is +1.
+    _w21_by_name(baseline["tenants"], "ew-controls")[
+        "admin_count"] = 5
+    _w21_by_name(tenants, "ew-owner")["owner_status"] = "terminated"
+    current["activity_events"].append({
+        "tenant": "ew-shadow", "action": "export",
+        "status": "success"})
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("saas_posture", "wave21-discovery-corpus",
+                _w21_discovery(*_w21_bad_corpus()),
+                tuple(_w21_exp("saas.discovery." + name)
+                      for name in (
+                          "anyone_link_sharing_prod_tenant",
+                          "external_sharing_unrestricted_"
+                          "critical_tenant",
+                          "guest_access_unrestricted_prod_tenant",
+                          "public_invite_link_prod_workspace",
+                          "marketplace_install_unrestricted_"
+                          "prod_tenant",
+                          "oauth_broad_scope_app_shared_across_"
+                          "tenants",
+                          "oauth_unverified_app_granted_prod",
+                          "domain_wide_delegation_broad_prod_"
+                          "tenant",
+                          "app_credential_fingerprint_shared_"
+                          "across_tenants",
+                          "app_credential_fingerprint_shared_"
+                          "prod_nonprod",
+                          "consumer_domain_in_sharing_allowlist_"
+                          "critical",
+                          "mfa_not_enforced_prod_tenant",
+                          "sso_not_enforced_critical_tenant",
+                          "audit_log_disabled_prod_tenant",
+                          "audit_retention_short_critical_tenant",
+                          "dlp_not_enforced_critical_tenant",
+                          "retention_policy_absent_critical_"
+                          "tenant",
+                          "admin_sprawl_prod_tenant",
+                          "sharing_policy_drift_outlier",
+                          "ownerless_prod_tenant",
+                          "terminated_owner_active_tenant",
+                          "archived_tenant_still_enabled",
+                          "duplicate_tenant_identity",
+                          "stale_access_review_critical_tenant",
+                          "activity_event_unknown_tenant",
+                          "activity_event_external_share_by_guest",
+                      ))),
+    PlantedCase("saas_posture", "wave21-discovery-variant",
+                _w21_discovery(_W21_VARIANT, events=[{
+                    "tenant": "east-shadow",
+                    "action": "external_share",
+                    "status": "success"}]),
+                tuple(_w21_exp("saas.discovery." + name)
+                      for name in (
+                          "anyone_link_sharing_prod_tenant",
+                          "audit_log_disabled_prod_tenant",
+                          "public_invite_link_prod_workspace",
+                          "marketplace_install_unrestricted_"
+                          "prod_tenant",
+                          "oauth_broad_scope_app_shared_across_"
+                          "tenants",
+                          "app_credential_fingerprint_shared_"
+                          "across_tenants",
+                          "app_credential_fingerprint_shared_"
+                          "prod_nonprod",
+                          "consumer_domain_in_sharing_allowlist_"
+                          "critical",
+                          "mfa_not_enforced_prod_tenant",
+                          "ownerless_prod_tenant",
+                          "activity_event_unknown_tenant",
+                      ))),
+    PlantedCase("saas_posture", "wave21-differential-regressions",
+                _w21_diff(_W21_DIFF_BASE, _W21_DIFF_CURRENT),
+                tuple(_w21_exp("saas.diff." + name)
+                      for name in (
+                          "anyone_link_sharing_introduced_prod",
+                          "external_sharing_broadened",
+                          "guest_access_broadened",
+                          "marketplace_install_unrestricted_"
+                          "introduced",
+                          "oauth_broad_scope_grant_introduced_prod",
+                          "app_credential_fingerprint_newly_shared",
+                          "consumer_domain_added_to_allowlist",
+                          "mfa_enforcement_removed",
+                          "sso_enforcement_removed",
+                          "audit_log_disabled_since_baseline",
+                          "audit_retention_shortened_below_"
+                          "threshold",
+                          "dlp_enforcement_weakened",
+                          "retention_policy_removed",
+                          "admin_sprawl_crossed_threshold",
+                          "tenant_became_ownerless_or_terminated",
+                          "archived_tenant_newly_enabled",
+                          "access_review_staleness_crossed_"
+                          "threshold",
+                          "new_shadow_activity_event",
+                      ))),
+    PlantedCase("saas_posture", "wave21-differential-variant",
+                _w21_diff(*_w21_diff_variant()),
+                tuple(_w21_exp("saas.diff." + name)
+                      for name in (
+                          "anyone_link_sharing_introduced_prod",
+                          "external_sharing_broadened",
+                          "guest_access_broadened",
+                          "marketplace_install_unrestricted_"
+                          "introduced",
+                          "oauth_broad_scope_grant_introduced_prod",
+                          "app_credential_fingerprint_newly_shared",
+                          "consumer_domain_added_to_allowlist",
+                          "mfa_enforcement_removed",
+                          "audit_log_disabled_since_baseline",
+                          "dlp_enforcement_weakened",
+                          "retention_policy_removed",
+                          "admin_sprawl_crossed_threshold",
+                          "tenant_became_ownerless_or_terminated",
+                          "new_shadow_activity_event",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("saas_posture", "wave21-discovery-clean-corpus",
+              _w21_discovery(
+                  [_w21_tenant(
+                      f"hb-clean-{i}",
+                      environment="production" if i == 0
+                      else "standard",
+                      criticality="critical" if i == 1
+                      else "standard")
+                   for i in range(4)],
+                  events=[{"tenant": "hb-clean-0",
+                           "action": "share",
+                           "actor_type": "member",
+                           "external": False,
+                           "status": "success"}])),
+    CleanCase("saas_posture", "wave21-differential-identical",
+              _w21_diff(_W21_DIFF_BASE, _W21_DIFF_BASE)),
+])
+
+
+def _w21_trap_tenants():
+    return [
+        _w21_tenant("hb-trap-dev", environment="dev",
+                    anyone_with_link_enabled=True,
+                    guest_access="unrestricted",
+                    invite_link="public",
+                    users_can_install_apps=True,
+                    mfa_enforced=False, sso_enforced=False,
+                    audit_enabled=False, admin_count=18, owner="",
+                    dlp_mode="monitor_only", retention_policies=[],
+                    last_access_review_days_ago=800),
+        _w21_tenant("hb-trap-archived", status="archived",
+                    enabled=False, owner_status="terminated"),
+        _w21_tenant("hb-trap-ownerless", owner=""),
+    ]
+
+
+TRAPS.extend([
+    TrapCase("saas_posture", "wave21-nonprod-archived-scoped",
+             _w21_discovery(_w21_trap_tenants()),
+             note="bad shapes on a dev tenant, archived disabled "
+                  "terminated-owner and ownerless standard tenant "
+                  "are not prod findings"),
+    TrapCase("saas_posture", "wave21-failed-and-system-events",
+             _w21_discovery(
+                 [_w21_tenant("hb-trap-clean",
+                              environment="production")],
+                 events=[
+                     {"tenant": "hb-ghost",
+                      "action": "external_share",
+                      "status": "failure"},
+                     {"tenant": "system-monitoring-1",
+                      "action": "export", "status": "success"},
+                     {"tenant": "hb-trap-clean", "action": "share",
+                      "actor_type": "guest", "external": False,
+                      "status": "success"},
+                     {"tenant": "hb-trap-clean",
+                      "action": "external_share",
+                      "actor_type": "member", "external": True,
+                      "status": "success"},
+                 ]),
+             note="failed unknown tenant, system tenant, guest "
+                  "internal share and member external share are "
+                  "benign aggregates"),
+    TrapCase("saas_posture", "wave21-partial-export-no-absence",
+             _w21_discovery([{
+                 "tenant": "hb-partial-prod",
+                 "environment": "production"}]),
+             note="missing sharing/audit/DLP/retention/owner "
+                  "fields in a partial export invent no absence "
+                  "findings"),
+    TrapCase("saas_posture", "wave21-differential-improvement",
+             _w21_diff(_W21_DIFF_CURRENT, _W21_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("saas_posture", "wave21-differential-benign-growth",
+             _w21_diff(
+                 {"tenants": [_w21_tenant(
+                     "hb-base-prod", environment="production")]},
+                 {"tenants": [
+                     _w21_tenant("hb-base-prod",
+                                 environment="production"),
+                     _w21_tenant("hb-new-prod",
+                                 environment="production")]}),
+             note="new clean prod tenant is benign growth"),
+    TrapCase("saas_posture", "wave21-policy-split-not-outlier",
+             _w21_discovery([
+                 _w21_tenant(
+                     f"hb-split-{i}", policy_group="split-policy",
+                     external_sharing="unrestricted" if i < 2
+                     else "allowlist")
+                 for i in range(4)]),
+             note="two of four policy peers unrestricted is "
+                  "policy, not a single-tenant drift outlier"),
+    TrapCase("saas_posture", "wave21-same-tenant-and-narrow-app",
+             _w21_discovery([
+                 _w21_tenant("hb-same-a", oauth_grants=[{
+                     "app_id": "NarrowApp",
+                     "verified_publisher": True,
+                     "scopes": ["User.Read"],
+                     "fingerprint": _W21_FP}],
+                     credential_fingerprints=[_W21_FP, _W21_FP]),
+                 _w21_tenant("hb-same-b", oauth_grants=[{
+                     "app_id": "NarrowApp",
+                     "verified_publisher": True,
+                     "scopes": ["User.Read"]}]),
+             ]),
+             note="fingerprint repeated inside one tenant and a "
+                  "narrow verified app shared across tenants are "
+                  "not shared-credential/broad-app findings"),
+    TrapCase("saas_posture", "wave21-differential-benign-changes",
+             _w21_diff(
+                 {"tenants": [_w21_tenant("hb-benign")]},
+                 {"tenants": [_w21_tenant(
+                     "hb-benign", owner="other-team",
+                     external_sharing="disabled",
+                     audit_retention_days=730, admin_count=4,
+                     allowed_domains=["vendor.example",
+                                      "vendor2.example"])]}),
+             note="active owner change, narrower sharing, longer "
+                  "retention and sub-threshold admin growth are "
+                  "benign"),
+    TrapCase("saas_posture", "wave21-broad-app-single-tenant",
+             _w21_discovery([_w21_tenant(
+                 "hb-single", oauth_grants=[{
+                     "app_id": "BroadSolo",
+                     "verified_publisher": True,
+                     "scopes": ["Mail.ReadWrite"]}])]),
+             note="broad-scope app in one standard tenant is a "
+                  "base-lane fact, not a cross-tenant discovery "
+                  "finding"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

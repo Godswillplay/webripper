@@ -1530,7 +1530,9 @@ class VulnScanner(BaseScanner):
         Returns True when a class was proven for this form.
         """
         from ..assignment_proof import (build_java_serialized,
-                                       delay_seconds, is_file_param,
+                                       delay_seconds,
+                                       field_name_mangles,
+                                       is_file_param,
                                        is_url_param, java_uid_candidates,
                                        parse_java_serializable,
                                        privilege_fields,
@@ -1638,7 +1640,9 @@ class VulnScanner(BaseScanner):
                                 owasp="A01:2021 Broken Access Control")
                             return True
 
-        # --- Auth bypass: verification-field removal.
+        # --- Auth bypass: verification-field removal / renaming.
+        # Omission may be checked while a renamed field slips an
+        # exact-name parameter-map lookup entirely.
         verify = verification_fields(all_params)
         if verify and len(all_params) > len(verify):
             if already("authbypass"):
@@ -1656,6 +1660,7 @@ class VulnScanner(BaseScanner):
                 if len(verify) > 1:
                     attempts.append(
                         ("one-omitted", {verify[0]: None}))
+                attempts.extend(field_name_mangles(verify))
                 for label, extra in attempts:
                     status, _h, body, _u = await send(
                         value, extra_overrides=extra)
@@ -1670,7 +1675,7 @@ class VulnScanner(BaseScanner):
                             severity=Severity.CRITICAL,
                             vuln_type="Authentication Bypass "
                                       "(assignment verification-"
-                                      "removal proof)",
+                                      "removal/rename proof)",
                             payload=f"<{label}: {','.join(verify)}>",
                             status=status, body=body,
                             quote=success_quote(body),
@@ -2072,6 +2077,99 @@ class VulnScanner(BaseScanner):
                             "parser (disallow DOCTYPE).",
                 owasp="A05:2021 Security Misconfiguration")
 
+    async def _assignment_mass_assign(self, session, url, proxy,
+                                      page_url) -> bool:
+        """User-creation mass-assignment on a hidden collection.
+
+        A non-admin session POSTs JSON user creations to a hidden
+        user-collection endpoint: benign (no flag), garbage-flag
+        and explicit-false controls must echo a non-admin record
+        (or reject), while ``admin: true`` echoing ``admin: true``
+        for our canary username proves the privilege flag is
+        mass-assigned. Returns True when proven.
+        """
+        from ..assignment_proof import (parse_json_body,
+                                       user_creation_admin)
+
+        if f"massassign:{url}" in getattr(self, "_assign_emitted",
+                                           set()):
+            return True
+
+        async def create(payload):
+            self._requests_sent = getattr(
+                self, "_requests_sent", 0) + 1
+            try:
+                async with session.post(
+                        url, json=payload, proxy=proxy,
+                        allow_redirects=True) as resp:
+                    return resp.status, await resp.text(
+                        errors="ignore")
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                return 0, ""
+
+        def canary():
+            return f"wrprobe{secrets.token_hex(4)}"
+
+        benign_user = canary()
+        b_status, b_body = await create(
+            {"username": benign_user, "password": "WrProbe1234"})
+        benign = parse_json_body(b_body) or {}
+        if not (200 <= b_status < 300
+                and benign.get("username") == benign_user
+                and benign.get("admin") is not True):
+            return False
+        garbage_user = canary()
+        g_status, g_body = await create(
+            {"username": garbage_user, "password": "WrProbe1234",
+             "admin": "wrgarbage123"})
+        if user_creation_admin(g_body, garbage_user) is True:
+            return False
+        false_user = canary()
+        f_status, f_body = await create(
+            {"username": false_user, "password": "WrProbe1234",
+             "admin": False})
+        if user_creation_admin(f_body, false_user) is True:
+            return False
+        exploit_user = canary()
+        status, body = await create(
+            {"username": exploit_user, "password": "WrProbe1234",
+             "admin": True})
+        if user_creation_admin(body, exploit_user) is not True:
+            return False
+        quote_m = re.search(r'"admin"\s*:\s*true', body)
+        if not quote_m:
+            return False
+        if self._assign_dedupe(f"massassign:{url}"):
+            return True
+        path = urlparse(url).path
+        self._emit_assignment(
+            {"base_url": url, "param": "admin", "method": "POST",
+             "page_url": page_url, "all_params": {},
+             "original": "", "content_type": "json"},
+            title=f"Missing Function-Level Access Control: {path}",
+            severity=Severity.CRITICAL,
+            vuln_type="Missing Function-Level Access Control "
+                      "(assignment user-creation mass-assignment "
+                      "proof)",
+            payload='{"username": "<canary>", "admin": true}',
+            status=status, body=body, quote=quote_m.group(0),
+            delta=("Non-admin session created users on the hidden "
+                   "collection; benign/garbage/false-flag controls "
+                   "echoed non-admin or rejected, admin:true "
+                   "echoed admin:true for the canary username"),
+            controls={"benign_status": b_status,
+                      "benign_admin": benign.get("admin"),
+                      "garbage_status": g_status,
+                      "false_status": f_status,
+                      "false_admin": user_creation_admin(
+                          f_body, false_user)},
+            cwe="CWE-915",
+            remediation="Enforce role authorization on user "
+                        "creation and allowlist bindable fields; "
+                        "never mass-assign privilege flags.",
+            owasp="A01:2021 Broken Access Control")
+        return True
+
     async def _assignment_admin_group(self, session, group, proxy,
                                       page_body, own_cookie="") -> None:
         """Missing function-level access: hidden admin link honoured.
@@ -2080,15 +2178,23 @@ class VulnScanner(BaseScanner):
         server serves it (oracle flip or a user-record list), while
         an unauthenticated request and a nonexistent sibling path
         stay silent -- authorization is enforced by obscurity only.
+        Hidden user collections also get a JSON user-creation
+        mass-assignment differential (the list view may 500 while
+        creation is honoured).
         """
         from ..assignment_proof import (admin_link_candidates,
-                                       identity_fields, success_quote,
-                                       success_state)
+                                       identity_fields,
+                                       is_user_collection_url,
+                                       success_quote, success_state)
 
         if not group or not page_body:
             return
         page_url = group[0].get("page_url") or ""
         for url in admin_link_candidates(page_body, page_url):
+            if is_user_collection_url(url) and \
+                    await self._assignment_mass_assign(
+                        session, url, proxy, page_url):
+                continue
             if f"admin:{url}" in getattr(self, "_assign_emitted",
                                          set()):
                 continue

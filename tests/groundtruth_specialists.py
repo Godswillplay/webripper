@@ -2083,7 +2083,6 @@ CLEAN: List[CleanCase] = [
     CleanCase("privacy", "consent-flow-clean", _privacy_consent_clean()),
 ]
 
-
 MODULES = [c.module for c in PLANTED]
 
 # ------------------------------------------------------------------- traps
@@ -10474,6 +10473,464 @@ TRAPS.extend([
              note="broad-scope app in one standard tenant is a "
                   "base-lane fact, not a cross-tenant discovery "
                   "finding"),
+])
+
+
+
+
+# ------------------------------------------------------- Wave 22 D4 push
+# voip_uc was the eleventh lane to D4 (34 planted; single-export
+# checks already present, but no cross-system graph, snapshot
+# differential or own premium-prefix/system-trunk intel).  This
+# block plants the new offline corpus-discovery organ (voice-system
+# snapshots + call/CDR aggregates, real base analyzer per export)
+# and the snapshot differential.  Fixture values differ from the
+# unit-test fixtures.
+# voip_uc 34 -> 104 planted (+70), traps 3 -> 10.
+
+
+def _w22_discovery(corpus, events=()):
+    from app.voip_uc import discover_voip_corpus
+    return lambda: discover_voip_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w22_diff(baseline, current):
+    from app.voip_uc import analyze_voip_differential
+    return lambda: analyze_voip_differential(baseline, current)[0]
+
+
+def _w22_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W22_FP = "fp-harbor-trunk-" + "9a" * 16
+
+
+def _w22_system(name, **over):
+    system = {
+        "system": name, "system_id": f"hb-{name}",
+        "platform": "sbc", "environment": "standard",
+        "criticality": "standard", "status": "active",
+        "owner": "harbor-voice", "owner_status": "active",
+        "transport": "tls", "srtp_enabled": True,
+        "allow_anonymous_calling": False, "open_registrar": False,
+        "international_dialing": "restricted",
+        "premium_rate_allowed": False,
+        "external_call_forwarding": "restricted",
+        "emergency_calling_enabled": True,
+        "emergency_location_update": True,
+        "recording_encryption": True,
+        "recording_access": "restricted",
+        "guest_access": "allowlist",
+        "meeting_passcode_required": True,
+        "management_interface_public": False,
+        "sbc_rate_limiting": True, "registrar_rate_limiting": True,
+        "stir_shaken_enabled": True,
+        "provisioning_protocol": "https",
+        "last_access_review_days_ago": 45,
+        "credential_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    system.update(over)
+    return system
+
+
+def _w22_bad_corpus():
+    systems = [
+        _w22_system("hb-clear", environment="prod",
+                    export={"transport": "udp"}),
+        _w22_system("hb-media", environment="production",
+                    media_encryption="none"),
+        _w22_system("hb-anon", environment="production",
+                    allowguest="yes"),
+        _w22_system("hb-open", environment="production",
+                    accept_any_domain=True),
+        _w22_system("hb-intl", environment="production",
+                    international_dialling="unrestricted"),
+        _w22_system("hb-premium", environment="production",
+                    allow_premium_rate=True),
+        _w22_system("hb-fwd", environment="production",
+                    external_forwarding="unrestricted"),
+        _w22_system("hb-cred-prod", environment="production",
+                    trunks=[{"name": "carrier-a",
+                             "fingerprint": _W22_FP}]),
+        _w22_system("hb-cred-lab", environment="lab",
+                    credential_fingerprints=[_W22_FP]),
+        _w22_system("hb-e911", environment="production",
+                    emergency_calling="disabled"),
+        _w22_system("hb-loc", criticality="high",
+                    emergency_location_stale=True),
+        _w22_system("hb-rec", criticality="critical",
+                    recordings_encrypted=False),
+        _w22_system("hb-recacc", environment="production",
+                    recording_access="anyone"),
+        _w22_system("hb-guest", environment="production",
+                    allow_anonymous_join=True),
+        _w22_system("hb-pass", environment="production",
+                    require_passcode=False),
+        _w22_system("hb-mgmt", environment="production",
+                    management_bind="0.0.0.0"),
+        _w22_system("hb-rate", environment="production",
+                    registrar_rate_limiting=False),
+        _w22_system("hb-stir", environment="production",
+                    outbound_caller_id_unrestricted=True),
+        _w22_system("hb-prov", environment="production",
+                    provisioning_url="http://phones.harbor.example"
+                                     "/cfg.xml"),
+        _w22_system("hb-ownerless", environment="production",
+                    owner=""),
+        _w22_system("hb-legacy", owner_status="departed"),
+        _w22_system("hb-retired", status="archived", enabled=True),
+        _w22_system("hb-twin-a", system_id="hb-duplicate"),
+        _w22_system("hb-twin-b", system_id="hb-duplicate"),
+        _w22_system("hb-stale", criticality="critical",
+                    last_access_review_days_ago=800),
+    ]
+    for i in range(4):
+        systems.append(_w22_system(
+            f"hb-drift-{i}", policy_group="hb-transport-policy",
+            transport="tcp" if i == 0 else "tls"))
+    events = [
+        {"system": "hb-ghost", "action": "outbound_call",
+         "status": "answered", "destination": "+33123456789"},
+        {"system": "hb-clear", "action": "outbound_call",
+         "caller_type": "guest", "external": True,
+         "destination": "+19005550199", "status": "connected"},
+    ]
+    return systems, events
+
+
+def _w22_variant():
+    systems = [
+        _w22_system("ew-clear", environment="production",
+                    sip_transport="udp,tcp"),
+        _w22_system("ew-anon", environment="production",
+                    anonymous_calling="enabled"),
+        _w22_system("ew-open", environment="production",
+                    open_proxy=True),
+        _w22_system("ew-cred-prod", environment="production",
+                    credential_fingerprints=[_W22_FP]),
+        _w22_system("ew-cred-dev", environment="dev",
+                    trunks=[{"fingerprint": _W22_FP}]),
+        _w22_system("ew-e911", environment="production",
+                    e911_enabled=False),
+        _w22_system("ew-mgmt", environment="production",
+                    sbc_management_public=True),
+        _w22_system("ew-prov", environment="production",
+                    provisioning_protocol="http"),
+        _w22_system("ew-ownerless", environment="production",
+                    owner=""),
+        _w22_system("ew-stir", environment="production",
+                    attestation_enabled=False),
+    ]
+    events = [{"system": "east-shadow", "action": "outbound_call",
+               "status": "completed"}]
+    return systems, events
+
+
+def _w22_by_name(systems, name):
+    return next(s for s in systems if s["system"] == name)
+
+
+def _copy_w22(value):
+    import copy as _copy
+    return _copy.deepcopy(value)
+
+
+def _w22_diff_pair():
+    baseline_systems = [
+        _w22_system("hb-clear", environment="production"),
+        _w22_system("hb-controls", environment="production"),
+        _w22_system("hb-cred-a",
+                    credential_fingerprints=["fp-hb-a-" + "55" * 8]),
+        _w22_system("hb-cred-b",
+                    credential_fingerprints=["fp-hb-b-" + "66" * 8]),
+        _w22_system("hb-owner"),
+        _w22_system("hb-retired", status="decommissioned",
+                    enabled=False),
+        _w22_system("hb-review", last_access_review_days_ago=200),
+    ]
+    baseline = {"voice_systems": baseline_systems,
+                "call_events": [{"system": "hb-clear",
+                                 "action": "outbound_call",
+                                 "status": "completed"}]}
+    current = _copy_w22(baseline)
+    systems = current["voice_systems"]
+    _w22_by_name(systems, "hb-clear")["transport"] = "udp"
+    _w22_by_name(systems, "hb-controls").update(
+        srtp_enabled=False, allow_anonymous_calling=True,
+        open_registrar=True, international_dialing="unrestricted",
+        premium_rate_allowed=True,
+        external_call_forwarding="unrestricted",
+        emergency_calling_enabled=False, recording_encryption=False,
+        guest_access="unrestricted", meeting_passcode_required=False,
+        management_interface_public=True, sbc_rate_limiting=False,
+        stir_shaken_enabled=False)
+    _w22_by_name(systems, "hb-cred-a")[
+        "credential_fingerprints"] = [_W22_FP]
+    _w22_by_name(systems, "hb-cred-b")[
+        "credential_fingerprints"] = [_W22_FP]
+    _w22_by_name(systems, "hb-owner")["owner"] = ""
+    _w22_by_name(systems, "hb-retired")["enabled"] = True
+    _w22_by_name(systems, "hb-review")[
+        "last_access_review_days_ago"] = 700
+    current["call_events"].append(
+        {"system": "hb-shadow", "action": "outbound_call",
+         "status": "answered"})
+    return baseline, current
+
+
+_W22_DIFF_BASE, _W22_DIFF_CURRENT = _w22_diff_pair()
+
+
+def _w22_diff_variant():
+    baseline_systems = [
+        _w22_system("ew-clear", environment="production"),
+        _w22_system("ew-controls",
+                    international_dialing="disabled",
+                    external_call_forwarding="disabled",
+                    guest_access="disabled"),
+        _w22_system("ew-premium"),
+        _w22_system("ew-cred-a",
+                    credential_fingerprints=["fp-ew-a-" + "77" * 8]),
+        _w22_system("ew-cred-b",
+                    credential_fingerprints=["fp-ew-b-" + "88" * 8]),
+        _w22_system("ew-owner"),
+    ]
+    baseline = {"voice_systems": baseline_systems, "call_events": []}
+    current = _copy_w22(baseline)
+    systems = current["voice_systems"]
+    _w22_by_name(systems, "ew-clear")["transport"] = "tcp"
+    _w22_by_name(systems, "ew-controls").update(
+        srtp_enabled=False, allow_anonymous_calling=True,
+        international_dialing="restricted",
+        external_call_forwarding="allowlist",
+        guest_access="allowlist", meeting_passcode_required=False,
+        registrar_rate_limiting=False, stir_shaken_enabled=False)
+    _w22_by_name(systems, "ew-premium")["premium_rate_allowed"] = True
+    _w22_by_name(systems, "ew-cred-a")[
+        "credential_fingerprints"] = [_W22_FP]
+    _w22_by_name(systems, "ew-cred-b")[
+        "credential_fingerprints"] = [_W22_FP]
+    _w22_by_name(systems, "ew-owner")["owner_status"] = "terminated"
+    current["call_events"].append(
+        {"system": "ew-shadow", "action": "outbound_call",
+         "status": "success"})
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("voip_uc", "wave22-discovery-corpus",
+                _w22_discovery(*_w22_bad_corpus()),
+                tuple(_w22_exp("voip.discovery." + name)
+                      for name in (
+                          "cleartext_sip_prod_system",
+                          "srtp_disabled_prod_system",
+                          "anonymous_calling_prod_system",
+                          "open_registrar_prod_system",
+                          "toll_fraud_dialplan_prod_system",
+                          "premium_rate_unrestricted_prod_system",
+                          "external_forwarding_unrestricted_prod_"
+                          "system",
+                          "trunk_credential_fingerprint_shared_"
+                          "across_systems",
+                          "trunk_credential_fingerprint_shared_"
+                          "prod_nonprod",
+                          "emergency_calling_missing_prod_system",
+                          "emergency_location_stale_critical_"
+                          "system",
+                          "recording_unencrypted_critical_system",
+                          "recording_access_unrestricted_prod_"
+                          "system",
+                          "uc_guest_access_unrestricted_prod_"
+                          "system",
+                          "meeting_passcode_disabled_prod_system",
+                          "sbc_management_exposed_prod_system",
+                          "rate_limiting_disabled_prod_system",
+                          "stir_shaken_disabled_prod_system",
+                          "provisioning_cleartext_prod_system",
+                          "transport_policy_drift_outlier",
+                          "ownerless_prod_system",
+                          "terminated_owner_active_system",
+                          "decommissioned_system_still_enabled",
+                          "duplicate_system_identity",
+                          "stale_access_review_critical_system",
+                          "call_event_unknown_system",
+                          "call_event_anonymous_external_call",
+                      ))),
+    PlantedCase("voip_uc", "wave22-discovery-variant",
+                _w22_discovery(*_w22_variant()),
+                tuple(_w22_exp("voip.discovery." + name)
+                      for name in (
+                          "cleartext_sip_prod_system",
+                          "anonymous_calling_prod_system",
+                          "open_registrar_prod_system",
+                          "trunk_credential_fingerprint_shared_"
+                          "across_systems",
+                          "trunk_credential_fingerprint_shared_"
+                          "prod_nonprod",
+                          "emergency_calling_missing_prod_system",
+                          "sbc_management_exposed_prod_system",
+                          "provisioning_cleartext_prod_system",
+                          "ownerless_prod_system",
+                          "stir_shaken_disabled_prod_system",
+                          "call_event_unknown_system",
+                      ))),
+    PlantedCase("voip_uc", "wave22-differential-regressions",
+                _w22_diff(_W22_DIFF_BASE, _W22_DIFF_CURRENT),
+                tuple(_w22_exp("voip.diff." + name)
+                      for name in (
+                          "cleartext_sip_introduced_prod",
+                          "srtp_disabled_since_baseline",
+                          "anonymous_calling_introduced",
+                          "open_registrar_introduced",
+                          "international_dialing_broadened",
+                          "premium_rate_unrestricted_introduced",
+                          "external_forwarding_broadened",
+                          "trunk_credential_fingerprint_newly_"
+                          "shared",
+                          "emergency_calling_removed",
+                          "recording_encryption_removed",
+                          "guest_access_broadened",
+                          "meeting_passcode_requirement_removed",
+                          "sbc_management_newly_exposed",
+                          "rate_limiting_removed",
+                          "stir_shaken_disabled_since_baseline",
+                          "system_became_ownerless_or_terminated",
+                          "decommissioned_system_newly_enabled",
+                          "access_review_staleness_crossed_"
+                          "threshold",
+                          "new_shadow_call_event",
+                      ))),
+    PlantedCase("voip_uc", "wave22-differential-variant",
+                _w22_diff(*_w22_diff_variant()),
+                tuple(_w22_exp("voip.diff." + name)
+                      for name in (
+                          "cleartext_sip_introduced_prod",
+                          "srtp_disabled_since_baseline",
+                          "anonymous_calling_introduced",
+                          "international_dialing_broadened",
+                          "premium_rate_unrestricted_introduced",
+                          "external_forwarding_broadened",
+                          "trunk_credential_fingerprint_newly_"
+                          "shared",
+                          "guest_access_broadened",
+                          "meeting_passcode_requirement_removed",
+                          "rate_limiting_removed",
+                          "stir_shaken_disabled_since_baseline",
+                          "system_became_ownerless_or_terminated",
+                          "new_shadow_call_event",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("voip_uc", "wave22-discovery-clean-corpus",
+              _w22_discovery(
+                  [_w22_system(
+                      f"hb-clean-{i}",
+                      environment="production" if i == 0
+                      else "standard",
+                      criticality="critical" if i == 1
+                      else "standard")
+                   for i in range(4)],
+                  events=[{"system": "hb-clean-0",
+                           "action": "outbound_call",
+                           "caller_type": "member",
+                           "external": True,
+                           "status": "completed"}])),
+    CleanCase("voip_uc", "wave22-differential-identical",
+              _w22_diff(_W22_DIFF_BASE, _W22_DIFF_BASE)),
+])
+
+
+def _w22_trap_systems():
+    return [
+        _w22_system("hb-trap-dev", environment="dev",
+                    transport="udp", srtp_enabled=False,
+                    allow_anonymous_calling=True, open_registrar=True,
+                    international_dialing="unrestricted",
+                    premium_rate_allowed=True, owner="",
+                    emergency_calling_enabled=False,
+                    management_interface_public=True,
+                    stir_shaken_enabled=False),
+        _w22_system("hb-trap-retired", status="decommissioned",
+                    enabled=False, owner_status="terminated"),
+        _w22_system("hb-trap-ownerless", owner=""),
+    ]
+
+
+TRAPS.extend([
+    TrapCase("voip_uc", "wave22-nonprod-decommissioned-scoped",
+             _w22_discovery(_w22_trap_systems()),
+             note="bad shapes on a dev system, decommissioned "
+                  "disabled terminated-owner and ownerless standard "
+                  "system are not prod findings"),
+    TrapCase("voip_uc", "wave22-failed-and-system-events",
+             _w22_discovery(
+                 [_w22_system("hb-trap-clean",
+                              environment="production")],
+                 events=[
+                     {"system": "hb-ghost",
+                      "action": "outbound_call",
+                      "status": "failed"},
+                     {"system": "monitoring-sbc-1",
+                      "action": "health_call",
+                      "status": "completed"},
+                     {"system": "hb-trap-clean",
+                      "action": "internal_call",
+                      "caller_type": "anonymous",
+                      "external": False, "status": "completed"},
+                     {"system": "hb-trap-clean",
+                      "action": "outbound_call",
+                      "caller_type": "member", "external": True,
+                      "status": "completed"},
+                 ]),
+             note="failed unknown system, monitoring trunk, "
+                  "anonymous internal call and member external "
+                  "call are benign aggregates"),
+    TrapCase("voip_uc", "wave22-partial-export-no-absence",
+             _w22_discovery([{
+                 "system": "hb-partial-prod",
+                 "environment": "production"}]),
+             note="missing transport/emergency/recording/owner "
+                  "fields in a partial export invent no absence "
+                  "findings"),
+    TrapCase("voip_uc", "wave22-differential-improvement",
+             _w22_diff(_W22_DIFF_CURRENT, _W22_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("voip_uc", "wave22-differential-benign-growth",
+             _w22_diff(
+                 {"voice_systems": [_w22_system(
+                     "hb-base-prod", environment="production")]},
+                 {"voice_systems": [
+                     _w22_system("hb-base-prod",
+                                 environment="production"),
+                     _w22_system("hb-new-prod",
+                                 environment="production")]}),
+             note="new clean prod system is benign growth"),
+    TrapCase("voip_uc", "wave22-policy-split-not-outlier",
+             _w22_discovery([
+                 _w22_system(
+                     f"hb-split-{i}", policy_group="split-policy",
+                     transport="udp" if i < 2 else "tls")
+                 for i in range(4)]),
+             note="two of four policy peers cleartext is policy, "
+                  "not a single-system drift outlier"),
+    TrapCase("voip_uc", "wave22-same-system-fingerprint",
+             _w22_discovery([
+                 _w22_system("hb-same-a",
+                             credential_fingerprints=[_W22_FP,
+                                                      _W22_FP]),
+                 _w22_system("hb-same-b"),
+             ], events=[{"system": "hb-same-a",
+                         "action": "outbound_call",
+                         "caller_type": "member", "external": True,
+                         "status": "completed"}]),
+             note="fingerprint repeated inside one system and a "
+                  "member external call are not shared-credential "
+                  "or anonymous-call findings"),
 ])
 
 

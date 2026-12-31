@@ -38,6 +38,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from . import regex_prefilter as _rp
 from .forensics import redact_text as _forensics_redact
 from .models import Finding, ScanResult, Severity
 
@@ -96,18 +97,12 @@ _REMEDIATION = {
 }
 
 
-_COMPILED: Dict[str, "re.Pattern[str]"] = {}
-
-
-def _search(pattern: str, line: str) -> "re.Match[str] | None":
-    """re.search with a compile cache: the area detectors run ~100
-    patterns per line, and re's own cache lookup dominated large scans."""
-    pat = _COMPILED.get(pattern)
-    if pat is None:
-        if len(_COMPILED) > 1024:
-            _COMPILED.clear()
-        pat = _COMPILED[pattern] = re.compile(pattern)
-    return pat.search(line)
+# re.search with compile cache + mandatory-literal prefilter: the area
+# detectors run ~100 patterns per line, and most patterns carry a
+# keyword the line must contain, so absent-keyword lines skip the regex
+# entirely (see app.regex_prefilter for soundness rules).  Aliased
+# directly to keep the per-line hot path one call deep.
+_search = _rp.search
 
 
 # Wave 6 facility check ids (catalog lane: physical).
@@ -316,7 +311,7 @@ _ON_WORDS = r"(?:enabled|on|true|yes|allowed|required)"
 
 def _negated(line: str) -> bool:
     """True when the line says the mentioned feature is off/not used."""
-    return bool(_NEGATED_RE.search(line))
+    return bool(_rp.search(_NEGATED_RE.pattern, line))
 
 
 @functools.lru_cache(maxsize=512)
@@ -332,11 +327,14 @@ def _key_on_re(key_pattern: str) -> "re.Pattern[str]":
 
 
 def _key_off(line: str, key_pattern: str) -> bool:
-    return bool(_key_off_re(key_pattern).search(line))
+    # key_pattern is a mandatory fragment of the compiled regex.
+    return _rp.may_match_fragment(key_pattern, line) and \
+        bool(_key_off_re(key_pattern).search(line))
 
 
 def _key_on(line: str, key_pattern: str) -> bool:
-    return bool(_key_on_re(key_pattern).search(line))
+    return _rp.may_match_fragment(key_pattern, line) and \
+        bool(_key_on_re(key_pattern).search(line))
 
 
 def _value_after(line: str) -> str:
@@ -1056,11 +1054,15 @@ def _fac_on(line: str, pattern: str) -> bool:
     # The on/off word must be the value (after = / : / is, or a bare
     # trailing word), never part of the key name itself -- otherwise
     # "bms_internet_exposed = false" would match "exposed" as the value.
+    if not _rp.may_match_fragment(pattern, line):
+        return False
     kv_re, bare_re = _fac_res(pattern, True)
     return bool(kv_re.search(line) or bare_re.search(line))
 
 
 def _fac_off(line: str, pattern: str) -> bool:
+    if not _rp.may_match_fragment(pattern, line):
+        return False
     kv_re, bare_re = _fac_res(pattern, False)
     return bool(kv_re.search(line) or bare_re.search(line))
 

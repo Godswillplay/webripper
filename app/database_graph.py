@@ -26,9 +26,16 @@ import json
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from . import regex_prefilter as _rp
 from .forensics import redact_text as _forensics_redact
 from .graph_engine import Graph
 from .models import Finding, Severity
+
+# Per-line detector patterns go through the mandatory-literal
+# prefilter (app.regex_prefilter): absent keyword => regex skipped.
+_re_search = _rp.search
+_re_match = _rp.match
+_re_sub = _rp.sub
 
 MAX_GRAPH_NODES = 10_000
 MAX_GRAPH_EDGES = 50_000
@@ -287,7 +294,7 @@ def _tree_from_flat(lines: Sequence[Tuple[str, int, str]]) -> Any:
     root: Dict[str, Any] = {}
     budget = [20000]
     for _src, _no, line in lines:
-        m = re.match(r"^([\w.\[\]]+)\s*=\s*(.*)$", line.strip())
+        m = _re_match(r"^([\w.\[\]]+)\s*=\s*(.*)$", line.strip())
         if not m or ("." not in m.group(1) and "[" not in m.group(1)):
             continue
         if budget[0] <= 0:
@@ -295,7 +302,7 @@ def _tree_from_flat(lines: Sequence[Tuple[str, int, str]]) -> Any:
         budget[0] -= 1
         segments: List[Any] = []
         for part in m.group(1).split(".")[:12]:
-            name = re.match(r"^(\w*)((?:\[\d+\])*)$", part)
+            name = _re_match(r"^(\w*)((?:\[\d+\])*)$", part)
             if not name:
                 segments = []
                 break
@@ -469,18 +476,18 @@ def _generic_privilege(b: _Builder, engine: str, src: str, priv: str,
 # ---------------------------------------------------------------------------
 
 def _mysql_grant(b: _Builder, line: str, src: str, no: int) -> bool:
-    m = re.match(r"(?i)\s*grant\s+(.+?)\s+on\s+(\S+)\s+to\s+(.+)$", line)
+    m = _re_match(r"(?i)\s*grant\s+(.+?)\s+on\s+(\S+)\s+to\s+(.+)$", line)
     if not m:
         return False
     privs_raw, scope, grantee = m.groups()
     # PostgreSQL object grants share the shape; MySQL has @host or *.* /
     # db.* scopes and no TABLE/SCHEMA/DATABASE keyword.
-    if re.match(r"(?i)(table|schema|database|function|sequence|language|"
+    if _re_match(r"(?i)(table|schema|database|function|sequence|language|"
                 r"all\s+(tables|sequences|functions))\b", scope) or \
-            re.search(r"(?i)\bon\s+(table|schema|database|function|"
+            _re_search(r"(?i)\bon\s+(table|schema|database|function|"
                       r"sequence|language|all)\b", line):
         return False
-    user_m = re.search(r"'([^']*)'\s*@\s*'([^']*)'", grantee)
+    user_m = _re_search(r"'([^']*)'\s*@\s*'([^']*)'", grantee)
     if user_m:
         name = f"{user_m.group(1)}@{user_m.group(2)}"
         grantee_node = b.identity("mysql", name, principal=True)
@@ -489,11 +496,11 @@ def _mysql_grant(b: _Builder, line: str, src: str, no: int) -> bool:
         if not name:
             return True
         grantee_node = b.identity("mysql", name, role=True)
-    privs = [re.sub(r"\s*\(.*\)\s*$", "", p).strip().upper()
+    privs = [_re_sub(r"\s*\(.*\)\s*$", "", p).strip().upper()
              for p in re.split(r",(?![^()]*\))", privs_raw)]
     scope_clean = scope.strip("`\"';")
     global_scope = scope_clean in ("*.*", "*")
-    grant_option = bool(re.search(r"(?i)with\s+grant\s+option", line))
+    grant_option = bool(_re_search(r"(?i)with\s+grant\s+option", line))
     b.dump_lines += 1
     if global_scope:
         if any(p in ("ALL", "ALL PRIVILEGES", "SUPER") for p in privs):
@@ -520,10 +527,10 @@ def _mysql_grant(b: _Builder, line: str, src: str, no: int) -> bool:
 
 def _role_grant(b: _Builder, line: str) -> bool:
     """GRANT 'role' TO 'user'@'host' [WITH ADMIN OPTION] (MySQL)."""
-    m = re.match(r"(?i)\s*grant\s+'([^']+)'\s+to\s+'([^']*)'\s*@\s*"
+    m = _re_match(r"(?i)\s*grant\s+'([^']+)'\s+to\s+'([^']*)'\s*@\s*"
                  r"'([^']*)'(.*)$", line)
     if not m:
-        m2 = re.match(r"(?i)\s*grant\s+'([^']+)'\s+to\s+'([^']+)'(.*)$",
+        m2 = _re_match(r"(?i)\s*grant\s+'([^']+)'\s+to\s+'([^']+)'(.*)$",
                       line)
         if not m2:
             return False
@@ -537,13 +544,13 @@ def _role_grant(b: _Builder, line: str) -> bool:
         rest = m.group(4)
     b.edge(src, dst, "member", line)
     b.dump_lines += 1
-    if re.search(r"(?i)with\s+admin\s+option", rest):
+    if _re_search(r"(?i)with\s+admin\s+option", rest):
         b.cap_edge(src, "mysql", "grant-option", line)
     return True
 
 
 def _snowflake(b: _Builder, line: str, src: str, no: int) -> bool:
-    m = re.match(r"(?i)\s*grant\s+role\s+([\w.\"]+)\s+to\s+"
+    m = _re_match(r"(?i)\s*grant\s+role\s+([\w.\"]+)\s+to\s+"
                  r"(user|role)\s+([\w.\"]+)", line)
     if m:
         dst = b.identity("snowflake", m.group(1), role=True)
@@ -553,7 +560,7 @@ def _snowflake(b: _Builder, line: str, src: str, no: int) -> bool:
         b.edge(src_node, dst, "member", line)
         b.dump_lines += 1
         return True
-    m = re.match(r"(?i)\s*grant\s+ownership\s+on\s+"
+    m = _re_match(r"(?i)\s*grant\s+ownership\s+on\s+"
                  r"(account|database|schema|table|warehouse)\s+([\w.\"]+)"
                  r"\s+to\s+(?:role\s+)?([\w.\"]+)", line)
     if m:
@@ -571,7 +578,7 @@ def _snowflake(b: _Builder, line: str, src: str, no: int) -> bool:
                       evidence=line, source=src, line_no=no,
                       attribute=owner, engine="snowflake")
         return True
-    m = re.match(r"(?i)\s*grant\s+(.+?)\s+on\s+(account|future\s+\w+"
+    m = _re_match(r"(?i)\s*grant\s+(.+?)\s+on\s+(account|future\s+\w+"
                  r"(?:\s+in\s+(?:database|schema)\s+[\w.\"]+)?)\s+to\s+"
                  r"(?:role\s+)?([\w.\"]+)", line)
     if m:
@@ -579,18 +586,18 @@ def _snowflake(b: _Builder, line: str, src: str, no: int) -> bool:
         node = b.identity("snowflake", grantee, role=True)
         b.dump_lines += 1
         if scope.lower() == "account":
-            if re.search(r"(?i)\ball\b|create\s+(user|role)", privs):
+            if _re_search(r"(?i)\ball\b|create\s+(user|role)", privs):
                 b.cap_edge(node, "snowflake", "grant-option", line)
-            if re.search(r"(?i)\ball\b", privs):
+            if _re_search(r"(?i)\ball\b", privs):
                 b.cap_edge(node, "snowflake", "dba", line)
-        elif re.search(r"(?i)select|all", privs):
+        elif _re_search(r"(?i)select|all", privs):
             b.cap_edge(node, "snowflake", "read-all", line)
         return True
     return False
 
 
 def _mssql(b: _Builder, line: str, src: str, no: int) -> bool:
-    m = re.search(r"(?i)alter\s+server\s+role\s+([\w\[\]]+)\s+add\s+"
+    m = _re_search(r"(?i)alter\s+server\s+role\s+([\w\[\]]+)\s+add\s+"
                   r"member\s+([\w\[\]@.]+)", line)
     if m:
         dst = b.identity("mssql", m.group(1), role=True)
@@ -602,7 +609,7 @@ def _mssql(b: _Builder, line: str, src: str, no: int) -> bool:
         b.edge(src_node, dst, "member", line)
         b.dump_lines += 1
         return True
-    m = re.search(r"(?i)alter\s+role\s+([\w\[\]]+)\s+add\s+member\s+"
+    m = _re_search(r"(?i)alter\s+role\s+([\w\[\]]+)\s+add\s+member\s+"
                   r"([\w\[\]@.]+)", line)
     if m:
         dst = b.identity("mssql", m.group(1), role=True)
@@ -611,7 +618,7 @@ def _mssql(b: _Builder, line: str, src: str, no: int) -> bool:
         b.edge(src_node, dst, "member", line)
         b.dump_lines += 1
         return True
-    m = re.search(r"(?i)sp_addsrvrolemember\s+'([^']+)'\s*,\s*'([^']+)'",
+    m = _re_search(r"(?i)sp_addsrvrolemember\s+'([^']+)'\s*,\s*'([^']+)'",
                   line)
     if m:
         dst = b.identity("mssql", m.group(2), role=True)
@@ -619,8 +626,8 @@ def _mssql(b: _Builder, line: str, src: str, no: int) -> bool:
         b.edge(src_node, dst, "member", line)
         b.dump_lines += 1
         return True
-    m = re.search(r"(?i)grant\s+(.+?)\s+to\s+([\w\[\]@.]+)\s*;?\s*$", line)
-    if m and re.search(r"(?i)control\s+server|impersonate|"
+    m = _re_search(r"(?i)grant\s+(.+?)\s+to\s+([\w\[\]@.]+)\s*;?\s*$", line)
+    if m and _re_search(r"(?i)control\s+server|impersonate|"
                        r"alter\s+any\s+(login|server)|xp_cmdshell|"
                        r"sp_oa|execute\s+on", line):
         privs, grantee = m.groups()
@@ -631,13 +638,13 @@ def _mssql(b: _Builder, line: str, src: str, no: int) -> bool:
             b.edge(node, b.obj("mssql", "xp_cmdshell", "procedure"),
                    "execute", line)
             b.cap_edge(node, "mssql", "os-exec", line, kind="execute")
-        if re.search(r"control\s+server|impersonate\s+on\s+login::\s*sa",
+        if _re_search(r"control\s+server|impersonate\s+on\s+login::\s*sa",
                      low):
             b.cap_edge(node, "mssql", "superuser", line)
-        if re.search(r"alter\s+any\s+login|impersonate", low):
+        if _re_search(r"alter\s+any\s+login|impersonate", low):
             b.cap_edge(node, "mssql", "grant-option", line)
         return True
-    m = re.search(r"(?i)alter\s+authorization\s+on\s+database::"
+    m = _re_search(r"(?i)alter\s+authorization\s+on\s+database::"
                   r"([\w\[\]]+)\s+to\s+([\w\[\]@.]+)", line)
     if m:
         owner = b.identity("mssql", m.group(2), principal=True)
@@ -666,12 +673,12 @@ _ORACLE_CAPS = (
 
 
 def _oracle(b: _Builder, line: str) -> bool:
-    m = re.match(r"(?i)\s*grant\s+(.+?)\s+to\s+([\w.\"]+)(.*)$", line)
+    m = _re_match(r"(?i)\s*grant\s+(.+?)\s+to\s+([\w.\"]+)(.*)$", line)
     if not m:
         return False
     privs, grantee, rest = m.groups()
     low = privs.lower()
-    if not re.search(r"\bany\b|sysdba|sysoper|\bdba\b|unlimited|"
+    if not _re_search(r"\bany\b|sysdba|sysoper|\bdba\b|unlimited|"
                      r"become\s+user|dbms_|utl_file", low):
         return False
     node = b.identity("oracle", grantee,
@@ -679,42 +686,42 @@ def _oracle(b: _Builder, line: str) -> bool:
                       not in b.roles,
                       role=f"oracle:{_clean_name(grantee)}" in b.roles)
     b.dump_lines += 1
-    if re.search(r"(?i)execute\s+on\s+(dbms_scheduler|dbms_backup_restore)",
+    if _re_search(r"(?i)execute\s+on\s+(dbms_scheduler|dbms_backup_restore)",
                  line):
         b.cap_edge(node, "oracle", "os-exec", line, kind="execute")
-    if re.search(r"(?i)execute\s+on\s+utl_file", line):
+    if _re_search(r"(?i)execute\s+on\s+utl_file", line):
         b.cap_edge(node, "oracle", "read-all", line, kind="execute")
     for pattern, cap in _ORACLE_CAPS:
-        if re.search(pattern, low):
+        if _re_search(pattern, low):
             b.cap_edge(node, "oracle", cap, line)
-    if re.search(r"(?i)\bdba\b", low):
+    if _re_search(r"(?i)\bdba\b", low):
         dst = b.identity("oracle", "DBA", role=True)
         b.edge(node, dst, "member", line)
-    if re.search(r"(?i)with\s+admin\s+option", rest):
+    if _re_search(r"(?i)with\s+admin\s+option", rest):
         b.cap_edge(node, "oracle", "grant-option", line)
     return True
 
 
 def _postgres(b: _Builder, line: str, src: str, no: int) -> bool:
-    m = re.search(r"(?i)\b(create|alter)\s+(role|user)\s+([\w.\"]+)(.*)$",
+    m = _re_search(r"(?i)\b(create|alter)\s+(role|user)\s+([\w.\"]+)(.*)$",
                   line)
     if m:
         name, rest = _clean_name(m.group(3)), m.group(4)
-        login = bool(re.search(r"(?i)\blogin\b", rest)) and \
-            not re.search(r"(?i)\bnologin\b", rest)
+        login = bool(_re_search(r"(?i)\blogin\b", rest)) and \
+            not _re_search(r"(?i)\bnologin\b", rest)
         node = b.identity("postgresql", name, principal=login,
                           role=not login)
         b.dump_lines += 1
-        if re.search(r"(?i)(?<!no)\bsuperuser\b", rest):
+        if _re_search(r"(?i)(?<!no)\bsuperuser\b", rest):
             b.cap_edge(node, "postgresql", "superuser", line)
             b.cap_edge(node, "postgresql", "os-exec", line)
-        if re.search(r"(?i)(?<!no)\bcreaterole\b", rest):
+        if _re_search(r"(?i)(?<!no)\bcreaterole\b", rest):
             b.cap_edge(node, "postgresql", "grant-option", line)
-        if re.search(r"(?i)(?<!no)\b(bypassrls|replication)\b", rest):
+        if _re_search(r"(?i)(?<!no)\b(bypassrls|replication)\b", rest):
             b.cap_edge(node, "postgresql", "read-all", line)
         return True
-    m = re.match(r"(?i)\s*grant\s+([\w.\"]+)\s+to\s+([\w.\"]+)(.*)$", line)
-    if m and not re.search(r"(?i)\bon\b", line):
+    m = _re_match(r"(?i)\s*grant\s+([\w.\"]+)\s+to\s+([\w.\"]+)(.*)$", line)
+    if m and not _re_search(r"(?i)\bon\b", line):
         role_name, grantee, rest = m.groups()
         dst = b.identity("postgresql", role_name, role=True)
         if _clean_name(grantee).lower() == "public":
@@ -727,10 +734,10 @@ def _postgres(b: _Builder, line: str, src: str, no: int) -> bool:
                 role=f"postgresql:{gname}" in b.roles)
         b.edge(src_node, dst, "member", line)
         b.dump_lines += 1
-        if re.search(r"(?i)with\s+admin\s+option", rest):
+        if _re_search(r"(?i)with\s+admin\s+option", rest):
             b.cap_edge(src_node, "postgresql", "grant-option", line)
         return True
-    m = re.match(r"(?i)\s*grant\s+(.+?)\s+on\s+(.+?)\s+to\s+"
+    m = _re_match(r"(?i)\s*grant\s+(.+?)\s+on\s+(.+?)\s+to\s+"
                  r"([\w.\"]+)(.*)$", line)
     if m:
         privs, scope, grantee, rest = m.groups()
@@ -742,7 +749,7 @@ def _postgres(b: _Builder, line: str, src: str, no: int) -> bool:
             role=f"postgresql:{gname}" in b.roles)
         b.dump_lines += 1
         low_scope = scope.lower()
-        lang = re.search(r"language\s+([\w\"]+)", low_scope)
+        lang = _re_search(r"language\s+([\w\"]+)", low_scope)
         if lang and _clean_name(lang.group(1)).lower() in _UNTRUSTED_LANGS:
             b.cap_edge(node, "postgresql", "os-exec", line,
                        kind="execute")
@@ -753,7 +760,7 @@ def _postgres(b: _Builder, line: str, src: str, no: int) -> bool:
                       "execution as the database server user.",
                       evidence=line, source=src, line_no=no,
                       attribute=gname, engine="postgresql")
-        elif re.search(r"function\s+.*(pg_ls_dir|pg_read_file|"
+        elif _re_search(r"function\s+.*(pg_ls_dir|pg_read_file|"
                        r"pg_stat_file)", low_scope):
             b.cap_edge(node, "postgresql", "read-all", line,
                        kind="execute")
@@ -761,21 +768,21 @@ def _postgres(b: _Builder, line: str, src: str, no: int) -> bool:
             kind = "schema" if "schema" in low_scope else "object"
             b.edge(node, b.obj("postgresql", scope.strip(), kind),
                    "grant", line, privilege=privs.strip()[:96])
-            if re.search(r"(?i)all\s+tables\s+in\s+schema\s+public",
+            if _re_search(r"(?i)all\s+tables\s+in\s+schema\s+public",
                          scope) and gname.lower() == "public":
                 b.cap_edge(node, "postgresql", "read-all", line)
-        if re.search(r"(?i)with\s+grant\s+option", rest) and \
-                re.search(r"(?i)database|all\s+tables", scope):
+        if _re_search(r"(?i)with\s+grant\s+option", rest) and \
+                _re_search(r"(?i)database|all\s+tables", scope):
             b.cap_edge(node, "postgresql", "grant-option", line)
         return True
-    m = re.search(r"(?i)alter\s+(table|database|schema|function)\s+"
+    m = _re_search(r"(?i)alter\s+(table|database|schema|function)\s+"
                   r"([\w.\"]+)\s+owner\s+to\s+([\w.\"]+)", line)
     if m:
         owner = b.identity("postgresql", m.group(3), principal=True)
         b.edge(owner, b.obj("postgresql", m.group(2)), "own", line)
         b.dump_lines += 1
         return True
-    m = re.search(r"(?i)create\s+extension\s+(?:if\s+not\s+exists\s+)?"
+    m = _re_search(r"(?i)create\s+extension\s+(?:if\s+not\s+exists\s+)?"
                   r"([\w.\"]+)", line)
     if m and _clean_name(m.group(1)).lower() in _UNTRUSTED_LANGS:
         b.dump_lines += 1
@@ -791,7 +798,7 @@ def _postgres(b: _Builder, line: str, src: str, no: int) -> bool:
 
 
 def _redis(b: _Builder, line: str, src: str, no: int) -> bool:
-    m = re.match(r"(?i)\s*(?:acl\s+setuser|user)\s+(\S+)\s+(.+)$", line)
+    m = _re_match(r"(?i)\s*(?:acl\s+setuser|user)\s+(\S+)\s+(.+)$", line)
     if not m:
         return False
     name, rest = m.group(1), m.group(2)
@@ -837,9 +844,9 @@ def _mongo_inline(b: _Builder, line: str) -> bool:
                        line)
     if not roles:
         return False
-    user_m = re.search(r"(?i)[\"']?user[\"']?\s*[:=]\s*[\"']([\w.@-]+)[\"']",
+    user_m = _re_search(r"(?i)[\"']?user[\"']?\s*[:=]\s*[\"']([\w.@-]+)[\"']",
                        line)
-    db_m = re.search(r"(?i)[\"']?db[\"']?\s*[:=]\s*[\"'](\w+)[\"']", line)
+    db_m = _re_search(r"(?i)[\"']?db[\"']?\s*[:=]\s*[\"'](\w+)[\"']", line)
     b.dump_lines += 1
     for role in roles:
         dst = b.identity("mongodb", role, role=True)
@@ -849,8 +856,8 @@ def _mongo_inline(b: _Builder, line: str) -> bool:
             b.edge(src_node, dst, "member", line)
         if role == "readWrite" and db_m and db_m.group(1) == "admin":
             b.cap_edge(dst, "mongodb", "grant-option", line)
-    if re.search(r"(?i)anyAction", line) and \
-            re.search(r"(?i)anyResource", line):
+    if _re_search(r"(?i)anyAction", line) and \
+            _re_search(r"(?i)anyResource", line):
         node = b.identity("mongodb", roles[0], role=True)
         b.cap_edge(node, "mongodb", "superuser", line)
     return True
@@ -892,7 +899,7 @@ def _policy_lines(b: _Builder, lines: Sequence[Tuple[str, int, str]]) -> None:
                 if _SENSITIVE_COLS.search(line):
                     sensitive_seen = (src, no, line)
                 continue
-        if re.search(r"(?i)alter\s+table\s+([\w.\"]+)\s+disable\s+row\s+"
+        if _re_search(r"(?i)alter\s+table\s+([\w.\"]+)\s+disable\s+row\s+"
                      r"level\s+security", line):
             b.finding("database.rls_policy_gap",
                       "Row-level security explicitly disabled",
@@ -900,7 +907,7 @@ def _policy_lines(b: _Builder, lines: Sequence[Tuple[str, int, str]]) -> None:
                       "for every role with table access.",
                       evidence=line, source=src, line_no=no,
                       attribute=line.strip()[:64])
-        if re.search(r"(?i)create\s+policy\b.*\busing\s*\(\s*true\s*\)",
+        if _re_search(r"(?i)create\s+policy\b.*\busing\s*\(\s*true\s*\)",
                      line):
             b.finding("database.rls_policy_gap",
                       "Permissive RLS policy USING (true)",
@@ -908,7 +915,7 @@ def _policy_lines(b: _Builder, lines: Sequence[Tuple[str, int, str]]) -> None:
                       "isolation despite being enabled.",
                       evidence=line, source=src, line_no=no,
                       attribute=line.strip()[:64])
-        if re.search(r"(?i)(dynamic[_ ]data[_ ]masking|masking[_ ]policy|"
+        if _re_search(r"(?i)(dynamic[_ ]data[_ ]masking|masking[_ ]policy|"
                      r"data[_ ]masking)\s*[:=]\s*(disabled|off|false|none)",
                      line):
             b.finding("database.masking_policy_gap",
@@ -917,7 +924,7 @@ def _policy_lines(b: _Builder, lines: Sequence[Tuple[str, int, str]]) -> None:
                       "with read access.",
                       evidence=line, source=src, line_no=no,
                       attribute="masking-disabled")
-        if re.search(r"(?i)\bcopy\b.*\b(to|from)\s+program\b", line):
+        if _re_search(r"(?i)\bcopy\b.*\b(to|from)\s+program\b", line):
             b.finding("database.privilege_path_os_exec",
                       "COPY TO/FROM PROGRAM in provided data",
                       "COPY ... PROGRAM executes an OS command as the "
@@ -933,7 +940,7 @@ def _policy_lines(b: _Builder, lines: Sequence[Tuple[str, int, str]]) -> None:
                       "recorded for detection or forensics.",
                       evidence=line, source=src, line_no=no,
                       attribute="audit-disabled")
-        if re.search(r"(?i)(transparent[_ ]data[_ ]encryption|"
+        if _re_search(r"(?i)(transparent[_ ]data[_ ]encryption|"
                      r"tde[_ ]enabled|encryption[_ ]at[_ ]rest|"
                      r"storage[_ ]encrypted|tablespace[_ ]encryption)"
                      r"\s*[:=]\s*(disabled|off|false|none|no|0)\b", line):
@@ -943,13 +950,13 @@ def _policy_lines(b: _Builder, lines: Sequence[Tuple[str, int, str]]) -> None:
                       "obtains a copy of the storage.",
                       evidence=line, source=src, line_no=no,
                       attribute="tde-disabled")
-        key_m = re.search(
+        key_m = _re_search(
             r"(?i)(tde|encryption|master|keyring)[\w ]*key[\w ]*"
             r"(location|store|path)?\s*[:=]\s*(.+)$", line)
-        if key_m and re.search(r"(?i)local|same\s+host|same\s+server|"
+        if key_m and _re_search(r"(?i)local|same\s+host|same\s+server|"
                                r"filesystem|keyring[_ ]file|"
                                r"^/[\w/.-]+|^[a-z]:\\", key_m.group(3)):
-            if not re.search(r"(?i)kms|hsm|vault|external|aws|azure|gcp",
+            if not _re_search(r"(?i)kms|hsm|vault|external|aws|azure|gcp",
                              key_m.group(3)):
                 b.finding("database.tde_key_colocated",
                           "TDE/encryption key stored with the data",
@@ -959,7 +966,7 @@ def _policy_lines(b: _Builder, lines: Sequence[Tuple[str, int, str]]) -> None:
                           evidence=line, source=src, line_no=no,
                           attribute="key-colocated")
         if sensitive_seen is None and _SENSITIVE_COLS.search(line) and \
-                re.search(r"(?i)sensitive|column", line):
+                _re_search(r"(?i)sensitive|column", line):
             sensitive_seen = (src, no, line)
     if sensitive_seen and not masking_present:
         src, no, line = sensitive_seen
@@ -970,7 +977,7 @@ def _policy_lines(b: _Builder, lines: Sequence[Tuple[str, int, str]]) -> None:
                   "policy may live outside the export).",
                   evidence=line, confidence="POSSIBLE", source=src,
                   line_no=no, attribute="masking-absent")
-    dump_like = b.dump_lines >= 3 or bool(re.search(
+    dump_like = b.dump_lines >= 3 or bool(_re_search(
         r"(?i)show\s+grants|pg_roles|role\s+dump|grants\s+dump|"
         r"users\s+dump", doc))
     if dump_like and not audit_present and not _AUDIT_DISABLED.search(doc):
@@ -1083,7 +1090,7 @@ def analyze_graph_lines(lines: Sequence[Tuple[str, int, str]], *,
     """Build the privilege graph from normalised (source, line, text)."""
     b = _Builder(redact or _default_redact, max_nodes, max_edges)
     _doc = "\n".join(str(t) for _, _, t in lines).lower()
-    b.es_context = bool(re.search(
+    b.es_context = bool(_re_search(
         r"run_as|\"cluster\"\s*:|xpack|elasticsearch", _doc))
     pg_header: Optional[List[str]] = None
     for src, no, line in lines:
@@ -1142,7 +1149,7 @@ def analyze_graph_lines(lines: Sequence[Tuple[str, int, str]], *,
                 continue
             if _mongo_inline(b, text):
                 continue
-            m = re.search(r"(?i)create\s+user\s+'([^']+)'\s*@\s*'([^']*)'",
+            m = _re_search(r"(?i)create\s+user\s+'([^']+)'\s*@\s*'([^']*)'",
                           text)
             if m:
                 b.identity("mysql", f"{m.group(1)}@{m.group(2)}",

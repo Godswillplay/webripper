@@ -95,7 +95,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     _Handler.item = None
                     return self._send(200, {"ok": True})
                 qty = params.get("quantity", item["quantity"])
-                if _Handler.mode == "patched" and not (1 <= qty <= 10):
+                if _Handler.mode == "patched" and not (
+                        isinstance(qty, int) and 1 <= qty <= 10):
                     return self._send(400, {"error": "invalid quantity"})
                 if _Handler.mode == "echo" and qty < 0:
                     echo = dict(item, quantity=qty)
@@ -161,7 +162,7 @@ def test_vulnerable_cart_verified_and_cleaned_up(server):
     findings = _cart_findings(result)
     by_probe = {f.metadata.get("probe_value"): f for f in findings
                 if f.metadata.get("check_id") == "cart_quantity_persisted"}
-    assert set(by_probe) == {-1, 0, 999999}
+    assert set(by_probe) == {-1, 0, 1.5, 999999}
     assert all(f.confidence == "VERIFIED" for f in by_probe.values())
     price = [f for f in findings
              if f.metadata.get("check_id") == "cart_price_field_persisted"]

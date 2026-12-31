@@ -509,6 +509,34 @@ class ImportGraph:
             if lang:
                 self.files[path] = _PARSERS[lang](path, text)
         self.edges: Dict[str, Set[str]] = {p: set() for p in self.files}
+        # Resolution indexes: _resolve_local used to rescan every file
+        # (recomputing its module name) for every import, which is
+        # quadratic in tree size -- 400 files x 50 imports each meant
+        # 8M module-name computations.  Indexes preserve the original
+        # semantics exactly: python = longest dot-prefix module wins,
+        # ties keep the first path in file order; go/java = first
+        # matching path in file order.
+        self._py_index: Dict[str, str] = {}
+        self._go_index: Dict[str, str] = {}
+        self._java_index: Dict[str, Tuple[int, str]] = {}
+        for idx, (path, other) in enumerate(self.files.items()):
+            if other.lang == "python":
+                mod = self._py_module(path)
+                if mod and mod not in self._py_index:
+                    self._py_index[mod] = path
+            elif other.lang == "go":
+                directory = path.rsplit("/", 1)[0] if "/" in path else ""
+                if directory not in self._go_index:
+                    self._go_index[directory] = path
+            elif other.lang == "java":
+                cls = path.rsplit("/", 1)[-1][:-5]
+                fqcn = f"{other.package}.{cls}" if other.package else cls
+                if fqcn not in self._java_index:
+                    self._java_index[fqcn] = (idx, path)
+                wildcard = other.package + ".*"
+                if wildcard not in self._java_index:
+                    self._java_index[wildcard] = (idx, path)
+        self._resolve_cache: Dict[Tuple[str, str, str], Optional[str]] = {}
         self._build_edges()
 
     # -- local resolution -------------------------------------------------
@@ -520,6 +548,15 @@ class ImportGraph:
         return ".".join(parts)
 
     def _resolve_local(self, sf: SourceFile, raw: str) -> Optional[str]:
+        cache_key = (sf.lang, sf.path, raw)
+        if cache_key in self._resolve_cache:
+            return self._resolve_cache[cache_key]
+        result = self._resolve_local_uncached(sf, raw)
+        self._resolve_cache[cache_key] = result
+        return result
+
+    def _resolve_local_uncached(self, sf: SourceFile,
+                                raw: str) -> Optional[str]:
         if sf.lang == "python":
             if raw.startswith("."):
                 level = len(raw) - len(raw.lstrip("."))
@@ -530,15 +567,18 @@ class ImportGraph:
                 target = ".".join(base + ([raw.lstrip(".")] if raw.strip(".") else []))
             else:
                 target = raw
-            best, best_len = None, -1
-            for path, other in self.files.items():
-                if other.lang != "python":
-                    continue
-                mod = self._py_module(path)
-                if mod and (target == mod or target.startswith(mod + ".")) \
-                        and len(mod) > best_len:
-                    best, best_len = path, len(mod)
-            return best
+            # Longest module that equals target or is a dot-prefix of
+            # it: strip trailing components until an indexed module
+            # remains (index keeps the first path per module).
+            cand = target
+            while cand:
+                hit = self._py_index.get(cand)
+                if hit is not None:
+                    return hit
+                if "." not in cand:
+                    break
+                cand = cand.rsplit(".", 1)[0]
+            return None
         if sf.lang == "javascript":
             if not raw.startswith((".", "/")):
                 return None
@@ -564,25 +604,16 @@ class ImportGraph:
             if self.go_module and (raw == self.go_module
                                    or raw.startswith(self.go_module + "/")):
                 sub = raw[len(self.go_module):].strip("/")
-                for path, other in self.files.items():
-                    if other.lang == "go" and (
-                            path.rsplit("/", 1)[0] == sub if "/" in path
-                            else sub == ""):
-                        return path
+                return self._go_index.get(sub)
             return None
         if sf.lang == "java":
-            for path, other in self.files.items():
-                if other.lang != "java":
-                    continue
-                cls = path.rsplit("/", 1)[-1][:-5]
-                fqcn = f"{other.package}.{cls}" if other.package else cls
-                if raw == fqcn or raw == other.package + ".*":
-                    return path
-            return None
+            hit = self._java_index.get(raw)
+            return hit[1] if hit is not None else None
         return None
 
     def _build_edges(self) -> None:
         for path, sf in self.files.items():
+            seen_candidates: Set[str] = set()
             for ref in sf.imports:
                 candidates = [ref.raw]
                 if sf.lang == "python" and ref.symbols:
@@ -590,6 +621,9 @@ class ImportGraph:
                     candidates += [ref.raw + sep + sym
                                    for sym in ref.symbols if sym != "*"]
                 for cand in candidates:
+                    if cand in seen_candidates:
+                        continue
+                    seen_candidates.add(cand)
                     target = self._resolve_local(sf, cand)
                     if target and target != path:
                         self.edges[path].add(target)

@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Ten lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Eleven lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -40,11 +40,15 @@ planted GT cases (no forge crawl); and cicd_pipeline (Wave 20) --
 own offline corpus discovery over pipeline snapshots + run-event
 aggregates, own trusted-action-owner/hosted-runner/system-pipeline
 intel, snapshot differential proof, and 104 planted GT cases (no
-forge crawl); and saas_posture (Wave 21) -- own offline corpus
+forge crawl); saas_posture (Wave 21) -- own offline corpus
 discovery over tenant snapshots + sharing/consent activity
 aggregates, own consumer-domain/broad-scope/system-tenant intel,
 snapshot differential proof, and 104 planted GT cases (no live
-tenant collection).  Every other lane remains
+tenant collection); and voip_uc (Wave 22) -- own offline corpus
+discovery over voice-system snapshots + call/CDR aggregates, own
+premium-prefix/system-trunk intel, snapshot differential proof,
+and 104 planted GT cases (never registers, calls or probes live
+SIP).  Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
@@ -350,11 +354,37 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("ai_llm_mcp", "D2.5", 27, 3, (),
        "MCP tool/server config, RAG, prompt-injection and guardrail "
        "posture; live probing stays in the llm/mcp-target lanes."),
-    _d("voip_uc", "D2.5", 34, 3, ("correlation",),
-       "SIP/RTP/SRTP, registrar/proxy and SBC posture, PBX dialplan/"
-       "toll-fraud, voicemail and phone provisioning, Teams/Zoom/"
-       "Webex UC policy and emergency calling on provided data; "
-       "never registers, calls or probes live SIP."),
+    _d("voip_uc", "D4", 104, 10,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (voice-system snapshots + "
+       "call/CDR aggregates -> system/trunk/credential graph, real "
+       "base analyzer per export: cleartext SIP, SRTP off, "
+       "anonymous calling, open registrar, unrestricted "
+       "international/premium/external-forwarding dialling in prod, "
+       "trunk credential fingerprints shared across systems or "
+       "prod/non-prod, emergency calling missing in prod or "
+       "location stale in critical systems, recording unencrypted/"
+       "access unrestricted, UC guest access unrestricted and "
+       "meeting passcodes off in prod, SBC management exposed, "
+       "rate limiting off, STIR/SHAKEN off, cleartext provisioning "
+       "in prod, transport-policy drift outliers, ownerless/"
+       "terminated-owner/decommissioned-but-enabled systems, "
+       "duplicate identities, stale access reviews, unknown-system "
+       "and anonymous-external call events) with premium-prefix/"
+       "system-trunk intel, snapshot differential proof (cleartext "
+       "SIP introduction, SRTP/anonymous/open-registrar/premium/"
+       "emergency/recording/passcode/management/rate-limit/"
+       "STIR-SHAKEN regressions, dialling/forwarding/guest "
+       "broadening, credential newly shared, owner/archived/review "
+       "regressions, new shadow call events), SIP/RTP/SRTP, "
+       "registrar/proxy and SBC posture, PBX dialplan/toll-fraud, "
+       "voicemail and phone provisioning, Teams/Zoom/Webex UC "
+       "policy and emergency calling checks; discovery is "
+       "corpus-seeded offline, not a registrar/PBX crawl, call "
+       "aggregates are provided data (never VERIFIED), systems "
+       "absent from supplied snapshots are invisible, and it never "
+       "registers, calls or probes live SIP."),
     _d("counterfactual", "D3", 15, 16, ("differential", "live"),
        "Twin-calibrated counterfactual authorization experiments: "
        "universe auto-discovered from OpenAPI/captured surface and "

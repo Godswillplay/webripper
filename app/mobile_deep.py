@@ -16,6 +16,7 @@ CSP, native ABIs) run once in :func:`deep_finalize`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import plistlib
 import posixpath
@@ -2003,6 +2004,10 @@ def parse_signing_certificate(raw: bytes) -> Dict[str, Any]:
     cn = (names.get("CN") or [""])[0]
     org = (names.get("O") or [""])[0]
     return {
+        # SHA-256 of the supplied PKCS#7 blob: stable signer identity
+        # for corpus/differential comparison (Wave 13).  It identifies
+        # the blob as supplied, not a verified certificate chain.
+        "fingerprint": hashlib.sha256(buf).hexdigest(),
         "cn": cn, "org": org, "names": names,
         "not_before": times[0].isoformat() if times else "",
         "not_after": times[1].isoformat() if len(times) > 1 else "",

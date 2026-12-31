@@ -651,6 +651,7 @@ class MobileAnalysisResult:
     url_schemes: List[str] = field(default_factory=list)
     associated_domains: List[str] = field(default_factory=list)
     network_config: Dict[str, Any] = field(default_factory=dict)
+    posture: Dict[str, Any] = field(default_factory=dict)
     discovered_urls: List[str] = field(default_factory=list)
     findings: List[Finding] = field(default_factory=list)
     files_examined: int = 0
@@ -741,6 +742,7 @@ class MobileAnalysisResult:
             "url_schemes": list(self.url_schemes),
             "associated_domains": list(self.associated_domains),
             "network_config": dict(self.network_config),
+            "posture": dict(self.posture),
             "dex_inventory": list(self.dex_inventory),
             "bundles": list(self.bundles),
             "sdk_inventory": list(self.sdk_inventory),
@@ -883,6 +885,12 @@ def _analyze_android_manifest(root: ET.Element, rel_path: str, res: MobileAnalys
     if app_el is None:
         return
     res.app_name = _attr(app_el, "label") or res.app_name
+    # Snapshot posture for corpus/differential comparison (Wave 13).
+    res.posture.update({
+        "debuggable": _bool_attr(_attr(app_el, "debuggable")) is True,
+        "allow_backup": _bool_attr(_attr(app_el, "allowBackup")) is True,
+        "test_only": _bool_attr(_attr(app_el, "testOnly")) is True,
+    })
 
     if _bool_attr(_attr(app_el, "debuggable")) is True:
         res.add_finding(
@@ -1004,6 +1012,8 @@ def _analyze_android_manifest(root: ET.Element, rel_path: str, res: MobileAnalys
                     "name": comp_name,
                     "explicit": exp_attr is True,
                     "permission": perm or "",
+                    "authorities": (_attr(comp, "authorities") or "")
+                    if comp_type == "provider" else "",
                 }
                 res.exported_components.append(rec)
                 if not has_perm and not _is_launcher_component(comp) \
@@ -1938,6 +1948,18 @@ def analyze_mobile_artifact(artifact_path: str) -> MobileAnalysisResult:
     except Exception as exc:  # aggregated deep checks must not lose findings
         res.errors.append(f"{path}: mobile deep finalize failed ({exc})")
     return res
+
+
+def discover_mobile_corpus(corpus):
+    """Corpus discovery over app snapshots/paths (app.mobile_diff)."""
+    from .mobile_diff import discover_mobile_corpus as _discover
+    return _discover(corpus)
+
+
+def analyze_mobile_differential(baseline, current):
+    """Version differential between two snapshots (app.mobile_diff)."""
+    from .mobile_diff import analyze_mobile_differential as _diff
+    return _diff(baseline, current)
 
 
 # ---------------------------------------------------------------------------

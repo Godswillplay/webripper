@@ -54,7 +54,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 1598  # Wave12 osint D4 discovery/differential (+25)
+    assert len(list_checks()) == 1625  # Wave13 mobile D4 + npm range-unpinned (+27)
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

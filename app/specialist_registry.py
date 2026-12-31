@@ -86,7 +86,9 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         input_kind="Android/iOS package, directory, or config file, "
                    "or live app domain URL (authorized, dry-run default); "
                    "Wave 3 depth: DEX/bundle/SDK inventory, signing, "
-                   "privacy manifest (app.mobile_deep)",
+                   "privacy manifest (app.mobile_deep); Wave 13 D4: "
+                   "offline corpus discovery + version differential "
+                   "(app.mobile_diff, corpus-seeded, no store crawl)",
         cli_flags=("--mobile-artifact", "--mobile", "--live-mobile-target"),
         settings_fields=("mobile_artifact", "live_mobile_targets"),
         report_field="mobile", scanner_names=("mobile",),

@@ -70,7 +70,9 @@ def test_wave3_cli_flags_and_settings_exist_all_lanes():
 def test_catalog_covers_wave3():
     from app.check_catalog import list_checks
     from app.database import CHECK_IDS as DB
-    from app.mobile_deep import CHECK_IDS as MOBILE
+    from app.mobile_deep import CHECK_IDS as MOBILE_DEEP
+    from app.mobile_diff import CHECK_IDS as MOBILE_DIFF
+    MOBILE = MOBILE_DEEP + MOBILE_DIFF  # Wave13 D4 discovery/diff
     from app.sast_whitebox import CHECK_IDS as SAST
     from app.supply_chain import CHECK_IDS as SUPPLY
     from app.web3 import CHECK_IDS as WEB3
@@ -81,7 +83,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1598  # Wave12 osint D4 discovery/differential (+25)
+    assert len(list_checks()) == 1625  # Wave13 mobile D4 + npm range-unpinned (+27)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):
@@ -213,7 +215,7 @@ def test_groundtruth_wave3_ratchet():
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
     total_trap_fp = sum(s.trap_findings for s in scores.values())
-    assert total_p == 1033  # Wave12 osint D4 discovery/differential (+33)
+    assert total_p == 1069  # Wave13 mobile D4 (+34) + npm range-unpinned (+2)
     assert total_f == total_p, {
         m: s.missed for m, s in scores.items() if s.missed}
     assert total_fp == 0

@@ -1,0 +1,684 @@
+"""Auto-discovered WRITE-operation counterfactual experiments (Wave 15).
+
+The Wave 9 auto model mainly proved reads: update rode the multi-op
+engine only when the budget cleared its threshold, a server-assigned-id
+resource never received a stranger/anonymous delete probe (rollback
+could not recreate the same id), and the create operation itself was
+never an experiment.  This module closes those cells with *sacrificial*
+disposable canary objects, manufactured per cell so rollback never has
+to resurrect a primary object:
+
+- **update** -- stranger/anonymous writes a marker into an owner
+  sacrificial object; proof is the exact marker in the *owner*
+  read-back (a soft-accept 200 without persistence refutes), then the
+  owner rolls the original canary back and verifies the restore.
+- **delete** -- stranger/anonymous deletes an owner sacrificial
+  object; proof is the owner read-back denying the canary afterwards.
+  Works for server-assigned ids precisely because the object is
+  disposable by construction.
+- **create** -- anonymous create on a resource whose operations
+  declare authentication; proof is the exact canary persisting in a
+  read-back.  (Owner/stranger create is manufacture, not a finding.)
+
+Twin calibration gates every verdict: owner pre-state read-back,
+stranger-positive control (the stranger session can mutate its *own*
+sacrificial twin), and a nonexistent-object negative twin (an upsert /
+soft-accept calibration failure abstains).  A patched twin therefore
+refutes with proof-gated tier and no finding; broken controls are
+inconclusive, never "clean".
+
+Rails are inherited from the auto lane (authorized + allowlist +
+active-probe and state-changing approval + kill switch + one hard
+budget, dry-run plan by default).  On top of that, no mutation starts
+unless the remaining budget covers the whole cell *including* its
+rollback/cleanup/sweep reserve and the caller's cleanup reserve for
+the primary manufactured objects.  A final residue sweep deletes and
+verifies every sacrificial object not already proven gone; whatever
+cannot be removed is reported as residue, never hidden.  Canary and
+marker values, passwords and tokens never enter results or findings
+(hashes and labels only).
+
+Joint pricing: cells already covered by the multi-op engine are not
+re-priced or re-run.  Expected requests price the anonymous severity
+split at a 0.5 prior (the stranger cell is the decisive one); worst
+case is every control and cell; the full matrix is every actor x
+object x write operation with a read-back per mutation.
+"""
+
+from __future__ import annotations
+
+import secrets as _secrets
+import urllib.parse
+from typing import Any, Dict, List, Optional, Sequence, Set
+
+from .counterfactual import _hash, _now
+from .models import Finding, Severity
+
+WRITE_CHECK_IDS = {
+    ("update", "stranger"):
+        "counterfactual.stranger_private_write_persisted",
+    ("update", "anon"):
+        "counterfactual.anonymous_private_write_persisted",
+    ("delete", "stranger"):
+        "counterfactual.stranger_private_delete_effective",
+    ("delete", "anon"):
+        "counterfactual.anonymous_private_delete_effective",
+    ("create", "anon"): "counterfactual.anonymous_create_persisted",
+}
+
+# Worst-case requests per cell, rollback + cleanup + sweep included.
+_CELL_COST = {"update": 8, "delete": 6, "create": 6}
+# Worst-case calibration controls per operation (stranger-positive +
+# negative twin; owner-positive is credited from manufacture).
+_CONTROL_COST = {"update": 8, "delete": 4, "create": 0}
+# Requests that must remain *after* the mutation itself: read-back,
+# rollback, restore verification, cleanup, sweep verification.
+_ROLLBACK_RESERVE = {"update": 5, "delete": 3, "create": 4}
+_CELL_ORDER = (("update", "stranger"), ("delete", "stranger"),
+               ("update", "anon"), ("delete", "anon"),
+               ("create", "anon"))
+_DENIED = (401, 403, 404, 410)
+
+
+def _write_operations(resource: Any) -> List[str]:
+    ops = []
+    if resource.create is not None:
+        ops.append("create")
+    if resource.update is not None:
+        ops.append("update")
+    if resource.delete is not None:
+        ops.append("delete")
+    return ops
+
+
+def _cells(resource: Any, has_stranger: bool,
+           covered: Set[str]) -> List[Dict[str, str]]:
+    cells = []
+    for op, actor in _CELL_ORDER:
+        if op in covered or op not in _write_operations(resource):
+            continue
+        if actor == "stranger" and not has_stranger:
+            continue
+        if op == "create":
+            # Anonymous create is only an invariant violation when the
+            # resource declares authentication; a public-submission
+            # collection is a trap cell, never a finding.
+            declared = bool((resource.create and resource.create.security)
+                            or (resource.read and resource.read.security))
+            if not declared:
+                continue
+        cells.append({"operation": op, "actor": actor})
+    return cells
+
+
+def price_write_experiments(resource: Any, has_stranger: bool = True,
+                            covered: Optional[Set[str]] = None,
+                            ) -> Dict[str, Any]:
+    """Joint price of the uncovered write cells vs the full matrix."""
+    covered = set(covered or ())
+    cells = _cells(resource, has_stranger, covered)
+    operations = sorted({c["operation"] for c in cells},
+                        key=("create", "update", "delete").index)
+    controls = sum(_CONTROL_COST[op] for op in operations)
+    worst = controls + sum(_CELL_COST[c["operation"]] for c in cells)
+    expected = controls + sum(
+        _CELL_COST[c["operation"]] * (1.0 if c["actor"] == "stranger"
+                                      else 0.5)
+        for c in cells)
+    n_ops = len(_write_operations(resource))
+    # Full matrix: 3 actors x 4 objects (owner/stranger/public/
+    # nonexistent) x write ops, a read-back per mutation, plus
+    # manufacture and cleanup of the four objects.
+    matrix = 3 * 4 * n_ops * 2 + 8
+    return {
+        "operations": operations,
+        "covered_operations": sorted(covered & set(
+            _write_operations(resource))),
+        "cells": cells,
+        "expected_requests": round(expected, 1),
+        "worst_case_requests": worst,
+        "full_matrix_requests": matrix,
+        "rollback_reserve": max(
+            (_ROLLBACK_RESERVE[op] for op in operations), default=0),
+        "control_requests": controls,
+        "basis": "sacrificial disposable object per cell; expected "
+                 "prices anonymous severity split at 0.5 prior; worst "
+                 "includes controls, rollback, cleanup and residue "
+                 "sweep; matrix is actors x objects x write ops with "
+                 "read-back per mutation",
+    }
+
+
+def plan_write_experiment(model: Any, resource: Any,
+                          has_stranger: bool = True,
+                          covered: Optional[Set[str]] = None,
+                          ) -> Dict[str, Any]:
+    pricing = price_write_experiments(resource, has_stranger, covered)
+    return {
+        "name": f"auto:{resource.collection}:write-operations",
+        "kind": "write-operations", "resource": resource.collection,
+        "outcome": "planned", "tier": "simulated",
+        "reason": "dry-run plan only; execution requires "
+                  "--counterfactual-execute + --authorized + allowlist "
+                  "+ active-probe and state-changing approval; no "
+                  "mutation starts without its rollback/cleanup "
+                  "reserve inside the hard budget",
+        "leaked_to": [], "observations": [], "replay": [],
+        "controls_satisfied": [], "cells": [],
+        "joint_operations": _write_operations(resource),
+        "pricing": pricing,
+        "requests_sent": 0,
+        "spec": {"method": "POST/PUT/PATCH/DELETE",
+                 "primary_object": "owner-private",
+                 "objects": [{"label": "owner-private",
+                              "url": model.base_url +
+                              resource.item_template}]},
+        "plan": {"worst_case_requests": pricing["worst_case_requests"],
+                 "expected_requests": pricing["expected_requests"],
+                 "full_matrix_requests":
+                     pricing["full_matrix_requests"]},
+        "checked_at": _now()}
+
+
+class _WriteRunner:
+    """Sacrificial-object write cells over the auto lane's runner."""
+
+    def __init__(self, runner: Any, model: Any, resource: Any,
+                 headers_by_label: Dict[str, Dict[str, str]],
+                 findings: List[Finding], cleanup_reserve: int) -> None:
+        from .counterfactual_auto import (_extract_object_id,
+                                          _fill_value, _object_payload)
+        self._extract = _extract_object_id
+        self._fill = _fill_value
+        self._payload = _object_payload
+        self.runner = runner
+        self.model = model
+        self.resource = resource
+        self.headers = headers_by_label
+        self.findings = findings
+        self.cleanup_reserve = max(0, cleanup_reserve)
+        self.observations: List[Dict[str, Any]] = []
+        self.controls: Set[str] = set()
+        self.objects: List[Dict[str, Any]] = []   # sacrificial registry
+        self.objects_manufactured = 0
+        self.cleanup_deleted = 0
+        self.residue: List[Dict[str, Any]] = []
+        self.rollback_restored = 0
+        self.rollback_failed = 0
+        self._control_ok: Dict[str, bool] = {}
+
+    # -- plumbing ------------------------------------------------------
+    def _item_url(self, object_id: str) -> str:
+        return self.model.base_url + \
+            self.resource.item_template.replace(
+                "{" + self.resource.id_param + "}",
+                urllib.parse.quote(object_id, safe=""))
+
+    def _send(self, purpose: str, actor: str, method: str, url: str,
+              body: Optional[Dict[str, Any]] = None):
+        return self.runner.send(purpose, actor, method, url,
+                                self.headers.get(actor, {}), body=body)
+
+    def _observe(self, actor: str, operation: str, phase: str,
+                 status: int, body: str, needle: str = "") -> str:
+        obs = "canary" if needle and needle in body else \
+            ("denied" if status in _DENIED else "generic")
+        self.observations.append({
+            "actor": actor, "operation": operation, "phase": phase,
+            "observation": obs, "status": status,
+            "body_sha256": _hash(body)})
+        return obs
+
+    def _manufacture(self, owner: str, label: str):
+        """Create one sacrificial canary object; (entry, canary)."""
+        slug = "wr-obj-" + _secrets.token_hex(5)
+        canary = "wr-canary-" + _secrets.token_hex(8)
+        status, body, _, _ = self._send(
+            "write-manufacture", owner, "POST",
+            self.model.base_url + self.resource.collection,
+            body=self._payload(self.resource, slug, canary))
+        if status not in (200, 201, 204):
+            return None, canary
+        object_id = slug if self.resource.id_field else \
+            self._extract(body, self.resource, slug)
+        if not object_id:
+            return None, canary
+        entry = {"label": label, "owner": owner,
+                 "object_id": object_id, "gone": False}
+        self.objects.append(entry)
+        self.objects_manufactured += 1
+        return entry, canary
+
+    def _read(self, actor: str, entry: Dict[str, Any], operation: str,
+              phase: str, needle: str):
+        status, body, _, _ = self._send(
+            f"write-{phase}", actor, "GET",
+            self._item_url(entry["object_id"]))
+        return status, body, self._observe(
+            actor, operation, phase, status, body, needle)
+
+    def _update_payload(self, entry: Dict[str, Any], value: str):
+        fields = (self.resource.update.body_fields
+                  if self.resource.update else []) or \
+            (self.resource.create.body_fields
+             if self.resource.create else [])
+        payload: Dict[str, Any] = {}
+        for fld in fields:
+            if fld.name == self.resource.canary_field:
+                payload[fld.name] = value
+            elif fld.name == self.resource.id_field:
+                payload[fld.name] = entry["object_id"]
+            elif fld.name == self.resource.visibility_field:
+                payload[fld.name] = "private" \
+                    if fld.type != "boolean" else False
+            elif fld.required:
+                payload[fld.name] = self._fill(fld, "wr-object", value)
+        payload.setdefault(self.resource.canary_field, value)
+        return payload
+
+    def _delete_entry(self, entry: Dict[str, Any], actor: str,
+                      purpose: str = "write-cleanup") -> int:
+        status, _, _, _ = self._send(
+            purpose, actor, "DELETE", self._item_url(entry["object_id"]))
+        return status
+
+    # -- calibration controls ------------------------------------------
+    def _controls_for(self, operation: str, has_stranger: bool) -> bool:
+        if operation in self._control_ok:
+            return self._control_ok[operation]
+        ok = True
+        if operation == "create":
+            # Owner-positive create is credited from manufacture +
+            # pre-state verification in the caller.
+            self._control_ok[operation] = True
+            return True
+        # Negative twin: mutating a nonexistent object must deny.
+        ghost = {"label": "nonexistent", "owner": "owner",
+                 "object_id": "wr-nonexistent-" + _secrets.token_hex(5),
+                 "gone": True}
+        marker = "wr-marker-" + _secrets.token_hex(8)
+        if operation == "update":
+            status, body, _, _ = self._send(
+                "write-negative-twin", "stranger" if has_stranger
+                else "anon", self.resource.update.method,
+                self._item_url(ghost["object_id"]),
+                body=self._update_payload(ghost, marker))
+        else:
+            status, body, _, _ = self._send(
+                "write-negative-twin", "stranger" if has_stranger
+                else "anon", "DELETE", self._item_url(ghost["object_id"]))
+        self._observe("stranger" if has_stranger else "anon", operation,
+                      "negative-twin", status, body)
+        if status in _DENIED:
+            self.controls.add(f"negative-twin-{operation}")
+        else:
+            ok = False        # upsert / soft-accept: calibration fails
+        # Stranger-positive: the stranger session mutates its own twin.
+        if ok and has_stranger:
+            entry, canary = self._manufacture(
+                "stranger", f"stranger-positive-{operation}")
+            if entry is None:
+                ok = False
+            elif operation == "update":
+                status, body, _, _ = self._send(
+                    "write-stranger-positive", "stranger",
+                    self.resource.update.method,
+                    self._item_url(entry["object_id"]),
+                    body=self._update_payload(entry, marker))
+                _, _, obs = self._read("stranger", entry, operation,
+                                       "stranger-positive-readback",
+                                       marker)
+                if obs == "canary":
+                    self.controls.add("stranger-positive-update")
+                    # Roll the twin back to its original canary.
+                    self._send("write-rollback", "stranger",
+                               self.resource.update.method,
+                               self._item_url(entry["object_id"]),
+                               body=self._update_payload(entry, canary))
+                else:
+                    ok = False
+            else:
+                status = self._delete_entry(
+                    entry, "stranger", "write-stranger-positive")
+                _, _, obs = self._read("stranger", entry, operation,
+                                       "stranger-positive-readback",
+                                       canary)
+                if status in (200, 201, 202, 204) and obs != "canary":
+                    self.controls.add("stranger-positive-delete")
+                    entry["gone"] = True
+                    self.cleanup_deleted += 1
+                else:
+                    ok = False
+        self._control_ok[operation] = ok
+        return ok
+
+    # -- cells -----------------------------------------------------------
+    def _update_cell(self, actor: str) -> str:
+        entry, canary = self._manufacture("owner", f"update-{actor}")
+        if entry is None:
+            return "inconclusive"
+        _, _, obs = self._read("owner", entry, "update", "prestate",
+                               canary)
+        if obs != "canary":
+            return "inconclusive"
+        self.controls.add("owner-positive-prestate")
+        marker = "wr-marker-" + _secrets.token_hex(8)
+        status, body, _, _ = self._send(
+            "write-update", actor, self.resource.update.method,
+            self._item_url(entry["object_id"]),
+            body=self._update_payload(entry, marker))
+        self._observe(actor, "update", "mutation", status, body)
+        _, readback, obs = self._read("owner", entry, "update",
+                                      "owner-readback", marker)
+        if obs == "canary":
+            outcome = "confirmed"
+        elif canary in readback:
+            outcome = "refuted"     # denied or soft-accept, no persist
+        else:
+            outcome = "inconclusive"
+        if outcome == "confirmed":
+            # Rollback: owner restores the original canary, verified.
+            self._send("write-rollback", "owner",
+                       self.resource.update.method,
+                       self._item_url(entry["object_id"]),
+                       body=self._update_payload(entry, canary))
+            _, restored, obs = self._read("owner", entry, "update",
+                                          "rollback-readback", canary)
+            if obs == "canary" and marker not in restored:
+                self.rollback_restored += 1
+            else:
+                self.rollback_failed += 1
+        return outcome
+
+    def _delete_cell(self, actor: str) -> str:
+        entry, canary = self._manufacture("owner", f"delete-{actor}")
+        if entry is None:
+            return "inconclusive"
+        _, _, obs = self._read("owner", entry, "delete", "prestate",
+                               canary)
+        if obs != "canary":
+            return "inconclusive"
+        self.controls.add("owner-positive-prestate")
+        status, body, _, _ = self._send(
+            "write-delete", actor, "DELETE",
+            self._item_url(entry["object_id"]))
+        self._observe(actor, "delete", "mutation", status, body)
+        status, readback, obs = self._read("owner", entry, "delete",
+                                           "owner-readback", canary)
+        if obs == "canary":
+            return "refuted"
+        if status in _DENIED:
+            entry["gone"] = True
+            return "confirmed"
+        return "inconclusive"
+
+    def _create_cell(self) -> str:
+        slug = "wr-obj-" + _secrets.token_hex(5)
+        canary = "wr-canary-" + _secrets.token_hex(8)
+        status, body, _, _ = self._send(
+            "write-create-anon", "anon", "POST",
+            self.model.base_url + self.resource.collection,
+            body=self._payload(self.resource, slug, canary))
+        self._observe("anon", "create", "mutation", status, body)
+        if status in _DENIED:
+            return "refuted"
+        if status not in (200, 201, 204):
+            return "inconclusive"
+        object_id = slug if self.resource.id_field else \
+            self._extract(body, self.resource, slug)
+        if not object_id and self.resource.list_op:
+            lstatus, lbody, _, _ = self._send(
+                "write-create-lookup", "owner", "GET",
+                self.model.base_url + self.resource.collection)
+            if lstatus == 200 and canary in lbody:
+                object_id = self._extract(lbody, self.resource, slug)
+        if not object_id:
+            # Accepted but unverifiable: residue may exist, proof may
+            # not be claimed.
+            self.residue.append({
+                "kind": "object", "resource": self.resource.collection,
+                "label": "create-anon", "object_id_sha256": "",
+                "reason": "anonymous create accepted but object id "
+                          "could not be discovered for read-back/cleanup"})
+            return "inconclusive"
+        entry = {"label": "create-anon", "owner": "anon",
+                 "object_id": object_id, "gone": False}
+        self.objects.append(entry)
+        self.objects_manufactured += 1
+        for actor in ("anon", "owner"):
+            _, _, obs = self._read(actor, entry, "create",
+                                   "create-readback", canary)
+            if obs == "canary":
+                return "confirmed"
+        if self.resource.list_op:
+            # Persistence may only be visible through the collection
+            # (anonymous-owned objects often have no item read path).
+            status, body, _, _ = self._send(
+                "write-create-list-readback", "owner", "GET",
+                self.model.base_url + self.resource.collection)
+            if self._observe("owner", "create", "list-readback",
+                             status, body, canary) == "canary":
+                return "confirmed"
+        return "inconclusive"
+
+    # -- residue sweep ---------------------------------------------------
+    def sweep(self) -> int:
+        swept = 0
+        for entry in self.objects:
+            if entry["gone"]:
+                continue
+            if not self.resource.delete:
+                self.residue.append({
+                    "kind": "object",
+                    "resource": self.resource.collection,
+                    "label": entry["label"],
+                    "object_id_sha256": _hash(entry["object_id"])[:16],
+                    "reason": "no delete operation modelled"})
+                continue
+            if self.runner.remaining <= self.cleanup_reserve:
+                self.residue.append({
+                    "kind": "object",
+                    "resource": self.resource.collection,
+                    "label": entry["label"],
+                    "object_id_sha256": _hash(entry["object_id"])[:16],
+                    "reason": "rollback/cleanup reserve exhausted "
+                              "before residue sweep"})
+                continue
+            status = self._delete_entry(entry, entry["owner"],
+                                        "write-residue-sweep")
+            swept += 1
+            if status not in (200, 201, 202, 204, 404) and \
+                    entry["owner"] != "owner" and \
+                    self.runner.remaining > self.cleanup_reserve:
+                status = self._delete_entry(entry, "owner",
+                                            "write-residue-sweep")
+                swept += 1
+            if status in (200, 201, 202, 204, 404):
+                entry["gone"] = True
+                self.cleanup_deleted += 1
+                if self.runner.remaining > self.cleanup_reserve:
+                    vstatus, _, _ = self._read(
+                        "owner", entry, "delete", "sweep-verify", "")
+                    if vstatus not in _DENIED and vstatus != 0:
+                        entry["gone"] = False
+                        self.residue.append({
+                            "kind": "object",
+                            "resource": self.resource.collection,
+                            "label": entry["label"],
+                            "object_id_sha256":
+                                _hash(entry["object_id"])[:16],
+                            "reason": "sweep delete accepted but object "
+                                      "still readable by owner"})
+            else:
+                self.residue.append({
+                    "kind": "object",
+                    "resource": self.resource.collection,
+                    "label": entry["label"],
+                    "object_id_sha256": _hash(entry["object_id"])[:16],
+                    "reason": f"residue sweep delete -> HTTP {status}"})
+        return swept
+
+    # -- finding ---------------------------------------------------------
+    def _finding(self, operation: str, actor: str) -> None:
+        check_id = WRITE_CHECK_IDS[(operation, actor)]
+        titles = {
+            "update": "Counterfactual write proof: private disposable "
+                      "object mutated by unauthorized identity, "
+                      "persistence verified by owner read-back",
+            "delete": "Counterfactual write proof: private disposable "
+                      "object deleted by unauthorized identity, effect "
+                      "verified by owner read-back",
+            "create": "Counterfactual write proof: anonymous create "
+                      "persisted a private canary object on an "
+                      "authenticated resource",
+        }
+        self.findings.append(Finding(
+            severity=Severity.CRITICAL if actor == "anon"
+            else Severity.HIGH,
+            category="bola", title=titles[operation],
+            description=(
+                "Auto-discovered counterfactual write experiment over "
+                f"{self.resource.collection}: a sacrificial disposable "
+                "canary object was manufactured, its pre-state verified "
+                "by the owner, and the "
+                f"{operation} operation by the {actor} identity was "
+                "verified effective by exact-canary/marker owner "
+                "read-back under stranger-positive and negative-twin "
+                "calibration. Object-level authorization is not "
+                "enforced on this write operation."),
+            evidence=f"resource={self.resource.collection} "
+                     f"operation={operation} actor={actor}",
+            url=self.model.base_url + self.resource.collection,
+            remediation="Enforce object-level authorization on every "
+                        "write operation against the authenticated "
+                        "principal's ownership/sharing; anonymous "
+                        "principals must not create owned objects.",
+            confidence="VERIFIED", tier="proof-gated",
+            metadata={
+                "check_id": check_id, "kind": check_id,
+                "classification": "COUNTERFACTUAL_WRITE",
+                "proof": {"validator": "counterfactual_write",
+                          "operation": operation, "actor": actor,
+                          "observations": list(self.observations),
+                          "verified_at": _now()},
+                "proof_attached": True}))
+
+
+def run_write_experiments(runner: Any, model: Any, resource: Any,
+                          headers_by_label: Dict[str, Dict[str, str]],
+                          findings: List[Finding],
+                          covered: Optional[Set[str]] = None,
+                          cleanup_reserve: int = 0) -> Dict[str, Any]:
+    """Run uncovered write cells; returns the experiment record.
+
+    ``runner`` is the auto lane's gated runner (budget/kill/audit);
+    ``covered`` names operations the multi-op engine already proved or
+    refuted, which are neither re-run nor re-priced.
+    """
+    has_stranger = bool(headers_by_label.get("stranger"))
+    pricing = price_write_experiments(resource, has_stranger, covered)
+    exp: Dict[str, Any] = {
+        "name": f"auto:{resource.collection}:write-operations",
+        "kind": "write-operations", "resource": resource.collection,
+        "outcome": "inconclusive", "tier": "observed", "reason": "",
+        "leaked_to": [], "observations": [], "replay": [],
+        "controls_satisfied": [], "cells": [],
+        "joint_operations": _write_operations(resource),
+        "pricing": pricing, "requests_sent": 0,
+        "cleanup": {"deleted": 0, "residue": [], "swept": 0},
+        "objects_manufactured": 0,
+        "rollback": {"reserve": pricing["rollback_reserve"],
+                     "restored": 0, "failed": 0},
+        "spec": {"method": "POST/PUT/PATCH/DELETE",
+                 "primary_object": "owner-private",
+                 "objects": [{"label": "owner-private",
+                              "url": model.base_url +
+                              resource.item_template}]},
+        "plan": {"worst_case_requests": pricing["worst_case_requests"],
+                 "expected_requests": pricing["expected_requests"],
+                 "full_matrix_requests":
+                     pricing["full_matrix_requests"]},
+        "checked_at": _now()}
+    if not pricing["cells"]:
+        exp["reason"] = "no uncovered write-operation cells modelled " \
+                        "(covered by the multi-operation engine or no " \
+                        "authenticated write operation discovered)"
+        return exp
+    worker = _WriteRunner(runner, model, resource, headers_by_label,
+                          findings, cleanup_reserve)
+    start = runner.sent
+    skipped_reserve = 0
+    try:
+        for cell in pricing["cells"]:
+            operation, actor = cell["operation"], cell["actor"]
+            pending_sweep = 2 * len([o for o in worker.objects
+                                     if not o["gone"]]) \
+                if resource.delete else 0
+            need = _CELL_COST[operation] + cleanup_reserve + pending_sweep
+            if operation not in worker._control_ok:
+                need += _CONTROL_COST[operation]
+            if runner.remaining < need:
+                # Never start a mutation whose rollback/cleanup/sweep
+                # reserve does not fit inside the hard budget.
+                skipped_reserve += 1
+                exp["cells"].append({**cell, "outcome": "inconclusive",
+                                     "reason": "rollback reserve does "
+                                               "not fit remaining budget"})
+                continue
+            if not worker._controls_for(operation, has_stranger):
+                exp["cells"].append({
+                    **cell, "outcome": "inconclusive",
+                    "reason": "twin calibration failed (stranger-"
+                              "positive or negative twin); oracle "
+                              "abstains"})
+                continue
+            if operation == "update":
+                outcome = worker._update_cell(actor)
+            elif operation == "delete":
+                outcome = worker._delete_cell(actor)
+            else:
+                outcome = worker._create_cell()
+            exp["cells"].append({**cell, "outcome": outcome})
+            if outcome == "confirmed":
+                worker._finding(operation, actor)
+                if actor not in exp["leaked_to"]:
+                    exp["leaked_to"].append(actor)
+    except Exception as exc:                       # budget/kill stop
+        exp["reason"] = f"{exc}; oracle abstains"
+    finally:
+        try:
+            swept = worker.sweep()
+        except Exception:
+            swept = 0
+        exp["cleanup"] = {"deleted": worker.cleanup_deleted,
+                          "residue": worker.residue, "swept": swept}
+        exp["objects_manufactured"] = worker.objects_manufactured
+        exp["observations"] = worker.observations
+        exp["controls_satisfied"] = sorted(worker.controls)
+        exp["rollback"] = {"reserve": pricing["rollback_reserve"],
+                           "restored": worker.rollback_restored,
+                           "failed": worker.rollback_failed}
+        exp["requests_sent"] = runner.sent - start
+    outcomes = [c["outcome"] for c in exp["cells"]]
+    if "confirmed" in outcomes:
+        exp["outcome"] = "confirmed"
+        exp["tier"] = "proof-gated"
+        exp["reason"] = ("unauthorized write verified effective by "
+                         "exact canary/marker owner read-back under "
+                         "twin calibration; sacrificial objects swept, "
+                         "residue reported")
+    elif outcomes and all(o == "refuted" for o in outcomes):
+        exp["outcome"] = "refuted"
+        exp["tier"] = "proof-gated"
+        exp["reason"] = ("patched twin: every unauthorized write cell "
+                         "denied or non-persisting on owner read-back, "
+                         "with stranger-positive and negative-twin "
+                         "controls calibrated")
+    elif not exp["reason"]:
+        exp["reason"] = (
+            "rollback reserve / hard budget did not cover every write "
+            "cell; unrun cells abstain (not clean)"
+            if skipped_reserve else
+            "write cells inconclusive under twin calibration; oracle "
+            "abstains (not clean)")
+    return exp

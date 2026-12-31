@@ -284,7 +284,7 @@ class RipperSettings:
     scan_llmapp: bool = False     # AI/LLM prompt injection canary scanner (active module)
     scan_mcptarget: bool = False  # Model Context Protocol target auditor (requires opt-in)
     scan_graphql: bool = False    # GraphQL schema & authorization auditor (active module)
-    scan_api_security: bool = False  # API excessive-data/rate-limit checks (opt-in; burst needs authorized)
+    scan_api_security: bool = False  # API excessive-data/rate-limit/RegexDoS checks (opt-in; active probes need authorized or identity pair)
     scan_jwt: bool = True         # JWT decode/weak-secret offline; alg=none replay needs authorized
     scan_oauth: bool = True       # OAuth/OIDC config checks; redirect probe needs authorized
     engagement_memory: bool = True  # per-target SQLite run memory + diff (CLI)

@@ -913,6 +913,37 @@ class VulnScanner(BaseScanner):
                         await _fam("xxe", self._test_xxe(
                             session, None, target, proxy))
                         return
+                    # Dead-method gate: a benign baseline answering
+                    # 405/410 proves this method+path has no handler,
+                    # so no family payload can reflect, error, or
+                    # diverge there (value-independent, unlike 404
+                    # which a different id could satisfy). The
+                    # baseline is cache-shared with the families, so
+                    # live targets pay nothing extra; dead ones cost
+                    # two requests instead of the full matrix.
+                    try:
+                        _base_status, _, _, _ = await self._get_baseline(
+                            session, target, proxy,
+                            baseline_cache=baseline_cache)
+                    except Exception:
+                        _base_status = 0
+                    if _base_status in (405, 410):
+                        # The cached baseline follows redirects; a
+                        # 405 landing page must not mask a live
+                        # redirector. Confirm unredirected (dead
+                        # targets pay one extra request, still far
+                        # below the full matrix).
+                        try:
+                            _confirm, _, _, _ = \
+                                await self._dispatch_target_probe(
+                                    session, target,
+                                    target.get("original", ""),
+                                    proxy, allow_redirects=False)
+                        except Exception:
+                            _confirm = 0
+                        if _confirm in (405, 410):
+                            target["_dead_method_status"] = _confirm
+                            return
                     if not gated_only:
                         await _fam("xss", self._test_xss(
                             session, None, target, proxy))

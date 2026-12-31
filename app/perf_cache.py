@@ -525,3 +525,25 @@ def active_probe_concurrency(settings: Any, url: str,
     elif is_loopback_url(url) and not getattr(settings, "proxy", ""):
         cap = max(default, 12)
     return max(1, min(cap, 16))
+
+
+def download_concurrency(settings: Any, url: str) -> int:
+    """Concurrent asset downloads for the crawl download phase.
+
+    Same contract as :func:`active_probe_concurrency`, anchored at
+    the operator's ``workers`` (default 3): remote targets keep
+    exactly that, an explicit higher ``workers`` is honored, and
+    loopback labs with no operator delay/proxy widen to 12 -- the
+    download phase was the cold-scan wall owner (~200 discovered
+    endpoint-assets at 3 workers behind domain pacing). Never
+    narrows below ``workers``: with an operator delay the pacing
+    lock still spaces request starts, so worker count alone does
+    not raise the request rate.
+    """
+    workers = max(1, int(getattr(settings, "workers", 0) or 0))
+    if workers == 1:
+        return 1
+    if float(getattr(settings, "delay", 0.0) or 0.0) > 0:
+        return workers
+    return max(workers, active_probe_concurrency(
+        settings, url, default=workers))

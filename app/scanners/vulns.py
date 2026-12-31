@@ -159,11 +159,18 @@ _IMDS_SIGNATURES = (
     "numeric-project-id",
 )
 
-# Open Redirect: redirect to external domain
+# Open Redirect: redirect to external domain. The bypass family
+# covers filters that block absolute/scheme-relative forms but
+# pass backslash-authority (browsers read "\\" as "/"),
+# leading-space absolute URLs, and "@host" against servers that
+# prefix their origin (userinfo flips the host).
 _REDIRECT_PAYLOADS = [
     "https://evil.com",
     "//evil.com",
     "/\\evil.com",
+    "\\/evil.com",
+    " https://evil.com",
+    "@evil.com",
     "https:evil.com",
 ]
 
@@ -2432,7 +2439,8 @@ class VulnScanner(BaseScanner):
 
         Internal expansion alone is not proof (hardened parsers may
         expand internal entities while blocking external ones); the
-        XXE validator verifies only on external-entity evidence.
+        XXE validator decides on a local differential (expansion
+        limit / parameter-entity canary), never file exfiltration.
         """
         from ..validation.file_ssrf import build_xml_body
 
@@ -2466,8 +2474,9 @@ class VulnScanner(BaseScanner):
                 title=f"XXE: xml @ {urlparse(target['base_url']).path}",
                 description=(
                     "XML parser expands internal DTD entities "
-                    f"(canary {canary} reflected); external-entity "
-                    "proof is decided by the XXE validator."),
+                    f"(canary {canary} reflected); proof is "
+                    "decided by the XXE validator's local "
+                    "differential."),
                 evidence=f"Internal entity canary reflected: {canary}",
                 url=target["base_url"][:2000],
                 confidence="LIKELY",
@@ -2693,8 +2702,9 @@ class VulnScanner(BaseScanner):
                     )
                     if status in (301, 302, 303, 307, 308):
                         location = resp_headers.get("location", "")
-                        loc_parsed = urlparse(location)
-                        loc_host = (loc_parsed.hostname or "").lower()
+                        from ..validation.redirect import (
+                            browser_redirect_host)
+                        loc_host = browser_redirect_host(location)
                         if loc_host and (loc_host == "evil.com" or loc_host.endswith(".evil.com")):
                             self._add_finding(Finding(
                                 severity=Severity.MEDIUM,

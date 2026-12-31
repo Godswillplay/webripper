@@ -3782,12 +3782,97 @@ class EndpointScanner(BaseScanner):
                 for item in node[:300]:
                     _walk(item, inherited_segs, depth + 1)
 
+        feed_docs = []
         for _feed_url, feed_text in feeds:
             try:
                 doc = json.loads(feed_text)
             except (json.JSONDecodeError, ValueError):
                 continue
+            feed_docs.append(doc)
             _walk(doc, [])
+
+        # Level endpoints built in JS as prefix + module + "/" +
+        # level, with (module, level, protocol) triples in the
+        # feed, are invisible to link crawling and sitemaps (the
+        # WebSocket variant especially: its prefix carries a /ws/
+        # segment and the URL is never linked). Recover them
+        # structurally: JS string-concat builders with two variable
+        # slots, feed dicts carrying a level token + transport
+        # token under a named parent. Feed labels beyond transport
+        # are never used.
+        builder_prefixes: List[str] = []
+        for _url, text in js_texts:
+            for m in re.finditer(
+                    r"""['"`](/(?:[A-Za-z0-9_.\-]+/)+)['"`]\s*\+"""
+                    r"""\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\+"""
+                    r"""\s*['"`]/['"`]\s*\+""", text):
+                prefix = m.group(1)
+                if "template" in prefix.lower():
+                    continue
+                if prefix not in builder_prefixes:
+                    builder_prefixes.append(prefix)
+        if builder_prefixes and feed_docs:
+            ws_prefixes = [p for p in builder_prefixes
+                           if "/ws/" in p.lower()]
+            http_prefixes = sorted(
+                (p for p in builder_prefixes if p not in ws_prefixes),
+                key=len)
+            triples: Set[Tuple[str, str, str]] = set()
+
+            def _walk_triples(node, inherited_name, depth=0):
+                if depth > 6 or len(triples) > 400:
+                    return
+                if isinstance(node, dict):
+                    values = [v for v in node.values()
+                              if isinstance(v, str)]
+                    level = next(
+                        (v for v in values
+                         if re.fullmatch(r"LEVEL_\d+", v)), "")
+                    proto = next(
+                        (v.upper() for v in values
+                         if v.upper() in ("WS", "WSS", "HTTP",
+                                          "HTTPS")), "")
+                    if level and proto and inherited_name:
+                        triples.add((inherited_name, level, proto))
+                    own_name = inherited_name
+                    for v in values:
+                        if seg_re.match(v) and len(v) >= 5 and not \
+                                re.fullmatch(
+                                    r"LEVEL_\d+|UNSECURE|SECURE|GET|"
+                                    r"POST|PUT|DELETE|PATCH|HTTP|"
+                                    r"HTTPS|WS|WSS", v):
+                            if not own_name or len(v) > len(own_name):
+                                own_name = v
+                    for v in node.values():
+                        _walk_triples(v, own_name, depth + 1)
+                elif isinstance(node, list):
+                    for item in node[:300]:
+                        _walk_triples(item, inherited_name, depth + 1)
+
+            for doc in feed_docs:
+                _walk_triples(doc, "")
+            synthesized = 0
+            for module, level, proto in sorted(triples):
+                if proto in ("WS", "WSS") and ws_prefixes:
+                    prefix = ws_prefixes[0]
+                elif http_prefixes:
+                    prefix = http_prefixes[0]
+                elif ws_prefixes:
+                    prefix = ws_prefixes[0]
+                else:
+                    continue
+                record_fn(
+                    f"{prefix}{module}/{level}",
+                    "feed_js_url_builder",
+                    method="GET",
+                    protocol=("websocket" if proto in ("WS", "WSS")
+                              else ""),
+                )
+                synthesized += 1
+            if synthesized:
+                self._log(
+                    f"Feed+JS-builder level endpoints synthesized: "
+                    f"{synthesized}")
         if not frags:
             return 0
 
@@ -4398,16 +4483,28 @@ class EndpointScanner(BaseScanner):
                 content, source, _record_endpoint, graphql_ops, base_urls,
                 js_wrappers)
 
-        # Crawled URLs that errored on a bare GET are still endpoints:
+        # Crawled URLs are endpoints themselves. Error-status crawls:
         # 400 = required parameter missing, 405 = wrong verb (POST-only),
-        # 401/403 = auth-gated, 500 = handler reached. Discarding them
-        # loses the most testable surface; 404 stays noise. The
-        # fetch-and-parse phase below re-fetches them to mine required
-        # parameter names and Allow verbs from the error response.
+        # 401/403 = auth-gated, 500 = handler reached. Success crawls
+        # with empty/tiny bodies (a bare handler that only answers
+        # once its query parameter arrives) extract nothing from
+        # content, so without recording the URL itself the endpoint
+        # is invisible and template parameters can never attach to
+        # it. 404 stays noise; static assets are not endpoints. The
+        # fetch-and-parse phase below re-fetches error endpoints to
+        # mine required parameter names and Allow verbs.
         for fr in (getattr(self._report, "files", None) or []):
             fr_status = int(getattr(fr, "status", 0) or 0)
             fr_url = (getattr(fr, "url", "") or "").split("#", 1)[0]
-            if fr_status not in (400, 401, 403, 405, 500) or not fr_url:
+            if not fr_url or not (
+                    200 <= fr_status < 300
+                    or fr_status in (400, 401, 403, 405, 500)):
+                continue
+            _fr_path = urlparse(fr_url).path.lower()
+            if _fr_path.endswith(_STATIC_ASSET_EXTS) or \
+                    _fr_path.rsplit("/", 1)[-1] in (
+                        "robots.txt", "sitemap.xml", "sitemap.html",
+                        "favicon.ico"):
                 continue
             if not fr_url.startswith(("http://", "https://")):
                 continue

@@ -13,6 +13,7 @@ Methodology:
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -24,6 +25,45 @@ from .base import BaseValidator, HTTPResponse
 _EXTERNAL_TARGET = "https://attacker.example.com/defense-proof"
 _EXTERNAL_HOST = "attacker.example.com"
 _SCHEME_RELATIVE = "//attacker.example.com/defense-proof"
+
+
+def browser_redirect_host(location: str) -> str:
+    """Host a browser navigates to for a Location value, or "".
+
+    WHATWG URL parsing, the parts filters get wrong: leading
+    C0-control/space is stripped, ASCII tab/LF/CR are removed,
+    and backslash counts as slash for special schemes, so
+    ``/\\evil.com``, ``\\/evil.com`` and `` https://evil.com``
+    all leave the origin while naive prefix checks pass them.
+    An origin-prefixing server (``http://host`` + input) flips
+    host on ``@evil.com`` input via userinfo. Relative
+    references (``@evil.com``, ``/@evil.com``, ``/x?url=...``)
+    have no host and return "".
+    """
+    if not location:
+        return ""
+    value = location.strip(" \t\r\n\x00\x01\x02\x03\x04\x05\x06\x07"
+                           "\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13"
+                           "\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c"
+                           "\x1d\x1e\x1f")
+    value = value.replace("\t", "").replace("\r", "").replace("\n", "")
+    value = value.replace("\\", "/")
+    authority = ""
+    scheme_match = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://", value)
+    if scheme_match:
+        if scheme_match.group(1).lower() not in ("http", "https",
+                                                 "ws", "wss", "ftp"):
+            return ""
+        authority = value[scheme_match.end():]
+    elif value.startswith("//"):
+        authority = value[2:]
+    else:
+        return ""
+    authority = re.split(r"[/?#]", authority, maxsplit=1)[0]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    host = authority.split(":", 1)[0].strip().lower()
+    return host.rstrip(".")
 
 
 class OpenRedirectValidator(BaseValidator):
@@ -103,24 +143,33 @@ class OpenRedirectValidator(BaseValidator):
 
         baseline_loc = baseline.header("location").strip()
 
-        # 2. Probe Requests (Candidate payload, Absolute URL & Scheme-Relative URL)
+        # 2. Probe requests: candidate payload verbatim (a leading
+        # space is the bypass, do not strip it), then the filter-
+        # bypass family against the attacker host: absolute,
+        # scheme-relative, backslash-authority, leading-space
+        # absolute, and "@host" for origin-prefixing servers.
         test_payloads = []
         candidate_payload = finding.metadata.get("payload") or finding.metadata.get("redirect_to")
-        if candidate_payload and isinstance(candidate_payload, str):
-            cp = candidate_payload.strip()
-            if cp.startswith(("http://", "https://", "//")):
-                test_payloads.append(cp)
+        if candidate_payload and isinstance(candidate_payload, str) \
+                and candidate_payload:
+            test_payloads.append(candidate_payload)
 
         param_orig = params.get(param, [""])[0]
-        if param_orig and (param_orig.startswith("http://") or param_orig.startswith("https://") or param_orig.startswith("//")):
-            if param_orig not in test_payloads:
-                test_payloads.append(param_orig)
+        if param_orig and param_orig not in test_payloads and (
+                browser_redirect_host(param_orig)
+                or param_orig.startswith(("/", "\\", "@", " "))):
+            test_payloads.append(param_orig)
 
-        for default_p in (_EXTERNAL_TARGET, _SCHEME_RELATIVE):
+        for default_p in (
+                _EXTERNAL_TARGET, _SCHEME_RELATIVE,
+                f"/\\{_EXTERNAL_HOST}/defense-proof",
+                f"\\/{_EXTERNAL_HOST}/defense-proof",
+                f" {_EXTERNAL_TARGET}",
+                f"@{_EXTERNAL_HOST}"):
             if default_p not in test_payloads:
                 test_payloads.append(default_p)
 
-        origin_netloc = parsed.netloc.lower()
+        origin_host = (parsed.hostname or "").lower()
         for payload in test_payloads:
             probe_params = dict(params)
             probe_params[param] = [payload]
@@ -129,20 +178,20 @@ class OpenRedirectValidator(BaseValidator):
             probe = self.send_request(probe_url, method="GET", allow_redirects=False)
             probe_loc = probe.header("location").strip()
 
-            # Verification check: HTTP 3xx and Location strictly redirects to external attacker domain
+            # Verification: HTTP 3xx and the browser-interpreted
+            # Location host is the external target host.
             if probe.status in (301, 302, 303, 307, 308) and probe_loc:
-                try:
-                    loc_parsed = urlparse(probe_loc)
-                    loc_netloc = loc_parsed.netloc.lower()
-                    target_netloc = urlparse(payload).netloc.lower()
-                except ValueError:
-                    continue
-
-                is_external_target = bool(loc_netloc) and (loc_netloc != origin_netloc) and (
-                    (target_netloc and (loc_netloc == target_netloc or loc_netloc.endswith(f".{target_netloc}")))
-                    or loc_netloc == _EXTERNAL_HOST
-                    or loc_netloc.endswith(f".{_EXTERNAL_HOST}")
-                )
+                loc_host = browser_redirect_host(probe_loc)
+                expected_host = browser_redirect_host(payload)
+                if not expected_host:
+                    m = re.search(
+                        r"@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})", payload)
+                    expected_host = m.group(1).lower() if m else ""
+                target_netloc = expected_host or _EXTERNAL_HOST
+                is_external_target = bool(loc_host) and \
+                    loc_host != origin_host and bool(expected_host) and (
+                        loc_host == expected_host
+                        or loc_host.endswith(f".{expected_host}"))
                 location_changed = probe_loc != baseline_loc
 
                 if is_external_target and location_changed:

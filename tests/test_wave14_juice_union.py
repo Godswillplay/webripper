@@ -59,6 +59,7 @@ class _Handler(BaseHTTPRequestHandler):
     hits = None
     lock = threading.Lock()
     hardened = False
+    schema_trap = False
 
     def log_message(self, *a):
         pass
@@ -102,6 +103,15 @@ class _Handler(BaseHTTPRequestHandler):
             data = []
             for r in rows:
                 row = dict(zip(COLS, r))
+                # Optional second trap (live shape): name/description
+                # pass through a transform (i18n-style) that throws
+                # on schema text, though a short marker reflects.
+                if self.schema_trap and any(
+                        isinstance(row[k], str)
+                        and "CREATE TABLE" in row[k]
+                        for k in ("name", "description")):
+                    return self._send(500, json.dumps(
+                        {"error": "Unexpected path: " + self.path}))
                 # Typed-column trap: JSON text column parsed per row;
                 # a non-JSON string value throws -> 500.
                 if isinstance(row["alternateImages"], str):
@@ -122,6 +132,7 @@ class _Handler(BaseHTTPRequestHandler):
 def server(request):
     _Handler.hits = []
     _Handler.hardened = request.param
+    _Handler.schema_trap = False
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
@@ -178,4 +189,30 @@ def test_union_typed_column_trap(server):
         quote = proof.get("evidence_quote")
         snippet = (proof.get("response") or {}).get("body_snippet", "")
         assert quote and quote in snippet, f.title
+    assert len(_Handler.hits) <= 45, _Handler.hits
+
+
+def test_union_schema_position_trap():
+    # Marker reflects at name (position 1) but schema text there and
+    # at description 500s; the schema walk must move to a later
+    # position and still convert, count-only credential proof incl.
+    _Handler.hits = []
+    _Handler.hardened = False
+    _Handler.schema_trap = True
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        result = _run(f"http://127.0.0.1:{srv.server_address[1]}")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        _Handler.schema_trap = False
+    verified = [f for f in result.findings if f.confidence == "VERIFIED"]
+    vtitles = " | ".join(f.title for f in verified)
+    assert "Database Schema" in vtitles, vtitles
+    assert "Credential" in vtitles, vtitles
+    schema = next(f for f in verified if "Database Schema" in f.title)
+    assert schema.metadata["union_columns"] == 10
+    assert schema.metadata["union_position"] not in (1, 2)
     assert len(_Handler.hits) <= 45, _Handler.hits

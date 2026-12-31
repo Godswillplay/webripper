@@ -480,7 +480,12 @@ class BusinessLogicScanner(BaseScanner):
 
         checkout = filter_new_candidates_capped(
             self,
-            sorted((c for c in candidates if self._is_checkout(c)),
+            # Templates are owned by the stateful cart check (which
+            # receives the full candidate list); keeping them out of
+            # the capped stateless list stops basket/checkout/coupon
+            # template variants crowding out real checkout endpoints.
+            sorted((c for c in candidates
+                    if self._is_checkout(c) and not c.template),
                    key=_prio),
             key=_cand_key("checkout"), cap=_MAX_ENDPOINTS)
         profile = filter_new_candidates_capped(

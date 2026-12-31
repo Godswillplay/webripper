@@ -29,23 +29,14 @@ def _inject_query_param(url: str, param: str, value: str) -> str:
 
 def _payloads(style: str, original: str, tok: str, a: int, b: int,
               ) -> List[Tuple[str, str]]:
-    expected = f"wrcmd{tok}{a * b}"
-    base = original if original and len(original) <= 64 \
-        and not any(c in original for c in ";|&$`'\"<>") else "127.0.0.1"
-    echo = f"echo wrcmd{tok}$(( {a} * {b} ))"
-    shell = [
-        (f"{base}; {echo}", expected),
-        (f"{base} && {echo}", expected),
-        (f"{base} | {echo}", expected),
-        (f"$({echo})", expected),
-        (f"`{echo}`", expected),
-        (f"{base}\n{echo}", expected),
-    ]
-    evals = [
-        (f"'wrcmd{tok}'+str({a}*{b})", expected),
-        (f"'wrcmd{tok}'+({a}*{b})", expected),
-    ]
-    return evals + shell if style == "eval" else shell + evals
+    from ..injection_probes import cmdi_payloads
+    all_payloads = [(payload, expected)
+                    for _style, payload, expected
+                    in cmdi_payloads(original, tok, a, b)]
+    if style == "eval":
+        evals = [pe for pe in all_payloads if pe[0].startswith("'wrcmd")]
+        return evals + [pe for pe in all_payloads if pe not in evals]
+    return all_payloads
 
 
 class CommandInjectionValidator(BaseValidator):
@@ -144,6 +135,11 @@ class CommandInjectionValidator(BaseValidator):
                 "verification.")
             return finding
 
+        if style == "time":
+            return self._validate_time(
+                finding, target_url, param, method, content_type,
+                original, all_params, baseline)
+
         for round_no in (1, 2):
             tok = secrets.token_hex(3)
             a = secrets.randbelow(700) + 300
@@ -155,8 +151,9 @@ class CommandInjectionValidator(BaseValidator):
                 resp = self._send_probe(
                     target_url, param, payload, method, content_type,
                     all_params)
-                if resp.status != 0 and \
-                        expected in resp.body.replace(payload, ""):
+                from ..injection_probes import cmdi_marker_present
+                if resp.status != 0 and cmdi_marker_present(
+                        resp.body, payload, expected):
                     matched = (payload, expected, resp)
                     break
             if matched is None:
@@ -190,4 +187,67 @@ class CommandInjectionValidator(BaseValidator):
                     evidence_quote=expected,
                 )
                 return finding
+        return finding
+
+
+    def _validate_time(self, finding, target_url, param, method,
+                       content_type, original, all_params, baseline):
+        """Sleep differential replay: two delayed rounds, fast control.
+
+        Baseline must be fast; the zero-delay control keeps the same
+        separator shape so a merely slow endpoint cannot verify.
+        """
+        from ..injection_probes import cmdi_time_payloads
+        meta = finding.metadata
+        baseline_s = baseline.elapsed_ms / 1000.0
+        if baseline_s > 1.5:
+            finding.confidence = "POSSIBLE"
+            meta["validation_note"] = (
+                "Baseline too slow for command-injection time "
+                f"differential ({baseline_s:.2f}s).")
+            return finding
+        delay = 3
+        for payload, control in cmdi_time_payloads(original, delay):
+            rounds = []
+            ok = True
+            for _round in (1, 2):
+                resp = self._send_probe(
+                    target_url, param, payload, method, content_type,
+                    all_params)
+                elapsed = resp.elapsed_ms / 1000.0
+                rounds.append(elapsed)
+                if resp.status == 0 or elapsed < baseline_s + delay - 0.7:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            c_resp = self._send_probe(
+                target_url, param, control, method, content_type,
+                all_params)
+            c_elapsed = c_resp.elapsed_ms / 1000.0
+            if c_resp.status == 0 or c_elapsed > baseline_s + 1.5:
+                continue
+            self.package_proof(
+                finding,
+                request_info={
+                    "method": method, "url": target_url,
+                    "parameter": param, "payload": payload,
+                    "control": control, "style": "time",
+                },
+                response_info=c_resp.to_dict(),
+                observed_delta=(
+                    f"time differential confirmed: baseline "
+                    f"{baseline_s:.2f}s, sleep payload "
+                    f"{rounds[0]:.2f}s/{rounds[1]:.2f}s, zero-delay "
+                    f"control {c_elapsed:.2f}s"),
+                extra={"negative_control": {
+                    "control_elapsed_s": round(c_elapsed, 2),
+                    "confirmation_round_passed": True,
+                }},
+            )
+            return finding
+        finding.confidence = "POSSIBLE"
+        meta["validation_note"] = (
+            "Command-injection time differential did not reproduce "
+            "during validation.")
         return finding

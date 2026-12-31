@@ -40,6 +40,7 @@ guaranteed). If victim registration fails, password change skips.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 import secrets as _secrets
@@ -73,6 +74,50 @@ _TOKEN_KEYS = ("auth_token", "access_token", "token", "jwt", "id_token",
 _PRIVILEGE_EXTRA = {"admin": True, "is_admin": True, "isAdmin": True,
                     "role": "admin", "is_staff": True, "is_superuser": True}
 _SECRET_FIELD_RE = re.compile(r"secret|private|content|body|description|note", re.I)
+# Registration is often a POST to a user collection (REST resource
+# creation), not a /register page: /api/Users, /v1/accounts, ...
+_USER_COLLECTION_RE = re.compile(
+    r"/(?:users|accounts|members|customers)/?$", re.IGNORECASE)
+_CART_ID_KEYS = ("bid", "basketid", "basket_id", "cartid", "cart_id")
+_CATALOG_SEGMENTS = ("products", "items", "catalog", "goods", "listings")
+_FEEDBACK_SEGMENTS = ("feedbacks", "feedback", "reviews", "comments")
+
+
+def _jwt_claims(token: str) -> Dict[str, Any]:
+    """Claims of a server-issued JWT (nested ``data`` claim unwrapped)."""
+    if not token or token.lower().startswith("cookie:"):
+        return {}
+    parts = token.split(".")
+    if len(parts) != 3:
+        return {}
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return {}
+    if not isinstance(claims, dict):
+        return {}
+    data = claims.get("data")
+    if isinstance(data, dict):
+        merged = dict(claims)
+        merged.update(data)
+        return merged
+    return claims
+
+
+def _find_key_recursive(obj: Any, keys) -> Any:
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if k.lower() in keys and isinstance(v, (int, str)) and str(v):
+                    return v
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return None
 _TITLE_FIELD_RE = re.compile(r"title|name|slug|id$", re.I)
 
 
@@ -177,9 +222,12 @@ def _auth_payload(params: List[str], username: str, password: str,
             payload[name] = "on"
     if not any("pass" in k.lower() for k in payload):
         payload["password"] = password
-    if not any(k.lower() in ("username", "email", "name", "login") for k in payload):
-        payload["username"] = username
-        payload.setdefault("email", email)
+    # Discovered param lists are often partial/polluted (e.g. login
+    # seen as username+password while the API authenticates by
+    # email). Always carry both identity shapes; servers ignore the
+    # field they do not use.
+    payload.setdefault("email", email)
+    payload.setdefault("username", username)
     if extra:
         payload.update(extra)
     return payload
@@ -222,6 +270,9 @@ class AuthFlowScanner(BaseScanner):
                 return
             if url.startswith("/") and target:
                 url = urljoin(target, url)
+            # SPA discovery emits Express-style :param segments;
+            # normalize to {param} so templated checks can use them.
+            url = re.sub(r"/:([A-Za-z_]\w*)(?=/|$|\?)", r"/{\1}", url)
             parsed = urlparse(url)
             if parsed.scheme not in ("http", "https") or not parsed.netloc:
                 return
@@ -347,10 +398,10 @@ class AuthFlowScanner(BaseScanner):
                 session, "POST", register.url, headers=self._anon_headers(),
                 json_body=payload)
             if status in (200, 201, 204):
-                tok = await self._login(session, login, username, password, email)
+                tok, lbody = await self._login_full(
+                    session, login, username, password, email)
                 if tok:
-                    return {"username": username, "password": password,
-                            "email": email, "token": tok}
+                    return self._ident(username, password, email, tok, lbody)
             # Classic form-encoded registration (Spring/JSP/PHP apps):
             # checkbox agreement fields are commonly required and often absent
             # from discovered parameter lists. Same identity: if the JSON
@@ -366,13 +417,19 @@ class AuthFlowScanner(BaseScanner):
                 form_body=form)
             location = headers.get("location", "")
             if status in (200, 201, 204, 302, 303) and "error" not in location:
-                tok = await self._login(session, login, username, password, email)
+                tok, lbody = await self._login_full(
+                    session, login, username, password, email)
                 if tok:
-                    return {"username": username, "password": password,
-                            "email": email, "token": tok}
+                    return self._ident(username, password, email, tok, lbody)
         return None
 
     async def _login(self, session, login: _Endpoint, username: str,
+                     password: str, email: str = "") -> str:
+        token, _body = await self._login_full(
+            session, login, username, password, email)
+        return token
+
+    async def _login_full(self, session, login: _Endpoint, username: str,
                      password: str, email: str = "") -> str:
         payload = _auth_payload(login.params, username, password,
                                 email or f"{username}@example.invalid")
@@ -382,10 +439,10 @@ class AuthFlowScanner(BaseScanner):
         if status in (200, 201):
             tok = extract_token(body)
             if tok:
-                return tok
+                return tok, body
             cookie = headers.get("set-cookie", "")
             if cookie and "=" in cookie:
-                return f"cookie:{cookie.split(';')[0]}"
+                return f"cookie:{cookie.split(';')[0]}", body
         # Form-encoded login: success is usually a redirect away from the
         # login page plus a session cookie (failure redirects back with
         # ?error or re-renders the form with 200).
@@ -401,7 +458,7 @@ class AuthFlowScanner(BaseScanner):
                 "error" not in location.lower():
             cookie = headers.get("set-cookie", "")
             if cookie and "=" in cookie:
-                return f"cookie:{cookie.split(';')[0]}"
+                return f"cookie:{cookie.split(';')[0]}", body
             # Session cookie may already be in the jar from registration.
             try:
                 jar = session.cookie_jar.filter_cookies(login.url)
@@ -409,8 +466,8 @@ class AuthFlowScanner(BaseScanner):
             except Exception:
                 pairs = []
             if pairs:
-                return "cookie:" + "; ".join(pairs)
-        return ""
+                return "cookie:" + "; ".join(pairs), body
+        return "", body
 
     # -- entry --------------------------------------------------------------
     def scan(self) -> ScanResult:
@@ -466,13 +523,13 @@ class AuthFlowScanner(BaseScanner):
             connector=lab_connector(),
             headers=self._anon_headers(),
         ) as session:
-            register = self._find(endpoints, _REGISTER_RE, ("POST", "PUT"))
+            register = self._find_register(endpoints)
             login = self._find(endpoints, _LOGIN_RE, ("POST", "PUT"))
             if not (register and login):
                 spec_eps = await self._spec_endpoints(session)
                 if spec_eps:
                     endpoints = endpoints + spec_eps
-                    register = register or self._find(endpoints, _REGISTER_RE, ("POST", "PUT"))
+                    register = register or self._find_register(endpoints)
                     login = login or self._find(endpoints, _LOGIN_RE, ("POST", "PUT"))
             if not (register and login):
                 # Context-path fallback: the crawl may only have seen
@@ -545,15 +602,44 @@ class AuthFlowScanner(BaseScanner):
                               "password-change check will skip rather "
                               "than touch a supplied account")
 
+            self._log(
+                "Auth-flow identities: "
+                f"A={'yes' if ident_a else 'no'} "
+                f"B={'yes' if ident_b else 'no'} "
+                f"cart_a={bool(ident_a and ident_a.get('cart_id') is not None)} "
+                f"cart_b={bool(ident_b and ident_b.get('cart_id') is not None)} "
+                f"endpoints={len(endpoints)}")
             self._publish_settings(register, login, profile, ident_a, ident_b,
                                    victim=victim)
 
-            await self._check_templated_sqli(session, endpoints, token_a)
-            await self._check_login_sqli(session, login)
+            # Each proof is isolated: one proof throwing (or a target
+            # 500ing on an injection probe) must not abort the rest.
+            # State-changing identity proofs run before injection
+            # probes, which are the most likely to destabilize a target.
+            async def guarded(label, coro):
+                try:
+                    await coro
+                except Exception as exc:
+                    self._log(f"Auth-flow proof {label} error: {exc}")
+
+            await guarded("mass_assignment", self._check_mass_assignment(
+                session, register, login, profile, endpoints, token_a))
+            if ident_a and ident_b:
+                await guarded("basket_bola", self._check_basket_bola(
+                    session, endpoints, ident_a, ident_b))
+                await guarded("captcha_feedback",
+                              self._check_captcha_feedback(
+                                  session, endpoints, ident_a, ident_b))
+            if ident_a:
+                await guarded("catalog_tamper", self._check_catalog_tamper(
+                    session, endpoints, ident_a))
+            await guarded("templated_sqli", self._check_templated_sqli(
+                session, endpoints, token_a))
+            await guarded("login_sqli",
+                          self._check_login_sqli(session, login))
             if token_a and token_b and token_a != token_b:
-                await self._check_object_bola(session, endpoints, ident_a, token_a, token_b)
-            await self._check_mass_assignment(
-                session, register, login, profile, endpoints, token_a)
+                await guarded("object_bola", self._check_object_bola(
+                    session, endpoints, ident_a, token_a, token_b))
             return {"bootstrapped": bool(ident_a or ident_b),
                     "register_path": register.path, "login_path": login.path,
                     "profile_path": profile.path if profile else ""}
@@ -568,6 +654,44 @@ class AuthFlowScanner(BaseScanner):
                 if pattern.search(ep.path):
                     return ep
         return None
+
+    @staticmethod
+    def _ident(username, password, email, token, login_body=""):
+        claims = _jwt_claims(token)
+        cart_id = None
+        try:
+            cart_id = _find_key_recursive(
+                json.loads(login_body or "{}"), _CART_ID_KEYS)
+        except ValueError:
+            cart_id = None
+        return {"username": username, "password": password,
+                "email": email, "token": token, "claims": claims,
+                "user_id": claims.get("id") or claims.get("sub"),
+                "cart_id": cart_id}
+
+    @staticmethod
+    def _find_register(endpoints: List[_Endpoint]) -> Optional[_Endpoint]:
+        # Strict-method register endpoint first. A GET/ROUTE register
+        # *page* (SPA client route) must not shadow a user-collection
+        # POST: posting credentials to the SPA shell registers nobody.
+        for ep in endpoints:
+            if ep.method in ("POST", "PUT") and _REGISTER_RE.search(ep.path):
+                return ep
+        # User-collection creation: POST /.../users (etc). Prefer one
+        # whose discovered params look like credentials; a bare POST
+        # collection is still a strong signal next to a login endpoint.
+        cands = [e for e in endpoints
+                 if e.method in ("POST", "PUT")
+                 and _USER_COLLECTION_RE.search(e.path)]
+        for e in cands:
+            params = {str(x).lower() for x in e.params}
+            if any("pass" in x for x in params) and \
+                    any("email" in x or "user" in x for x in params):
+                return e
+        if cands:
+            return cands[0]
+        # Classic form apps: register page GET, POST to same URL.
+        return AuthFlowScanner._find(endpoints, _REGISTER_RE, ("POST", "PUT"))
 
     @staticmethod
     def _find_profile(endpoints: List[_Endpoint]) -> Optional[_Endpoint]:
@@ -853,22 +977,45 @@ class AuthFlowScanner(BaseScanner):
     # -- proof 3: registration mass assignment --------------------------------
     async def _check_mass_assignment(self, session, register, login, profile,
                                      endpoints, token_a: str) -> None:
-        if profile is None:
-            return
         from .business import _privilege_state, _is_privileged
-        base_status, _, base_body = await self._req(
-            session, "GET", profile.url,
-            headers={**self._anon_headers(), **self._bearer(token_a)})
-        if base_status != 200 or _is_privileged(_privilege_state(base_body)):
+        # Baseline must be non-privileged in every observable channel:
+        # profile response (when discovered) and the server-issued
+        # JWT claims (many profile endpoints omit role entirely).
+        base_state: Dict[str, Any] = {}
+        if profile is not None:
+            base_status, _, base_body = await self._req(
+                session, "GET", profile.url,
+                headers={**self._anon_headers(), **self._bearer(token_a)})
+            if base_status == 200:
+                base_state = _privilege_state(base_body)
+        base_claims = _jwt_claims(token_a)
+        if _is_privileged(base_state) or _is_privileged(
+                {str(k).lower(): v for k, v in base_claims.items()}):
             return  # no clean non-privileged baseline
+        if profile is None and not base_claims:
+            return  # no channel to verify persistence through
         ident_c = await self._register_isolated(
             register, login, extra=dict(_PRIVILEGE_EXTRA))
         if not ident_c:
             return
-        c_status, _, c_body = await self._req(
-            session, "GET", profile.url,
-            headers={**self._anon_headers(), **self._bearer(ident_c["token"])})
-        state_c = _privilege_state(c_body) if c_status == 200 else {}
+        state_c: Dict[str, Any] = {}
+        c_status = 0
+        if profile is not None:
+            c_status, _, c_body = await self._req(
+                session, "GET", profile.url,
+                headers={**self._anon_headers(),
+                         **self._bearer(ident_c["token"])})
+            if c_status == 200:
+                state_c = _privilege_state(c_body)
+        claims_c = {str(k).lower(): v for k, v in
+                    (ident_c.get("claims") or {}).items()}
+        if not _is_privileged(state_c) and _is_privileged(claims_c):
+            # Server-issued token claims are persistence proof even
+            # when the profile endpoint never exposes role.
+            state_c = {k: v for k, v in claims_c.items()
+                       if k in ("role", "is_admin", "isadmin", "admin",
+                                "is_staff", "is_superuser")}
+            c_status = 200
         if not _is_privileged(state_c):
             return
         elevated = sorted(k for k, v in state_c.items()
@@ -882,14 +1029,15 @@ class AuthFlowScanner(BaseScanner):
             description=(
                 f"Registering a disposable account at {register.path} with "
                 "client-supplied privilege fields (admin/is_admin/role) "
-                f"persisted them: the profile endpoint {profile.path} "
+                f"persisted them: the "
+                f"{'profile endpoint ' + profile.path if profile else 'server-issued token claims'} "
                 f"reports {elevated} for the new account, while Identity A's "
                 "baseline account is not privileged. Self-service privilege "
                 "escalation."),
             evidence=(
                 f"POST {register.path} with privilege fields -> account created\n"
-                f"GET {profile.path} as new account -> privileged state {state_c}\n"
-                f"GET {profile.path} as Identity A -> not privileged"),
+                f"new account privileged state {state_c}\n"
+                f"Identity A baseline -> not privileged"),
             url=register.url,
             remediation="Allowlist bindable registration fields server-side; "
                         "never bind role/admin fields from client input.",
@@ -920,6 +1068,398 @@ class AuthFlowScanner(BaseScanner):
                                 headers={**self._anon_headers(),
                                          **self._bearer(ident_c["token"])})
                 break
+
+
+    # -- proof 4: basket/cart BOLA -------------------------------------------
+    async def _check_basket_bola(self, session, endpoints,
+                                 ident_a, ident_b) -> None:
+        cart_a, cart_b = ident_a.get("cart_id"), ident_b.get("cart_id")
+        if cart_a is None or cart_b is None or str(cart_a) == str(cart_b):
+            return
+        template = None
+        for ep in endpoints:
+            segs = [x.lower() for x in ep.path.split("/") if x]
+            if ep.method == "GET" and ep.path.count("{") == 1 and \
+                    any(x in ("basket", "cart") for x in segs):
+                template = ep
+                break
+        if template is None:
+            return
+
+        def url_for(cid):
+            return re.sub(r"\{[^}]+\}", quote(str(cid), safe=""),
+                          template.url, count=1)
+
+        def has_basket(body, cid):
+            return bool(re.search(
+                r'"(?:id|basketId|cartId)"\s*:\s*"?'
+                + re.escape(str(cid)) + r'"?(?=[,}])', body or ""))
+
+        own_status, _, own_body = await self._req(
+            session, "GET", url_for(cart_a),
+            headers={**self._anon_headers(),
+                     **self._bearer(ident_a["token"])})
+        if own_status != 200 or not has_basket(own_body, cart_a):
+            return  # positive control failed; id shape unproven
+        cross_status, _, cross_body = await self._req(
+            session, "GET", url_for(cart_b),
+            headers={**self._anon_headers(),
+                     **self._bearer(ident_a["token"])})
+        if cross_status != 200 or not has_basket(cross_body, cart_b):
+            return
+        anon_status, _, anon_body = await self._req(
+            session, "GET", url_for(cart_b), headers=self._anon_headers())
+        if has_basket(anon_body, cart_b):
+            return  # public basket, not BOLA
+        fake_id = str(int(cart_b) + 999999) if str(cart_b).isdigit() \
+            else str(cart_b) + "-wr-nonexistent"
+        fake_status, _, fake_body = await self._req(
+            session, "GET", url_for(fake_id),
+            headers={**self._anon_headers(),
+                     **self._bearer(ident_a["token"])})
+        if fake_status == 200 and has_basket(fake_body, cart_b):
+            return  # catch-all route echoes a fixed basket
+        self._add_finding(Finding(
+            severity=Severity.HIGH, confidence="VERIFIED",
+            category="auth_flow",
+            title=f"Basket BOLA (other user's basket readable): {template.path}",
+            description=(
+                f"Identity A read identity B's basket via {template.path} "
+                "(basket id issued to B at login), while anonymous access "
+                f"was denied (HTTP {anon_status}) and a nonexistent basket "
+                "id did not return B's basket. Cart object-level "
+                "authorization is missing."),
+            evidence=(
+                f"GET own basket as A -> HTTP 200 (own id present)\n"
+                f"GET B's basket as A -> HTTP 200 (B's id present)\n"
+                f"GET B's basket anonymous -> HTTP {anon_status}\n"
+                f"GET nonexistent basket as A -> HTTP {fake_status}"),
+            url=url_for(cart_b),
+            remediation="Authorize basket/cart ownership server-side on "
+                        "every read; derive the basket from the session, "
+                        "not a client-supplied id.",
+            metadata={
+                "cwe": "CWE-639",
+                "owasp": "API1:2023 - Broken Object Level Authorization",
+                "proof": {
+                    "validator": "basket_bola_differential",
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "request": {"method": "GET", "url": template.url,
+                                "identity": "Identity A (non-owner)"},
+                    "response": {"own_status": own_status,
+                                 "cross_status": cross_status,
+                                 "anonymous_status": anon_status,
+                                 "nonexistent_status": fake_status},
+                    "observed_delta": "non-owner read returned other "
+                                      "identity's basket; anonymous and "
+                                      "nonexistent controls did not",
+                },
+                "proof_attached": True,
+            },
+        ))
+
+    # -- proof 5: low-privilege catalog tampering ----------------------------
+    async def _check_catalog_tamper(self, session, endpoints,
+                                    ident_a) -> None:
+        from .business import _is_privileged
+        claims = {str(k).lower(): v for k, v in
+                  (ident_a.get("claims") or {}).items()}
+        if _is_privileged(claims):
+            return  # baseline account is privileged; nothing to prove
+        collection = item_template = None
+        for ep in endpoints:
+            segs = [x.lower() for x in ep.path.split("/") if x]
+            if not any(x in _CATALOG_SEGMENTS for x in segs):
+                continue
+            if "{" not in ep.path and ep.method == "GET":
+                collection = collection or ep
+            if ep.path.count("{") == 1 and ep.method in ("PUT", "PATCH"):
+                item_template = item_template or ep
+        if collection is None or item_template is None:
+            return
+        status, _, body = await self._req(
+            session, "GET", collection.url,
+            headers={**self._anon_headers(),
+                     **self._bearer(ident_a["token"])})
+        if status != 200:
+            return
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return
+        items = data.get("data") if isinstance(data, dict) else data
+        if not isinstance(items, list) or not items:
+            return
+        # Prefer an item whose description carries a link: replacing
+        # its href is the classic catalog-tampering proof.
+        item = next((i for i in items if isinstance(i, dict)
+                     and "href" in str(i.get("description") or "")), None) \
+            or next((i for i in items if isinstance(i, dict)
+                     and i.get("id") is not None), None)
+        if not item or item.get("id") is None:
+            return
+        canary = "wr-canary-" + _secrets.token_hex(6)
+        original_desc = str(item.get("description") or "")
+        if "href" in original_desc:
+            tampered = re.sub(r'href\s*=\s*["\'][^"\']*["\']',
+                              f'href="https://{canary}.example/"',
+                              original_desc, count=1)
+            if tampered == original_desc:
+                tampered = original_desc + f" {canary}"
+        else:
+            tampered = (original_desc + f" {canary}").strip()
+        item_url = re.sub(r"\{[^}]+\}", quote(str(item["id"]), safe=""),
+                          item_template.url, count=1)
+        payload = {"description": tampered}
+        for k in ("name", "price"):
+            if item.get(k) is not None:
+                payload[k] = item[k]
+        put_status, _, _ = await self._req(
+            session, item_template.method, item_url,
+            headers={**self._anon_headers(),
+                     **self._bearer(ident_a["token"])},
+            json_body=payload)
+        if put_status not in (200, 201, 204):
+            return
+        get_status, _, get_body = await self._req(
+            session, "GET", item_url, headers=self._anon_headers())
+        persisted = get_status == 200 and canary in get_body
+        # Always restore the original description, proof or not.
+        restore = dict(payload, description=original_desc)
+        restore_status, _, _ = await self._req(
+            session, item_template.method, item_url,
+            headers={**self._anon_headers(),
+                     **self._bearer(ident_a["token"])},
+            json_body=restore)
+        if not persisted:
+            return
+        self._add_finding(Finding(
+            severity=Severity.HIGH, confidence="VERIFIED",
+            category="auth_flow",
+            title=f"Product tampering by low-privilege user: {item_template.path}",
+            description=(
+                f"A disposable non-privileged account updated a catalog "
+                f"product's description via {item_template.method} "
+                f"{item_template.path}; an anonymous read-back contained "
+                "the canary, proving the change persisted for everyone. "
+                "The original description was restored afterwards "
+                f"(restore HTTP {restore_status})."),
+            evidence=(
+                f"{item_template.method} {item_template.path} as customer "
+                f"-> HTTP {put_status}\n"
+                f"GET item anonymous -> HTTP {get_status} (canary present)\n"
+                f"restore original -> HTTP {restore_status}"),
+            url=item_url,
+            remediation="Restrict catalog writes to admin roles "
+                        "server-side (function-level authorization).",
+            metadata={
+                "cwe": "CWE-862",
+                "owasp": "API5:2023 - Broken Function Level Authorization",
+                "proof": {
+                    "validator": "catalog_tamper_readback_restore",
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "request": {"method": item_template.method,
+                                "url": item_template.url,
+                                "identity": "disposable customer"},
+                    "response": {"put_status": put_status,
+                                 "readback_status": get_status,
+                                 "restore_status": restore_status},
+                    "observed_delta": "customer write persisted in "
+                                      "anonymous read-back; original "
+                                      "restored",
+                },
+                "proof_attached": True,
+            },
+        ))
+
+    # -- proof 6: captcha disclosure/reuse + forged feedback ownership -------
+    async def _check_captcha_feedback(self, session, endpoints,
+                                      ident_a, ident_b) -> None:
+        captcha_ep = feedback_ep = None
+        for ep in endpoints:
+            segs = [x.lower() for x in ep.path.split("/") if x]
+            if ep.method == "GET" and "captcha" in segs:
+                captcha_ep = captcha_ep or ep
+            if ep.method == "POST" and "{" not in ep.path and \
+                    any(x in _FEEDBACK_SEGMENTS for x in segs):
+                feedback_ep = feedback_ep or ep
+        if feedback_ep is None:
+            for ep in endpoints:
+                segs = [x.lower() for x in ep.path.split("/") if x]
+                if ep.method == "GET" and "{" not in ep.path and \
+                        any(x in _FEEDBACK_SEGMENTS for x in segs):
+                    feedback_ep = _Endpoint("POST", ep.url, ep.params)
+                    break
+        if captcha_ep is None or feedback_ep is None:
+            return
+        auth_a = {**self._anon_headers(), **self._bearer(ident_a["token"])}
+
+        async def fresh_captcha():
+            status, _, body = await self._req(
+                session, "GET", captcha_ep.url, headers=auth_a)
+            if status != 200:
+                return None, None
+            try:
+                data = json.loads(body)
+            except ValueError:
+                return None, None
+            if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                data = data["data"]
+            if not isinstance(data, dict):
+                return None, None
+            cid = next((data[k] for k in data
+                        if k.lower() in ("captchaid", "captcha_id", "id")),
+                       None)
+            # Priority order matters: a "captcha" field may hold the
+            # question/expression while "answer" holds the solution.
+            by_lower = {k.lower(): data[k] for k in data}
+            answer = next((str(by_lower[k]) for k in
+                           ("answer", "solution", "captcha_answer",
+                            "code", "captcha")
+                           if isinstance(by_lower.get(k), (str, int))),
+                          None)
+            return cid, answer
+
+        async def submit(comment, cid, answer, user_id):
+            payload: Dict[str, Any] = {"comment": comment, "rating": 5}
+            if cid is not None:
+                payload["captchaId"] = cid
+                payload["captcha"] = answer
+            if user_id is not None:
+                payload["UserId"] = user_id
+            status, _, body = await self._req(
+                session, "POST", feedback_ep.url, headers=auth_a,
+                json_body=payload)
+            return status, body
+
+        async def readback():
+            status, _, body = await self._req(
+                session, "GET", feedback_ep.url, headers=auth_a)
+            if status != 200:
+                return []
+            try:
+                data = json.loads(body)
+            except ValueError:
+                return []
+            items = data.get("data") if isinstance(data, dict) else data
+            return items if isinstance(items, list) else []
+
+        own_id, other_id = ident_a.get("user_id"), ident_b.get("user_id")
+        cid, answer = await fresh_captcha()
+        if cid is None:
+            return
+        disclosed = answer is not None
+        # Negative control: wrong answer must be rejected, otherwise
+        # acceptance below proves nothing about the captcha.
+        wrong_status, _ = await submit(
+            "wr-canary-wrong-" + _secrets.token_hex(4), cid,
+            "wr-wrong-answer", own_id)
+        if 200 <= wrong_status < 300:
+            return
+        reuse_canaries = []
+        reuse_statuses = []
+        if disclosed:
+            for _ in range(2):
+                canary = "wr-canary-" + _secrets.token_hex(6)
+                st, _ = await submit(canary, cid, answer, own_id)
+                reuse_statuses.append(st)
+                if 200 <= st < 300:
+                    reuse_canaries.append(canary)
+        items = await readback()
+        by_comment = {str(i.get("comment")): i for i in items
+                      if isinstance(i, dict)}
+        if disclosed and len(reuse_canaries) == 2 and \
+                all(c in by_comment for c in reuse_canaries):
+            self._add_finding(Finding(
+                severity=Severity.MEDIUM, confidence="VERIFIED",
+                category="auth_flow",
+                title=f"CAPTCHA answer disclosed and reusable: {captcha_ep.path}",
+                description=(
+                    f"GET {captcha_ep.path} returns the captcha answer "
+                    "in the response body, and the same captcha id + "
+                    f"answer was accepted twice by POST {feedback_ep.path} "
+                    "(both submissions persisted), while a wrong answer "
+                    f"was rejected (HTTP {wrong_status}). The captcha "
+                    "provides no bot resistance."),
+                evidence=(
+                    f"GET {captcha_ep.path} -> captchaId + answer disclosed\n"
+                    f"POST feedback wrong answer -> HTTP {wrong_status}\n"
+                    f"POST feedback correct answer x2 -> HTTP "
+                    f"{reuse_statuses[0]}, {reuse_statuses[1]} "
+                    "(both canaries in read-back)"),
+                url=captcha_ep.url,
+                remediation="Never return the captcha answer to the "
+                            "client; invalidate each captcha after one "
+                            "use server-side.",
+                metadata={
+                    "cwe": "CWE-804",
+                    "owasp": "A04:2021 Insecure Design",
+                    "proof": {
+                        "validator": "captcha_disclosure_reuse",
+                        "verified_at": datetime.now(timezone.utc).isoformat(),
+                        "request": {"method": "POST",
+                                    "url": feedback_ep.url},
+                        "response": {"wrong_status": wrong_status,
+                                     "reuse_statuses": reuse_statuses},
+                        "observed_delta": "same disclosed captcha "
+                                          "accepted twice; wrong "
+                                          "answer rejected",
+                    },
+                    "proof_attached": True,
+                },
+            ))
+        # Forged ownership: fresh captcha, submit as A claiming B's id.
+        if own_id is None or other_id is None or str(own_id) == str(other_id):
+            return
+        cid2, answer2 = await fresh_captcha()
+        if cid2 is None or answer2 is None:
+            return
+        canary = "wr-canary-" + _secrets.token_hex(6)
+        st, _ = await submit(canary, cid2, answer2, other_id)
+        if not (200 <= st < 300):
+            return
+        items = await readback()
+        forged = next((i for i in items if isinstance(i, dict)
+                       and str(i.get("comment")) == canary), None)
+        if not forged:
+            return
+        persisted_uid = next((forged[k] for k in forged
+                              if k.lower() in ("userid", "user_id",
+                                               "authorid", "author_id")),
+                             None)
+        if persisted_uid is None or str(persisted_uid) != str(other_id):
+            return
+        self._add_finding(Finding(
+            severity=Severity.HIGH, confidence="VERIFIED",
+            category="auth_flow",
+            title=f"Forged feedback ownership (UserId tampering): {feedback_ep.path}",
+            description=(
+                f"Identity A submitted feedback to POST {feedback_ep.path} "
+                "claiming identity B's user id; the persisted record "
+                "shows B as author. Authorship is client-controlled."),
+            evidence=(
+                f"POST {feedback_ep.path} as A with UserId=B -> HTTP {st}\n"
+                "GET feedback read-back -> canary record author id = B"),
+            url=feedback_ep.url,
+            remediation="Derive authorship from the authenticated "
+                        "session server-side; ignore client-supplied "
+                        "user ids.",
+            metadata={
+                "cwe": "CWE-472",
+                "owasp": "API3:2023 - Broken Object Property Level Authorization",
+                "proof": {
+                    "validator": "forged_feedback_ownership",
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "request": {"method": "POST", "url": feedback_ep.url,
+                                "identity": "Identity A claiming B"},
+                    "response": {"status": st,
+                                 "persisted_author_is_other": True},
+                    "observed_delta": "record authored by B though "
+                                      "submitted as A",
+                },
+                "proof_attached": True,
+            },
+        ))
 
 
 async def _refresh(settings) -> bool:

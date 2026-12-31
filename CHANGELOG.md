@@ -35,6 +35,24 @@ All notable changes to WebRipper are recorded here. The version below is
   no delete operation modelled there). Dry-run plans price the write
   cells; rails unchanged (authorized + allowlist + active-probe and
   state-changing approval + hard budget + kill switch).
+- Wave 15 juice (2026-12-31): disposable-identity bootstrap now
+  discovers user-collection registration (POST /api/Users-style, not
+  only /register pages; SPA register routes no longer shadow it) and
+  carries both email+username identity shapes when discovered login
+  params are partial. New authorized proofs, each with negative
+  controls and per-proof isolation: registration mass assignment
+  verified via server-issued JWT claims when the profile omits role,
+  basket/cart BOLA from login-issued cart ids, low-privilege catalog
+  product tampering (read-back + restore), captcha answer disclosure
+  + reuse and forged feedback ownership (wrong-answer control).
+  Cold redirect-allowlist bypass (full allowed URL embedded in an
+  attacker URL; plain attacker host must be blocked). BOLA candidates
+  skip unsubstituted {id}/:id templates (literal replay crashed a
+  fragile handler). Juice Shop local: cold 564 findings / 19 VERIFIED,
+  17/118 challenges, 121.1s; authorized 576 / 25 VERIFIED, 22/118,
+  133.0s, 4,046 requests (authorized baseline was 565/18, 16/118,
+  292s -- bootstrap never converted). No new catalog checks
+  (catalog stays 1654).
 
 - Wave 14 (2026-12-31): Juice Shop UNION extraction converts live
   (error-oracle column count, single reflecting position, schema

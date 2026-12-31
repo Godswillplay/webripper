@@ -46,7 +46,8 @@ import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, unquote, urljoin, urlparse
+from urllib.parse import (parse_qsl, quote, unquote, urlencode,
+                          urljoin, urlparse, urlunparse)
 
 import aiohttp
 
@@ -211,6 +212,27 @@ class ColdProofScanner(BaseScanner):
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return 0, "", ""
 
+    async def _get_headers(self, session, url: str):
+        """GET returning (status, headers-dict, body); cap + rails as _get."""
+        if getattr(self, "_requests", 0) >= _MAX_REQUESTS:
+            return 0, {}, ""
+        if is_destructive_path(url):
+            return 0, {}, ""
+        self._requests += 1
+        delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            async with session.get(
+                    url, proxy=self._get_proxy(),
+                    allow_redirects=False) as resp:
+                raw = await read_body_capped(resp, _MAX_BODY)
+                return (resp.status,
+                        {k.lower(): v for k, v in resp.headers.items()},
+                        raw.decode("utf-8", errors="ignore"))
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+            return 0, {}, ""
+
     async def _post_json(self, session, url: str,
                          payload: Dict[str, Any]
                          ) -> Tuple[int, str, Dict[str, str]]:
@@ -289,6 +311,7 @@ class ColdProofScanner(BaseScanner):
             await self._union_sqli(session, discovered, parsed.netloc)
             await self._path_reflection(session, discovered,
                                          parsed.netloc)
+            await self._redirect_allowlist(session, discovered)
             await self._error_disclosure(session, origin, urls)
 
     async def _robots_chain(self, session, origin: str) -> List[str]:
@@ -1055,6 +1078,101 @@ class ColdProofScanner(BaseScanner):
                         f"in a {ct or 'unknown'} response."),
                     "proof_attached": True,
                 }))
+
+
+    async def _redirect_allowlist(self, session, discovered) -> None:
+        """Substring allowlist bypass on an observed redirect endpoint.
+
+        The surface itself shows an allowed target (e.g.
+        ``/redirect?to=https://allowed.example/...``). A plain
+        attacker host must be blocked (negative control -- otherwise
+        it is a plain open redirect, covered elsewhere); bypass
+        shapes embedding the allowed host as a subdomain prefix or
+        query value must not redirect to the attacker host.
+        """
+        attacker = "wr-attacker.example"
+        for entry in discovered:
+            url = entry.get("url") or ""
+            parsed = urlparse(url)
+            if "{" in url or not parsed.query:
+                continue
+            params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            param = next((k for k in params
+                          if k.lower() in ("to", "url", "next", "return",
+                                           "redirect", "target", "dest",
+                                           "destination")), None)
+            if not param:
+                continue
+            allowed_host = urlparse(params[param]).hostname
+            if not allowed_host or allowed_host == parsed.hostname:
+                continue
+
+            def probe_url(value):
+                q = dict(params)
+                q[param] = value
+                return urlunparse(parsed._replace(query=urlencode(q)))
+
+            async def probe(value):
+                status, headers, _ = await self._get_headers(
+                    session, probe_url(value))
+                loc = headers.get("location", "")
+                return status, loc, (urlparse(loc).hostname or "")
+
+            control_status, control_loc, control_host = await probe(
+                f"https://{attacker}/")
+            if control_host == attacker or control_host.endswith(
+                    "." + attacker):
+                return  # plain open redirect; not an allowlist bypass
+            allowed_url = params[param]
+            bypasses = (
+                # Full allowed URL embedded in attacker query: beats
+                # includes(allowedUrl) allowlists.
+                f"https://{attacker}/?x={allowed_url}",
+                f"https://{allowed_host}.{attacker}/",
+                f"https://{attacker}/?x={allowed_host}",
+                f"https://{attacker}/{allowed_host}",
+            )
+            for value in bypasses:
+                status, loc, host = await probe(value)
+                if host != attacker and not host.endswith("." + attacker):
+                    continue
+                path = parsed.path or "/"
+                self._add_finding(Finding(
+                    severity=Severity.MEDIUM,
+                    confidence="VERIFIED",
+                    category="cold_proof",
+                    title=f"Redirect Allowlist Bypass: {path}",
+                    description=(
+                        f"{path} allowlists redirect targets by "
+                        f"substring: a plain attacker host was blocked "
+                        f"(HTTP {control_status}), but a target embedding "
+                        f"the allowed host {allowed_host} redirected to "
+                        f"the attacker host {host}."),
+                    evidence=(
+                        f"control to=https://{attacker}/ -> HTTP "
+                        f"{control_status} (no attacker redirect)\n"
+                        f"bypass to={value} -> HTTP {status} "
+                        f"Location: {loc}"),
+                    url=probe_url(value),
+                    remediation="Parse the redirect target and compare "
+                                "its host exactly against the allowlist; "
+                                "never substring-match the raw URL.",
+                    metadata={
+                        "cwe": "CWE-601",
+                        "owasp": "A01:2021 Broken Access Control",
+                        "parameter": param,
+                        "proof": self._proof(
+                            probe_url(value), status, loc, loc,
+                            "attacker host blocked plain, allowed when "
+                            "allowed host embedded",
+                            extra={"control_status": control_status,
+                                   "allowed_host": allowed_host},
+                            snippet=f"Location: {loc}"),
+                        "proof_attached": True,
+                    },
+                ))
+                return
+            return  # one observed redirect endpoint is enough
 
     async def _error_disclosure(self, session, origin, urls):
         prefixes = []

@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Three lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Four lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -16,7 +16,11 @@ app-link checks, and 104 planted GT cases; and email_security
 (Wave 14) -- own offline corpus discovery over domain-portfolio
 snapshots + DMARC aggregate reports, own shared-MX/sender intel,
 snapshot differential proof, authorized live DNS/SMTP checks, and
-104 planted GT cases.  Every other lane remains below 100 planted
+104 planted GT cases; and api_security (Wave 15) -- own offline
+corpus discovery over service-contract snapshots + gateway-traffic
+aggregates, own managed-gateway/deprecated-auth intel, snapshot
+differential proof, authorized live schema/shadow checks, and 104
+planted GT cases.  Every other lane remains below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
 
@@ -135,9 +139,26 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("cicd_pipeline", "D2.5", 39, 2, (),
        "Workflow/pipeline integrity checks (pwn-request, script "
        "injection, OIDC scope, runner exposure); provided data only."),
-    _d("api_security", "D3", 50, 2, ("differential", "graph"),
-       "Schema + auth-matrix differential analysis and lifecycle/"
-       "shadow-endpoint checks; live probing stays in the web lane."),
+    _d("api_security", "D4", 104, 8,
+       ("live", "discovery", "differential", "intel", "graph"),
+       "Own offline corpus discovery (service-contract snapshots + "
+       "gateway-traffic aggregates -> service/consumer graph: "
+       "undocumented trafficked endpoints, deprecated/zombie "
+       "surface still trafficked, anonymous sensitive traffic, "
+       "unregistered clients, credentials shared across services "
+       "or prod/non-prod, stale active credentials, unused "
+       "privileged scopes, internal operations/private hosts in "
+       "public contracts, route auth conflicts, deprecated auth "
+       "and unknown hosts in traffic, cleartext traffic) with "
+       "managed-gateway/deprecated-auth intel, snapshot "
+       "differential proof (auth/scheme/rate/CORS/pagination/"
+       "upload/body-limit/token/webhook/GraphQL/key regressions, "
+       "sensitive/privileged field additions, new shadow and "
+       "anonymous traffic), schema/auth-matrix analysis and "
+       "authorized live schema/shadow checks; discovery is "
+       "corpus-seeded offline, not a gateway/internet crawl, "
+       "traffic aggregates are provided data (never VERIFIED), "
+       "and active API probing stays in the web lane."),
     _d("saas_posture", "D2.5", 35, 1, (),
        "M365/Workspace/Salesforce/GitHub-org/Slack tenant posture; "
        "export-based, no live tenant collection."),

@@ -206,6 +206,7 @@ class _Operation:
     security: Optional[list]      # None = inherit/absent, [] = explicit none
     deprecated: bool = False
     raw: Dict[str, Any] = field(default_factory=dict)
+    parameters: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _parse_text(text: str) -> Optional[Any]:
@@ -225,37 +226,99 @@ def _parse_text(text: str) -> Optional[Any]:
         return None
 
 
-def _schema_properties(schema: Any, depth: int = 0) -> List[Tuple[str, Dict]]:
-    """(field, subschema) pairs, following items/allOf/oneOf/anyOf."""
-    if depth > 6 or not isinstance(schema, dict):
+def _resolve_ref(spec: Any, node: Any,
+                 seen: Tuple[str, ...] = ()) -> Any:
+    """Resolve a local ``#/`` JSON-pointer $ref (cycle-safe).
+
+    External refs are never fetched (offline lane); they stay
+    unresolved and simply contribute no fields.
+    """
+    if not isinstance(node, dict) or not isinstance(spec, dict):
+        return node
+    ref = node.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/") \
+            or ref in seen or len(seen) > 8:
+        return node
+    target: Any = spec
+    for part in ref[2:].split("/"):
+        part = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and part in target:
+            target = target[part]
+        else:
+            return node
+    if not isinstance(target, dict):
+        return node
+    merged = dict(target)
+    # sibling keys (readOnly, description, ...) override the target
+    for key, value in node.items():
+        if key != "$ref":
+            merged[key] = value
+    return _resolve_ref(spec, merged, seen + (ref,))
+
+
+def _schema_properties(schema: Any, depth: int = 0,
+                       spec: Any = None,
+                       seen: Tuple[str, ...] = ()) -> List[Tuple[str, Dict]]:
+    """(field, subschema) pairs, following $ref/items/allOf/oneOf/anyOf."""
+    if depth > 8 or not isinstance(schema, dict):
         return []
+    if isinstance(schema.get("$ref"), str):
+        ref = schema["$ref"]
+        if ref in seen:
+            return []
+        schema = _resolve_ref(spec, schema)
+        if not isinstance(schema, dict):
+            return []
+        seen = seen + (ref,)
     out: List[Tuple[str, Dict]] = []
     props = schema.get("properties")
     if isinstance(props, dict):
         for name, sub in list(props.items())[:_MAX_ITEMS]:
-            out.append((str(name), sub if isinstance(sub, dict) else {}))
-            out.extend(_schema_properties(sub, depth + 1))
+            resolved = _resolve_ref(spec, sub) \
+                if isinstance(sub, dict) else {}
+            out.append((str(name),
+                        resolved if isinstance(resolved, dict) else {}))
+            out.extend(_schema_properties(sub, depth + 1, spec, seen))
     for key in ("items", "additionalProperties"):
-        out.extend(_schema_properties(schema.get(key), depth + 1))
+        out.extend(_schema_properties(schema.get(key), depth + 1,
+                                      spec, seen))
     for key in ("allOf", "oneOf", "anyOf"):
         for sub in _dicts(schema.get(key)):
-            out.extend(_schema_properties(sub, depth + 1))
+            out.extend(_schema_properties(sub, depth + 1, spec, seen))
     return out
 
 
-def _content_schemas(container: Any) -> List[Dict[str, Any]]:
+def _content_schemas(container: Any,
+                     spec: Any = None) -> List[Dict[str, Any]]:
     schemas: List[Dict[str, Any]] = []
+    container = _resolve_ref(spec, container)
     if not isinstance(container, dict):
         return schemas
     content = container.get("content")
     if isinstance(content, dict):
         for media in content.values():
+            media = _resolve_ref(spec, media)
             if isinstance(media, dict) and isinstance(
                     media.get("schema"), dict):
                 schemas.append(media["schema"])
     if isinstance(container.get("schema"), dict):
         schemas.append(container["schema"])
     return schemas
+
+
+def _effective_security(value: Any) -> Optional[list]:
+    """Normalise a security requirement list.
+
+    ``[]`` and a list containing an empty requirement object ``{}``
+    both mean anonymous access is allowed (OpenAPI optional auth);
+    both normalise to ``[]`` so callers see "explicitly none".
+    """
+    if not isinstance(value, list):
+        return None
+    if not value or any(isinstance(req, dict) and not req
+                        for req in value):
+        return []
+    return value
 
 
 def _operations(spec: Dict[str, Any]) -> List[_Operation]:
@@ -265,22 +328,38 @@ def _operations(spec: Dict[str, Any]) -> List[_Operation]:
         return ops
     global_security = spec.get("security")
     for path, item in list(paths.items())[:_MAX_ITEMS]:
+        item = _resolve_ref(spec, item)
         if not isinstance(item, dict):
             continue
+        path_params = [_resolve_ref(spec, p)
+                       for p in _dicts(item.get("parameters"))]
         for method in _METHODS:
-            op = item.get(method)
+            op = _resolve_ref(spec, item.get(method))
             if not isinstance(op, dict):
                 continue
             if "security" in op:
-                security = op["security"] if isinstance(
-                    op["security"], list) else []
+                security = _effective_security(op["security"])
+                if security is None:
+                    security = []
             elif isinstance(global_security, list):
-                security = global_security
+                security = _effective_security(global_security)
             else:
                 security = None
+            params = list(path_params)
+            seen_params = {(str(p.get("name") or ""),
+                            str(p.get("in") or ""))
+                           for p in params if isinstance(p, dict)}
+            for param in _dicts(op.get("parameters")):
+                param = _resolve_ref(spec, param)
+                key = (str(param.get("name") or ""),
+                       str(param.get("in") or ""))
+                if key not in seen_params:
+                    params.append(param)
+                    seen_params.add(key)
             ops.append(_Operation(
                 method=method, path=str(path), security=security,
-                deprecated=_bool(op.get("deprecated")) is True, raw=op))
+                deprecated=_bool(op.get("deprecated")) is True, raw=op,
+                parameters=[p for p in params if isinstance(p, dict)]))
     return ops
 
 
@@ -392,8 +471,8 @@ def _check_openapi(spec: Dict[str, Any], c: _Collector) -> List[_Operation]:
                                   "write operation.")
         # mass assignment: privileged fields accepted in request bodies
         request = op.raw.get("requestBody")
-        for schema in _content_schemas(request):
-            for fname, sub in _schema_properties(schema):
+        for schema in _content_schemas(request, spec):
+            for fname, sub in _schema_properties(schema, spec=spec):
                 if _norm_field(fname) in _STRONG_PRIVILEGED \
                         and _bool(sub.get("readOnly")) is not True:
                     c.add("mass_assignment_privileged_field",
@@ -411,8 +490,9 @@ def _check_openapi(spec: Dict[str, Any], c: _Collector) -> List[_Operation]:
             for code, response in list(responses.items())[:50]:
                 if not str(code).startswith("2"):
                     continue
-                for schema in _content_schemas(response):
-                    for fname, _sub in _schema_properties(schema):
+                for schema in _content_schemas(response, spec):
+                    for fname, _sub in _schema_properties(
+                            schema, spec=spec):
                         if _EXPOSURE_FIELD.match(fname):
                             c.add("excessive_data_exposure_field",
                                   Severity.HIGH,
@@ -425,12 +505,13 @@ def _check_openapi(spec: Dict[str, Any], c: _Collector) -> List[_Operation]:
                                               "DTOs; never expose "
                                               "hashes/secrets/PII.")
         # pagination: explicit limit parameter without a maximum
-        for param in _dicts(op.raw.get("parameters")):
+        for param in op.parameters or _dicts(op.raw.get("parameters")):
             if str(param.get("name") or "").lower() in (
                     "limit", "page_size", "pagesize", "per_page",
                     "count", "size"):
-                schema = param.get("schema") \
-                    if isinstance(param.get("schema"), dict) else {}
+                schema = _resolve_ref(spec, param.get("schema"))
+                if not isinstance(schema, dict):
+                    schema = {}
                 if schema.get("maximum") is None \
                         and param.get("maximum") is None:
                     c.add("missing_pagination_limit", Severity.MEDIUM,
@@ -511,6 +592,9 @@ def _allowed(value: Any) -> Optional[bool]:
         return False
     if text.isdigit():
         return 200 <= int(text) < 300
+    code = re.search(r"\b([1-5]\d\d)\b", text)
+    if code:  # "200 OK", "403 Forbidden", ...
+        return 200 <= int(code.group(1)) < 300
     return None
 
 
@@ -596,8 +680,10 @@ def _check_api_keys(data: Dict[str, Any], c: _Collector) -> None:
                       subject=f"key:{name}",
                       remediation="Expire and rotate keys on a "
                                   "bounded schedule.")
-        scopes = [str(s).lower() for s in _as_list(
-            _first(key, "scopes", "scope", "permissions"))]
+        raw_scopes = _first(key, "scopes", "scope", "permissions")
+        if isinstance(raw_scopes, str):
+            raw_scopes = re.split(r"[\s,;]+", raw_scopes.strip())
+        scopes = [str(s).lower() for s in _as_list(raw_scopes) if str(s)]
         if any(s in ("*", "all", "admin", "full", "read_write_all")
                for s in scopes):
             c.add("api_key_broad_scope", Severity.HIGH,
@@ -737,11 +823,17 @@ def _check_platform_configs(data: Dict[str, Any], c: _Collector) -> None:
                   subject="graphql",
                   remediation="Disable batching or count batched "
                               "operations against rate limits.")
-        if ("max_depth" in graphql or "depth_limit" in graphql
-                or "max_complexity" in graphql) and \
-                _first(graphql, "max_depth", "depth_limit") is None \
-                and _first(graphql, "max_complexity",
-                           "complexity_limit") is None:
+        _gql_bounds = [_num(_first(graphql, "max_depth",
+                                   "depth_limit")),
+                       _num(_first(graphql, "max_complexity",
+                                   "complexity_limit"))]
+        _gql_present = any(k in graphql for k in (
+            "max_depth", "depth_limit", "max_complexity",
+            "complexity_limit"))
+        # 0 / negative disables the limit in common GraphQL servers,
+        # so only a positive bound counts as bounded.
+        if _gql_present and not any(
+                b is not None and b > 0 for b in _gql_bounds):
             c.add("graphql_unbounded_query", Severity.MEDIUM,
                   "GraphQL depth/complexity unbounded",
                   "Deeply nested or high-complexity queries can "
@@ -848,7 +940,18 @@ def _check_platform_configs(data: Dict[str, Any], c: _Collector) -> None:
             upload, "extension_allowlist", "allowed_extensions"))]
         max_size = _first(upload, "max_size_bytes", "max_bytes",
                           "size_limit_bytes")
-        unrestricted = "*" in types or "*/*" in types or (
+        dangerous_ext = {".exe", ".dll", ".php", ".phtml", ".asp",
+                         ".aspx", ".jsp", ".jspx", ".sh", ".bash",
+                         ".bat", ".cmd", ".ps1", ".jar", ".war",
+                         ".html", ".htm", ".xhtml", ".shtml"}
+        dangerous = any(
+            (e if e.startswith(".") else "." + e).lower()
+            in dangerous_ext for e in extensions) or any(
+            ty.lower() in ("application/x-msdownload",
+                           "application/x-php",
+                           "application/x-httpd-php",
+                           "text/html") for ty in types)
+        unrestricted = "*" in types or "*/*" in types or dangerous or (
             not types and not extensions)
         if unrestricted or ("max_size_bytes" in upload
                             and max_size is None):
@@ -872,7 +975,10 @@ def _check_platform_configs(data: Dict[str, Any], c: _Collector) -> None:
     auth = _first(data, "auth_config", "authentication", "token_config")
     jwt = auth.get("jwt") if isinstance(auth, dict) else None
     if isinstance(jwt, dict):
-        if str(jwt.get("algorithm") or "").lower() in ("none", "null"):
+        algorithms = [str(a).lower() for a in _as_list(
+            _first(jwt, "algorithms", "algorithm", "alg",
+                   "allowed_algorithms"))]
+        if any(a in ("none", "null") for a in algorithms):
             c.add("jwt_none_algorithm", Severity.CRITICAL,
                   "JWT 'none' algorithm accepted/configured",
                   "Unsigned tokens can be forged by anyone.",
@@ -881,6 +987,16 @@ def _check_platform_configs(data: Dict[str, Any], c: _Collector) -> None:
                               "none/unsigned tokens.")
         lifetime = _num(_first(jwt, "expires_in_seconds", "ttl_seconds",
                                "lifetime_seconds"))
+        if lifetime is None:
+            for unit, factor in (("ttl_days", 86400),
+                                 ("lifetime_days", 86400),
+                                 ("ttl_hours", 3600),
+                                 ("lifetime_hours", 3600),
+                                 ("ttl_minutes", 60)):
+                value = _num(jwt.get(unit))
+                if value is not None:
+                    lifetime = value * factor
+                    break
         if lifetime is not None and lifetime > 86400:
             c.add("token_excessive_lifetime", Severity.MEDIUM,
                   f"Access token lifetime {int(lifetime)}s (>24h)",
@@ -983,10 +1099,14 @@ class ApiSecurityAnalysis:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"summary": self.summary, "sources": list(self.sources),
                 "errors": list(self.errors),
+                "discovery": self.discovery,
+                "differential": self.differential,
                 "findings": [f.to_dict() for f in self.findings]}
 
     def to_scan_result(self, scanner_name: str = "api_security",
@@ -1000,11 +1120,16 @@ class ApiSecurityAnalysis:
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
                       "errors": list(self.errors),
+                      "discovery": self.discovery,
+                      "differential": self.differential,
                       "tier": "observed"})
 
 
 def _finalise(collector: _Collector, *, operations: int,
               errors: List[str], sources: List[str],
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None,
+              areas: Sequence[str] = (),
               ) -> ApiSecurityAnalysis:
     order = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
              Severity.LOW: 3, Severity.INFO: 4}
@@ -1020,10 +1145,13 @@ def _finalise(collector: _Collector, *, operations: int,
             f.metadata.get("check_id", "") for f in findings).items())),
         "by_tier": dict(Counter(f.tier for f in findings)),
         "sources": list(sources),
+        "areas_present": list(areas),
         "tier": "observed",
     }
     return ApiSecurityAnalysis(findings=findings, summary=summary,
-                               errors=errors, sources=sources)
+                               errors=errors, sources=sources,
+                               discovery=discovery or {},
+                               differential=differential or {})
 
 
 def analyze_api_security(data: Any, source: str = "") -> ApiSecurityAnalysis:
@@ -1034,14 +1162,20 @@ def analyze_api_security(data: Any, source: str = "") -> ApiSecurityAnalysis:
     ``current_version``, ``auth_matrix``, ``api_keys``, ``webhooks``,
     ``rate_limits``, ``graphql``, ``grpc``, ``websockets``, ``cors``,
     ``error_handling``, ``pagination``, ``file_upload``,
-    ``request_limits``, ``auth_config``, ``sample_responses``.
-    A bare OpenAPI/AsyncAPI document (dict or JSON/YAML text), WSDL
+    ``request_limits``, ``auth_config``, ``sample_responses``,
+    ``api_corpus`` (service snapshots) + ``traffic`` (gateway
+    aggregates) for Wave 15 corpus discovery, and
+    ``baseline_snapshot`` + ``current_snapshot`` for the snapshot
+    differential.  A bare OpenAPI/AsyncAPI document (dict or JSON/YAML text), WSDL
     XML, or proto text is also accepted directly.
     """
     source = source or "provided"
     collector = _Collector(source)
     errors: List[str] = []
     operations = 0
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    areas: List[str] = []
     try:
         if isinstance(data, (bytes, bytearray)):
             data = bytes(data).decode("utf-8", "ignore")
@@ -1065,6 +1199,8 @@ def analyze_api_security(data: Any, source: str = "") -> ApiSecurityAnalysis:
                     errors.append(f"{source}: unrecognised API input")
                 return _finalise(collector, operations=0, errors=errors,
                                  sources=[source])
+        if isinstance(data, list):
+            data = {"api_corpus": data}
         if not isinstance(data, dict):
             if data is not None:
                 errors.append(f"{source}: expected an object or "
@@ -1109,10 +1245,66 @@ def analyze_api_security(data: Any, source: str = "") -> ApiSecurityAnalysis:
         _check_rate_limits(bundle, collector)
         _check_platform_configs(bundle, collector)
         _check_sample_responses(bundle, collector)
+        # Wave 15 D4: corpus discovery + snapshot differential
+        # (app.api_diff, corpus-seeded offline, nothing probed).
+        corpus = None
+        for key in ("api_corpus", "service_corpus", "corpus",
+                    "services"):
+            if bundle.get(key):
+                corpus = bundle[key]
+                break
+        traffic = _first(bundle, "traffic", "gateway_traffic",
+                         "access_log", "traffic_aggregates") or []
+        if corpus is not None or traffic:
+            areas.append("discovery")
+            found, discovery = discover_api_corpus(
+                corpus if corpus is not None else [],
+                traffic=traffic if isinstance(traffic, list)
+                else [traffic],
+                known_clients=_as_list(bundle.get("known_clients")),
+                owned_hosts=_as_list(bundle.get("owned_hosts")))
+            for finding in found:
+                key = (finding.metadata.get("check_id"),
+                       finding.metadata.get("subject")
+                       or finding.title)
+                if key not in collector._seen:
+                    collector._seen.add(key)
+                    collector.findings.append(finding)
+        baseline = bundle.get("baseline_snapshot") or \
+            bundle.get("snapshot_baseline")
+        current = bundle.get("current_snapshot") or \
+            bundle.get("snapshot_current")
+        if baseline is not None and current is not None:
+            areas.append("differential")
+            found, differential = analyze_api_differential(
+                baseline, current)
+            for finding in found:
+                key = (finding.metadata.get("check_id"),
+                       finding.metadata.get("subject")
+                       or finding.title)
+                if key not in collector._seen:
+                    collector._seen.add(key)
+                    collector.findings.append(finding)
     except Exception as exc:  # malformed input must never crash the lane
         errors.append(f"{source}: {type(exc).__name__}: {exc}")
     return _finalise(collector, operations=operations, errors=errors,
-                     sources=[source])
+                     sources=[source], discovery=discovery,
+                     differential=differential, areas=areas)
+
+
+def discover_api_corpus(corpus, *, traffic=(), known_clients=(),
+                        owned_hosts=()):
+    """Corpus discovery over service snapshots + traffic (app.api_diff)."""
+    from .api_diff import discover_api_corpus as _discover
+    return _discover(corpus, traffic=traffic,
+                     known_clients=known_clients,
+                     owned_hosts=owned_hosts)
+
+
+def analyze_api_differential(baseline, current):
+    """Snapshot differential between two API corpora (app.api_diff)."""
+    from .api_diff import analyze_api_differential as _diff
+    return _diff(baseline, current)
 
 
 def analyze_api_security_paths(paths: Sequence[str],
@@ -1135,6 +1327,9 @@ def analyze_api_security_paths(paths: Sequence[str],
     merged = _Collector("paths")
     operations = 0
     sources: List[str] = []
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    areas: List[str] = []
     for file_path in files[:_MAX_FILES]:
         try:
             if file_path.stat().st_size > _MAX_FILE_BYTES:
@@ -1148,6 +1343,11 @@ def analyze_api_security_paths(paths: Sequence[str],
             continue
         analysis = analyze_api_security(text, source=str(file_path))
         errors.extend(analysis.errors)
+        discovery = discovery or analysis.discovery
+        differential = differential or analysis.differential
+        for area in analysis.summary.get("areas_present", []):
+            if area not in areas:
+                areas.append(area)
         operations += int(analysis.summary.get("operations", 0) or 0)
         sources.append(str(file_path))
         for finding in analysis.findings:
@@ -1157,7 +1357,8 @@ def analyze_api_security_paths(paths: Sequence[str],
                 merged._seen.add(key)
                 merged.findings.append(finding)
     return _finalise(merged, operations=operations, errors=errors,
-                     sources=sources)
+                     sources=sources, discovery=discovery,
+                     differential=differential, areas=areas)
 
 
 class ApiSecurityLaneScanner:

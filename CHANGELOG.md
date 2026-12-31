@@ -6,6 +6,18 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 15 (2026-12-31): Fourth D4 lane: api_security GT 50 -> 104
+  (offline corpus discovery over service-contract snapshots +
+  gateway-traffic aggregates, managed-gateway/deprecated-auth
+  intel, snapshot differential; discovery corpus-seeded offline,
+  traffic aggregates are provided data and never VERIFIED).
+  Existing-lane misses fixed: OpenAPI local $ref schema resolution,
+  optional-auth ``{}`` requirement, path-item parameters,
+  space-separated scope strings, JWT algorithm lists + day/hour
+  TTLs, GraphQL depth/complexity 0 as unbounded, auth-matrix
+  status text ("200 OK"), dangerous upload extensions.
+  Catalog 1654 -> 1687, GT 1104 -> 1158/1158, 0 clean/trap FP.
+
 - Wave 14 (2026-12-31): Juice Shop UNION extraction converts live
   (error-oracle column count, single reflecting position, schema
   position walk, count-only credential proof -- no credential values

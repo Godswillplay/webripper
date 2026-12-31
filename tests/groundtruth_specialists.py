@@ -6846,6 +6846,546 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 15 D4 push
+# api_security was the next lane to D4 (50 planted, D3 with schema +
+# auth-matrix differential, schema-vs-live shadow/zombie graph and
+# authorized live schema/shadow discovery already; identity_sso has
+# more GT (55) but is D2.5 with no differential/graph feature, and
+# sast_whitebox/cloud/supply_chain are further still).  This block
+# plants the new offline corpus-discovery organ (service/consumer
+# graph over contract snapshots + gateway-traffic aggregates) and
+# the snapshot differential, plus hard variants of the existing
+# lane ($ref schemas, optional-auth ``{}``, auth-matrix status text,
+# JWT algorithm lists) whose first probe exposed real misses fixed
+# additively.  Fixture values differ from the unit-test fixtures.
+# api_security 50 -> 104 planted (+54), traps 2 -> 8.
+
+
+def _w15_discovery(corpus, traffic=()):
+    from app.api_security_lane import discover_api_corpus
+    return lambda: discover_api_corpus(
+        corpus, traffic=list(traffic))[0]
+
+
+def _w15_diff(baseline, current):
+    from app.api_security_lane import analyze_api_differential
+    return lambda: analyze_api_differential(baseline, current)[0]
+
+
+def _w15_svc(name="ledger", **over):
+    svc = {
+        "name": name, "family": name.split("-")[0], "version": 3,
+        "environment": "prod", "owner": "fintech",
+        "visibility": "public",
+        "servers": [f"https://api.{name}.example"],
+        "operations": [
+            {"method": "GET", "path": "/accounts/{id}",
+             "auth_required": True, "response_fields": ["id"]},
+            {"method": "POST", "path": "/transfers",
+             "auth_required": True, "request_fields": ["amount"]},
+            {"method": "GET", "path": "/statements/{id}",
+             "auth_required": True, "deprecated": True},
+        ],
+        "auth": {"type": "oauth2", "token_ttl_seconds": 1800},
+        "rate_limits": {"enabled": True, "limit": 60,
+                        "window_seconds": 60},
+        "cors": {"allowed_origins": ["https://bank.example"],
+                 "allow_credentials": False},
+        "graphql": {"introspection_enabled": False, "max_depth": 8},
+        "pagination": {"max_limit": 50},
+        "file_upload": {"allowed_content_types": ["application/pdf"],
+                        "max_size_bytes": 2_000_000},
+        "error_handling": {"verbose_errors": False},
+        "request_limits": {"max_body_bytes": 500_000},
+        "webhooks": [{"name": "settled",
+                      "url": "https://hooks.example/settled",
+                      "signature": {"enabled": True,
+                                    "timestamp_checked": True,
+                                    "algorithm": "hmac-sha256"}}],
+        "api_keys": [{"name": "mobile-key", "client_id": "mobile",
+                      "key_hash": "11" * 32,
+                      "scopes": ["accounts:read"],
+                      "expires_at": "2027-06-01",
+                      "last_used_days_ago": 1, "active": True}],
+        "known_clients": ["mobile", "aggregator"],
+    }
+    svc.update(over)
+    return svc
+
+
+def _w15_traffic(**over):
+    rec = {"method": "GET", "path": "/accounts/42",
+           "host": "api.ledger.example", "service": "ledger",
+           "version": 3, "client_id": "mobile",
+           "authenticated": True, "auth_type": "bearer",
+           "scheme": "https", "status": 200, "count": 500}
+    rec.update(over)
+    return rec
+
+
+_W15_CORPUS = [
+    _w15_svc(operations=[
+        {"method": "GET", "path": "/accounts/{id}",
+         "auth_required": True},
+        {"method": "POST", "path": "/transfers",
+         "auth_required": True},
+        {"method": "GET", "path": "/statements/{id}",
+         "auth_required": True, "deprecated": True},
+        {"method": "GET", "path": "/internal/ledger-health",
+         "auth_required": True},
+    ], api_keys=[
+        {"name": "mobile-key", "client_id": "mobile",
+         "key_hash": "11" * 32, "scopes": ["accounts:read"],
+         "expires_at": "2027-06-01", "last_used_days_ago": 1,
+         "active": True},
+        {"name": "agg-key", "client_id": "aggregator",
+         "key_hash": "22" * 32, "scopes": ["admin"],
+         "expires_at": "2027-06-01", "last_used_days_ago": 3,
+         "active": True},
+        {"name": "forgotten-key", "client_id": "mobile",
+         "key_hash": "33" * 32, "scopes": ["accounts:read"],
+         "expires_at": "2027-06-01", "last_used_days_ago": 730,
+         "active": True},
+    ]),
+    _w15_svc(name="ledger-v2", version=2, api_keys=[], operations=[
+        {"method": "GET", "path": "/accounts/{id}",
+         "auth_required": True}]),
+    _w15_svc(name="cards", owner="cards-team", operations=[
+        {"method": "GET", "path": "/cards", "auth_required": True}],
+        api_keys=[{"name": "cards-key", "client_id": "mobile",
+                   "key_hash": "11" * 32, "scopes": ["cards:read"],
+                   "expires_at": "2027-06-01",
+                   "last_used_days_ago": 1, "active": True}]),
+    _w15_svc(name="ledger-qa", environment="qa", operations=[],
+             api_keys=[{"name": "qa-key", "client_id": "mobile",
+                        "key_hash": "11" * 32,
+                        "scopes": ["accounts:read"],
+                        "expires_at": "2027-06-01",
+                        "last_used_days_ago": 1, "active": True}]),
+    _w15_svc(name="oldgateway", owner="platform", operations=[
+        {"method": "GET", "path": "/accounts/{id}",
+         "auth_required": False}], api_keys=[]),
+    _w15_svc(name="branchportal", owner="platform",
+             servers=["https://10.20.30.40"],
+             operations=[{"method": "GET", "path": "/branches",
+                          "auth_required": True}], api_keys=[]),
+]
+_W15_TRAFFIC = [
+    _w15_traffic(),
+    _w15_traffic(path="/admin/export-all", client_id="",
+                 authenticated=False, auth_type="none", count=7),
+    _w15_traffic(path="/statements/9", count=25),
+    _w15_traffic(path="/accounts/77", version=2, count=60),
+    _w15_traffic(path="/cards", host="api.cards.example",
+                 service="cards", client_id="scraper-unknown"),
+    _w15_traffic(client_id="aggregator", count=15),
+    _w15_traffic(auth_type="digest", count=4),
+    _w15_traffic(host="api.ledger-copy.example", count=4),
+    _w15_traffic(scheme="http", count=4),
+]
+
+_W15_DIFF_BASE = {"services": [_w15_svc()],
+                  "traffic": [_w15_traffic()]}
+_W15_DIFF_CURRENT = {"services": [_w15_svc(
+    operations=[
+        {"method": "GET", "path": "/accounts/{id}",
+         "auth_required": False,
+         "response_fields": ["id", "ssn"]},
+        {"method": "POST", "path": "/transfers",
+         "auth_required": True,
+         "request_fields": ["amount", "is_admin"]},
+        {"method": "GET", "path": "/statements/{id}",
+         "auth_required": True, "deprecated": True},
+        {"method": "DELETE", "path": "/admin/accounts/{id}",
+         "auth_required": False},
+    ],
+    servers=["https://api.ledger.example",
+             "http://api.ledger.example"],
+    auth={"type": "basic", "token_ttl_seconds": 2592000},
+    rate_limits={"enabled": False},
+    cors={"allowed_origins": ["*"], "allow_credentials": True},
+    graphql={"introspection_enabled": True, "max_depth": 0},
+    pagination={"max_limit": 5000},
+    file_upload={"allowed_extensions": [".pdf", ".php"],
+                 "max_size_bytes": 2_000_000},
+    error_handling={"verbose_errors": True},
+    request_limits={"max_body_bytes": 50_000_000},
+    webhooks=[{"name": "settled",
+               "url": "https://hooks.example/settled",
+               "signature": {"enabled": True,
+                             "timestamp_checked": False,
+                             "algorithm": "hmac-sha1"}}],
+    api_keys=[{"name": "mobile-key", "client_id": "mobile",
+               "key_hash": "11" * 32, "scopes": ["*"],
+               "expires_at": "never", "active": True}],
+)], "traffic": [
+    _w15_traffic(),
+    _w15_traffic(path="/debug/heap", count=3),
+    _w15_traffic(path="/billing/invoices", client_id="",
+                 authenticated=False, auth_type="none", count=3),
+]}
+
+PLANTED.extend([
+    PlantedCase("api_security", "wave15-discovery-corpus",
+                _w15_discovery(_W15_CORPUS, _W15_TRAFFIC),
+                tuple(_exp("api_security.discovery." + name)
+                      for name in (
+                          "undocumented_traffic_endpoint",
+                          "deprecated_endpoint_still_trafficked",
+                          "zombie_version_still_trafficked",
+                          "anonymous_sensitive_traffic",
+                          "unknown_client_traffic",
+                          "shared_credential_across_services",
+                          "credential_shared_across_environments",
+                          "stale_active_credential",
+                          "unused_privileged_scope",
+                          "internal_operation_in_public_contract",
+                          "private_host_in_public_contract",
+                          "route_auth_conflict",
+                          "deprecated_auth_in_traffic",
+                          "unknown_api_host_traffic",
+                          "cleartext_traffic"))),
+    PlantedCase("api_security", "wave15-discovery-variant",
+                _w15_discovery([
+                    {"name": "vault", "family": "vault",
+                     "owner": "security", "visibility": "public",
+                     "servers": ["https://api.vault.example",
+                                 "https://vault.corp.example"],
+                     "openapi": {
+                         "openapi": "3.0.0",
+                         "info": {"title": "Vault",
+                                  "version": "1.0.0"},
+                         "servers": [
+                             {"url": "https://api.vault.example"}],
+                         "components": {"securitySchemes": {
+                             "b": {"type": "http",
+                                   "scheme": "bearer"}}},
+                         "security": [{"b": []}],
+                         "paths": {
+                             "/secrets/{id}": {"get": {
+                                 "responses": {"200": {}}}},
+                             "/debug/heap": {"get": {
+                                 "responses": {"200": {}}}}}},
+                     "api_keys": [{
+                         "name": "dormant", "client_id": "svc-a",
+                         "key_hash": "ee" * 32,
+                         "scopes": ["secrets:read"],
+                         "expires_at": "2027-01-01",
+                         "never_used": True, "age_days": 300,
+                         "active": True}],
+                     "known_clients": ["svc-a"]},
+                    {"name": "payouts", "family": "payouts",
+                     "owner": "payments",
+                     "servers": ["https://api.payouts.example"],
+                     "operations": [{"method": "GET",
+                                     "path": "/payouts",
+                                     "auth_required": True}],
+                     "api_keys": [{
+                         "name": "payout-key", "client_id": "svc-a",
+                         "key_hash": "ee" * 32,
+                         "scopes": ["payouts:read"],
+                         "expires_at": "2027-01-01",
+                         "last_used_days_ago": 1,
+                         "active": True}]},
+                ], traffic=[
+                    {"method": "GET",
+                     "url": "https://api.vault.example/secrets/7",
+                     "status_code": 200, "client": "svc-a",
+                     "auth_type": "bearer", "count": 10},
+                    {"method": "GET",
+                     "url": "https://api.vault.example/admin/users",
+                     "status_code": 200, "client": "",
+                     "auth_type": "none", "count": 2},
+                    {"method": "GET", "path": "/payouts",
+                     "host": "api.payouts.example",
+                     "service": "payouts", "client": "ghost",
+                     "status": 200, "authenticated": True,
+                     "auth_type": "basic", "count": 2},
+                    {"method": "GET",
+                     "url": "http://api.vault.example/secrets/7",
+                     "status_code": 200, "client": "svc-a",
+                     "auth_type": "bearer", "count": 2},
+                    {"method": "GET",
+                     "url": "https://api.vault-copy.example"
+                            "/secrets/7",
+                     "status_code": 200, "client": "svc-a",
+                     "auth_type": "bearer", "count": 2},
+                ]),
+                tuple(_exp("api_security.discovery." + name)
+                      for name in (
+                          "undocumented_traffic_endpoint",
+                          "anonymous_sensitive_traffic",
+                          "unknown_client_traffic",
+                          "deprecated_auth_in_traffic",
+                          "cleartext_traffic",
+                          "unknown_api_host_traffic",
+                          "internal_operation_in_public_contract",
+                          "private_host_in_public_contract",
+                          "stale_active_credential",
+                          "shared_credential_across_services"))),
+    PlantedCase("api_security", "wave15-differential-regressions",
+                _w15_diff(_W15_DIFF_BASE, _W15_DIFF_CURRENT),
+                tuple(_exp("api_security.diff." + name)
+                      for name in (
+                          "operation_auth_removed",
+                          "new_unauthenticated_sensitive_operation",
+                          "auth_scheme_weakened",
+                          "rate_limit_weakened",
+                          "cors_weakened",
+                          "sensitive_response_field_added",
+                          "privileged_request_field_added",
+                          "pagination_limit_weakened",
+                          "token_lifetime_increased",
+                          "webhook_signature_weakened",
+                          "graphql_exposure_enabled",
+                          "cleartext_server_added",
+                          "api_key_posture_weakened",
+                          "new_shadow_traffic_endpoint",
+                          "new_anonymous_sensitive_traffic",
+                          "upload_restrictions_weakened",
+                          "verbose_errors_enabled",
+                          "request_size_limit_weakened"))),
+    PlantedCase("api_security", "wave15-differential-variant",
+                _w15_diff(
+                    {"name": "vault",
+                     "openapi": {
+                         "openapi": "3.0.0",
+                         "info": {"title": "Vault",
+                                  "version": "1.0.0"},
+                         "servers": [
+                             {"url": "https://api.vault.example"}],
+                         "components": {
+                             "securitySchemes": {
+                                 "b": {"type": "http",
+                                       "scheme": "bearer"}},
+                             "schemas": {"Account": {
+                                 "type": "object", "properties": {
+                                     "id": {"type": "string"}}}}},
+                         "security": [{"b": []}],
+                         "paths": {"/accounts/{id}": {"get": {
+                             "responses": {"200": {"content": {
+                                 "application/json": {"schema": {
+                                     "$ref": "#/components/schemas"
+                                             "/Account"}}}}}}}}},
+                     "rate_limits": {"enabled": True, "limit": 30,
+                                     "window_seconds": 60},
+                     "cors": {"allowed_origins":
+                              ["https://bank.example"],
+                              "allow_credentials": True},
+                     "graphql": {"batching_enabled": False,
+                                 "max_depth": 6}},
+                    {"name": "vault",
+                     "openapi": {
+                         "openapi": "3.0.0",
+                         "info": {"title": "Vault",
+                                  "version": "1.0.0"},
+                         "servers": [
+                             {"url": "https://api.vault.example"}],
+                         "components": {
+                             "securitySchemes": {
+                                 "b": {"type": "http",
+                                       "scheme": "bearer"}},
+                             "schemas": {"Account": {
+                                 "type": "object", "properties": {
+                                     "id": {"type": "string"},
+                                     "ssn": {"type": "string"}}}}},
+                         "paths": {"/accounts/{id}": {"get": {
+                             "security": [],
+                             "responses": {"200": {"content": {
+                                 "application/json": {"schema": {
+                                     "$ref": "#/components/schemas"
+                                             "/Account"}}}}}}}}},
+                     "rate_limits": {"enabled": False},
+                     "cors": {"allowed_origins":
+                              ["https://bank.example"],
+                              "allow_credentials": True,
+                              "reflect_origin": True},
+                     "graphql": {"batching_enabled": True,
+                                 "max_depth": 6}}),
+                tuple(_exp("api_security.diff." + name)
+                      for name in (
+                          "operation_auth_removed",
+                          "sensitive_response_field_added",
+                          "rate_limit_weakened",
+                          "cors_weakened",
+                          "graphql_exposure_enabled"))),
+    PlantedCase("api_security", "wave15-hard-variants",
+                lambda: _findings(__import__(
+                    "app.api_security_lane", fromlist=["x"])
+                    .analyze_api_security({
+                        "openapi": {
+                            "openapi": "3.0.0",
+                            "servers": [
+                                {"url": "https://api.example.com"}],
+                            "components": {
+                                "securitySchemes": {
+                                    "b": {"type": "http",
+                                          "scheme": "bearer"}},
+                                "schemas": {
+                                    "In": {"type": "object",
+                                           "properties": {
+                                               "name": {},
+                                               "is_admin": {}}},
+                                    "Out": {"type": "object",
+                                            "properties": {
+                                                "id": {},
+                                                "api_key": {}}}}},
+                            "security": [{"b": []}],
+                            "paths": {
+                                "/members": {"post": {
+                                    "requestBody": {"content": {
+                                        "application/json": {
+                                            "schema": {
+                                                "$ref": "#/components"
+                                                        "/schemas/In"}}}},
+                                    "responses": {"200": {
+                                        "content": {
+                                            "application/json": {
+                                                "schema": {
+                                                    "$ref":
+                                                    "#/components"
+                                                    "/schemas/Out"
+                                                }}}}}}},
+                                "/admin/members": {
+                                    "get": {"security": [{"b": []},
+                                                         {}],
+                                            "responses":
+                                            {"200": {}}},
+                                    "post": {"security": [{}],
+                                             "responses":
+                                             {"200": {}}}}}},
+                        "auth_matrix": [{
+                            "role": "member", "method": "GET",
+                            "path": "/members/2", "expected": "deny",
+                            "observed": "200 OK",
+                            "object_owner": "other"}],
+                        "auth_config": {"jwt": {
+                            "algorithms": ["RS256", "none"]}},
+                    })),
+                (_exp("api_security.mass_assignment_privileged_field",
+                      "HIGH"),
+                 _exp("api_security.excessive_data_exposure_field",
+                      "HIGH"),
+                 _exp("api_security."
+                      "unauthenticated_sensitive_operation", "HIGH"),
+                 _exp("api_security.unauthenticated_write_operation",
+                      "HIGH"),
+                 ExpectedIssue(
+                     "api_security.bola_differential",
+                     check_ids=("api_security.bola_differential",),
+                     min_severity="HIGH",
+                     tier_ceiling="simulated"),
+                 _exp("api_security.jwt_none_algorithm",
+                      "CRITICAL"))),
+])
+
+CLEAN.extend([
+    CleanCase("api_security", "wave15-discovery-clean-corpus",
+              _w15_discovery([_w15_svc()], [_w15_traffic()])),
+    CleanCase("api_security", "wave15-differential-identical",
+              _w15_diff(_W15_DIFF_BASE, _W15_DIFF_BASE)),
+])
+
+TRAPS.extend([
+    TrapCase("api_security", "wave15-public-health-gateway-host",
+             _w15_discovery([_w15_svc()], [
+                 _w15_traffic(),
+                 _w15_traffic(path="/health", client_id="",
+                              authenticated=False,
+                              auth_type="none"),
+                 _w15_traffic(host="xyz9.execute-api.amazonaws.com"),
+             ]),
+             note="public-by-design health and managed-gateway "
+                  "hosts are not shadow/anonymous findings"),
+    TrapCase("api_security", "wave15-same-family-credential",
+             _w15_discovery([
+                 _w15_svc(),
+                 _w15_svc(name="ledger-v2", version=2, operations=[
+                     {"method": "GET", "path": "/accounts/{id}",
+                      "auth_required": True}]),
+                 _w15_svc(name="ops", visibility="internal",
+                          servers=["https://api.internal.example"],
+                          operations=[{"method": "GET",
+                                       "path": "/internal/metrics",
+                                       "auth_required": True}],
+                          api_keys=[]),
+             ], [_w15_traffic()]),
+             note="rotation-overlap credential across versions of "
+                  "one family and an internal service naming a "
+                  "private host are safe"),
+    TrapCase("api_security", "wave15-deprecated-zombie-gone",
+             _w15_discovery([
+                 _w15_svc(),
+                 _w15_svc(name="ledger-v2", version=2, api_keys=[],
+                          operations=[{"method": "GET",
+                                       "path": "/accounts/{id}",
+                                       "auth_required": True}]),
+             ], [
+                 _w15_traffic(),
+                 _w15_traffic(path="/statements/9", status=404),
+                 _w15_traffic(path="/accounts/77", version=2,
+                              status=410),
+             ]),
+             note="deprecated/zombie surface answering 404/410 is "
+                  "a completed sunset, not live traffic"),
+    TrapCase("api_security", "wave15-revoked-and-used-scope",
+             _w15_discovery([_w15_svc(api_keys=[
+                 {"name": "mobile-key", "client_id": "mobile",
+                  "key_hash": "11" * 32,
+                  "scopes": ["transfers:write"],
+                  "expires_at": "2027-06-01",
+                  "last_used_days_ago": 1, "active": True},
+                 {"name": "dead-key", "client_id": "mobile",
+                  "key_hash": "44" * 32, "scopes": ["admin"],
+                  "last_used_days_ago": 900, "active": False,
+                  "revoked": True},
+             ])], [
+                 _w15_traffic(),
+                 _w15_traffic(method="POST", path="/transfers"),
+             ]),
+             note="revoked dormant credential and a write scope "
+                  "traffic actually exercises are not findings"),
+    TrapCase("api_security", "wave15-differential-improvement",
+             _w15_diff(_W15_DIFF_CURRENT, _W15_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("api_security", "wave15-differential-benign-growth",
+             _w15_diff(
+                 {"services": [_w15_svc()],
+                  "traffic": [_w15_traffic()]},
+                 {"services": [_w15_svc(
+                     operations=[
+                         {"method": "GET", "path": "/accounts/{id}",
+                          "auth_required": True,
+                          "response_fields": ["id"]},
+                         {"method": "POST", "path": "/transfers",
+                          "auth_required": True,
+                          "request_fields": ["amount"]},
+                         {"method": "GET",
+                          "path": "/statements/{id}",
+                          "auth_required": True,
+                          "deprecated": True},
+                         {"method": "GET", "path": "/health",
+                          "auth_required": False},
+                     ],
+                     rate_limits={"enabled": True, "limit": 30,
+                                  "window_seconds": 60},
+                     cors={"allowed_origins":
+                           ["https://bank.example",
+                            "https://partner.example"],
+                           "allow_credentials": False},
+                     pagination={"max_limit": 25})],
+                  "traffic": [_w15_traffic(),
+                              _w15_traffic(path="/health",
+                                           client_id="",
+                                           authenticated=False,
+                                           auth_type="none")]}),
+             note="new public health operation, tighter limits "
+                  "and a specific new CORS origin are benign"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

@@ -297,7 +297,9 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="api_security", title="API security (schema, auth matrix, lifecycle)",
         module="app.api_security_lane", entry_point="ApiSecurityLaneScanner",
         input_kind="OpenAPI/AsyncAPI/WSDL/gRPC schema, auth-matrix, "
-                   "API-key/webhook/rate-limit config file or directory, "
+                   "API-key/webhook/rate-limit config, service-corpus "
+                   "snapshots + gateway-traffic aggregates for offline "
+                   "corpus discovery/differential, file or directory, "
                    "or live API base URL for schema/shadow discovery "
                    "(authorized, dry-run default; read-only GET)",
         cli_flags=("--api-security", "--api-security-paths", "--api-schema",

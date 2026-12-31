@@ -791,11 +791,15 @@ class HostEndpointAnalysis:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "summary": self.summary, "sources": list(self.sources),
             "errors": list(self.errors),
+            "discovery": self.discovery,
+            "differential": self.differential,
             "findings": [
                 {"severity": f.severity.value, "category": f.category,
                  "title": f.title, "description": f.description,
@@ -815,7 +819,9 @@ class HostEndpointAnalysis:
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
-                      "errors": list(self.errors)})
+                      "errors": list(self.errors),
+                      "discovery": self.discovery,
+                      "differential": self.differential})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
@@ -823,7 +829,10 @@ _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
 
 
 def _finalize(findings: List[Finding], lines: List[Line],
-              sources: List[str], errors: List[str]) -> HostEndpointAnalysis:
+              sources: List[str], errors: List[str],
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None
+              ) -> HostEndpointAnalysis:
     seen = set()
     per_check: Counter = Counter()
     unique: List[Finding] = []
@@ -849,7 +858,9 @@ def _finalize(findings: List[Finding], lines: List[Line],
         "tier": "observed/simulated",
     }
     return HostEndpointAnalysis(findings=unique, summary=summary,
-                                errors=errors, sources=sources)
+                                errors=errors, sources=sources,
+                                discovery=discovery or {},
+                                differential=differential or {})
 
 
 def _analyze_lines(lines: List[Line], sources: List[str],
@@ -860,11 +871,98 @@ def _analyze_lines(lines: List[Line], sources: List[str],
     return _finalize(findings, lines, sources, errors)
 
 
+_CORPUS_KEYS = ("fleet_corpus", "device_corpus", "host_corpus",
+                "fleets", "fleet_snapshots", "corpus")
+_EVENT_KEYS = ("device_events", "host_events", "auth_events",
+               "logon_events", "endpoint_events",
+               "auth_event_aggregates")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+
+
+def discover_host_corpus(corpus, *, events=()):
+    """Corpus discovery over fleet snapshots + auth events
+    (app.host_endpoint_diff, corpus-seeded offline, nothing probed)."""
+    from .host_endpoint_diff import discover_host_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_host_differential(baseline, current):
+    """Snapshot differential between two fleet corpora
+    (app.host_endpoint_diff)."""
+    from .host_endpoint_diff import analyze_host_differential as _diff
+    return _diff(baseline, current)
+
+
 def analyze_host_endpoint(data: Any, source: str = "") -> HostEndpointAnalysis:
     """Analyse one provided host/endpoint export (text, JSON string,
-    or dict/list config; nested keys flatten to ``path.key = value``)."""
+    or dict/list config; nested keys flatten to ``path.key = value``).
+
+    A dict may also carry ``fleet_corpus``/``fleets`` (fleet
+    snapshots) plus ``auth_events`` aggregates for Wave 18 corpus
+    discovery, and ``baseline_snapshot`` + ``current_snapshot`` for
+    the snapshot differential; those keys are analysed by
+    app.host_endpoint_diff and excluded from the line-level export
+    analysis.
+    """
     name = source or "provided"
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+        except (ValueError, TypeError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = parsed
+    if isinstance(data, dict) and any(
+            k in data for k in _CORPUS_KEYS + _EVENT_KEYS
+            + _BASELINE_KEYS + _CURRENT_KEYS):
+        bundle = dict(data)
+        corpus = None
+        for key in _CORPUS_KEYS:
+            if bundle.get(key):
+                corpus = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        events = []
+        for key in _EVENT_KEYS:
+            if bundle.get(key):
+                events = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        baseline = current = None
+        for key in _BASELINE_KEYS:
+            if bundle.get(key) is not None:
+                baseline = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        for key in _CURRENT_KEYS:
+            if bundle.get(key) is not None:
+                current = bundle.pop(key)
+                break
+            bundle.pop(key, None)
+        if corpus is not None or events:
+            found, discovery = discover_host_corpus(
+                corpus if corpus is not None else [],
+                events=events if isinstance(events, list)
+                else [events])
+            extra_findings.extend(found)
+        if baseline is not None and current is not None:
+            found, differential = analyze_host_differential(
+                baseline, current)
+            extra_findings.extend(found)
+        data = bundle
     lines, errors = _to_lines(data, name)
+    if extra_findings or discovery or differential:
+        doc = "\n".join(t for _, _, t in lines).lower()
+        findings = (_line_checks(lines, doc) + _group_checks(lines) +
+                    _doc_checks(lines, doc) + extra_findings)
+        return _finalize(findings, lines, [name], errors,
+                         discovery=discovery,
+                         differential=differential)
     return _analyze_lines(lines, [name], errors)
 
 
@@ -896,6 +994,9 @@ def analyze_host_endpoint_paths(
             errors.append(f"{path}: not found")
     lines: List[Line] = []
     sources: List[str] = []
+    extra_findings: List[Finding] = []
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
     for path in files[:MAX_FILES]:
         name = os.path.basename(path)
         try:
@@ -908,12 +1009,34 @@ def analyze_host_endpoint_paths(
             errors.append(f"{name}: {exc.strerror or exc}")
             continue
         sources.append(name)
+        parsed = None
+        if text.lstrip()[:1] == "{":
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _EVENT_KEYS
+                + _BASELINE_KEYS + _CURRENT_KEYS):
+            bundle_result = analyze_host_endpoint(parsed, source=name)
+            extra_findings.extend(bundle_result.findings)
+            discovery = bundle_result.discovery or discovery
+            differential = bundle_result.differential or differential
+            continue
         file_lines, _ = _to_lines(text, name)
         lines.extend(file_lines)
         if len(lines) > MAX_LINES:
             lines = lines[:MAX_LINES]
             break
-    result = _analyze_lines(lines, sources, errors)
+    if extra_findings or discovery or differential:
+        doc = "\n".join(t for _, _, t in lines).lower()
+        findings = (_line_checks(lines, doc) + _group_checks(lines) +
+                    _doc_checks(lines, doc) + extra_findings)
+        result = _finalize(findings, lines, sources, errors,
+                           discovery=discovery,
+                           differential=differential)
+    else:
+        result = _analyze_lines(lines, sources, errors)
     result.summary["files"] = len(files[:MAX_FILES])
     return result
 

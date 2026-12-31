@@ -280,7 +280,11 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="host_endpoint", title="Host / endpoint hardening & EDR posture",
         module="app.host_endpoint", entry_point="HostEndpointScanner",
         input_kind="osquery/GPO/Intune/Jamf/EDR export, sshd/sudoers/sysctl/"
-                   "auditd/service/task listing file or directory",
+                   "auditd/service/task listing file or directory; "
+                   "Wave 18 D4: offline corpus discovery over fleet "
+                   "snapshots + auth-event aggregates + snapshot "
+                   "differential (app.host_endpoint_diff, "
+                   "corpus-seeded, no network/directory crawl)",
         cli_flags=("--host-endpoint", "--host"),
         settings_fields=("host_endpoint_paths",),
         report_field="host_endpoint", scanner_names=("host_endpoint",),

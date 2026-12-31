@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 18 (2026-12-31): Seventh D4 lane: host_endpoint GT 47 -> 104
+  (offline corpus discovery over fleet snapshots + auth-event
+  aggregates in app/host_endpoint_diff.py -- device/policy/
+  credential graph: critical hosts with absent/unhealthy EDR,
+  unmanaged devices in sensitive segments, end-of-life OS still
+  active, critical hosts missing KEV patches, local-admin
+  credentials shared across hosts or prod/non-prod, dormant local
+  admins, terminated-owner/ownerless critical hosts, duplicate
+  device identities, policy-drift outliers, broad EDR exclusions,
+  any/any firewall and internet-exposed remote access on critical
+  hosts, cleartext management, disk-encryption/platform/
+  credential-protection/audit gaps, writable privileged service
+  paths, unknown-host/disabled-account/impossible-travel auth
+  events -- EOL-OS/critical-role/cleartext-protocol intel,
+  snapshot differential; discovery corpus-seeded offline,
+  auth-event aggregates are provided data and never VERIFIED, no
+  live host collection).
+  Catalog 1783 -> 1825, GT 1259 -> 1316/1316, 0 clean/trap FP.
+
 - Wave 17 webgoat-live (2026-12-31): SSRF, deserialization and
   path-traversal assignment classes converted live on WebGoat
   2023.8 (fresh DB per run). SSRF fetch forms are whitelisted

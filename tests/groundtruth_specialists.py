@@ -8422,6 +8422,459 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 18 D4 push
+# host_endpoint was the seventh lane to D4 (47 planted; single-host
+# hardening/EDR checks already present, but no fleet/device graph,
+# snapshot differential or own intel).  This block plants the new
+# offline corpus-discovery organ (fleet snapshots + auth-event
+# aggregates) and the snapshot differential.  Fixture values differ
+# from the unit-test fixtures.
+# host_endpoint 47 -> 104 planted (+57), traps 3 -> 9.
+
+
+def _w18_discovery(corpus, events=()):
+    from app.host_endpoint import discover_host_corpus
+    return lambda: discover_host_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w18_diff(baseline, current):
+    from app.host_endpoint import analyze_host_differential
+    return lambda: analyze_host_differential(baseline, current)[0]
+
+
+def _w18_exp(cid):
+    tier = "simulated" if "privileged_service" in cid else "observed"
+    return ExpectedIssue(cid, check_ids=(cid,), tier_ceiling=tier)
+
+
+def _w18_device(host, **over):
+    device = {
+        "hostname": host, "serial": f"SN-{host}",
+        "os": "Windows 11", "role": "workstation",
+        "environment": "standard", "segment": "office",
+        "owner": "it-ops", "owner_status": "active",
+        "managed": True, "status": "active", "last_seen_days": 0,
+        "policy_id": "std",
+        "edr": {"present": True, "status": "healthy",
+                "last_seen_days": 0, "tamper_protection": True},
+        "edr_exclusions": [r"C:\Vendor\cache\scan.tmp"],
+        "local_admins": [{"name": f"adm-{host}",
+                          "last_logon_days": 1,
+                          "credential_fingerprint": f"fp-{host}"}],
+        "kev_missing": [], "patch_age_days": 5,
+        "posture": {
+            "firewall_enabled": True,
+            "firewall_default_inbound": "block",
+            "disk_encryption": True, "secure_boot": True,
+            "sip": True, "hvci": True, "lsass_ppl": True,
+            "credential_guard": True, "wdigest_plaintext": False,
+            "smbv1": False, "audit_logging": True,
+        },
+        "exposed_services": [{"name": "ssh", "exposure": "vpn",
+                              "port": 22}],
+        "services": [{"name": "vendor-svc", "run_as": "LocalSystem",
+                      "binary_path": r"C:\Vendor\svc.exe",
+                      "binary_writable_by": "Administrators"}],
+    }
+    device.update(over)
+    return device
+
+
+def _w18_fleet(name="northfleet", **over):
+    fleet = {
+        "fleet": name,
+        "policies": [{"id": "std"}, {"id": "server-std"}],
+        "settings": {
+            "screen_lock_timeout_minutes": 10,
+            "usb_storage_allowed": False,
+            "auto_update_enabled": True,
+            "password_min_length": 14,
+            "device_compliance_required": True,
+        },
+        "devices": [
+            _w18_device(
+                "ng-dc-01", os="Windows Server 2022",
+                role="domain_controller", environment="prod",
+                segment="server", policy_id="server-std",
+                local_admins=[
+                    {"name": "breakglass", "break_glass": True,
+                     "last_logon_days": 200},
+                    {"name": "dc-admin", "last_logon_days": 1},
+                    {"name": "old-admin", "status": "disabled",
+                     "last_logon_days": 300}]),
+            _w18_device(
+                "ng-srv-01", os="Windows Server 2022", role="server",
+                environment="prod", segment="server",
+                policy_id="server-std"),
+            _w18_device(
+                "ng-srv-02", os="Ubuntu 22.04", role="server",
+                environment="prod", segment="server",
+                policy_id="server-std"),
+            _w18_device(
+                "ng-srv-03", os="Windows Server 2022", role="server",
+                environment="prod", segment="server",
+                policy_id="server-std"),
+            _w18_device("ng-ws-01"),
+            _w18_device("ng-ws-02"),
+            _w18_device("ng-ws-03"),
+            _w18_device(
+                "ng-lab-01", environment="lab", segment="lab",
+                policy_id="std"),
+        ],
+    }
+    fleet.update(over)
+    return fleet
+
+
+def _w18_by_host(fleet, host):
+    return next(d for d in fleet["devices"]
+                if d["hostname"] == host)
+
+
+def _w18_bad_corpus():
+    fleet = _w18_fleet()
+    dc = _w18_by_host(fleet, "ng-dc-01")
+    dc["edr"] = {"present": False}
+    dc["posture"]["lsass_ppl"] = False
+    dc["kev_missing"] = ["CVE-2024-1111"]
+    dc["local_admins"].append(
+        {"name": "sleeper-admin", "last_logon_days": 180})
+    dc["laps_fingerprint"] = "sharedfp" + "ab" * 20
+    srv = _w18_by_host(fleet, "ng-srv-01")
+    srv["edr"] = {"present": True, "status": "unhealthy",
+                  "last_seen_days": 20, "tamper_protection": True}
+    srv["firewall_rules"] = [
+        {"action": "allow", "direction": "inbound",
+         "source": "0.0.0.0/0", "port": "any"}]
+    srv["exposed_services"] = [
+        {"name": "rdp", "exposure": "internet", "port": 3389},
+        {"name": "telnet", "exposure": "lan", "port": 23}]
+    srv["posture"].update({"disk_encryption": False,
+                           "secure_boot": False,
+                           "audit_logging": False})
+    srv["edr_exclusions"] = ["C:\\"]
+    srv["services"] = [
+        {"name": "vendor-svc", "run_as": "LocalSystem",
+         "binary_path": r"C:\Vendor\svc.exe",
+         "binary_writable_by": "Everyone"}]
+    lab = _w18_by_host(fleet, "ng-lab-01")
+    lab["laps_fingerprint"] = "sharedfp" + "ab" * 20
+    fleet["devices"] += [
+        _w18_device("ng-ws-unmanaged", managed=False,
+                    segment="restricted", policy_id=""),
+        _w18_device("ng-ws-eol", os="Windows 10", policy_id=""),
+        _w18_device("ng-ws-term", owner_status="terminated",
+                    policy_id=""),
+        _w18_device("ng-srv-orphan", os="Windows Server 2022",
+                    role="server", environment="prod",
+                    segment="server", owner="", policy_id=""),
+        _w18_device("ng-ws-dup-a", serial="SN-DUP-1", policy_id=""),
+        _w18_device("ng-ws-dup-b", serial="SN-DUP-1", policy_id=""),
+    ]
+    events = [
+        {"hostname": "ng-ghost-01", "account": "mallory",
+         "result": "success", "count": 3, "minutes_ago": 30},
+        {"hostname": "ng-ws-01", "account": "former.user",
+         "account_status": "disabled", "result": "success",
+         "minutes_ago": 20},
+        {"hostname": "ng-ws-01", "account": "traveller",
+         "site": "north", "result": "success", "minutes_ago": 100},
+        {"hostname": "ng-ws-02", "account": "traveller",
+         "site": "south", "result": "success", "minutes_ago": 80},
+    ]
+    return [fleet], events
+
+
+_W18_VARIANT = {"hosts": [
+    {"host": "ew-srv-x", "platform": "Ubuntu", "os_version": "18.04",
+     "role": "server", "enrolled": False, "segment": "datacenter",
+     "owner": "ops"},
+    {"host": "ew-dc-x", "platform": "Windows Server 2022",
+     "role": "dc", "owner": "ops", "managed": True,
+     "edr": {"installed": False},
+     "posture": {"lsass_ppl": 0, "credential_guard": True}},
+    {"host": "ew-lap-x", "platform": "macOS 14",
+     "device_type": "laptop", "owner": "ops", "managed": True,
+     "disk_encryption_enabled": False},
+    {"host": "ew-srv-y", "platform": "Windows Server 2022",
+     "role": "server", "owner": "ops", "managed": True,
+     "exposed_services": [{"service": "telnet", "port": 23}],
+     "local_admins": [{"account": "oldadmin",
+                       "days_since_logon": 300}]},
+]}
+
+
+def _w18_diff_pair():
+    import copy as _copy
+    baseline = {"fleets": [_w18_fleet()],
+                "auth_events": [
+                    {"hostname": "ng-ws-01", "account": "alice",
+                     "result": "success", "minutes_ago": 15}]}
+    current = _copy.deepcopy(baseline)
+    fleet = current["fleets"][0]
+    dc = _w18_by_host(fleet, "ng-dc-01")
+    dc["local_admins"].append(
+        {"name": "new-admin", "last_logon_days": 0})
+    for admin in dc["local_admins"]:
+        if admin["name"] == "old-admin":
+            admin["status"] = "active"
+    dc["kev_missing"] = ["CVE-2024-2222"]
+    dc["laps_fingerprint"] = "sharedfp" + "cd" * 20
+    srv = _w18_by_host(fleet, "ng-srv-01")
+    srv["edr"]["tamper_protection"] = False
+    srv["posture"].update({
+        "firewall_enabled": False, "disk_encryption": False,
+        "lsass_ppl": False, "smbv1": True,
+        "audit_logging": False, "secure_boot": False})
+    srv["exposed_services"].append(
+        {"name": "rdp", "exposure": "internet", "port": 3389})
+    srv["edr_exclusions"] = ["/"]
+    srv["services"].append(
+        {"name": "helper-svc", "run_as": "SYSTEM",
+         "binary_path": r"C:\Helper\h.exe",
+         "binary_writable_by": "BUILTIN\\Users"})
+    fleet["settings"].update({
+        "screen_lock_timeout_minutes": 60,
+        "usb_storage_allowed": True})
+    _w18_by_host(fleet, "ng-ws-01")["managed"] = False
+    _w18_by_host(fleet, "ng-ws-02")["os"] = "Windows 10"
+    _w18_by_host(fleet, "ng-lab-01")["laps_fingerprint"] = \
+        "sharedfp" + "cd" * 20
+    current["auth_events"].append(
+        {"hostname": "ng-shadow-01", "account": "mallory",
+         "result": "success", "count": 2, "minutes_ago": 3})
+    return baseline, current
+
+
+_W18_DIFF_BASE, _W18_DIFF_CURRENT = _w18_diff_pair()
+
+
+def _w18_diff_variant():
+    import copy as _copy
+    baseline = {"fleets": [_w18_fleet()]}
+    current = _copy.deepcopy(baseline)
+    fleet = current["fleets"][0]
+    fleet["settings"].update({"password_min_length": 8,
+                              "auto_update_enabled": False})
+    srv = _w18_by_host(fleet, "ng-srv-01")
+    srv["posture"].update({"hvci": False, "audit_logging": False})
+    srv["edr_exclusions"] = ["/*.exe"]
+    srv["exposed_services"] += [
+        {"name": "telnet", "exposure": "lan", "port": 23},
+        {"name": "ssh", "exposure": "internet", "port": 22}]
+    srv["owner"] = ""
+    fleet["devices"].append(_w18_device(
+        "ng-srv-eol", os="Windows Server 2012", role="server",
+        environment="prod", segment="server", policy_id=""))
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("host_endpoint", "wave18-discovery-corpus",
+                _w18_discovery(*_w18_bad_corpus()),
+                tuple(_w18_exp("host_endpoint.discovery." + name)
+                      for name in (
+                          "edr_absent_critical_host",
+                          "edr_unhealthy_or_stale_critical_host",
+                          "unmanaged_device_sensitive_segment",
+                          "eol_os_active_host",
+                          "critical_host_kev_or_patch_stale",
+                          "local_admin_credential_shared_across_hosts",
+                          "local_admin_credential_shared_prod_nonprod",
+                          "dormant_local_admin_critical_host",
+                          "terminated_owner_active_device",
+                          "orphaned_critical_host",
+                          "duplicate_device_identity",
+                          "policy_drift_outlier",
+                          "broad_edr_exclusion_critical_or_fleetwide",
+                          "firewall_any_inbound_critical_host",
+                          "remote_access_internet_exposed_"
+                          "critical_host",
+                          "cleartext_management_protocol_exposed",
+                          "disk_encryption_off_sensitive_host",
+                          "platform_protection_disabled_critical_host",
+                          "credential_protection_off_tier0_host",
+                          "audit_logging_absent_critical_host",
+                          "privileged_service_writable_binary",
+                          "auth_event_unknown_host_success",
+                          "auth_event_disabled_account_success",
+                          "auth_event_impossible_site_travel",
+                      ))),
+    PlantedCase("host_endpoint", "wave18-discovery-variant",
+                _w18_discovery(_W18_VARIANT),
+                tuple(_w18_exp("host_endpoint.discovery." + name)
+                      for name in (
+                          "unmanaged_device_sensitive_segment",
+                          "eol_os_active_host",
+                          "edr_absent_critical_host",
+                          "credential_protection_off_tier0_host",
+                          "disk_encryption_off_sensitive_host",
+                          "cleartext_management_protocol_exposed",
+                          "dormant_local_admin_critical_host",
+                      ))),
+    PlantedCase("host_endpoint", "wave18-differential-regressions",
+                _w18_diff(_W18_DIFF_BASE, _W18_DIFF_CURRENT),
+                tuple(_w18_exp("host_endpoint.diff." + name)
+                      for name in (
+                          "new_local_admin_critical_host",
+                          "disabled_account_reenabled",
+                          "edr_removed_or_tamper_disabled",
+                          "firewall_weakened",
+                          "disk_encryption_disabled",
+                          "credential_protection_weakened",
+                          "remote_access_newly_exposed",
+                          "cleartext_or_smbv1_enabled",
+                          "new_kev_missing_critical_host",
+                          "broad_exclusion_added",
+                          "audit_logging_disabled",
+                          "platform_protection_disabled",
+                          "fleet_policy_weakened",
+                          "new_shared_local_admin_credential",
+                          "device_became_unmanaged_or_ownerless",
+                          "privileged_service_path_added",
+                          "eol_os_newly_active",
+                          "new_shadow_host_event",
+                      ))),
+    PlantedCase("host_endpoint", "wave18-differential-variant",
+                _w18_diff(*_w18_diff_variant()),
+                tuple(_w18_exp("host_endpoint.diff." + name)
+                      for name in (
+                          "fleet_policy_weakened",
+                          "platform_protection_disabled",
+                          "audit_logging_disabled",
+                          "broad_exclusion_added",
+                          "cleartext_or_smbv1_enabled",
+                          "remote_access_newly_exposed",
+                          "device_became_unmanaged_or_ownerless",
+                          "eol_os_newly_active",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("host_endpoint", "wave18-discovery-clean-corpus",
+              _w18_discovery(
+                  [_w18_fleet()],
+                  events=[{"hostname": "ng-ws-01",
+                           "account": "alice",
+                           "result": "success",
+                           "minutes_ago": 10}])),
+    CleanCase("host_endpoint", "wave18-differential-identical",
+              _w18_diff(_W18_DIFF_BASE, _W18_DIFF_BASE)),
+])
+
+
+def _w18_trap_fleet():
+    fleet = _w18_fleet()
+    fleet["devices"] += [
+        # EOL but quarantined; unmanaged but office segment;
+        # disk-encryption off on a non-laptop workstation;
+        # broad exclusion on two workstations only;
+        # telnet on an office workstation.
+        _w18_device("ng-ws-quarantine", os="Windows 7",
+                    status="quarantined", policy_id=""),
+        _w18_device("ng-ws-byod", managed=False, policy_id=""),
+        _w18_device("ng-ws-desktop", policy_id="",
+                    posture={"disk_encryption": False}),
+        _w18_device("ng-ws-excl-a", policy_id="",
+                    edr_exclusions=["C:\\"]),
+        _w18_device("ng-ws-excl-b", policy_id="",
+                    edr_exclusions=["C:\\"]),
+        _w18_device("ng-ws-telnet", policy_id="",
+                    exposed_services=[{"name": "telnet",
+                                       "port": 23}]),
+        # RDP via gateway only, on a server.
+        _w18_device("ng-srv-gw", os="Windows Server 2022",
+                    role="server", environment="prod",
+                    segment="server", policy_id="",
+                    exposed_services=[{"name": "rdp",
+                                       "exposure": "gateway",
+                                       "port": 3389}]),
+    ]
+    # Same fingerprint twice on one host (rotation overlap) and on
+    # a decommissioned host: not shared across active hosts.
+    ws = _w18_by_host(fleet, "ng-ws-01")
+    ws["laps_fingerprint"] = "rotationfp" + "ef" * 20
+    ws["local_admins"].append(
+        {"name": "adm-next", "last_logon_days": 0,
+         "credential_fingerprint": "rotationfp" + "ef" * 20})
+    fleet["devices"].append(_w18_device(
+        "ng-ws-retired", status="decommissioned", policy_id="",
+        laps_fingerprint="rotationfp" + "ef" * 20))
+    return fleet
+
+
+TRAPS.extend([
+    TrapCase("host_endpoint", "wave18-breakglass-scoped-quarantine",
+             _w18_discovery([_w18_trap_fleet()]),
+             note="break-glass dormant admin, scoped exclusion, "
+                  "gateway RDP, quarantined EOL, unmanaged office "
+                  "BYOD, desktop disk-off, two-host broad exclusion "
+                  "and office telnet are not findings"),
+    TrapCase("host_endpoint", "wave18-rotation-and-system-events",
+             _w18_discovery(
+                 [_w18_trap_fleet()],
+                 events=[
+                     {"hostname": "ng-ghost-01", "account": "x",
+                      "result": "denied"},
+                     {"hostname": "system-monitoring-01",
+                      "account": "svc", "result": "success"},
+                     {"hostname": "ng-ws-01",
+                      "account": "former.user",
+                      "account_status": "disabled",
+                      "result": "denied"},
+                     {"hostname": "ng-ws-01", "account": "alice",
+                      "site": "north", "result": "success",
+                      "minutes_ago": 9000},
+                     {"hostname": "ng-ws-02", "account": "alice",
+                      "site": "south", "result": "success",
+                      "minutes_ago": 10},
+                 ]),
+             note="same-host rotation overlap, denied unknown "
+                  "host, system host, denied disabled account and "
+                  "days-apart site travel are benign"),
+    TrapCase("host_endpoint", "wave18-partial-export-no-absence",
+             _w18_discovery([{
+                 "fleet": "partialfleet",
+                 "devices": [{"hostname": "pw-srv-01",
+                              "os": "Windows Server 2022",
+                              "role": "server"}],
+             }]),
+             note="missing EDR/posture/owner/managed fields in a "
+                  "partial export invent no absence findings"),
+    TrapCase("host_endpoint", "wave18-differential-improvement",
+             _w18_diff(_W18_DIFF_CURRENT, _W18_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("host_endpoint", "wave18-differential-benign-growth",
+             _w18_diff(
+                 {"fleets": [_w18_fleet()],
+                  "auth_events": [
+                      {"hostname": "ng-ws-01", "account": "alice",
+                       "result": "success"}]},
+                 {"fleets": [
+                     _w18_fleet(devices=_w18_fleet()["devices"] + [
+                         _w18_device("ng-ws-new")]),
+                     _w18_fleet(
+                         "southfleet",
+                         devices=[_w18_device("sf-ws-01")])],
+                  "auth_events": [
+                      {"hostname": "ng-ws-01", "account": "alice",
+                       "result": "success"}]}),
+             note="new fleet and new clean workstation are benign"),
+    TrapCase("host_endpoint", "wave18-policy-split-not-outlier",
+             _w18_discovery([_w18_fleet(devices=[
+                 _w18_device(f"ng-ws-split-{i}",
+                             posture={"firewall_enabled": i >= 2,
+                                      "disk_encryption": True,
+                                      "audit_logging": True})
+                 for i in range(4)])]),
+             note="two of four policy peers with firewall off is "
+                  "policy, not a single-host drift outlier"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

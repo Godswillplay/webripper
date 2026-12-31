@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Six lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Seven lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -28,7 +28,11 @@ checks, and 104 planted GT cases; and physical (Wave 17) -- own
 offline corpus discovery over facility snapshots + badge-event
 aggregates, own weak-credential/zone-classification intel,
 snapshot differential proof, and 104 planted GT cases (no live
-controller/site checks).  Every other lane remains below 100 planted
+controller/site checks); and host_endpoint (Wave 18) -- own
+offline corpus discovery over fleet snapshots + auth-event
+aggregates, own EOL-OS/critical-role/cleartext-protocol intel,
+snapshot differential proof, and 104 planted GT cases (no live
+host collection).  Every other lane remains below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
 
@@ -178,9 +182,32 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "discovery is corpus-seeded offline, not a directory crawl, "
        "sign-in aggregates are provided data (never VERIFIED), and "
        "principals absent from supplied snapshots are invisible."),
-    _d("host_endpoint", "D2.5", 47, 3, (),
-       "Host hardening/EDR posture; "
-       "export-based, no live host collection."),
+    _d("host_endpoint", "D4", 104, 9,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (fleet snapshots + auth-event "
+       "aggregates -> device/policy/credential graph: critical "
+       "hosts with absent/unhealthy EDR, unmanaged devices in "
+       "sensitive segments, end-of-life OS still active, critical "
+       "hosts missing KEV patches, local-admin credentials shared "
+       "across hosts or prod/non-prod, dormant local admins, "
+       "terminated-owner/ownerless critical hosts, duplicate "
+       "device identities, policy-drift outliers, broad EDR "
+       "exclusions, any/any firewall and internet-exposed remote "
+       "access on critical hosts, cleartext management, disk-"
+       "encryption/platform/credential-protection/audit gaps, "
+       "writable privileged service paths, unknown-host/disabled-"
+       "account/impossible-travel auth events) with EOL-OS/"
+       "critical-role/cleartext-protocol intel, snapshot "
+       "differential proof (local-admin/EDR/firewall/encryption/"
+       "credential/remote-access/cleartext/KEV/exclusion/audit/"
+       "platform/policy/shared-credential/unmanaged/privesc/EOL "
+       "regressions, new shadow-host events), host hardening/EDR "
+       "posture; discovery is corpus-seeded offline, not a "
+       "network/directory crawl, auth-event aggregates are "
+       "provided data (never VERIFIED), devices absent from "
+       "supplied snapshots are invisible, and there is no live "
+       "host collection."),
     _d("cicd_pipeline", "D2.5", 39, 2, (),
        "Workflow/pipeline integrity checks (pwn-request, script "
        "injection, OIDC scope, runner exposure); provided data only."),

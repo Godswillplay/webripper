@@ -229,6 +229,14 @@ class SQLiValidator(BaseValidator):
             orig_val = raw_val
         else:
             orig_val = "1"
+        # Placeholder originals poison numeric contexts (id=test
+        # raises a conversion error that masks the oracle).
+        if orig_val in ("test", "wrcontrol123") and (
+                param.lower().endswith("id")
+                or re.search(r"(?:^|_)(?:uid|pid|num|number|count|"
+                             r"qty|amount|price|age|year|page|limit|"
+                             r"offset)$", param, re.IGNORECASE)):
+            orig_val = "1"
 
         base_post_params: Dict[str, str] = {}
         if is_post:
@@ -547,6 +555,13 @@ class SQLiValidator(BaseValidator):
                     false_resp.status != baseline.status
                     or false_delta.similarity_ratio < 0.70
                     or abs(false_delta.length_delta) > 50
+                    # Short structured bodies diverge by one token
+                    # ({"present":true} vs {"present":false}):
+                    # TRUE identical to baseline while FALSE differs
+                    # from both is the same boolean oracle.
+                    or (false_resp.body != true_resp.body
+                        and false_resp.body != baseline.body
+                        and true_resp.body == baseline.body)
                 )
             )
 

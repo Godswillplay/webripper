@@ -317,6 +317,15 @@ def _canonical_header_cookie_issue(f: Any) -> Optional[str]:
         if "low-entropy" in title or "low entropy" in title:
             return f"cookie_low_entropy:{cname}"
 
+    # INFO inventory floods: the same exposed-email / example-
+    # credential observation repeated per crawled page is one
+    # systemic note with affected URLs, not N findings.
+    if cat == "emails" and "email" in title:
+        return "email_address_exposed"
+    if cat == "secrets" and title.startswith(
+            "example / documentation credential"):
+        return "example_documentation_credential"
+
     # JWT passive observations repeat per seeded URL for the same token;
     # collapse per origin + token fingerprint (distinct tokens stay apart).
     if cat == "jwt":

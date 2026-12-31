@@ -573,10 +573,15 @@ def test_stored_xss_rescan_detects_verbatim_and_rejects_escaped_or_altered(tmp_p
         assert sf.metadata["canary"] in sf.evidence
         assert sf.metadata["render_url"] == f"{base}/comments"
 
-        # 3. XSSValidator must NOT hijack/clobber stored XSS findings
+        # 3. XSSValidator must NOT hijack/clobber stored XSS findings;
+        # the dedicated StoredXSSValidator proves it instead with a
+        # fresh-canary differential (wave12).
         assert XSSValidator(cfg).can_validate(sf) is False
         ve = ValidationEngine(settings=cfg)
-        assert ve._select_validator(sf) is None
+        selected = ve._select_validator(sf)
+        assert selected is not None and selected.name == "stored_xss"
+        ve.validate_finding(sf)
+        assert sf.confidence == "VERIFIED"
 
         # 4. Escaped, altered (case-changed), or absent canary must NOT report stored XSS
         canary_esc = "wrsxss_esc_1234"

@@ -18,6 +18,7 @@ from .cmdi import CommandInjectionValidator
 from .cors import CORSValidator
 from .crlf import CRLFValidator
 from .exposed_files import ExposedFilesValidator
+from .file_ssrf import LFIValidator, SSRFValidator, StoredXSSValidator, XXEValidator
 from .receipt import enforce_receipt_gate
 from .redirect import OpenRedirectValidator
 from .secrets import SecretsValidator
@@ -45,6 +46,10 @@ class ValidationEngine:
         # Initialize validators in prioritized order
         self._canary_validator = CanaryValidator(self.settings)
         self.validators: List[BaseValidator] = [
+            StoredXSSValidator(self.settings),
+            LFIValidator(self.settings),
+            SSRFValidator(self.settings),
+            XXEValidator(self.settings),
             XSSValidator(self.settings),
             SQLiValidator(self.settings),
             SSTIValidator(self.settings),

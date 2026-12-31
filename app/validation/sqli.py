@@ -426,6 +426,84 @@ class SQLiValidator(BaseValidator):
                         return finding
 
         # -------------------------------------------------------------------
+        # 1c. Empty-base LIKE differential. Search endpoints embed the
+        #     term in LIKE '%q%' (often twice, parenthesized); when the
+        #     recorded original matches nothing, orig-based boolean
+        #     pairs cannot diverge (empty vs empty). An empty base
+        #     matches everything, so TRUE keeps the full record set
+        #     while FALSE empties it. A parameterized LIKE treats the
+        #     payload as a literal and returns nothing for TRUE, so
+        #     this cannot verify on a safe endpoint. Runs before the
+        #     generic families: ~4 requests instead of ~18.
+        # -------------------------------------------------------------------
+        def _record_count(body: str):
+            try:
+                data = json.loads(body or "")
+            except (ValueError, TypeError):
+                return None
+            if isinstance(data, list):
+                return len(data)
+            if isinstance(data, dict):
+                for key in ("data", "items", "results", "records"):
+                    if isinstance(data.get(key), list):
+                        return len(data[key])
+            return None
+
+        _search_like = (
+            param.lower() in ("q", "query", "search", "keyword",
+                              "keywords", "term", "name", "filter")
+            or "search" in (parsed.path or "").lower())
+        if _search_like and not is_post:
+            for tp, fp in (("%' AND '%'='", "%' AND '%'='x"),
+                           ("')) AND 1=1--", "')) AND 1=2--"),
+                           ("') AND 1=1--", "') AND 1=2--")):
+                t_url, t_resp = _send_probe(tp)
+                if t_resp.error or t_resp.status != 200:
+                    continue
+                t_count = _record_count(t_resp.body)
+                if not t_count:
+                    continue
+                f_url, f_resp = _send_probe(fp)
+                if f_resp.error or f_resp.status != 200:
+                    continue
+                f_count = _record_count(f_resp.body)
+                if f_count is None or f_count >= t_count:
+                    continue
+                # Negative control: a nonsense literal must not also
+                # return the full set (ambient/wildcard behaviour).
+                _c_url, c_resp = _send_probe("wrcontrolzz9nomatch")
+                c_count = _record_count(c_resp.body)
+                if c_count:
+                    continue
+                self.package_proof(
+                    finding=finding,
+                    request_info={
+                        "method": req_method,
+                        "url_true": t_url,
+                        "url_false": f_url,
+                        "parameter": param,
+                        "payload_true": tp,
+                        "payload_false": fp,
+                        "verification_type": "like_empty_base_differential",
+                    },
+                    response_info={
+                        "status_true": t_resp.status,
+                        "status_false": f_resp.status,
+                        "records_true": t_count,
+                        "records_false": f_count,
+                        "records_control": c_count,
+                        "hash_true": t_resp.body_hash,
+                        "hash_false": f_resp.body_hash,
+                    },
+                    observed_delta=(
+                        f"LIKE empty-base differential confirmed: TRUE "
+                        f"probe {tp!r} returned {t_count} records, FALSE "
+                        f"control {fp!r} returned {f_count}, nonsense "
+                        f"literal returned {c_count}."),
+                )
+                return finding
+
+        # -------------------------------------------------------------------
         # 2. Boolean & Arithmetic Differential Probe (TRUE vs FALSE condition)
         # -------------------------------------------------------------------
         bool_pairs: List[Tuple[str, str]] = [

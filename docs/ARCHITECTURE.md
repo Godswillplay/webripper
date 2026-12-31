@@ -5,7 +5,7 @@
 WebRipper Recon 5.0 is engineered as a **pure-CLI, agent-native security reconnaissance engine**. It rejects heavyweight desktop GUI frameworks in favor of a modular, headless pipeline optimized for:
 1. **Programmatic Orchestration**: Seamless integration with autonomous AI coding agents (Claude Code, Cursor, Antigravity) via JSON-RPC 2.0 Model Context Protocol (MCP) and NDJSON streaming.
 2. **Stealth & Anti-Fingerprinting**: Intelligent browser automation that mimics human navigation patterns, bypasses automated detection, and dynamically throttles requests.
-3. **Comprehensive Vulnerability Coverage**: A 35-module scanner audit matrix evaluating application logic, infrastructure perimeter, cryptographic standards, and real-world exploit scenarios.
+3. **Comprehensive Vulnerability Coverage**: A 36-module scanner audit matrix evaluating application logic, infrastructure perimeter, cryptographic standards, and real-world exploit scenarios.
 4. **Offline Intelligence**: Instant full-text search across 30,380 bug bounty records and exploit recipes without external network dependencies.
 5. **Correlation-First Reporting**: Connecting isolated, lower-severity signals into high-impact multi-stage attack chains with CVSS 3.1 scoring.
 
@@ -28,7 +28,7 @@ flowchart TD
         Recorder --> DiskMirror[Local Assets Mirroring]
     end
 
-    subgraph STAGE_3 [Stage 3: 35-Module Scanner Audit Pipeline]
+    subgraph STAGE_3 [Stage 3: 36-Module Scanner Audit Pipeline]
         DiskMirror --> Dispatcher[Concurrent Scanner Dispatcher]
         Dispatcher --> StaticScanners[AppSec: Secrets, Endpoints, DOM XSS, Forms, Cookies, CVEs, Emails]
         Dispatcher --> PerimeterScanners[Infra: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
@@ -64,7 +64,7 @@ flowchart TD
 - **Network Traffic Recorder**: Intercepts in-flight XHR, Fetch, and WebSocket events, capturing headers, payloads, and dynamic response bodies.
 - **Adaptive AutoThrottle**: Regulates pacing using moving average response latencies and backoff triggers upon encountering HTTP 429 status codes.
 
-### 3.2 35-Module Scanner Security Audit Pipeline (`app/scanners/`)
+### 3.2 36-Module Scanner Security Audit Pipeline (`app/scanners/`)
 All scanners inherit from `BaseScanner` (`app/scanners/base.py`) providing standard timing, progress callback dispatching, and normalized finding formats:
 1. `scenarios.py` (scenarios scanner): Queries `app/intelligence/` for technology-targeted recipes and fires 15–20 non-destructive verification canary probes.
 2. `tech.py`: Detects servers, web frameworks, CDNs, and passive Favicon MD5 hash fingerprints.

@@ -117,8 +117,17 @@ class ValidationEngine:
         validated_cache: Dict[tuple, tuple] = {}
         validation_cache_hits = 0
 
-        for sr in recon.scan_results:
-            for finding in sr.findings:
+        # Budget-aware ordering: validate high-severity candidates
+        # first so a request/time cap is spent on proof that matters,
+        # not on hundreds of duplicate low findings in scan order.
+        _sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3,
+                     "INFO": 4}
+        _ordered = [f for sr in recon.scan_results
+                    for f in sr.findings]
+        _ordered.sort(key=lambda f: _sev_rank.get(
+            str(getattr(f.severity, "value", f.severity)).upper(), 5))
+        for finding in _ordered:
+            if True:
                 meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
                 if meta.get("downranked") is True:
                     continue
@@ -127,9 +136,17 @@ class ValidationEngine:
 
                 if matching_validator:
                     candidates_evaluated += 1
+                    # CORS verdict is an origin policy: identical
+                    # observed ACAO findings across hundreds of asset
+                    # URLs validate once per origin, not per URL.
+                    _cache_url = finding.url
+                    if matching_validator.name == "cors":
+                        from urllib.parse import urlparse as _up
+                        _p = _up(finding.url or "")
+                        _cache_url = f"{_p.scheme}://{_p.netloc}"
                     cache_key = (
                         matching_validator.name, finding.title,
-                        finding.url, str(finding.evidence or "")[:500],
+                        _cache_url, str(finding.evidence or "")[:500],
                         str(meta.get("parameter") or ""),
                         str(meta.get("payload") or ""),
                         str(meta.get("method") or ""))

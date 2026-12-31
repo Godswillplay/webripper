@@ -110,6 +110,7 @@ def iter_discovered(recon: Any, target_url: str = "") -> List[Dict[str, Any]]:
                 "allowed_methods": [m.upper() for m in _clean_str_list(meta.get("allowed_methods"))],
                 "content_type": str(meta.get("content_type", "") or "").lower(),
                 "status_code": meta.get("status_code"),
+                "client_route": bool(meta.get("client_route")),
                 "category": category,
             })
     return out
@@ -129,3 +130,129 @@ def input_params(entry: Dict[str, Any]) -> List[str]:
         if name not in names:
             names.append(name)
     return names
+
+
+# ---------------------------------------------------------------------------
+# Candidate value scoring / shape dedup (request economy)
+#
+# Cold SPA discovery floods candidate lists with client routes and
+# trailing-slash duplicates; capped active scanners that take candidates
+# first-come-first-served then never reach the API collections/search
+# endpoints where unauthenticated proof actually lives (measured:
+# api_security exposure cap spent on SPA routes, vulns cap spent before
+# the search endpoint). Score generically by surface shape so caps are
+# spent on high-value endpoints first, and collapse shape duplicates.
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_SEGMENTS = frozenset({
+    "users", "user", "accounts", "account", "customers", "customer",
+    "members", "orders", "order", "payments", "payment", "cards",
+    "addresses", "address", "admin", "administration", "config",
+    "configuration", "settings", "metrics", "ftp", "files", "file",
+    "uploads", "upload", "backup", "backups", "wallet", "balance",
+    "feedback", "feedbacks", "complaints", "security", "auth",
+    "login", "register", "password", "token", "session", "profile",
+    "basket", "baskets", "cart", "checkout", "coupon", "coupons",
+    "quantity", "quantitys", "recycle", "recycles", "deliverys",
+    "deliveries", "products", "product", "search", "graphql",
+    "internal", "private", "debug", "actuator", "swagger", "openapi",
+})
+
+_SEARCH_PARAMS = frozenset({
+    "q", "query", "search", "keyword", "keywords", "term", "name",
+    "filter", "sort", "id", "user_id", "userid", "email", "username",
+})
+
+_STATIC_SUFFIXES = (
+    ".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif",
+    ".svg", ".ico", ".woff", ".woff2", ".ttf", ".eot", ".webp",
+)
+
+
+def normalized_shape(url: str) -> str:
+    """Origin+path shape: trailing slash and query values collapsed."""
+    parsed = urlparse(url or "")
+    path = (parsed.path or "/").rstrip("/") or "/"
+    # Placeholder / id-like segments collapse to one shape.
+    segs = []
+    for seg in path.split("/"):
+        if seg.startswith(("{", ":")) or seg.isdigit():
+            segs.append("{id}")
+        else:
+            segs.append(seg.lower())
+    shape = "/".join(segs)
+    if parsed.query:
+        names = sorted({kv.split("=", 1)[0] for kv in
+                        parsed.query.split("&") if kv})
+        shape += "?" + "&".join(names)
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{shape}"
+
+
+def endpoint_value_score(url: str, meta: Dict[str, Any] = None) -> float:
+    """Generic proof-value score for a discovered endpoint.
+
+    Higher = spend capped requests here first. Pure surface heuristics:
+    API prefixes, sensitive collection names, search-like params,
+    known-200/JSON responses; SPA client routes and static assets sink.
+    """
+    meta = meta or {}
+    parsed = urlparse(url or "")
+    path = (parsed.path or "/").lower()
+    segments = [s for s in path.split("/") if s]
+    score = 0.0
+    if any(seg in ("api", "rest", "graphql", "v1", "v2", "v3")
+           for seg in segments[:2]):
+        score += 40
+    score += 12 * sum(1 for seg in segments
+                      if seg.strip("{}:") in _SENSITIVE_SEGMENTS)
+    if "search" in segments:
+        score += 25
+    params = [str(p).lower() for p in (meta.get("params") or [])]
+    if parsed.query:
+        params += [kv.split("=", 1)[0].lower()
+                   for kv in parsed.query.split("&") if kv]
+    if any(p in _SEARCH_PARAMS for p in params):
+        score += 20
+    sources = meta.get("param_sources") or {}
+    if sources and any(str(v) not in ("inferred", "json_response")
+                       for v in sources.values()):
+        score += 10  # observed input, not a guess
+    if meta.get("inferred_params") and not sources:
+        score -= 8
+    json_keys = {str(k).lower() for k in (meta.get("json_keys") or [])}
+    if json_keys & {"password", "email", "role", "token", "secret",
+                    "userid", "price"}:
+        score += 15
+    status = meta.get("status_code")
+    if status == 200:
+        score += 10
+    elif status in (401, 403):
+        score -= 15  # unauthenticated proof unlikely; still testable
+    if meta.get("client_route") or str(
+            meta.get("method", "")).upper() == "ROUTE":
+        score -= 45
+    if path.endswith(_STATIC_SUFFIXES):
+        score -= 60
+    if "{" in path or ":" in path:
+        score -= 10  # templated: needs a real id first
+    if len(segments) <= 1 and not params:
+        score -= 5
+    return score
+
+
+def prioritize_urls(urls: List[str],
+                    meta_by_url: Dict[str, Dict[str, Any]] = None
+                    ) -> List[str]:
+    """Dedup by normalized shape (best-scored wins), sort by value."""
+    meta_by_url = meta_by_url or {}
+    best: Dict[str, Any] = {}
+    for idx, url in enumerate(urls):
+        if not url:
+            continue
+        shape = normalized_shape(url)
+        score = endpoint_value_score(url, meta_by_url.get(url))
+        cur = best.get(shape)
+        if cur is None or score > cur[0]:
+            best[shape] = (score, idx, url)
+    ranked = sorted(best.values(), key=lambda t: (-t[0], t[1]))
+    return [url for _score, _idx, url in ranked]

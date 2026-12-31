@@ -323,6 +323,17 @@ class ExposedFilesValidator(BaseValidator):
                 return True, "Admin / Management Endpoint", "Administrative interface signatures confirmed"
             return False, "Admin Endpoint", "Generic page missing administrative UI signatures"
 
+        # 6.4 Prometheus metrics exposition: HELP/TYPE + samples is
+        # authentic telemetry (process/runtime internals), wherever
+        # it is mounted. A lone word "metrics" is not enough.
+        if ("# HELP " in body and "# TYPE " in body
+                and re.search(r"^[a-zA-Z_:][a-zA-Z0-9_:]*"
+                              r"(\{[^}]*\})?\s+[0-9.eE+-]+\s*$",
+                              body, re.MULTILINE)):
+            m = re.search(r"# (?:HELP|TYPE) [^\n]+", body)
+            return True, "Prometheus Metrics Exposition", \
+                m.group(0) if m else "# HELP"
+
         # 6.5 Directory Listing (Autoindex)
         from ..scanners.paths import detect_directory_listing
         dir_snippet = detect_directory_listing(body)

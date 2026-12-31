@@ -58,6 +58,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     "templates": "active_vulns",
     "graphql": "active_vulns",
     "api_security": "active_vulns",
+    "cold_proof": "active_vulns",
     "llmapp": "active_vulns",
     "mcptarget": "active_vulns",
     # Authorization differential testing

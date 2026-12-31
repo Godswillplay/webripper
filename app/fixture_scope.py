@@ -43,3 +43,26 @@ def is_fixture_path(path: str) -> bool:
 
 def is_fixture_dir_name(name: str) -> bool:
     return str(name or "").lower() in FIXTURE_DIR_NAMES
+
+
+_TEST_FILENAME_SUFFIXES = (
+    "_test.go", "_test.py", "_spec.rb", "_test.rb",
+    ".test.js", ".test.jsx", ".test.ts", ".test.tsx",
+    ".test.mjs", ".test.cjs", ".spec.js", ".spec.ts",
+)
+
+
+def is_test_filename(name: str) -> bool:
+    """True for conventional test *file* names outside test dirs.
+
+    Dogfood (Wave 15, gin module zip): Go tests live beside the
+    code as ``*_test.go`` (never compiled into the artifact), so
+    directory-only fixture scope let 3 test-only
+    InsecureSkipVerify uses headline as MEDIUM TLS findings.
+    """
+    base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base == "conftest.py":
+        return True
+    if base.startswith("test_") and base.endswith(".py"):
+        return True
+    return base.endswith(_TEST_FILENAME_SUFFIXES)

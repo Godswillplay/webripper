@@ -1158,7 +1158,7 @@ SEED_CHECKS = (
     # depth): normalized from each module's CHECK_DEFS, deduped vs the
     # 1070 pre-Wave3 rows (27 web3 ids already catalogued, kept as-is).
     # cwe/remediation blank where the source CHECK_DEFS carry none.
-    # sast_whitebox: 17 checks
+    # sast_whitebox: 18 checks
     ('sast.sql_injection_taint', 'sast_whitebox', 'SQL injection: request data reaches a SQL statement', 'HIGH', 'CWE-89', 'Use bound parameters / prepared statements for every value; never compose SQL text from request data, and allowlist identifiers (table/column/order) that cannot be bound.'),
     ('sast.nosql_injection_taint', 'sast_whitebox', 'NoSQL injection: request data reaches a document query', 'HIGH', 'CWE-943', 'Cast query values to the expected scalar type, strip $-operator keys from request objects, and build filters from allowlisted fields instead of passing request bodies through.'),
     ('sast.ldap_injection_taint', 'sast_whitebox', 'LDAP injection: request data reaches an LDAP filter', 'HIGH', 'CWE-90', "Escape filter metacharacters with the directory library's LDAP escaper and prefer parameterized search APIs."),
@@ -1176,6 +1176,7 @@ SEED_CHECKS = (
     ('sast.open_redirect_taint', 'sast_whitebox', 'Open redirect: request data controls the redirect target', 'MEDIUM', 'CWE-601', 'Redirect only to allowlisted hosts or verified relative paths (is_safe_url / url_has_allowed_host_and_scheme).'),
     ('sast.header_injection_taint', 'sast_whitebox', 'Header injection: request data reaches a response header', 'MEDIUM', 'CWE-113', 'Allowlist header values and strip CR/LF; never reflect request data into headers unvalidated.'),
     ('sast.hardcoded_secret_handoff', 'sast_whitebox', 'Hardcoded secret in source (hand-off to secrets lane)', 'INFO', 'CWE-798', 'Move the value to a secret manager / environment, rotate it, and purge it from history; the secrets lane owns confirmation.'),
+    ('sast.unsupported_language', 'sast_whitebox', 'Source language not covered by SAST lane (no-input result)', 'INFO', 'CWE-1059', 'Run a language-specific SAST tool for this source; a zero finding count here means not analysed, not clean.'),
     # mobile: 53 checks
     ('mobile.dex.inventory', 'mobile', 'DEX class/method/field reference inventory', 'INFO', '', 'Review the DEX inventory for unexpected code and SDKs.'),
     ('mobile.dex.listing_inventory', 'mobile', 'DEX listing (smali) inventory', 'INFO', '', 'Review the listing inventory for unexpected code and SDKs.'),

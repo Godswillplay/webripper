@@ -250,19 +250,53 @@ _SINGLETON_CHECKS = {
 }
 
 
+# Same action@ref repeated across workflows is one issue, not one
+# per occurrence (Wave 15 dogfood: gin had 13 unpinned-tag findings
+# for 8 distinct actions, actions/checkout@v4 alone four times).
+_AGGREGATE_CHECKS = {
+    "cicd_pipeline.unpinned_action_tag",
+    "cicd_pipeline.unpinned_action_branch",
+    "cicd_pipeline.untrusted_action_owner",
+}
+
+
 def _dedupe(findings: List[Finding]) -> List[Finding]:
     seen = set()
+    aggregated: Dict[Tuple[Any, str], Finding] = {}
     out: List[Finding] = []
     for f in findings:
-        if f.metadata.get("check_id") in _SINGLETON_CHECKS:
-            key = (f.metadata.get("check_id"), f.file_path)
+        check_id = f.metadata.get("check_id")
+        if check_id in _AGGREGATE_CHECKS:
+            key = (check_id, f.title)
+            kept = aggregated.get(key)
+            if kept is not None:
+                kept.metadata["occurrences"] = int(
+                    kept.metadata.get("occurrences", 1)) + 1
+                files = kept.metadata.setdefault(
+                    "occurrence_files", [kept.file_path])
+                if f.file_path not in files:
+                    files.append(f.file_path)
+                continue
+            f.metadata.setdefault("occurrences", 1)
+            aggregated[key] = f
+            out.append(f)
+            continue
+        if check_id in _SINGLETON_CHECKS:
+            key = (check_id, f.file_path)
         else:
-            key = (f.metadata.get("check_id"), f.file_path, f.evidence,
+            key = (check_id, f.file_path, f.evidence,
                    f.line_number)
         if key in seen:
             continue
         seen.add(key)
         out.append(f)
+    for f in aggregated.values():
+        occurrences = int(f.metadata.get("occurrences", 1))
+        if occurrences > 1:
+            f.description += (
+                f" ({occurrences} occurrences across "
+                f"{len(f.metadata.get('occurrence_files', []))} "
+                "file(s); aggregated as one issue.)")
     return out[:MAX_FINDINGS]
 
 
@@ -445,11 +479,26 @@ def _analyze_document(lines: List[Line], source: str,
                 "before trusting it with the workflow token/secrets.",
                 evidence=raw, confidence="POSSIBLE", line_no=no)
             chunk = _step_chunk(lines, i)
-            if re.search(r"secrets\.", chunk):
-                add(Severity.HIGH, "github", "secrets_to_untrusted_action",
+            secret_names = set(re.findall(
+                r"secrets\.([A-Za-z0-9_]+)", chunk))
+            if secret_names:
+                # Dogfood (Wave 15, gin goreleaser): the auto-scoped
+                # GITHUB_TOKEN alone is the intended credential for
+                # a release action, not a user secret handed over;
+                # HIGH is reserved for real secrets. Still MEDIUM:
+                # unreviewed code runs with that token.
+                token_only = secret_names == {"GITHUB_TOKEN"}
+                add(Severity.MEDIUM if token_only else Severity.HIGH,
+                    "github", "secrets_to_untrusted_action",
                     "Secrets passed to unreviewed-owner action",
-                    "A secret is handed to an action from an owner "
-                    "outside the known set; that code can exfiltrate it.",
+                    ("Only the auto-scoped GITHUB_TOKEN is handed "
+                     "to an action from an owner outside the known "
+                     "set; that code runs with the workflow token, "
+                     "so review and SHA-pin it."
+                     if token_only else
+                     "A secret is handed to an action from an owner "
+                     "outside the known set; that code can "
+                     "exfiltrate it."),
                     evidence=raw, confidence="POSSIBLE", line_no=no)
 
     # --- permissions --------------------------------------------------------
@@ -926,13 +975,23 @@ def _yaml_errors(raw_text: str, source: str) -> List[str]:
 
 
 
+_RELEASE_ARTIFACT_MARKERS = (
+    "PKG-INFO", "package.json", "Cargo.toml", "go.mod",
+    "composer.json", "pom.xml",
+)
+
+
 def _looks_like_release_artifact(paths: Sequence[str]) -> bool:
-    """sdist / npm tarball inputs never ship .github/workflows.
+    """Release artifacts never ship .github/workflows.
 
     Dogfood: Django/Scrapy sdists (PKG-INFO at root) and the axios
-    npm tarball (package.json, no .git) all drew MEDIUM
-    no-pipeline, implying no CI gate -- the artifact simply does
-    not contain the repo's pipeline definitions.
+    npm tarball (package.json, no .git) drew MEDIUM no-pipeline,
+    implying no CI gate -- the artifact simply does not contain
+    the repo's pipeline definitions. Wave 15: same for a tokio
+    crate (Cargo.toml) and an activerecord gem (data.tar.gz has
+    no manifest at all: lib/ + MIT-LICENSE + README.rdoc, no .git).
+    A source snapshot without .git cannot prove the project lacks
+    CI, so that shape is INFO no-input, never MEDIUM.
     """
     for raw in list(paths or [])[:3]:
         path = str(raw)
@@ -940,8 +999,21 @@ def _looks_like_release_artifact(paths: Sequence[str]) -> bool:
             continue
         if os.path.isdir(os.path.join(path, ".git")):
             continue
-        if os.path.isfile(os.path.join(path, "PKG-INFO")) or \
-                os.path.isfile(os.path.join(path, "package.json")):
+        try:
+            names = os.listdir(path)
+        except OSError:
+            continue
+        if any(name in _RELEASE_ARTIFACT_MARKERS
+               or name.endswith(".gemspec") for name in names):
+            return True
+        has_license = any(
+            name.upper().startswith(("LICENSE", "LICENCE"))
+            or name.upper().endswith("-LICENSE") for name in names)
+        has_readme = any(name.upper().startswith("README")
+                         for name in names)
+        has_lib = os.path.isdir(os.path.join(path, "lib")) or \
+            os.path.isdir(os.path.join(path, "src"))
+        if has_license and has_readme and has_lib:
             return True
     return False
 
@@ -961,7 +1033,7 @@ def _no_pipeline_finding(source: str,
             "No CI/CD pipeline definition in provided release "
             "artifact",
             "The provided input looks like a release artifact "
-            "(sdist/npm tarball: PKG-INFO or package.json, no .git), "
+            "(package manifest or lib/+LICENSE+README shape, no .git), "
             "which does not ship the repository's pipeline "
             "definitions, so nothing was audited. This is a no-input "
             "result, not evidence the project lacks CI; provide the "

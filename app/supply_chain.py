@@ -87,6 +87,8 @@ _KNOWN_FILES = {
     "gemfile.lock",
     "go.sum",
     "cargo.lock",
+    "cargo.toml",
+    "gemspec",
     "pom.xml",
     "pyproject.toml",
     "setup.py",
@@ -154,6 +156,8 @@ def _canonical_filename(path_or_name: str) -> str:
         candidate = f"{m.group(1)}{m.group(2)}".lower()
         if candidate in _KNOWN_FILES:
             return candidate
+    if base.endswith(".gemspec"):
+        return "gemspec"
     if base.endswith("requirements.txt") or (
             base.startswith("requirements") and base.endswith(".txt")):
         # requirements.txt, dev-requirements.txt, requirements-dev.txt
@@ -2440,8 +2444,31 @@ def _parse_gemfile_lock(
     return deps, registries
 
 
+def _parse_go_mod_requires(text: str) -> Set[Tuple[str, str]]:
+    """(module, version) pairs in go.mod require directives."""
+    required: Set[Tuple[str, str]] = set()
+    in_block = False
+    for raw in text.splitlines():
+        line = raw.split("//")[0].strip()
+        if line == "require (":
+            in_block = True
+            continue
+        if in_block and line == ")":
+            in_block = False
+            continue
+        if line.startswith("require "):
+            line = line[len("require "):].strip()
+        elif not in_block:
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            required.add((parts[0], parts[1]))
+    return required
+
+
 def _parse_go_sum(
-    rel_path: str, text: str, issues: List[SupplyChainIssue]
+    rel_path: str, text: str, issues: List[SupplyChainIssue],
+    required: Optional[Set[Tuple[str, str]]] = None,
 ) -> List[Dependency]:
     deps: List[Dependency] = []
     seen_zip: Dict[Tuple[str, str], int] = {}
@@ -2490,6 +2517,14 @@ def _parse_go_sum(
                 integrity=digest, hashes=hashes, line_number=ln,
             ))
     for (mod, ver), ln in sorted(seen_zip.items()):
+        # Dogfood (Wave 15, gin): graph pruning (go >= 1.17) leaves
+        # archive hashes for transitive test deps that are not in
+        # go.mod requires and legitimately have no /go.mod companion
+        # hash. Only a required module missing its companion is a
+        # finding; without a sibling go.mod we cannot tell, so the
+        # check keeps firing.
+        if required is not None and (mod, ver) not in required:
+            continue
         if (mod, ver) not in seen_mod:
             issues.append(SupplyChainIssue(
                 kind="gosum-missing-gomod-hash",
@@ -2580,6 +2615,196 @@ def _parse_cargo_lock(
             name=name, version=ver, ecosystem="cargo", source_file=rel_path,
             resolved_url=source, integrity=checksum, hashes=hashes,
         ))
+    return deps
+
+
+
+def _spec_base_version(spec: str) -> str:
+    m = re.search(r"\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.\-]+)?", spec or "")
+    return m.group(0) if m else ""
+
+
+def _range_unpinned_issue(rel_path: str, ecosystem: str,
+                          specs: List[str], severity: Severity,
+                          title: str, description: str
+                          ) -> SupplyChainIssue:
+    return SupplyChainIssue(
+        kind="manifest-range-unpinned", title=title,
+        description=description, severity=severity,
+        confidence="LIKELY", cwe="CWE-1104",
+        owasp="A08:2021 Software and Data Integrity Failures",
+        file_path=rel_path, ecosystem=ecosystem,
+        evidence=f"{len(specs)} range specs",
+        remediation="Pin exact versions or bounded ranges and "
+                    "commit a lockfile with integrity hashes; "
+                    "never use * or unbounded >= specs.",
+        metadata={"packages": specs,
+                  "aggregated_count": len(specs)})
+
+
+def _parse_cargo_toml(
+    rel_path: str, text: str, issues: List[SupplyChainIssue],
+    has_lock: bool = False,
+) -> List[Dependency]:
+    """Cargo.toml manifest deps (Wave 15 dogfood FN: tokio crate
+    scanned 0 files -- only Cargo.lock was known, and published
+    crates never ship one). Bounded caret/tilde ranges in a
+    library crate are intended resolution, mirroring the npm
+    discipline; wildcard/unbounded specs are MEDIUM anywhere, and
+    a binary crate's bounded ranges without Cargo.lock are LOW.
+    """
+    deps: List[Dependency] = []
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return deps
+    if not isinstance(data, dict):
+        return deps
+    sections: List[Tuple[Dict[str, Any], bool]] = []
+    for key, is_dev in (("dependencies", False),
+                        ("dev-dependencies", True),
+                        ("build-dependencies", True)):
+        block = data.get(key)
+        if isinstance(block, dict):
+            sections.append((block, is_dev))
+    workspace = data.get("workspace")
+    if isinstance(workspace, dict) and isinstance(
+            workspace.get("dependencies"), dict):
+        sections.append((workspace["dependencies"], False))
+    target = data.get("target")
+    if isinstance(target, dict):
+        for cfg in target.values():
+            if isinstance(cfg, dict):
+                for key, is_dev in (("dependencies", False),
+                                    ("dev-dependencies", True),
+                                    ("build-dependencies", True)):
+                    if isinstance(cfg.get(key), dict):
+                        sections.append((cfg[key], is_dev))
+    wide: List[str] = []
+    bounded: List[str] = []
+    seen: Set[str] = set()
+    for block, is_dev in sections:
+        for name, spec in sorted(block.items()):
+            if not isinstance(name, str) or name in seen:
+                continue
+            seen.add(name)
+            version_spec = ""
+            optional = False
+            if isinstance(spec, str):
+                version_spec = spec.strip()
+            elif isinstance(spec, dict):
+                version_spec = str(spec.get("version") or "").strip()
+                optional = spec.get("optional") is True
+                git = str(spec.get("git") or "")
+                if git:
+                    if not spec.get("rev"):
+                        issues.append(SupplyChainIssue(
+                            kind="manifest-unpinned-git-dependency",
+                            title="Unpinned git dependency in "
+                                  f"manifest: {name}",
+                            description=f"'{name}' is declared in "
+                            f"{rel_path} as a git dependency "
+                            "without a pinned rev, so builds can "
+                            "silently pick up new code.",
+                            severity=Severity.MEDIUM,
+                            confidence="LIKELY", cwe="CWE-1104",
+                            owasp="A08:2021 Software and Data "
+                                  "Integrity Failures",
+                            file_path=rel_path, package=name,
+                            version=git, ecosystem="cargo",
+                            evidence=f"{name}: git",
+                            remediation="Pin the git dependency "
+                                        "to a full rev SHA."))
+                    deps.append(Dependency(
+                        name=name, version=_spec_base_version(
+                            version_spec), ecosystem="cargo",
+                        source_file=rel_path, direct=True,
+                        dev=is_dev, optional=optional,
+                        pinned=bool(spec.get("rev"))))
+                    continue
+                if spec.get("path") and not version_spec:
+                    continue  # workspace-local path dep
+            if not version_spec:
+                continue
+            exact = bool(re.fullmatch(
+                r"=\s*\d+(?:\.\d+){1,2}(?:-[0-9A-Za-z.\-]+)?",
+                version_spec))
+            if version_spec in ("*", "") or (
+                    version_spec.startswith(">=")
+                    and "<" not in version_spec):
+                wide.append(f"{name}@{version_spec}")
+            elif not exact:
+                bounded.append(f"{name}@{version_spec}")
+            deps.append(Dependency(
+                name=name,
+                version=_spec_base_version(version_spec),
+                ecosystem="cargo", source_file=rel_path,
+                direct=True, dev=is_dev, optional=optional,
+                pinned=exact))
+    if wide:
+        issues.append(_range_unpinned_issue(
+            rel_path, "cargo", wide, Severity.MEDIUM,
+            f"{len(wide)} cargo dependencies with unbounded/wide "
+            f"version ranges in {rel_path}",
+            "These specs float to whatever is newest ("
+            + ", ".join(wide[:12])
+            + "), so a build or lockfile update can silently pull "
+              "unreviewed, potentially compromised code."))
+    is_binary = bool(data.get("bin"))
+    if bounded and is_binary and not has_lock:
+        issues.append(_range_unpinned_issue(
+            rel_path, "cargo", bounded, Severity.LOW,
+            f"{len(bounded)} cargo dependencies range-pinned "
+            f"without a lockfile in {rel_path}",
+            "This binary crate declares caret/tilde ranges ("
+            + ", ".join(bounded[:12])
+            + ") and no Cargo.lock was provided, so builds "
+              "resolve to whatever is newest inside each range."))
+    return deps
+
+
+_GEMSPEC_DEP_RE = re.compile(
+    r"add_(runtime_|development_)?dependency\s+"
+    r"[\"']([A-Za-z0-9._\-]+)[\"']"
+    r"((?:\s*,\s*[\"'][^\"']*[\"'])*)")
+
+
+def _parse_gemspec(
+    rel_path: str, text: str, issues: List[SupplyChainIssue]
+) -> List[Dependency]:
+    """*.gemspec manifest deps (Wave 15 dogfood: the gem ecosystem
+    was only visible via Gemfile.lock, which a published gem does
+    not ship). Constraint ranges are normal Ruby practice; only a
+    dependency with no version constraint at all is flagged,
+    aggregated LOW.
+    """
+    deps: List[Dependency] = []
+    unconstrained: List[str] = []
+    seen: Set[str] = set()
+    for m in _GEMSPEC_DEP_RE.finditer(text):
+        name = m.group(2)
+        if name in seen:
+            continue
+        seen.add(name)
+        constraints = re.findall(r"[\"']([^\"']*)[\"']",
+                                 m.group(3) or "")
+        spec = ", ".join(constraints)
+        if not constraints:
+            unconstrained.append(name)
+        deps.append(Dependency(
+            name=name, version=_spec_base_version(spec),
+            ecosystem="gem", source_file=rel_path, direct=True,
+            dev=m.group(1) == "development_",
+            pinned=bool(re.fullmatch(
+                r"=\s*\d+(?:\.\d+)+", spec.strip()))))
+    if unconstrained:
+        issues.append(_range_unpinned_issue(
+            rel_path, "gem", unconstrained, Severity.LOW,
+            f"{len(unconstrained)} gem dependencies without a "
+            f"version constraint in {rel_path}",
+            "These dependencies declare no version constraint ("
+            + ", ".join(unconstrained[:12])
+            + "), so installs resolve to whatever is newest."))
     return deps
 
 
@@ -3628,6 +3853,20 @@ def analyse_supply_chain_files(
     project_version = "0.0.0"
     registries: Set[str] = set()
 
+    def _dir_of(path: str) -> str:
+        norm = path.replace("\\", "/")
+        return norm.rsplit("/", 1)[0] if "/" in norm else ""
+
+    gomod_requires: Dict[str, Set[Tuple[str, str]]] = {}
+    cargo_lock_dirs: Set[str] = set()
+    for _rp, _content in files.items():
+        _base = _rp.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if _base == "go.mod":
+            gomod_requires[_dir_of(_rp)] = \
+                _parse_go_mod_requires(_content)
+        elif _base == "cargo.lock":
+            cargo_lock_dirs.add(_dir_of(_rp))
+
     for rel_path, content in sorted(files.items()):
         if len(content) > _MAX_FILE_BYTES:
             content = content[:_MAX_FILE_BYTES]
@@ -3701,9 +3940,18 @@ def analyse_supply_chain_files(
             result.dependencies.extend(g_deps)
             registries.update(g_regs)
         elif canon == "go.sum":
-            result.dependencies.extend(_parse_go_sum(rel_path, content, result.issues))
+            result.dependencies.extend(_parse_go_sum(
+                rel_path, content, result.issues,
+                required=gomod_requires.get(_dir_of(rel_path))))
         elif canon == "cargo.lock":
             result.dependencies.extend(_parse_cargo_lock(rel_path, content, result.issues))
+        elif canon == "cargo.toml":
+            result.dependencies.extend(_parse_cargo_toml(
+                rel_path, content, result.issues,
+                has_lock=_dir_of(rel_path) in cargo_lock_dirs))
+        elif canon == "gemspec":
+            result.dependencies.extend(_parse_gemspec(
+                rel_path, content, result.issues))
         elif canon == "pom.xml":
             result.dependencies.extend(_parse_pom_xml(rel_path, content))
         elif canon == "pyproject.toml":

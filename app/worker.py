@@ -2437,6 +2437,8 @@ class RipperWorker(threading.Thread):
                 "ipa": "mobile",
                 "client": "client_discovery",
                 "client-discovery": "client_discovery",
+                "spa-catalog": "spa_catalog",
+                "catalog": "spa_catalog",
                 "supply-chain": "supply_chain",
                 "ir": "forensics",
                 "osint-defense": "osint_defense",

@@ -231,7 +231,7 @@ _VALID_SCANNERS = frozenset({
     "access", "api_security", "auth_flow", "auth_session", "bola", "business_logic", "client_discovery", "cookies", "counterfactual",
     "cors", "cves", "dns", "emails", "endpoints", "forms", "github_dork",
     "graphql", "headers", "javascript", "jwt", "llmapp", "mcptarget",
-    "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets",
+    "oauth", "paths", "portscan", "scenarios", "screenshots", "secrets", "spa_catalog",
     "stored_xss", "subdomains", "supply_chain", "tech", "templates", "tls", "vulns", "waf",
     "whitebox", "mobile", "container_k8s", "forensics", "iot_ot", "wireless",
     "osint_defense",
@@ -240,7 +240,7 @@ _VALID_SCANNERS = frozenset({
     "zap", "external_tools", "crawler", "validator", "chains",
     # aliases resolved by the worker
     "llm", "mcp", "mcp-target", "ports", "business", "oidc", "logic", "api",
-    "white-box", "source", "client", "client-discovery", "auth-session",
+    "white-box", "source", "client", "client-discovery", "auth-session", "spa-catalog", "catalog",
     "apk", "ipa",
     "supply-chain", "sbom", "deps",
     "container-k8s", "k8s", "kubernetes", "container",

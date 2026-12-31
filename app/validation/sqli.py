@@ -6,7 +6,9 @@ Methodology:
   2. Executes differential probes:
      a) Error signature delta: syntax breaker probe reveals authentic DB error absent in baseline.
      b) Boolean condition delta: TRUE condition matches baseline while FALSE condition differs.
-     c) Timing delta: time-delay probe incurs a measurable server-side delay (> 1.8s differential).
+     c) Timing delta: time-delay probe incurs a measurable server-side delay (> 1.8s differential),
+        confirmed by the statistical differential core (app.diff_stats) over interleaved
+        baseline/probe rounds; unstable controls abstain instead of verifying.
   3. Elevates finding confidence to "VERIFIED" only when a machine-checkable differential delta is confirmed.
 """
 
@@ -670,17 +672,56 @@ class SQLiValidator(BaseValidator):
         # -------------------------------------------------------------------
         # 4. Timing Differential Probe (Blind SQLi)
         # -------------------------------------------------------------------
+        # A single slow probe against a single baseline is not proof:
+        # one network hiccup manufactures it.  The existing threshold
+        # (>=1800ms delta, >=1900ms absolute) remains necessary, and
+        # the statistical differential core (app.diff_stats) must
+        # additionally SUPPORT the effect over interleaved baseline /
+        # probe rounds before this can verify.  Stats can only
+        # abstain/downgrade here -- unstable controls or an
+        # undecidable distribution leave the finding POSSIBLE.
         if baseline.elapsed_ms < 1000.0:  # Only test timing if baseline is fast
             time_probes = [
                 f"{orig_val} AND (SELECT 1 FROM (SELECT(SLEEP(2)))a)--",
                 f"{orig_val}'; WAITFOR DELAY '0:0:2'--",
                 f"{orig_val} AND pg_sleep(2)--",
             ]
-            for time_payload in time_probes:
+            for attempt, time_payload in enumerate(time_probes, start=1):
                 time_url, time_resp = _send_probe(time_payload, timeout=8.0)
 
                 timing_delta = time_resp.elapsed_ms - baseline.elapsed_ms
                 if timing_delta >= 1800.0 and time_resp.elapsed_ms >= 1900.0:
+                    from ..diff_stats import (
+                        Decision, DiffConfig, collect_sequential)
+
+                    def _baseline_sample():
+                        _u, resp = _send_probe(orig_val)
+                        if resp.error or resp.status == 0:
+                            return None
+                        return resp.elapsed_ms
+
+                    def _probe_sample():
+                        _u, resp = _send_probe(time_payload, timeout=8.0)
+                        if resp.error or resp.status == 0:
+                            return None
+                        return resp.elapsed_ms
+
+                    # Bounded confirmation: at most 5 pairs total
+                    # (gate pair included), early stop on support /
+                    # futility / unstable controls.  ``attempt``
+                    # counts the dialects tried so far for the
+                    # multiple-comparison correction.
+                    seq = collect_sequential(
+                        _baseline_sample, _probe_sample,
+                        DiffConfig(min_effect=1500.0,
+                                   min_samples_per_group=4,
+                                   max_samples_per_group=8),
+                        max_rounds=5, comparisons=attempt,
+                        initial_pairs=[(baseline.elapsed_ms,
+                                        time_resp.elapsed_ms)])
+                    finding.metadata["diff_stats_timing"] = seq.to_dict()
+                    if seq.decision is not Decision.SUPPORT:
+                        continue
                     self.package_proof(
                         finding=finding,
                         request_info={
@@ -698,8 +739,14 @@ class SQLiValidator(BaseValidator):
                         },
                         observed_delta=(
                             f"Time-based blind SQLi confirmed: probe took {time_resp.elapsed_ms:.1f}ms "
-                            f"vs baseline {baseline.elapsed_ms:.1f}ms (+{timing_delta:.1f}ms delay)."
+                            f"vs baseline {baseline.elapsed_ms:.1f}ms (+{timing_delta:.1f}ms delay); "
+                            f"statistical differential over {seq.rounds} interleaved rounds "
+                            f"supports the effect (median diff "
+                            f"{seq.result.median_diff:.1f}ms, adjusted p "
+                            f"{seq.result.adjusted_p_value:.4f}, Cliff's delta "
+                            f"{seq.result.cliffs_delta:.2f})."
                         ),
+                        extra={"diff_stats": seq.to_dict()},
                     )
                     return finding
 

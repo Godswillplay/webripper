@@ -738,7 +738,12 @@ class VulnScanner(BaseScanner):
             max_field_size=131072,
         ) as session:
             delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
-            sem = asyncio.Semaphore(5)  # Conservative to avoid overwhelming target
+            # Conservative cap for remote targets; loopback labs with
+            # no operator delay/proxy probe wider (see perf_cache).
+            from ..perf_cache import active_probe_concurrency
+            sem = asyncio.Semaphore(active_probe_concurrency(
+                self._settings,
+                getattr(self._settings, "url", "") or "", default=5))
 
             async def _run_target(i: int, target: Dict) -> None:
                 if i % 10 == 0:

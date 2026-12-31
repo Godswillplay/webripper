@@ -1161,6 +1161,21 @@ def _js_literal_values(block: str) -> Dict[str, str]:
 
 
 def extract_js_requests(content: str) -> List[Dict[str, Any]]:
+    """Memoized wrapper: fetched bundles can duplicate downloaded
+    files, and inline scripts repeat across SPA-fallback pages."""
+    if not content:
+        return []
+    cache = _js_extract_cache()
+    key = "requests:" + cache.key_for(content)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    result = _extract_js_requests_uncached(content)
+    cache.put(key, result)
+    return result
+
+
+def _extract_js_requests_uncached(content: str) -> List[Dict[str, Any]]:
     """Extract JS-constructed requests: [{url, method, params, content_type}].
 
     Covers fetch/axios/Angular-http/jQuery call sites and XHR open+send,
@@ -1540,8 +1555,40 @@ def _wrapper_shape(url_expr: str, params: List[str], method: str,
     }
 
 
+_JS_EXTRACT_CACHE = None
+
+
+def js_extract_cache_stats() -> Dict[str, int]:
+    return _js_extract_cache().stats()
+
+
+def _js_extract_cache():
+    global _JS_EXTRACT_CACHE
+    if _JS_EXTRACT_CACHE is None:
+        from ..perf_cache import ContentCache
+        _JS_EXTRACT_CACHE = ContentCache(max_entries=128)
+    return _JS_EXTRACT_CACHE
+
+
 def extract_js_wrappers(content: str) -> Dict[str, Dict[str, Any]]:
-    """Generic request-wrapper definitions: name -> request shape."""
+    """Generic request-wrapper definitions: name -> request shape.
+
+    Memoized by content hash (wrapper discovery + per-file
+    extraction analyze the same bundles twice in a cold scan).
+    """
+    if not content:
+        return {}
+    cache = _js_extract_cache()
+    key = "wrappers:" + cache.key_for(content)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    result = _extract_js_wrappers_uncached(content)
+    cache.put(key, result)
+    return result
+
+
+def _extract_js_wrappers_uncached(content: str) -> Dict[str, Dict[str, Any]]:
     wrappers: Dict[str, Dict[str, Any]] = {}
     if not content:
         return wrappers
@@ -2888,8 +2935,10 @@ class EndpointScanner(BaseScanner):
                     return None
                 return (url, raw.decode("utf-8", errors="ignore"))
 
-            workers = max(1, min(5, int(
-                getattr(self._settings, "workers", 3) or 3)))
+            from ..perf_cache import active_probe_concurrency
+            workers = active_probe_concurrency(
+                self._settings,
+                getattr(self._settings, "url", "") or "", default=5)
             if delay > 0 or workers == 1 or len(to_fetch) <= 1:
                 results = []
                 for idx, url in enumerate(to_fetch):

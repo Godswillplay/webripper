@@ -397,8 +397,10 @@ class AccessScanner(BaseScanner):
         # Bounded concurrency across endpoints when no operator pacing
         # is set; retries for one endpoint stay sequential.
         delay = self._effective_delay()
-        workers = max(1, min(5, int(
-            getattr(self._settings, "workers", 3) or 3)))
+        from ..perf_cache import active_probe_concurrency
+        workers = active_probe_concurrency(
+            self._settings,
+            getattr(self._settings, "url", "") or "", default=5)
         if delay > 0 or workers == 1 or len(endpoints) <= 1:
             for url in endpoints:
                 denied = await _check_one(url)

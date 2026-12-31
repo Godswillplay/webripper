@@ -926,7 +926,28 @@ def _yaml_errors(raw_text: str, source: str) -> List[str]:
 
 
 
-def _no_pipeline_finding(source: str) -> Finding:
+def _looks_like_release_artifact(paths: Sequence[str]) -> bool:
+    """sdist / npm tarball inputs never ship .github/workflows.
+
+    Dogfood: Django/Scrapy sdists (PKG-INFO at root) and the axios
+    npm tarball (package.json, no .git) all drew MEDIUM
+    no-pipeline, implying no CI gate -- the artifact simply does
+    not contain the repo's pipeline definitions.
+    """
+    for raw in list(paths or [])[:3]:
+        path = str(raw)
+        if not os.path.isdir(path):
+            continue
+        if os.path.isdir(os.path.join(path, ".git")):
+            continue
+        if os.path.isfile(os.path.join(path, "PKG-INFO")) or \
+                os.path.isfile(os.path.join(path, "package.json")):
+            return True
+    return False
+
+
+def _no_pipeline_finding(source: str,
+                         release_artifact: bool = False) -> Finding:
     """Zero recognised pipeline files is a finding, never clean.
 
     Dogfood: a repo with no CI at all reported files=0, grade A,
@@ -934,6 +955,20 @@ def _no_pipeline_finding(source: str) -> Finding:
     pipeline means no test/security gate on push; a partial export
     can also explain it, hence POSSIBLE.
     """
+    if release_artifact:
+        return _finding(
+            Severity.INFO, "generic", "no_pipeline_found",
+            "No CI/CD pipeline definition in provided release "
+            "artifact",
+            "The provided input looks like a release artifact "
+            "(sdist/npm tarball: PKG-INFO or package.json, no .git), "
+            "which does not ship the repository's pipeline "
+            "definitions, so nothing was audited. This is a no-input "
+            "result, not evidence the project lacks CI; provide the "
+            "repository or its pipeline definitions to audit them.",
+            evidence="files=0 (release artifact input)",
+            confidence="POSSIBLE", tier="observed", source=source,
+            line_no=0)
     return _finding(
         Severity.MEDIUM, "generic", "no_pipeline_found",
         "No CI/CD pipeline definition found in provided input",
@@ -1061,7 +1096,8 @@ def analyze_cicd_pipeline_paths(paths: Sequence[str]
     if analysed == 0:
         findings.append(_no_pipeline_finding(
             ", ".join(str(p) for p in list(paths or [])[:3])
-            or "provided"))
+            or "provided",
+            release_artifact=_looks_like_release_artifact(paths)))
     return _finalize(findings, sources, errors, files=analysed)
 
 

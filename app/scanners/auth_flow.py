@@ -28,6 +28,13 @@ scanner:
 Registration is state-changing: the approval gate must allow it.
 Operator-supplied identities are never overwritten and their accounts
 are never used as the mass-assignment or password-change victim.
+Seeded mode (both identities supplied, api_security enabled, no
+--auth-test-user/password): one extra disposable victim account is
+registered and published as auth_test_* so enumeration and
+unauthorized-password-change checks get seeded parity with cold
+--authorized without ever changing a supplied account's password
+(its original password is unknown, so restore/lockout could not be
+guaranteed). If victim registration fails, password change skips.
 """
 
 from __future__ import annotations
@@ -79,6 +86,16 @@ def auth_lane_enabled(settings) -> bool:
         or getattr(settings, "scan_auth_session", False))
 
 
+def supplied_identity_pair(settings) -> bool:
+    """Operator supplied two distinct test identities (token or cookie)."""
+    for kind in ("token", "cookie"):
+        a = str(getattr(settings, f"identity_a_{kind}", "") or "")
+        b = str(getattr(settings, f"identity_b_{kind}", "") or "")
+        if a and b and a != b:
+            return True
+    return False
+
+
 def auth_flow_authorized(settings) -> Tuple[bool, str]:
     """Authorization for the state-changing auth-flow proofs.
 
@@ -89,16 +106,17 @@ def auth_flow_authorized(settings) -> Tuple[bool, str]:
     extra flag made seeded scans strictly weaker than cold
     --authorized (book BOLA / mass assignment / SQLi proofs never
     ran). A lone identity, the same identity twice, or no auth lane
-    does not authorize. This satisfies auth_flow only; it does not
-    flip the global authorized flag for other lanes.
+    does not authorize. This satisfies auth_flow (and, via
+    api_security.auth_surface_authorized, the enumeration /
+    password-change checks under the same rails) only; it does not
+    flip the global authorized flag for other lanes -- rate-limit
+    bursts and auth_session active probes stay --authorized-only.
     """
     if not auth_lane_enabled(settings):
         return False, "no_auth_lane"
     if getattr(settings, "authorized", False):
         return True, "authorized_flag"
-    token_a = str(getattr(settings, "identity_a_token", "") or "")
-    token_b = str(getattr(settings, "identity_b_token", "") or "")
-    if token_a and token_b and token_a != token_b:
+    if supplied_identity_pair(settings):
         return True, "supplied_identity_pair"
     return False, "not_authorized"
 
@@ -501,7 +519,34 @@ class AuthFlowScanner(BaseScanner):
             token_a = (ident_a or {}).get("token") or str(getattr(s, "identity_a_token", ""))
             token_b = (ident_b or {}).get("token") or str(getattr(s, "identity_b_token", ""))
 
-            self._publish_settings(register, login, profile, ident_a, ident_b)
+            # Seeded parity victim: enumeration / unauthorized
+            # password-change (api_security) need a known test account
+            # whose password we may change and restore. A token-only
+            # supplied account must never be that victim -- its
+            # original password is unknown, so restore would be
+            # impossible and the operator would be locked out of
+            # password login. When both identities are operator-
+            # supplied and no --auth-test-user/password was given,
+            # register one disposable victim inside these same rails
+            # (seeded auth_flow already registers disposable accounts,
+            # e.g. for mass assignment) and publish it as auth_test_*.
+            victim = None
+            if (getattr(s, "scan_api_security", False)
+                    and not ident_a and not ident_b
+                    and not getattr(s, "auth_test_username", "")
+                    and not getattr(s, "auth_test_password", "")):
+                victim = await self._register_isolated(register, login)
+                if victim:
+                    self._log("Disposable victim account registered for "
+                              "enumeration/password-change checks "
+                              "(operator accounts never used as victim)")
+                else:
+                    self._log("Disposable victim registration failed; "
+                              "password-change check will skip rather "
+                              "than touch a supplied account")
+
+            self._publish_settings(register, login, profile, ident_a, ident_b,
+                                   victim=victim)
 
             await self._check_templated_sqli(session, endpoints, token_a)
             await self._check_login_sqli(session, login)
@@ -535,7 +580,8 @@ class AuthFlowScanner(BaseScanner):
                 return ep
         return None
 
-    def _publish_settings(self, register, login, profile, ident_a, ident_b) -> None:
+    def _publish_settings(self, register, login, profile, ident_a, ident_b,
+                          victim=None) -> None:
         s = self._settings
 
         def publish(label: str, ident) -> None:
@@ -565,7 +611,19 @@ class AuthFlowScanner(BaseScanner):
             publish("b", ident_b)
             s.auto_auth_b_username = ident_b["username"]
             s.auto_auth_b_password = ident_b["password"]
-        if ident_a or ident_b:
+        if victim:
+            s.auto_auth_victim_username = victim["username"]
+            s.auto_auth_victim_password = victim["password"]
+        # auth_test_* = the account downstream checks may treat as a
+        # known/disposable test account: any auto-registered identity
+        # (prefer A, then B, then the seeded victim), never an
+        # operator-supplied session whose password we do not know.
+        disposable = ident_a or ident_b or victim
+        if disposable and not getattr(s, "auth_test_username", ""):
+            s.auth_test_username = disposable["username"]
+            s.auth_test_password = disposable["password"]
+            s.auth_test_disposable = True
+        if ident_a or ident_b or victim:
             s.auto_auth_flow = True
             s.auto_auth_register_url = register.url
             s.auto_auth_login_url = login.url
@@ -952,6 +1010,12 @@ def refresh_auto_session(settings) -> bool:
     re-registers a fresh disposable account if a probe destroyed it.
     """
     if not getattr(settings, "auto_auth_flow", False):
+        return False
+    # Seeded victim-only bootstrap: identities are the operator's, so
+    # there is no disposable session to refresh (and never re-register
+    # over a supplied identity).
+    if not (getattr(settings, "auto_auth_a_username", "")
+            or getattr(settings, "auto_auth_b_username", "")):
         return False
     try:
         return bool(run_coro_sync(_refresh(settings)))

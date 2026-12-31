@@ -17,10 +17,25 @@ Proof-based checks for REST/API endpoints discovered in scope:
   4. Login rate-limit absence (CWE-307): bounded failed-login burst against
      a synthetic nonexistent account (never a real user), authorized only.
   5. Unauthorized password change (CWE-862/CWE-639): non-owner Identity B
-     (or anonymous) changes the operator's own test account password with
-     no current password, verified by login, then restored. Requires
-     authorized + state-changing approval + test credentials; passwords
-     are never recorded in findings.
+     (or anonymous) changes the test account password with no current
+     password, verified by login, then restored. Requires state-changing
+     approval + test credentials; passwords are never recorded in findings.
+
+Authorization rails for 3+5 (seeded parity): --authorized, OR the
+seeded+auth shape -- operator supplied two distinct test identities
+and enabled an auth lane (auth_flow.auth_flow_authorized, same shape
+as the auth-flow proofs). Supplying an identity pair is already an
+active-testing opt-in; gating 3+5 on --authorized alone made seeded
+scans miss both checks cold --authorized found. The password-change
+victim is only ever an account whose password we know and restore:
+a disposable account auth_flow registered inside those rails, or an
+operator-supplied --auth-test-user/password test account. A
+token/cookie-only supplied account is never the victim (original
+password unknown -> restore impossible -> lockout); with no safe
+victim the check skips. Enumeration needs only a known username:
+auth_test_*, else derived read-only from the profile endpoint / JWT
+claims of Identity A (one wrong-password attempt). Rate-limit bursts
+(2+4) stay --authorized-only: they are volume probes, not parity.
 """
 
 from __future__ import annotations
@@ -133,6 +148,19 @@ _PLACEHOLDER_VALUE_RE = re.compile(
     r"(?i)^(?:your[-_ ].*|.*[-_ ]here|change[-_ ]?me.*|example.*|"
     r"placeholder.*|insert[-_ ].*|replace[-_ ].*|todo.*|tbd|"
     r"\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|x{4,}|.*x{8,}.*)$")
+
+
+def auth_surface_authorized(settings) -> Tuple[bool, str]:
+    """Rails for enumeration + unauthorized-password-change checks.
+
+    --authorized, or supplied distinct identity pair + auth lane
+    (seeded parity; see module docstring). Does not authorize the
+    rate-limit bursts, which check the authorized flag directly.
+    """
+    if getattr(settings, "authorized", False):
+        return True, "authorized_flag"
+    from .auth_flow import auth_flow_authorized
+    return auth_flow_authorized(settings)
 
 
 def _norm_key(name: str) -> str:
@@ -385,16 +413,18 @@ class APISecurityScanner(BaseScanner):
         start = time.time()
         candidates = self._collect_candidate_urls()
         authorized = bool(getattr(self._settings, "authorized", False))
-        if not candidates and not (authorized and self._login_url()):
+        surface, surface_reason = auth_surface_authorized(self._settings)
+        if not candidates and not (surface and self._login_url()):
             self._log("No in-scope API endpoints found for API security checks")
             return self._build_result(start, target=self._settings.url)
 
         self._log(
             f"API security scan on {len(candidates)} candidate endpoints "
-            f"(rate-limit burst={'enabled' if authorized else 'skipped (not authorized)'})"
+            f"(rate-limit burst={'enabled' if authorized else 'skipped (not authorized)'}, "
+            f"auth surface={'enabled (' + surface_reason + ')' if surface else 'skipped (' + surface_reason + ')'})"
         )
         try:
-            self._run_coro_sync(self._run_checks(candidates, authorized))
+            self._run_coro_sync(self._run_checks(candidates, authorized, surface))
         except Exception as exc:
             self._log(f"API security scanner error: {exc}")
 
@@ -405,7 +435,8 @@ class APISecurityScanner(BaseScanner):
             authorized=authorized,
         )
 
-    async def _run_checks(self, candidates: List[str], authorized: bool) -> None:
+    async def _run_checks(self, candidates: List[str], authorized: bool,
+                          surface: bool = False) -> None:
         timeout = aiohttp.ClientTimeout(total=min(float(getattr(self._settings, "timeout", 15) or 15), 15.0))
         connector = lab_connector()
         async with aiohttp.ClientSession(
@@ -459,10 +490,13 @@ class APISecurityScanner(BaseScanner):
                 for url in rl_candidates:
                     await self._check_rate_limit(session, url)
 
-                # 3-5. Auth-surface checks (origin-level, not per seeded
-                # URL: in seeded mode they run once per origin+auth).
-                # Rate-limit burst runs last so a per-IP lockout cannot
-                # block password-change restoration.
+            # 3+5. Auth-surface checks (origin-level, not per seeded
+            # URL: in seeded mode they run once per origin+auth).
+            # Rails: --authorized or supplied identity pair + auth
+            # lane (seeded parity). Login rate-limit burst (4) stays
+            # --authorized-only and runs last so a per-IP lockout
+            # cannot block password-change restoration.
+            if surface:
                 run_auth_surface = True
                 cache = getattr(self, "_perf_cache", None)
                 if cache is not None:
@@ -477,7 +511,8 @@ class APISecurityScanner(BaseScanner):
                 if run_auth_surface:
                     await self._check_login_enumeration(session)
                     await self._check_unauthorized_password_change(session)
-                    await self._check_login_rate_limit(session)
+                    if authorized:
+                        await self._check_login_rate_limit(session)
 
     async def _check_exposure(self, session: aiohttp.ClientSession, url: str) -> None:
         delay = self._effective_delay()
@@ -725,10 +760,82 @@ class APISecurityScanner(BaseScanner):
         return {k: v for k, v in self._build_headers().items()
                 if k.lower() not in ("authorization", "cookie")}
 
+    async def _known_username(self, session) -> str:
+        """Known-existing username for the enumeration oracle.
+
+        Prefer auth_test_* (disposable victim or operator-supplied
+        test account: the wrong-password attempt then never touches a
+        supplied account). Fallback, seeded token/cookie-only: derive
+        Identity A's username read-only from a discovered profile
+        endpoint, else from JWT claims -- one wrong-password attempt
+        on that account, no state change.
+        """
+        known = str(getattr(self._settings, "auth_test_username", "") or "").strip()
+        if known:
+            return known
+        headers = self._unauth_headers()
+        token = str(getattr(self._settings, "identity_a_token", "")
+                    or getattr(self._settings, "auth_token", "") or "")
+        cookie = str(getattr(self._settings, "identity_a_cookie", "") or "")
+        if token:
+            headers["Authorization"] = (
+                token if token.lower().startswith("bearer ")
+                else f"Bearer {token}")
+        elif cookie:
+            headers["Cookie"] = cookie
+        else:
+            return ""
+        for method, url in self._auth_pool():
+            if method != "GET" or not re.search(
+                    r"/(?:me|profile|whoami)/?$", urlparse(url).path, re.I):
+                continue
+            status, _, body, _ = await self._auth_req(
+                session, "GET", url, headers=headers)
+            if status != 200:
+                continue
+            try:
+                data = json.loads(body or "{}")
+            except (ValueError, TypeError):
+                continue
+            stack = [data]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, dict):
+                    for key in ("username", "email", "preferred_username",
+                                "login", "name"):
+                        val = cur.get(key)
+                        if isinstance(val, str) and val.strip() \
+                                and len(val) <= 128 and " " not in val.strip():
+                            return val.strip()
+                    stack.extend(v for v in cur.values()
+                                 if isinstance(v, (dict, list)))
+                elif isinstance(cur, list):
+                    stack.extend(x for x in cur if isinstance(x, (dict, list)))
+        # JWT claims (unverified read of our own supplied token).
+        parts = token.split(".")
+        if len(parts) == 3:
+            try:
+                import base64
+                payload = parts[1] + "=" * (-len(parts[1]) % 4)
+                claims = json.loads(base64.urlsafe_b64decode(payload))
+            except Exception:
+                claims = {}
+            if isinstance(claims, dict):
+                for key in ("username", "email", "preferred_username",
+                            "sub", "name"):
+                    val = claims.get(key)
+                    if isinstance(val, str) and val.strip() \
+                            and len(val) <= 128 and " " not in val.strip() \
+                            and not val.strip().isdigit() \
+                            and not re.fullmatch(
+                                r"[0-9a-fA-F-]{36}", val.strip()):
+                        return val.strip()
+        return ""
+
     # -- 3. login enumeration oracle --------------------------------------
     async def _check_login_enumeration(self, session) -> None:
         login_url = self._login_url()
-        known_user = str(getattr(self._settings, "auth_test_username", "") or "").strip()
+        known_user = await self._known_username(session)
         if not (login_url and known_user):
             return
         wrong_pw = "Wr-Wrong-" + _secrets.token_urlsafe(12) + "!9"
@@ -892,8 +999,20 @@ class APISecurityScanner(BaseScanner):
         victim = str(getattr(self._settings, "auth_test_username", "") or "").strip()
         victim_pw = str(getattr(self._settings, "auth_test_password", "") or "")
         template, method = self._password_change_template()
-        if not (login_url and victim and victim_pw and template):
+        if not (login_url and template):
             return
+        if not (victim and victim_pw):
+            # No safe victim: a token/cookie-only supplied account's
+            # original password is unknown, so changing it could not
+            # be restored and would lock the operator out. Skip --
+            # never prove this by locking out a supplied account.
+            self._log("Unauthorized password-change check skipped: no "
+                      "disposable or operator-supplied test-account "
+                      "credentials (supplied sessions are never the victim)")
+            return
+        victim_source = ("disposable" if getattr(
+            self._settings, "auth_test_disposable", False)
+            else "operator_supplied_test_account")
         # State-changing: approval policy must allow it (ask/deny fail closed
         # in a headless scan). Victim is the operator's own test account and
         # the original password is restored after verification.
@@ -991,6 +1110,7 @@ class APISecurityScanner(BaseScanner):
                 "cwe": "CWE-862",
                 "owasp": "API5:2023 - Broken Function Level Authorization",
                 "attacker_identity": attacker_label,
+                "victim_source": victim_source,
                 "method": used_method,
                 "control_status": control_status,
                 "attack_status": attack_status,

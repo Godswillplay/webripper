@@ -83,7 +83,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1654  # Wave14 email D4 discovery/differential (+29)
+    assert len(list_checks()) == 1655  # Wave15 counterfactual anon-create (+1)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):

@@ -139,6 +139,11 @@ class CheckCatalog:
                  "(twin-calibrated counterfactual proof)",
                  "CRITICAL", "proof-gated",
                  "counterfactual-lesson-profile-anon"),
+                ("counterfactual.anonymous_create_persisted",
+                 "Anonymous create persisted a private canary object on "
+                 "an authenticated resource (auto-discovered write "
+                 "experiment, read-back verified)",
+                 "CRITICAL", "proof-gated", "counterfactual-anon-create"),
                 ("counterfactual.collection_canary_leak",
                  "Private canary object present in unauthorized "
                  "collection listing (auto-discovered invariant)",

@@ -606,5 +606,5 @@ def test_counterfactual_is_registered_specialist_lane(tmp_path):
     cov = {r["id"]: r for r in
            data["specialist_coverage"]["modules"]}
     assert cov["counterfactual"]["status"] == "ran"
-    assert cov["counterfactual"]["checks_total"] == 13  # +Wave10 multi, +Wave11 lesson profile
+    assert cov["counterfactual"]["checks_total"] == 14  # +Wave15 anon-create write cell
     assert CANARY not in out.read_text()

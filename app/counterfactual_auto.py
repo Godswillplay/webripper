@@ -70,6 +70,8 @@ from .universal import AuditLog, KillSwitch
 AUTO_CHECK_IDS = (
     "counterfactual.deleted_object_still_readable",
     "counterfactual.collection_canary_leak",
+    # Wave 15 write-operation cells (app.counterfactual_write).
+    "counterfactual.anonymous_create_persisted",
 )
 
 _SPEC_PATHS = ("/openapi.json", "/swagger.json", "/v3/api-docs",
@@ -1303,6 +1305,14 @@ def _planned_experiments(model: UniverseModel,
                      pricing["joint_expected_requests"]},
             "checked_at": _now()})
     for resource in [r for r in model.resources if r.usable][:max_resources]:
+        from .counterfactual_write import plan_write_experiment
+        covered = set()
+        if resource.update:
+            covered.add("update")       # multi-op engine cell
+        if resource.delete and resource.id_field:
+            covered.add("delete")       # recreatable-id engine cell
+        planned.append(plan_write_experiment(
+            model, resource, has_stranger=True, covered=covered))
         for inv in resource.invariants:
             planned.append({
                 "name": f"auto:{resource.collection}:{inv['kind']}",
@@ -1343,6 +1353,13 @@ def _estimate_requests(model: UniverseModel, max_resources: int,
         total += 6                                  # decisive probe tree
         if resource.update or resource.delete:
             total += 6                              # multi-op write/delete
+        from .counterfactual_write import price_write_experiments
+        covered = ({"update"} if resource.update else set()) | \
+            ({"delete"} if resource.delete and resource.id_field
+             else set())
+        total += int(round(price_write_experiments(
+            resource, has_stranger=True,
+            covered=covered)["expected_requests"]))
         if resource.delete:
             total += 4                              # lifecycle replay
         if resource.list_op:
@@ -2015,16 +2032,40 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                     engine_exp = exp
 
                 owner_obj = created[0]
+                # -- write-operation cells the engine cannot cover ----
+                # (server-assigned-id delete, anonymous create, and
+                # update/delete when the multi-op budget threshold was
+                # not met): sacrificial objects, rollback reserve
+                # checked before mutating, residue sweep inside.
+                from .counterfactual_write import run_write_experiments
+                covered = set()
+                if multiop and resource.update:
+                    covered.add("update")
+                if multiop and resource.delete and resource.id_field:
+                    covered.add("delete")
+                cleanup_reserve = len(created) if resource.delete else 0
+                write_exp = run_write_experiments(
+                    runner, model, resource, headers_by_label, findings,
+                    covered=covered, cleanup_reserve=cleanup_reserve)
+                experiments.append(write_exp)
+                objects_manufactured += write_exp["objects_manufactured"]
+                cleanup_deleted += write_exp["cleanup"]["deleted"]
+                residue.extend(write_exp["cleanup"]["residue"])
                 # -- lifecycle replay: pre/post delete state --------------
+                # Preserve the primary cleanup reserve: lifecycle uses
+                # up to 6 requests and must not starve cleanup deletes.
                 if resource.delete and runner.remaining >= \
-                        len(created) + 4:
-                    experiments.append(_lifecycle_experiment(
+                        len(created) + 6:
+                    life_exp = _lifecycle_experiment(
                         runner, model, resource, headers_by_label,
-                        engine_exp, findings))
+                        engine_exp, findings,
+                        cleanup_reserve=len(created))
+                    experiments.append(life_exp)
+                    residue.extend(life_exp.get("residue", []))
                     objects_manufactured += 1
                 # -- collection invariant ---------------------------------
                 if resource.list_op and runner.remaining >= \
-                        len(created) + 2:
+                        len(created) + 3:
                     experiments.append(_collection_experiment(
                         runner, model, resource, headers_by_label,
                         owner_obj, engine_exp, findings))
@@ -2078,7 +2119,8 @@ def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
                           resource: Resource,
                           headers_by_label: Dict[str, Dict[str, str]],
                           engine_exp: Dict[str, Any],
-                          findings: List[Finding]) -> Dict[str, Any]:
+                          findings: List[Finding],
+                          cleanup_reserve: int = 0) -> Dict[str, Any]:
     slug = "wr-obj-" + _secrets.token_hex(5)
     canary = "wr-canary-" + _secrets.token_hex(8)
     exp: Dict[str, Any] = {
@@ -2090,8 +2132,30 @@ def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
         "spec": engine_exp.get("spec") or {},
         "plan": engine_exp.get("plan") or {},
         "experiment_id": engine_exp.get("experiment_id", ""),
-        "checked_at": _now()}
+        "residue": [], "checked_at": _now()}
     start = runner.sent
+    lifecycle_id = [""]
+
+    def sweep_residue(reason: str) -> None:
+        if not lifecycle_id[0]:
+            return
+        url = model.base_url + resource.item_template.replace(
+            "{" + resource.id_param + "}",
+            urllib.parse.quote(lifecycle_id[0], safe=""))
+        if runner.remaining > cleanup_reserve:
+            try:
+                status, _, _, _ = runner.send(
+                    "lifecycle-sweep-delete", "owner", "DELETE", url,
+                    headers_by_label["owner"])
+            except _BudgetExhausted:
+                status = 0
+            if status in (200, 201, 202, 204, 404):
+                return
+        exp["residue"].append({
+            "kind": "object", "resource": resource.collection,
+            "label": "lifecycle-object",
+            "object_id_sha256": _hash(lifecycle_id[0])[:16],
+            "reason": reason})
 
     def observe(actor: str, phase: str, status: int, body: str) -> str:
         obs = "canary" if canary in body else \
@@ -2113,7 +2177,14 @@ def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
         if status not in (200, 201, 204) or not object_id:
             exp["reason"] = f"lifecycle object manufacture failed " \
                             f"(HTTP {status}); oracle abstains"
+            if status in (200, 201, 204):
+                exp["residue"].append({
+                    "kind": "object", "resource": resource.collection,
+                    "label": "lifecycle-object", "object_id_sha256": "",
+                    "reason": "lifecycle create accepted but object id "
+                              "undiscovered; cannot sweep"})
             return exp
+        lifecycle_id[0] = object_id
         url = model.base_url + resource.item_template.replace(
             "{" + resource.id_param + "}",
             urllib.parse.quote(object_id, safe=""))
@@ -2123,6 +2194,8 @@ def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
         if observe("owner", "pre-delete", status, body) != "canary":
             exp["reason"] = "pre-delete owner read did not return the " \
                             "canary; lifecycle pre-state unverified"
+            sweep_residue("lifecycle object left after unverified "
+                          "pre-state; sweep delete failed/unfunded")
             return exp
         exp["controls_satisfied"].append("owner-positive-prestate")
         status, _, _, _ = runner.send(
@@ -2136,6 +2209,8 @@ def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
         if status not in (200, 201, 202, 204):
             exp["reason"] = f"owner delete -> HTTP {status}; lifecycle " \
                             "transition did not occur, oracle abstains"
+            sweep_residue("lifecycle object survived owner delete; "
+                          "sweep delete failed/unfunded")
             return exp
         leaked = []
         for actor in ("owner", "stranger", "anon"):
@@ -2189,6 +2264,9 @@ def _lifecycle_experiment(runner: _Runner, model: UniverseModel,
                              "every actor; pre-state owner read "
                              "calibrated")
             exp["controls_satisfied"].append("post-delete-denied")
+        if leaked:
+            sweep_residue("deleted lifecycle object still readable; "
+                          "sweep delete failed/unfunded")
     except _BudgetExhausted as exc:
         exp["reason"] = str(exc) + "; oracle abstains"
     finally:

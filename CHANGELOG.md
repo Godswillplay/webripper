@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 15 counterfactual write-op auto (2026-12-31):
+  auto-discovered WRITE-operation experiments
+  (`app/counterfactual_write.py`) close the cells the multi-op engine
+  cannot cover -- stranger/anonymous update and delete over sacrificial
+  disposable canary objects (server-assigned-id delete included),
+  anonymous create on authenticated resources
+  (`counterfactual.anonymous_create_persisted`, catalog 1654 -> 1655) --
+  with owner pre-state, stranger-positive and negative-twin calibration
+  (patched twin refutes proof-gated, soft-accept without persistence
+  never confirms), rollback reserve checked before any mutation,
+  residue sweep with honest residue reporting, and joint pricing vs
+  the full actor x object x operation matrix (fixture delete proof:
+  13 write requests vs 80 matrix, expected 16, worst 22; patched twin refuted in 17; VAmPI
+  empty-recon live: 18 requests total, read VERIFIED retained,
+  anon-create refuted in 1 request, residue = 2 accounts + 2 books,
+  no delete operation modelled there). Dry-run plans price the write
+  cells; rails unchanged (authorized + allowlist + active-probe and
+  state-changing approval + hard budget + kill switch).
+
 - Wave 14 (2026-12-31): Juice Shop UNION extraction converts live
   (error-oracle column count, single reflecting position, schema
   position walk, count-only credential proof -- no credential values

@@ -244,7 +244,10 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.email_security", entry_point="EmailSecurityScanner",
         input_kind="mail/chat config, DNS records, headers/messages file or "
                    "directory, or live domain/SMTP target "
-                   "(authorized, dry-run default)",
+                   "(authorized, dry-run default); Wave 14 D4: offline "
+                   "corpus discovery over domain snapshots + DMARC "
+                   "aggregate reports + snapshot differential "
+                   "(app.email_diff, corpus-seeded, no DNS crawl)",
         cli_flags=("--email-security", "--messaging-security",
                    "--live-email-target", "--live-smtp-target"),
         settings_fields=("email_security_paths", "live_email_targets",

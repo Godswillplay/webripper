@@ -57,7 +57,8 @@ EVIDENCE_CHARS = 400
 
 TIER = "observed"
 CATEGORY = "email_security"
-AREAS = ("mail-server", "mail-auth", "headers", "bec", "chat")
+AREAS = ("mail-server", "mail-auth", "headers", "bec", "chat",
+         "discovery", "differential")
 
 _REMEDIATION = {
     "mail-server": "Harden the mail server: reject unauthenticated relay "
@@ -73,6 +74,12 @@ _REMEDIATION = {
     "bec": "Verify any payment/bank-detail/gift-card request through a "
            "known out-of-band channel before acting; never rely on "
            "reply-to addresses in the message itself.",
+    "discovery": "Review the discovered sender/domain graph: authorise "
+                 "legitimate senders with aligned SPF+DKIM, enforce "
+                 "DMARC against the rest, and remove stale vendor, "
+                 "MX and report-recipient dependencies.",
+    "differential": "Restore the baseline mail-auth posture or record "
+                    "the change as an approved exception with an owner.",
     "chat": "Restrict external/guest access, move sensitive discussion "
             "to private channels, rotate exposed webhooks/bot tokens, "
             "and enable retention, eDiscovery and audit logging.",
@@ -1271,6 +1278,8 @@ def analyze_chat_config(data: Any, *, source: str = "provided"
 class EmailSecurityResult:
     findings: List[Finding] = field(default_factory=list)
     mail_auth: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
@@ -1286,6 +1295,8 @@ class EmailSecurityResult:
                  "confidence": f.confidence, "tier": f.tier,
                  "metadata": f.metadata} for f in self.findings],
             "mail_auth": self.mail_auth,
+            "discovery": self.discovery,
+            "differential": self.differential,
         }
 
     def to_scan_result(self) -> ScanResult:
@@ -1297,6 +1308,8 @@ class EmailSecurityResult:
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "mail_auth": self.mail_auth,
+                      "discovery": self.discovery,
+                      "differential": self.differential,
                       "sources": list(self.sources),
                       "errors": list(self.errors)})
 
@@ -1351,7 +1364,10 @@ def analyze_email_security(data: Any, *,
     ``records`` (provided DNS records, delegated to the OSINT lane),
     ``messages``/``emails``/``headers``/``raw_message``/``eml``,
     ``chat``/``chat_platforms``/``slack``/``teams``/``discord``/
-    ``telegram``.  A bare string with headers is one message; other
+    ``telegram``, ``domain_corpus`` (domain snapshots) +
+    ``dmarc_reports`` (aggregate XML/dicts) for Wave 14 corpus
+    discovery, and ``baseline_snapshot`` + ``current_snapshot`` for
+    the snapshot differential.  A bare string with headers is one message; other
     bare strings are sniffed as mail config vs chat config.
     """
     findings: List[Finding] = []
@@ -1359,6 +1375,8 @@ def analyze_email_security(data: Any, *,
     errors: List[str] = []
     areas: List[str] = []
     mail_auth: Dict[str, Dict[str, Any]] = {}
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
     messages_examined = 0
 
     if isinstance(data, str):
@@ -1471,6 +1489,34 @@ def analyze_email_security(data: Any, *,
         areas.append("chat")
         findings.extend(analyze_chat_config(chat))
 
+    # Wave 14 D4: corpus discovery + snapshot differential
+    # (app.email_diff, corpus-seeded offline, nothing sent/probed).
+    corpus = None
+    for key in ("domain_corpus", "email_corpus", "domain_snapshots",
+                "portfolio", "domains_snapshot"):
+        if data.get(key):
+            corpus = data[key]
+            break
+    reports = data.get("dmarc_reports") or data.get("aggregate_reports") \
+        or []
+    if corpus is not None or reports:
+        sources.append("corpus")
+        areas.append("discovery")
+        found, discovery = discover_email_corpus(
+            corpus if isinstance(corpus, list) else
+            ([corpus] if corpus else []),
+            dmarc_reports=reports if isinstance(reports, list)
+            else [reports],
+            owned_domains=owned)
+        findings.extend(found)
+    baseline = data.get("baseline_snapshot") or data.get("snapshot_baseline")
+    current = data.get("current_snapshot") or data.get("snapshot_current")
+    if baseline is not None and current is not None:
+        sources.append("snapshots")
+        areas.append("differential")
+        found, differential = analyze_email_differential(baseline, current)
+        findings.extend(found)
+
     unique = _dedupe(findings)
     unique.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9),
                                str(f.metadata.get("kind"))))
@@ -1487,20 +1533,38 @@ def analyze_email_security(data: Any, *,
         "tier": TIER,
     }
     return EmailSecurityResult(findings=unique, mail_auth=mail_auth,
+                               discovery=discovery,
+                               differential=differential,
                                summary=summary, errors=errors,
                                sources=sources)
 
 
+def discover_email_corpus(corpus, *, dmarc_reports=(),
+                          owned_domains=()):
+    """Corpus discovery over domain snapshots + aggregate reports
+    (app.email_diff)."""
+    from .email_diff import discover_email_corpus as _discover
+    return _discover(corpus, dmarc_reports=dmarc_reports,
+                     owned_domains=owned_domains)
+
+
+def analyze_email_differential(baseline, current):
+    """Snapshot differential between two portfolios (app.email_diff)."""
+    from .email_diff import analyze_email_differential as _diff
+    return _diff(baseline, current)
+
+
 def _merge_bundle(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
     for key in ("owned_domains", "executives", "messages", "emails",
-                "headers"):
+                "headers", "domain_corpus", "dmarc_reports"):
         if src.get(key):
             dst.setdefault(key, [])
             value = src[key]
             dst[key].extend(value if isinstance(value, list) else [value])
     for key in ("mail_server", "mail_config", "dns", "dns_records",
                 "mail_auth", "records", "chat", "chat_platforms",
-                "slack", "teams", "discord", "telegram"):
+                "slack", "teams", "discord", "telegram",
+                "baseline_snapshot", "current_snapshot"):
         if src.get(key) and not dst.get(key):
             dst[key] = src[key]
 
@@ -1630,6 +1694,8 @@ class EmailSecurityScanner:
             meta.update({
                 "summary": analysis.summary,
                 "mail_auth": analysis.mail_auth,
+                "discovery": analysis.discovery,
+                "differential": analysis.differential,
                 "sources": list(analysis.sources),
                 "errors": list(analysis.errors),
             })

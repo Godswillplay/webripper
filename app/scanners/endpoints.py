@@ -572,6 +572,37 @@ def extract_link_query_params(
     return results
 
 
+_RE_REQUIRED_PARAM = re.compile(
+    r"(?:required\s+(?:request\s+)?parameter|missing\s+(?:required\s+)?parameter"
+    r"|parameter\s+is\s+required|param\s+is\s+missing)"
+    r"\s*[:'\"]?\s*'?\"?([A-Za-z_][A-Za-z0-9_.\-]{0,63})",
+    re.IGNORECASE,
+)
+_RE_REQUIRED_PARAM_QUOTED = re.compile(
+    r"(?:required|missing)[^'\"]{0,40}['\"]([A-Za-z_][A-Za-z0-9_.\-]{0,63})['\"]",
+    re.IGNORECASE,
+)
+
+
+def extract_required_params(text: str) -> List[str]:
+    """Mine required-parameter names from framework error bodies.
+
+    Spring/Django/Rails-style 400s name the missing input
+    ("Required parameter 'ipaddress' is not present") — that is real
+    attack-surface data a scanner should not throw away with the
+    error response.
+    """
+    found: List[str] = []
+    for pat in (_RE_REQUIRED_PARAM_QUOTED, _RE_REQUIRED_PARAM):
+        for m in pat.finditer(text or ""):
+            name = m.group(1).strip()
+            if name and name.lower() not in (
+                "parameter", "request", "is", "not", "present",
+            ) and name not in found:
+                found.append(name)
+    return found[:10]
+
+
 def parse_endpoint_response(
     body: bytes | str,
     url: str,
@@ -629,6 +660,15 @@ def parse_endpoint_response(
         if jk and jk not in param_sources:
             params.append(jk)
             param_sources[jk] = "json_response"
+
+    # Framework error bodies name required inputs; those outrank
+    # response-JSON keys (which are outputs, not inputs).
+    for pname in extract_required_params(text):
+        if param_sources.get(pname) == "json_response":
+            param_sources[pname] = "error_message"
+        elif pname not in param_sources:
+            params.append(pname)
+            param_sources[pname] = "error_message"
 
     return {
         "forms": forms,
@@ -2529,6 +2569,28 @@ class EndpointScanner(BaseScanner):
                             )
                         else:
                             parsed_resp["allowed_methods"] = extract_allowed_methods(resp_hdrs)
+                            # Error bodies name required parameters
+                            # (Spring 400 "Required parameter 'x' ...");
+                            # mine them instead of discarding the body.
+                            try:
+                                raw_body = await resp.content.read(
+                                    _MAX_DISCOVERED_FETCH_BYTES)
+                                err_parsed = parse_endpoint_response(
+                                    raw_body,
+                                    final_url,
+                                    content_type=ct,
+                                    headers=resp_hdrs,
+                                    is_in_scope_fn=self._is_in_scope_url,
+                                )
+                                for pname in err_parsed.get("params") or []:
+                                    if (err_parsed.get("param_sources") or {}).get(
+                                            pname) == "error_message" \
+                                            and pname not in parsed_resp["params"]:
+                                        parsed_resp["params"].append(pname)
+                                        parsed_resp["param_sources"][pname] = (
+                                            "error_message")
+                            except Exception:
+                                pass
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
                     return
 
@@ -3681,6 +3743,34 @@ class EndpointScanner(BaseScanner):
             self._extract_from_js_text(
                 content, source, _record_endpoint, graphql_ops, base_urls,
                 js_wrappers)
+
+        # Crawled URLs that errored on a bare GET are still endpoints:
+        # 400 = required parameter missing, 405 = wrong verb (POST-only),
+        # 401/403 = auth-gated, 500 = handler reached. Discarding them
+        # loses the most testable surface; 404 stays noise. The
+        # fetch-and-parse phase below re-fetches them to mine required
+        # parameter names and Allow verbs from the error response.
+        for fr in (getattr(self._report, "files", None) or []):
+            fr_status = int(getattr(fr, "status", 0) or 0)
+            fr_url = (getattr(fr, "url", "") or "").split("#", 1)[0]
+            if fr_status not in (400, 401, 403, 405, 500) or not fr_url:
+                continue
+            if not fr_url.startswith(("http://", "https://")):
+                continue
+            if not self._is_in_scope_url(fr_url):
+                continue
+            pf_u = urlparse(fr_url)
+            pk = pf_u.path or "/"
+            if pf_u.query:
+                pk = f"{pk}?{pf_u.query}"
+            if target_netloc and pf_u.netloc and pf_u.netloc.lower() != target_netloc:
+                pk = fr_url
+            _record_endpoint(
+                pk,
+                f"crawl:http_{fr_status}",
+                method="GET",
+                full_url=fr_url,
+            )
 
         # Script bundles fetched cold (script src / modulepreload /
         # lazy chunks / source maps) that never entered the

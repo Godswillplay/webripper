@@ -221,6 +221,12 @@ class _Taint:
     clean_for: frozenset = frozenset()
     param: Optional[str] = None      # symbolic: which parameter this is
     via_unknown: bool = False        # propagated through an unknown call
+    # "remote" = request/framework input an attacker controls;
+    # "operator" = argv / interactive input the local operator typed.
+    # Operator flows are reported at INFO with honest wording: the
+    # operator opening the path they named is not path traversal
+    # (dogfood rerun: 6 HIGH FPs on a CLI's own --wordlist/--urls).
+    source_kind: str = "remote"
 
     def derive(self, step: Optional[Dict[str, Any]] = None,
                clean_for: Optional[frozenset] = None,
@@ -233,7 +239,17 @@ class _Taint:
                       self.clean_for if clean_for is None else clean_for,
                       self.param,
                       self.via_unknown if via_unknown is None
-                      else via_unknown)
+                      else via_unknown,
+                      self.source_kind)
+
+
+_OPERATOR_SOURCE_RE = re.compile(
+    r"\b(?:process|sys)\s*\.\s*argv\b|\bos\s*\.\s*Args\b"
+    r"|\binput\s*\(|\braw_input\s*\(")
+
+
+def _source_kind(text: str) -> str:
+    return "operator" if _OPERATOR_SOURCE_RE.search(text) else "remote"
 
 
 def _step(role: str, file: str, line: int, detail: str) -> Dict[str, Any]:
@@ -246,7 +262,7 @@ def _merge_taints(taints: Sequence[_Taint]) -> List[_Taint]:
     seen = set()
     for t in taints:
         key = (t.source_file, t.source_line, t.clean_for, t.param,
-               t.via_unknown, len(t.steps))
+               t.via_unknown, len(t.steps), t.source_kind)
         if key in seen:
             continue
         seen.add(key)
@@ -794,14 +810,26 @@ class _Engine:
         evidence = ""
         if 1 <= line <= len(doc.lines):
             evidence = doc.lines[line - 1].strip()
+        operator = taint.source_kind == "operator"
+        if operator:
+            # Local operator input (argv / interactive prompt) is
+            # inside the trust boundary of a CLI: keep the flow
+            # visible at INFO, never as a HIGH "request data" claim.
+            severity = "INFO"
+            title = title.replace("request data",
+                                  "operator-supplied input")
         self.findings.append(Finding(
             severity=Severity[severity], category=CATEGORY, title=title,
             description=(
                 f"Taint flow: {taint.source_desc} at "
                 f"{taint.source_file}:{taint.source_line} reaches this "
                 f"sink without a recognised sanitizer for this context. "
-                f"Static analysis only (POSSIBLE ceiling); confirm "
-                f"dynamically before treating as exploitable."),
+                + ("The source is operator-supplied (argv/interactive), "
+                   "so this is informational unless the program runs "
+                   "with privileges the operator does not hold. "
+                   if operator else "")
+                + "Static analysis only (POSSIBLE ceiling); confirm "
+                "dynamically before treating as exploitable."),
             evidence=redact_text(evidence),
             file_path=doc.name, line_number=int(line),
             remediation=remediation, confidence="POSSIBLE", tier=TIER,
@@ -810,6 +838,7 @@ class _Engine:
                 "cwe": cwe, "language": doc.lang,
                 "static_only": True,
                 "requires_dynamic_confirmation": True,
+                "source_kind": taint.source_kind,
                 "source": {"file": taint.source_file,
                            "line": taint.source_line,
                            "description": redact_text(taint.source_desc,
@@ -953,13 +982,16 @@ class _Engine:
             blanked = blanked[:start] + " __clean__ " + blanked[end:]
         # Direct sources.
         if _SOURCE_RE.search(blanked) or "php://input" in expr:
-            desc = "request-controlled input"
             src_match = _SOURCE_RE.search(blanked)
-            if src_match:
-                desc = f"request-controlled input ({src_match.group(0)})"
+            matched = src_match.group(0) if src_match else ""
+            kind = _source_kind(matched)
+            label = ("operator-supplied input" if kind == "operator"
+                     else "request-controlled input")
+            desc = f"{label} ({matched})" if matched else label
             contributions.append(_Taint(
                 doc.name, line, desc,
-                (_step("source", doc.name, line, desc),)))
+                (_step("source", doc.name, line, desc),),
+                source_kind=kind))
         # Tainted identifiers (receiver or argument position).
         unknown_spans = []
         for match in _CALL_RE.finditer(blanked):
@@ -2007,10 +2039,14 @@ class _PyRunner:
                     or ".headers" in head or ".cookies" in head
                     or ".files" in head or ".data" in head):
                 return None
-        desc = f"request-controlled input ({text[:80]})"
+        kind = _source_kind(text)
+        label = ("operator-supplied input" if kind == "operator"
+                 else "request-controlled input")
+        desc = f"{label} ({text[:80]})"
         line = getattr(node, "lineno", 1)
         return _Taint(self.doc.name, line, desc,
-                      (_step("source", self.doc.name, line, desc),))
+                      (_step("source", self.doc.name, line, desc),),
+                      source_kind=kind)
 
     def expr_taints(self, node: Any,
                     env: Dict[str, List[_Taint]]) -> List[_Taint]:
@@ -2314,7 +2350,25 @@ def _scanner_context(doc: _Doc, line: int = 0) -> bool:
     base = segments[-1] if segments else ""
     if "scanner" in base or "probe" in base:
         return True
-    if re.search(r"class\s+\w*Scanner\b", doc.text):
+    # Whole-text context checks, cached per doc: this runs per sink
+    # candidate and a whole-text regex per call is quadratic on
+    # large files. Governed offensive tooling outside a scanners/
+    # tree (dogfood: chain_executor.py): an allowlist/scope gate
+    # plus a kill switch or approval gate means TLS-off is target
+    # probing under rails, not a client silently trusting any
+    # certificate. Both markers are required; a plain client
+    # mentioning a target stays flagged.
+    governed = getattr(doc, "_governed_probing", None)
+    if governed is None:
+        governed = bool(
+            re.search(r"class\s+\w*Scanner\b", doc.text)
+            or (re.search(r"(?i)allowlist|scope_hosts|"
+                          r"target_allowlist", doc.text)
+                and re.search(r"(?i)kill[ _]?switch|"
+                              r"approval[ _]?gate|authorized|scope",
+                              doc.text)))
+        doc._governed_probing = governed  # type: ignore[attr-defined]
+    if governed:
         return True
     if line:
         window = "\n".join(doc.lines[max(0, line - 7):line + 6])
@@ -2582,16 +2636,33 @@ def _run_engine(docs: List[_Doc], errors: List[str],
         else:
             _sink_only_lexical(engine, doc)
     # Sink-only shell findings yield to a taint command finding on
-    # the same line (the taint path is the stronger evidence).
+    # the same line (the taint path is the stronger evidence) --
+    # unless that flow is operator-supplied INFO, which is weaker
+    # evidence than the sink-only MEDIUM.
     taint_command = {(f.file_path, f.line_number)
                      for f in engine.findings
                      if f.metadata.get("check_id")
-                     == "sast.command_injection_taint"}
+                     == "sast.command_injection_taint"
+                     and f.severity != Severity.INFO}
     deduped = [f for f in engine.findings
                if not (f.metadata.get("check_id")
                        == "sast.shell_true_string_command"
                        and (f.file_path, f.line_number)
                        in taint_command)]
+    # One finding per (check, file, line): the same sink reached from
+    # two entry points (dogfood: open(out_path) from two sys.argv
+    # mains) is one issue; keep the strongest severity so a remote
+    # flow outranks an operator INFO on the same sink.
+    best: Dict[Tuple[Any, str, int], Finding] = {}
+    for finding in deduped:
+        key = (finding.metadata.get("check_id"), finding.file_path,
+               finding.line_number)
+        current = best.get(key)
+        if current is None or _SEV_ORDER.get(
+                finding.severity, 9) < _SEV_ORDER.get(
+                current.severity, 9):
+            best[key] = finding
+    deduped = list(best.values())
     for finding in deduped:
         if is_fixture_path(finding.file_path):
             finding.metadata["fixture"] = True

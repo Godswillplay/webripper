@@ -207,7 +207,8 @@ class CommandInjectionValidator(BaseValidator):
                 f"differential ({baseline_s:.2f}s).")
             return finding
         delay = 3
-        for payload, control in cmdi_time_payloads(original, delay):
+        for attempt, (payload, control) in enumerate(
+                cmdi_time_payloads(original, delay), start=1):
             rounds = []
             ok = True
             for _round in (1, 2):
@@ -227,6 +228,43 @@ class CommandInjectionValidator(BaseValidator):
             c_elapsed = c_resp.elapsed_ms / 1000.0
             if c_resp.status == 0 or c_elapsed > baseline_s + 1.5:
                 continue
+            # The two-round gate above remains necessary; the
+            # statistical differential core must additionally SUPPORT
+            # the effect over interleaved control/probe rounds.
+            # Stats can only abstain/downgrade: unstable controls or
+            # an undecidable distribution do not verify.  Bounded at
+            # 6 pairs total (gate samples included), with the
+            # payload shapes tried so far counted for the
+            # multiple-comparison correction.
+            from ..diff_stats import (
+                Decision, DiffConfig, collect_sequential)
+
+            def _control_sample():
+                resp = self._send_probe(
+                    target_url, param, control, method, content_type,
+                    all_params)
+                if resp.status == 0:
+                    return None
+                return resp.elapsed_ms / 1000.0
+
+            def _probe_sample():
+                resp = self._send_probe(
+                    target_url, param, payload, method, content_type,
+                    all_params)
+                if resp.status == 0:
+                    return None
+                return resp.elapsed_ms / 1000.0
+
+            seq = collect_sequential(
+                _control_sample, _probe_sample,
+                DiffConfig(min_effect=1.5, min_samples_per_group=4,
+                           max_samples_per_group=8),
+                max_rounds=6, comparisons=attempt,
+                initial_pairs=[(baseline_s, rounds[0]),
+                               (c_elapsed, rounds[1])])
+            meta["diff_stats_timing"] = seq.to_dict()
+            if seq.decision is not Decision.SUPPORT:
+                continue
             self.package_proof(
                 finding,
                 request_info={
@@ -239,11 +277,16 @@ class CommandInjectionValidator(BaseValidator):
                     f"time differential confirmed: baseline "
                     f"{baseline_s:.2f}s, sleep payload "
                     f"{rounds[0]:.2f}s/{rounds[1]:.2f}s, zero-delay "
-                    f"control {c_elapsed:.2f}s"),
+                    f"control {c_elapsed:.2f}s; statistical "
+                    f"differential over {seq.rounds} interleaved "
+                    f"rounds supports the effect (median diff "
+                    f"{seq.result.median_diff:.2f}s, adjusted p "
+                    f"{seq.result.adjusted_p_value:.4f}, Cliff's "
+                    f"delta {seq.result.cliffs_delta:.2f})"),
                 extra={"negative_control": {
                     "control_elapsed_s": round(c_elapsed, 2),
                     "confirmation_round_passed": True,
-                }},
+                }, "diff_stats": seq.to_dict()},
             )
             return finding
         finding.confidence = "POSSIBLE"

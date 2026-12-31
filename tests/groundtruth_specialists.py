@@ -5495,6 +5495,56 @@ TRAPS.extend([
 
 
 
+# --------------------------------- Wave 11 lesson-profile counterfactual
+# Lesson-catalog shape (context path, form auth + session cookie,
+# catalog/content/assignment routes, per-user profile item): profile
+# marker leaks must fire proof-gated; patched twin (catalog trap
+# readable) stays silent; soft-200 feedback shell and unverifiable
+# own-profile pre-state abstain with zero findings.
+def _cf_lesson_run(mode):
+    def run():
+        from app.counterfactual_auto import run_counterfactual_auto
+        from tests.test_wave11_counterfactual_lesson import (
+            LessonAPI, recon, settings)
+        result = run_counterfactual_auto(
+            recon(), settings(), transport=LessonAPI(mode))
+        return result["findings"]
+    return run
+
+
+PLANTED.extend([
+    PlantedCase("counterfactual", "lesson-profile-leak",
+                _cf_lesson_run("vuln"),
+                (ExpectedIssue(
+                    "counterfactual.lesson_profile_leak",
+                    check_ids=(
+                        "counterfactual.lesson_profile_leak",),
+                    min_severity="HIGH", tier_ceiling="proof-gated"),)),
+    PlantedCase("counterfactual", "lesson-profile-anon-leak",
+                _cf_lesson_run("anon-vuln"),
+                (ExpectedIssue(
+                    "counterfactual.lesson_profile_anon_leak",
+                    check_ids=(
+                        "counterfactual.lesson_profile_anon_leak",),
+                    min_severity="CRITICAL",
+                    tier_ceiling="proof-gated"),)),
+])
+CLEAN.extend([
+    CleanCase("counterfactual", "lesson-patched-catalog-trap",
+              _cf_lesson_run("patched")),
+])
+TRAPS.extend([
+    TrapCase("counterfactual", "lesson-soft200-feedback-shell",
+             _cf_lesson_run("soft200"),
+             note="generic 200 feedback on denied/nonexistent profile "
+                  "is not a leak or clean"),
+    TrapCase("counterfactual", "lesson-broken-prestate",
+             _cf_lesson_run("prestate"),
+             note="own-profile without id/marker abstains"),
+])
+
+
+
 MODULES = [c.module for c in PLANTED]
 
 

@@ -81,7 +81,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1570  # Wave10 counterfactual multi-resource container+child
+    assert len(list_checks()) == 1572  # Wave11 counterfactual lesson profile stranger+anon
 
 
 def test_sast_specialist_only_cli_run(tmp_path):

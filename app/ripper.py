@@ -75,6 +75,47 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_USER_AGENT = "WebRipper-Recon/3.0"
 
+_RE_SITEMAP_LOC = re.compile(r"<loc>\s*(.*?)\s*</loc>", re.IGNORECASE | re.DOTALL)
+_MAX_SITEMAP_URLS = 5000
+_MAX_SITEMAP_DEPTH = 2
+
+
+def parse_sitemap_xml(text: str) -> Tuple[List[str], List[str]]:
+    """Parse sitemap XML into (page_urls, child_sitemap_urls).
+
+    Regex-only <loc> extraction (no XML parser, so no XXE surface).
+    A <sitemapindex> yields child sitemaps; a <urlset> yields pages.
+    """
+    import html as _html
+
+    locs = [
+        _html.unescape(m.group(1).strip())
+        for m in _RE_SITEMAP_LOC.finditer(text or "")
+    ]
+    locs = [u for u in locs if u.lower().startswith(("http://", "https://"))]
+    if "<sitemapindex" in (text or "").lower():
+        return [], locs[:_MAX_SITEMAP_URLS]
+    return locs[:_MAX_SITEMAP_URLS], []
+
+
+def sitemap_candidates(base_url: str) -> List[str]:
+    """Sitemap URLs to try for a target: host root plus context path.
+
+    Apps mounted under a context path (e.g. /VulnerableApp/) serve their
+    sitemap under that path, not the host root — probing only the root
+    misses the entire listed surface.
+    """
+    parsed = urlparse(base_url)
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    cands = [f"{origin}/sitemap.xml", f"{origin}/sitemap_index.xml"]
+    path = parsed.path or "/"
+    base_dir = path if path.endswith("/") else path.rsplit("/", 1)[0] + "/"
+    if base_dir != "/":
+        cands.append(f"{origin}{base_dir}sitemap.xml")
+        cands.append(f"{origin}{base_dir}sitemap_index.xml")
+    return cands
+
+
 WELL_KNOWN_PATHS = [
     "/robots.txt",
     "/sitemap.xml",
@@ -368,6 +409,7 @@ class WebRipper:
         self._pages: List[str] = []
         self._robot_disallowed: Set[str] = set()
         self._robot_parser: Optional[urllib.robotparser.RobotFileParser] = None
+        self._robots_sitemaps: List[str] = []
         # Anti-loop budget ledgers
         self._pattern_counts: Dict[str, int] = {}
         self._content_hashes: Set[str] = set()
@@ -472,10 +514,16 @@ class WebRipper:
                         f"Discovered {len(self._discovered)} URLs from HTML"
                     )
 
+                    # Phase 2a: Sitemap ingestion (root + context path +
+                    # robots Sitemap: + homepage-linked sitemap). A linked
+                    # sitemap is the app's own map of its surface; ignoring
+                    # it leaves JS-driven apps looking empty.
+                    sitemap_seeds = await self._ingest_sitemaps(session)
+
                     # Phase 2b: Recursive crawling
                     if self._settings.depth > 1:
                         self._emit_phase(f"Recursive crawling (depth {self._settings.depth})")
-                        await self._recursive_crawl(session)
+                        await self._recursive_crawl(session, seed_urls=sitemap_seeds)
 
                     # Release root HTML once parsing and link extraction are complete
                     self._root_html = ""
@@ -612,6 +660,10 @@ class WebRipper:
                             path = line.split(":", 1)[1].strip()
                             if path:
                                 self._robot_disallowed.add(path)
+                        elif line.lower().startswith("sitemap:"):
+                            sm = line.split(":", 1)[1].strip()
+                            if sm:
+                                self._robots_sitemaps.append(sm)
                     # Record robots.txt directly so well-known probing & download phases don't re-fetch it
                     if "text/html" not in (content_type or "").lower():
                         self._discovered.add(robots_url)
@@ -1059,6 +1111,17 @@ class WebRipper:
         for tag in soup.find_all("form", action=True):
             self._add(tag["action"], base)
 
+        # <a href> page links are endpoints too: a hub/index page's links
+        # are the app surface even when crawl depth never visits them.
+        # Scope-filter so external links don't flood the discovered set.
+        for tag in soup.find_all("a", href=True):
+            href = (tag.get("href") or "").strip()
+            if not href or href.startswith("#"):
+                continue
+            normalized = _normalize_url(href, base)
+            if normalized and self._is_page_in_scope(normalized):
+                self._add(normalized, base)
+
         # <meta> og/twitter
         for tag in soup.find_all("meta"):
             prop = tag.get("property", "") or tag.get("name", "")
@@ -1155,10 +1218,76 @@ class WebRipper:
             "skipped_depth_budget": self._skipped_depth_budget,
         }
 
-    async def _recursive_crawl(self, session: aiohttp.ClientSession) -> None:
+    async def _ingest_sitemaps(self, session: aiohttp.ClientSession) -> Set[str]:
+        """Fetch and parse sitemaps; record listed URLs as discovered.
+
+        Candidates: host-root and context-path sitemap.xml /
+        sitemap_index.xml, robots.txt Sitemap: directives, and any
+        sitemap URL linked from already-parsed HTML. Sitemap indexes
+        recurse (bounded depth/total). Returns in-scope page URLs to
+        seed the recursive crawl.
+        """
+        if getattr(self._settings, "_perf_known_urls", None):
+            return set()
+        proxy = self._settings.proxy or None
+        queue: List[Tuple[str, int]] = [
+            (u, 0) for u in sitemap_candidates(self._base_url)
+        ]
+        queue += [(u, 0) for u in self._robots_sitemaps]
+        for u in list(self._discovered):
+            if re.search(r"sitemap[^/]*\.xml(?:[?#]|$)", urlparse(u).path, re.I):
+                queue.append((u, 0))
+        seen_sitemaps: Set[str] = set()
+        seeds: Set[str] = set()
+        while queue and len(seeds) < _MAX_SITEMAP_URLS:
+            sm_url, depth = queue.pop(0)
+            if sm_url in seen_sitemaps or depth > _MAX_SITEMAP_DEPTH:
+                continue
+            seen_sitemaps.add(sm_url)
+            if not self._is_page_in_scope(sm_url):
+                continue
+            try:
+                async with session.get(sm_url, proxy=proxy) as resp:
+                    if resp.status != 200:
+                        continue
+                    ct = (resp.headers.get("Content-Type") or "").lower()
+                    if "text/html" in ct:
+                        continue  # soft-404 / SPA shell, not a sitemap
+                    text = await self._read_capped_text(resp, _MAX_HTML_BYTES)
+            except Exception:
+                continue
+            if "<loc>" not in text.lower():
+                continue
+            pages, children = parse_sitemap_xml(text)
+            self._discovered.add(sm_url)
+            for child in children:
+                queue.append((child, depth + 1))
+            for page in pages:
+                if len(seeds) >= _MAX_SITEMAP_URLS:
+                    break
+                if not self._is_page_in_scope(page):
+                    continue
+                if not self._is_robot_allowed(page):
+                    continue
+                self._add(page, sm_url)
+                seeds.add(page)
+            if pages or children:
+                self._emit_log(
+                    f"Sitemap {sm_url}: {len(pages)} page(s), "
+                    f"{len(children)} child sitemap(s)"
+                )
+        return seeds
+
+    async def _recursive_crawl(
+        self,
+        session: aiohttp.ClientSession,
+        seed_urls: Optional[Set[str]] = None,
+    ) -> None:
         """Follow <a href> links up to settings.depth levels with concurrency, AutoThrottle, and anti-loop budgets."""
         proxy = self._settings.proxy or None
         current_urls = self._extract_page_links(self._root_html, self._base_url)
+        if seed_urls:
+            current_urls |= set(seed_urls)
         sem = asyncio.Semaphore(max(1, self._settings.workers))
         if self._crawl_lock is None:
             self._crawl_lock = asyncio.Lock()
@@ -1297,6 +1426,12 @@ class WebRipper:
                     unseen_deeper = extracted - self._visited_pages
                     if unseen_deeper:
                         self._skipped_depth_budget += len(unseen_deeper)
+                        # Depth budget stops *visiting*, not recording:
+                        # links seen at max depth are known endpoints and
+                        # must reach the scanner surface, not be discarded.
+                        for u in unseen_deeper:
+                            if self._is_page_in_scope(u):
+                                self._add(u, final_url)
                 self._emit_log(f"Crawled: {final_url}")
 
             tasks = [crawl_page(u) for u in current_urls if u not in self._visited_pages]

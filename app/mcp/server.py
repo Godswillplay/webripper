@@ -109,7 +109,7 @@ TOOLS: List[Dict[str, Any]] = [
                 "scan_api_security": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Enable API security scanner (excessive data exposure / BOPLA and rate-limit absence; rate-limit burst requires authorized)"
+                    "description": "Enable API security scanner (excessive data exposure / BOPLA and rate-limit absence and RegexDoS timing; active probes require authorized or a supplied identity pair)"
                 },
                 "scan_auth_session": {
                     "type": "boolean",

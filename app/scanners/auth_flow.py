@@ -108,9 +108,9 @@ def auth_flow_authorized(settings) -> Tuple[bool, str]:
     ran). A lone identity, the same identity twice, or no auth lane
     does not authorize. This satisfies auth_flow (and, via
     api_security.auth_surface_authorized, the enumeration /
-    password-change checks under the same rails) only; it does not
-    flip the global authorized flag for other lanes -- rate-limit
-    bursts and auth_session active probes stay --authorized-only.
+    password-change / rate-limit / RegexDoS checks under the same
+    rails) only; it does not flip the global authorized flag for
+    other lanes -- auth_session active probes stay --authorized-only.
     """
     if not auth_lane_enabled(settings):
         return False, "no_auth_lane"

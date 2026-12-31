@@ -8,34 +8,51 @@ Proof-based checks for REST/API endpoints discovered in scope:
      Sensitive values are strictly redacted in evidence and proof metadata.
   2. Rate-Limit Absence (OWASP API4:2023, CWE-770):
      Runs a strictly bounded, non-destructive burst of safe GET requests
-     (ONLY when authorized=True) against rate-limit-sensitive API endpoints.
-     Reports absence only when every request succeeds without HTTP 429 and
-     without standard rate-limit headers (RateLimit-*, X-RateLimit-*, Retry-After).
+     against rate-limit-sensitive API endpoints (auth/OTP/reset/search/
+     export-shaped paths only). Reports absence only when the whole
+     burst completes without HTTP 429, rate-limit headers
+     (RateLimit-*, X-RateLimit-*, Retry-After), lockout markers,
+     progressive delay or 5xx degradation -- a throttled endpoint
+     (the negative control) stays silent. Hard caps: <=5 endpoints,
+     <=10 requests each, stop at the first throttling signal.
   3. Login enumeration oracle (CWE-204): known test account vs synthetic
      nonexistent accounts, wrong password for all; named finding only when
      the known/unknown responses differ while unknown/unknown controls match.
-  4. Login rate-limit absence (CWE-307): bounded failed-login burst against
-     a synthetic nonexistent account (never a real user), authorized only.
+  4. Login rate-limit absence (CWE-307): bounded failed-login burst
+     (<=12) against a synthetic nonexistent account (never a real
+     user, so no account lockout state), same throttling-signal
+     differential as (2), runs last.
   5. Unauthorized password change (CWE-862/CWE-639): non-owner Identity B
      (or anonymous) changes the test account password with no current
      password, verified by login, then restored. Requires state-changing
      approval + test credentials; passwords are never recorded in findings.
 
-Authorization rails for 3+5 (seeded parity): --authorized, OR the
-seeded+auth shape -- operator supplied two distinct test identities
-and enabled an auth lane (auth_flow.auth_flow_authorized, same shape
-as the auth-flow proofs). Supplying an identity pair is already an
-active-testing opt-in; gating 3+5 on --authorized alone made seeded
-scans miss both checks cold --authorized found. The password-change
-victim is only ever an account whose password we know and restore:
-a disposable account auth_flow registered inside those rails, or an
-operator-supplied --auth-test-user/password test account. A
-token/cookie-only supplied account is never the victim (original
-password unknown -> restore impossible -> lockout); with no safe
-victim the check skips. Enumeration needs only a known username:
+  6. RegexDoS (CWE-1333): timing differential on regex-validated
+     fields (derived profile email-update route, discovered
+     email/username/search-shaped fields). Invalid-input controls
+     (short, and same-length non-word) must stay fast while
+     evil-input latency grows superlinearly over a capped length
+     ladder (<=23 chars, stop once proof latency is reached, 5s
+     per-probe timeout, post-probe health check), so the target is
+     never hung. Payloads are invalid by construction (never stored
+     by a validating endpoint). Linear-regex control stays silent.
+
+Authorization rails for 2+3+4+5+6 (seeded parity): --authorized, OR
+the seeded+auth shape -- operator supplied two distinct test
+identities and enabled an auth lane (auth_flow.auth_flow_authorized,
+same shape as the auth-flow proofs). Supplying an identity pair is
+already an active-testing opt-in; gating on --authorized alone made
+seeded scans miss checks cold --authorized found (wave10: login
+enumeration + password change; wave11: rate-limit + RegexDoS, the
+last two planted classes). Stateful variants stay stricter: the
+login burst only ever targets a synthetic nonexistent account, the
+password-change victim is only ever an account whose password we
+know and restore (disposable or operator-supplied test account,
+never a token/cookie-only supplied account), and non-GET RegexDoS
+probes pass the state-changing approval gate. A lone identity
+authorizes nothing. Enumeration needs only a known username:
 auth_test_*, else derived read-only from the profile endpoint / JWT
-claims of Identity A (one wrong-password attempt). Rate-limit bursts
-(2+4) stay --authorized-only: they are volume probes, not parity.
+claims of Identity A (one wrong-password attempt).
 """
 
 from __future__ import annotations
@@ -50,7 +67,7 @@ import statistics
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
 
 import aiohttp
 
@@ -65,6 +82,24 @@ _MAX_EXPOSURE_ENDPOINTS = 25
 _MAX_RATE_LIMIT_ENDPOINTS = 5
 _DEFAULT_BURST_SIZE = 10
 _LOGIN_BURST_SIZE = 12
+# RegexDoS ladder: evil-input lengths (payload = "a"*n + "!"). Capped
+# at 23 chars and escalation stops at proof latency, so a single
+# probe burns at most a few seconds of one worker -- never a hang.
+_REDOS_LADDER = (10, 14, 17, 20, 22, 23)
+_REDOS_STOP_MS = 500.0
+_REDOS_PROBE_TIMEOUT_S = 5.0
+_REDOS_MAX_CANDIDATES = 3
+_REDOS_FIELDS = ("email", "username", "search", "query", "q", "name",
+                 "phone", "url", "code", "keyword", "term")
+# GET rate-limit bursts only where throttling is expected: auth and
+# expensive/abuse-prone shapes, not every collection endpoint (a
+# 10-request burst proves nothing about a generic GET limit).
+_RATE_LIMIT_SENSITIVE_RE = re.compile(
+    r"/(?:auth|login|signin|sign-in|token|otp|mfa|2fa|reset|forgot|"
+    r"verify|password|register|signup|search|export|report|upload|"
+    r"invite|coupon|redeem|checkout|payment|send|sms|email)",
+    re.IGNORECASE,
+)
 _LOGIN_PATH_RE = re.compile(r"/(?:login|signin|sign-in)/?$", re.IGNORECASE)
 _PW_CHANGE_PATH_RE = re.compile(
     r"^(.*/(?:users|accounts|members|customers)(?:/v\d+)?)/([^/]+)/"
@@ -151,11 +186,12 @@ _PLACEHOLDER_VALUE_RE = re.compile(
 
 
 def auth_surface_authorized(settings) -> Tuple[bool, str]:
-    """Rails for enumeration + unauthorized-password-change checks.
+    """Rails for the auth-surface checks (enumeration, password
+    change, rate-limit bursts, RegexDoS).
 
     --authorized, or supplied distinct identity pair + auth lane
-    (seeded parity; see module docstring). Does not authorize the
-    rate-limit bursts, which check the authorized flag directly.
+    (seeded parity; see module docstring). Stateful variants keep
+    their own stricter gates inside each check.
     """
     if getattr(settings, "authorized", False):
         return True, "authorized_flag"
@@ -307,6 +343,31 @@ def _has_rate_limit_headers(headers: Dict[str, Any]) -> List[str]:
     return sorted(found)
 
 
+def redos_verdict(control_ms: List[float],
+                  ladder: List[Tuple[int, float]]) -> Tuple[str, float, float]:
+    """Classify a RegexDoS timing ladder against invalid-input controls.
+
+    Returns (confidence, control_median_ms, growth). VERIFIED needs
+    absolute latency a linear validator cannot explain (>=350ms),
+    >=10x the control median, and superlinear growth across the
+    ladder (>=6x from the early rungs to the top) -- constant-factor
+    slowness (slow endpoint, network jitter) stays silent because
+    the controls share it.
+    """
+    if not control_ms or len(ladder) < 3:
+        return "", 0.0, 0.0
+    control_med = statistics.median(control_ms)
+    top_ms = max(ms for _, ms in ladder)
+    early = [ms for n, ms in ladder if n <= 17] or [ladder[0][1]]
+    growth = top_ms / max(statistics.median(early), 1.0)
+    ratio = top_ms / max(control_med, 1.0)
+    if top_ms >= 350 and ratio >= 10 and growth >= 6:
+        return "VERIFIED", control_med, growth
+    if top_ms >= 250 and ratio >= 8 and growth >= 4:
+        return "LIKELY", control_med, growth
+    return "", control_med, growth
+
+
 class APISecurityScanner(BaseScanner):
     """Excessive data exposure (BOPLA) and rate-limit absence checks for APIs."""
 
@@ -420,8 +481,7 @@ class APISecurityScanner(BaseScanner):
 
         self._log(
             f"API security scan on {len(candidates)} candidate endpoints "
-            f"(rate-limit burst={'enabled' if authorized else 'skipped (not authorized)'}, "
-            f"auth surface={'enabled (' + surface_reason + ')' if surface else 'skipped (' + surface_reason + ')'})"
+            f"(auth surface={'enabled (' + surface_reason + ')' if surface else 'skipped (' + surface_reason + ')'})"
         )
         try:
             self._run_coro_sync(self._run_checks(candidates, authorized, surface))
@@ -471,12 +531,14 @@ class APISecurityScanner(BaseScanner):
                     *(_bounded_exposure(u) for u in exposure_urls),
                     return_exceptions=True)
 
-            # 2. Rate-limit absence check (strictly bounded burst, authorized only).
-            #    Login paths get the POST failed-login burst below instead of
-            #    a meaningless GET burst.
-            if authorized:
+            # 2. Rate-limit absence check (strictly bounded burst,
+            #    auth-surface rails). Login paths get the POST
+            #    failed-login burst below instead of a meaningless
+            #    GET burst; only throttling-expected shapes qualify.
+            if surface:
                 rl_pool = [u for u in candidates
-                           if not _LOGIN_PATH_RE.search(urlparse(u).path)]
+                           if not _LOGIN_PATH_RE.search(urlparse(u).path)
+                           and _RATE_LIMIT_SENSITIVE_RE.search(urlparse(u).path)]
                 rl_sorted = sorted(
                     rl_pool,
                     key=lambda u: (0 if _AUTH_SENSITIVE_PATH_RE.search(urlparse(u).path) else 1,
@@ -490,12 +552,12 @@ class APISecurityScanner(BaseScanner):
                 for url in rl_candidates:
                     await self._check_rate_limit(session, url)
 
-            # 3+5. Auth-surface checks (origin-level, not per seeded
-            # URL: in seeded mode they run once per origin+auth).
-            # Rails: --authorized or supplied identity pair + auth
-            # lane (seeded parity). Login rate-limit burst (4) stays
-            # --authorized-only and runs last so a per-IP lockout
-            # cannot block password-change restoration.
+            # 3+4+5+6. Auth-surface checks (origin-level, not per
+            # seeded URL: in seeded mode they run once per
+            # origin+auth). Rails: --authorized or supplied identity
+            # pair + auth lane (seeded parity). Login rate-limit
+            # burst (4) runs last so a per-IP lockout cannot block
+            # password-change restoration or the RegexDoS probes.
             if surface:
                 run_auth_surface = True
                 cache = getattr(self, "_perf_cache", None)
@@ -511,8 +573,8 @@ class APISecurityScanner(BaseScanner):
                 if run_auth_surface:
                     await self._check_login_enumeration(session)
                     await self._check_unauthorized_password_change(session)
-                    if authorized:
-                        await self._check_login_rate_limit(session)
+                    await self._check_regexdos(session)
+                    await self._check_login_rate_limit(session)
 
     async def _check_exposure(self, session: aiohttp.ClientSession, url: str) -> None:
         delay = self._effective_delay()
@@ -604,18 +666,26 @@ class APISecurityScanner(BaseScanner):
         ))
 
     async def _check_rate_limit(self, session: aiohttp.ClientSession, url: str) -> None:
+        if self._effective_delay() >= 1.0:
+            return  # operator pacing: a paced sequence is not a burst
         statuses: List[int] = []
+        latencies: List[float] = []
         rl_headers_seen: Set[str] = set()
         t0 = time.perf_counter()
 
         for _ in range(self._burst_size):
+            req_t0 = time.perf_counter()
             try:
                 async with session.get(url, proxy=self._get_proxy(), allow_redirects=False) as resp:
-                    await resp.content.read(1024)
+                    raw = await resp.content.read(4096)
                     statuses.append(resp.status)
+                    latencies.append((time.perf_counter() - req_t0) * 1000.0)
                     for h in _has_rate_limit_headers(dict(resp.headers)):
                         rl_headers_seen.add(h)
                     if resp.status == 429:
+                        return  # throttled control behaviour: silent
+                    if any(m in raw.decode("utf-8", errors="ignore").lower()
+                           for m in _LOCKOUT_MARKERS):
                         return
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
                 return
@@ -625,6 +695,15 @@ class APISecurityScanner(BaseScanner):
             return
         if all(s >= 500 or s in (404, 405) for s in statuses):
             return
+        # Degradation under burst (later 5xx) or progressive delay is
+        # a throttling/overload signal, not clean absence.
+        if any(s >= 500 for s in statuses[len(statuses) // 2:]):
+            return
+        if len(latencies) >= 6:
+            first = statistics.median(latencies[:3])
+            last = statistics.median(latencies[-3:])
+            if last > max(3 * first, first + 2000):
+                return
 
         path = urlparse(url).path or "/"
         is_sensitive = bool(_AUTH_SENSITIVE_PATH_RE.search(path))
@@ -637,8 +716,11 @@ class APISecurityScanner(BaseScanner):
             title=f"Rate Limit Absent on API Endpoint: {path}",
             description=(
                 f"A bounded burst of {len(statuses)} consecutive GET requests to {url} "
-                "completed without HTTP 429 throttling or rate-limit headers "
-                f"(statuses={statuses[:10]}, elapsed={elapsed_ms:.0f}ms)."
+                "completed without HTTP 429 throttling, rate-limit headers, "
+                "lockout markers, progressive delay or 5xx degradation "
+                f"(statuses={statuses[:10]}, elapsed={elapsed_ms:.0f}ms). "
+                "No throttling within the burst; a limit set above the "
+                "burst size is not excluded."
             ),
             evidence=(
                 f"Burst: {len(statuses)} GET requests to {url} in {elapsed_ms:.0f}ms\n"
@@ -726,15 +808,17 @@ class APISecurityScanner(BaseScanner):
         return "", ""
 
     async def _auth_req(self, session, method, url, *, headers=None,
-                        json_body=None):
+                        json_body=None, timeout_s=None):
         delay = self._effective_delay()
         if delay > 0:
             await asyncio.sleep(delay)
         t0 = time.perf_counter()
         try:
+            extra = ({"timeout": aiohttp.ClientTimeout(total=timeout_s)}
+                     if timeout_s else {})
             async with session.request(
                 method, url, headers=headers or {}, json=json_body,
-                proxy=self._get_proxy(), allow_redirects=False,
+                proxy=self._get_proxy(), allow_redirects=False, **extra,
             ) as resp:
                 raw = await resp.content.read(_MAX_BODY_BYTES)
                 return (int(resp.status),
@@ -742,7 +826,7 @@ class APISecurityScanner(BaseScanner):
                         raw.decode("utf-8", errors="replace"),
                         (time.perf_counter() - t0) * 1000.0)
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-            return 0, {}, "", 0.0
+            return 0, {}, "", (time.perf_counter() - t0) * 1000.0
 
     @staticmethod
     def _login_payload(username: str, password: str) -> Dict[str, str]:
@@ -927,6 +1011,8 @@ class APISecurityScanner(BaseScanner):
 
     # -- 4. login rate-limit absence ---------------------------------------
     async def _check_login_rate_limit(self, session) -> None:
+        if self._effective_delay() >= 1.0:
+            return  # operator pacing: a paced sequence is not a burst
         login_url = self._login_url()
         if not login_url:
             return
@@ -964,7 +1050,9 @@ class APISecurityScanner(BaseScanner):
                 f"A bounded burst of {_LOGIN_BURST_SIZE} failed logins for a "
                 f"synthetic nonexistent account at {login_url} completed with "
                 "no HTTP 429, lockout, CAPTCHA, rate-limit headers or "
-                f"progressive delay (statuses={statuses})."),
+                f"progressive delay (statuses={statuses}). No throttling "
+                "within the burst; a limit set above the burst size is "
+                "not excluded."),
             evidence=(
                 f"Burst: {_LOGIN_BURST_SIZE} POST failed logins to {login_url}\n"
                 f"Statuses: {statuses}\nRate-limit signals observed: none"),
@@ -992,6 +1080,229 @@ class APISecurityScanner(BaseScanner):
                 "proof_attached": True,
             },
         ))
+
+    # -- 6. RegexDoS timing differential ------------------------------------
+    def _identity_a_headers(self) -> Dict[str, str]:
+        headers = self._unauth_headers()
+        token = str(getattr(self._settings, "identity_a_token", "")
+                    or getattr(self._settings, "auth_token", "") or "")
+        cookie = str(getattr(self._settings, "identity_a_cookie", "") or "")
+        if token:
+            headers["Authorization"] = (
+                token if token.lower().startswith("bearer ")
+                else f"Bearer {token}")
+        elif cookie:
+            headers["Cookie"] = cookie
+        return headers
+
+    def _redos_candidates(self, known_user: str) -> List[Dict[str, Any]]:
+        """Regex-validated field candidates, email-shaped first.
+
+        Sources: the derived profile email-update route (login
+        collection + /{user}/email, PUT/PATCH/POST variants probed
+        with one control each), discovered endpoints carrying a
+        regex-validated field name, and captured query parameters.
+        Login/register/password surfaces are excluded (credential
+        hashing confounds timing; account creation is stateful).
+        """
+        cands: List[Dict[str, Any]] = []
+        seen: Set[Tuple[str, str, str]] = set()
+
+        def _add(method, url, field, location, priority, variants=None,
+                 display_path=""):
+            path = urlparse(url).path
+            if re.search(r"/(?:login|signin|register|signup|password)",
+                         path, re.I):
+                return
+            key = (method, re.sub(r"/[^/]+(?=/email$)", "/{user}", path),
+                   field)
+            if key in seen or not self._is_url_in_scope(url):
+                return
+            seen.add(key)
+            cands.append({"method": method, "url": url, "field": field,
+                          "location": location, "priority": priority,
+                          "variants": variants or [method],
+                          "display_path": display_path or path})
+
+        login = self._login_url()
+        if login:
+            parsed = urlparse(login)
+            m = _LOGIN_COLLECTION_RE.match(parsed.path)
+            if m:
+                user = quote(known_user or "me", safe="")
+                url = (f"{parsed.scheme}://{parsed.netloc}"
+                       f"{m.group(1)}/{user}/email")
+                _add("PUT", url, "email", "json", 0,
+                     variants=["PUT", "PATCH", "POST"],
+                     display_path=f"{m.group(1)}/{{user}}/email")
+        target = self._get_target_url()
+        for entry in iter_discovered(self._recon, target or ""):
+            method = str(entry.get("method") or "GET").upper()
+            fields = [str(p).lower() for p in
+                      (entry.get("params") or []) + (entry.get("json_keys") or [])]
+            for field in _REDOS_FIELDS:
+                if field in fields:
+                    _add(method, entry["url"], field,
+                         "query" if method == "GET" else "json",
+                         0 if field == "email" else 1)
+                    break
+        for method, url in self._auth_pool():
+            if method != "GET":
+                continue
+            for name, _ in parse_qsl(urlparse(url).query):
+                if name.lower() in _REDOS_FIELDS:
+                    _add("GET", url, name.lower(), "query", 1)
+                    break
+        cands.sort(key=lambda c: c["priority"])
+        return cands[:_REDOS_MAX_CANDIDATES]
+
+    async def _check_regexdos(self, session) -> None:
+        if self._effective_delay() >= 1.0:
+            return  # pacing noise would swamp the timing differential
+        known_user = str(getattr(self._settings, "auth_test_username", "")
+                         or "").strip()
+        if not known_user:
+            known_user = await self._known_username(session)
+        headers = self._identity_a_headers()
+        for cand in self._redos_candidates(known_user):
+            if await self._probe_redos_candidate(session, cand, headers):
+                return  # one proven field is enough; stay bounded
+
+    async def _probe_redos_candidate(self, session, cand, headers) -> bool:
+        """Timing ladder for one candidate. True if a finding fired."""
+        field, url = cand["field"], cand["url"]
+        # Non-GET probes touch a profile-shaped route: same
+        # state-changing approval gate as password change, even
+        # though payloads are invalid by construction.
+        if cand["method"] != "GET":
+            try:
+                from ..approvals import ApprovalGate
+                gate = ApprovalGate(
+                    getattr(self._settings, "approval_policy", "") or None,
+                    decider=str(getattr(self._settings, "approval_decider", "")
+                                or "operator"))
+                if not gate.check("regexdos_probe", "state-changing"):
+                    return False
+            except Exception:
+                return False
+
+        async def _send(method: str, payload: str):
+            if cand["location"] == "query":
+                parsed = urlparse(url)
+                qs = [(k, payload if k.lower() == field else v)
+                      for k, v in parse_qsl(parsed.query)]
+                if not any(k.lower() == field for k, _ in qs):
+                    qs.append((field, payload))
+                probe_url = parsed._replace(query=urlencode(qs)).geturl()
+                return await self._auth_req(
+                    session, method, probe_url, headers=headers,
+                    timeout_s=_REDOS_PROBE_TIMEOUT_S)
+            return await self._auth_req(
+                session, method, url, headers=headers,
+                json_body={field: payload},
+                timeout_s=_REDOS_PROBE_TIMEOUT_S)
+
+        # Controls: short invalid + same-length non-word invalid.
+        # Both must be processed (not 401/404/405) and fast. Method
+        # variants share the first control probe.
+        short_control = "aaa!"
+        long_control = "!" * (_REDOS_LADDER[-1] + 1)
+        method = ""
+        control_ms: List[float] = []
+        for cand_method in cand["variants"]:
+            status, _, _, ms = await _send(cand_method, short_control)
+            if status in (0, 401, 403, 404, 405):
+                continue
+            method = cand_method
+            control_ms.append(ms)
+            break
+        if not method:
+            return False
+        status, _, _, ms = await _send(method, long_control)
+        if status in (0, 401, 403, 404, 405):
+            return False
+        control_ms.append(ms)
+
+        ladder: List[Tuple[int, float]] = []
+        top_status = 0
+        for n in _REDOS_LADDER:
+            status, _, _, ms = await _send(method, "a" * n + "!")
+            if status in (401, 403, 404, 405):
+                return False
+            ladder.append((n, ms))
+            top_status = status
+            if ms >= _REDOS_STOP_MS or status == 0:
+                break  # proof latency reached (or probe timed out)
+        # Health check: target must answer a control normally again.
+        h_status, _, _, h_ms = await _send(method, short_control)
+        control_med = statistics.median(control_ms)
+        health_ok = h_status not in (0,) and h_ms < max(10 * control_med, 1000.0)
+        confidence, control_med, growth = redos_verdict(control_ms, ladder)
+        if not confidence:
+            return False
+        top_n, top_ms = max(ladder, key=lambda x: x[1])
+        path = cand.get("display_path") or urlparse(url).path or "/"
+        ladder_text = ", ".join(f"len{n + 1}={ms:.0f}ms" for n, ms in ladder)
+        self._add_finding(Finding(
+            severity=Severity.HIGH if confidence == "VERIFIED" else Severity.MEDIUM,
+            confidence=confidence,
+            category="api_security",
+            title=(f"RegexDoS (Catastrophic Backtracking) in {field} "
+                   f"field: {path}"),
+            description=(
+                f"{method} {url} validates the {field} field with a "
+                "regular expression whose runtime grows superlinearly "
+                f"on invalid input: controls answered in "
+                f"{control_med:.0f}ms (median) while a {top_n + 1}-char "
+                f"evil input took {top_ms:.0f}ms "
+                f"({top_ms / max(control_med, 1.0):.0f}x control, "
+                f"{growth:.0f}x growth across the ladder). Longer "
+                "inputs extrapolate to worker exhaustion; probing "
+                "stopped at proof latency with a capped payload."),
+            evidence=(
+                f"controls (invalid, short + same-length non-word): "
+                f"{[round(m) for m in control_ms]}ms\n"
+                f"evil ladder 'a'*n+'!': {ladder_text}\n"
+                f"top probe HTTP {top_status}; post-probe health "
+                f"control HTTP {h_status} in {h_ms:.0f}ms "
+                f"(healthy={health_ok})"),
+            url=url,
+            remediation=(
+                "Replace nested-quantifier validation regexes with a "
+                "linear-time pattern or a real parser, cap field "
+                "length before validation, and add a validation "
+                "timeout."),
+            metadata={
+                "cwe": "CWE-1333",
+                "owasp": "API4:2023 - Unrestricted Resource Consumption",
+                "field": field,
+                "method": method,
+                "control_ms": round(control_med, 2),
+                "evil_ms": round(top_ms, 2),
+                "growth": round(growth, 2),
+                "ladder": [[n, round(ms, 2)] for n, ms in ladder],
+                "max_payload_len": top_n + 1,
+                "health_ok": health_ok,
+                "proof": {
+                    "validator": "regexdos_timing_differential",
+                    "verified_at": datetime.now(timezone.utc).isoformat(),
+                    "request": {"method": method, "url": url,
+                                "field": field,
+                                "payload_shape": "'a'*n + '!'",
+                                "max_payload_len": top_n + 1},
+                    "response": {"control_ms": round(control_med, 2),
+                                 "evil_ms": round(top_ms, 2),
+                                 "ladder": [[n, round(ms, 2)]
+                                            for n, ms in ladder],
+                                 "health_ok": health_ok},
+                    "observed_delta": (
+                        f"evil {top_ms:.0f}ms vs control "
+                        f"{control_med:.0f}ms, growth {growth:.0f}x"),
+                },
+                "proof_attached": True,
+            },
+        ))
+        return True
 
     # -- 5. unauthorized password change -----------------------------------
     async def _check_unauthorized_password_change(self, session) -> None:

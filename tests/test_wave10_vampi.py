@@ -20,7 +20,8 @@ Rails under test:
     (known username derived read-only from the profile endpoint /
     JWT claims, one wrong-password attempt) but password change is
     skipped rather than risking the operator's account.
-  * Rate-limit bursts stay --authorized-only (not part of parity).
+  * Rate-limit bursts joined parity in wave11 (see
+    tests/test_wave11_vampi.py); this lane asserts they fire seeded.
   * A lone identity still authorizes nothing.
 
 Synthetic clean-room fixture only (127.0.0.1 ephemeral port), reused
@@ -92,7 +93,7 @@ def test_seeded_pair_enumeration_and_password_change(api):
     assert state.users["seed_a"]["password"] == "BenchPass1"
     assert state.users["seed_b"]["password"] == "BenchPass1"
     assert state.users[s.auth_test_username]["password"] == s.auth_test_password
-    assert not any("Rate Limit Absent" in t for t in titles), titles
+    assert any("Rate Limit Absent on Login" in t for t in titles), titles
 
 
 def test_seeded_without_victim_enumeration_only_no_lockout(api):

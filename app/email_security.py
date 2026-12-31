@@ -342,7 +342,11 @@ def analyze_mail_server_config(data: Any, *, source: str = "provided"
             for tok in _tokens(_value_after(line)):
                 clean = tok.lstrip("!-+@")
                 negated = tok.startswith(("!", "-"))
-                if not negated and clean in _WEAK_CIPHERS:
+                # Suite names embed the weak component (RC4-SHA,
+                # DES-CBC3-SHA, EXP-RC4-MD5); match components too.
+                parts = [clean] + clean.split("-")
+                if not negated and any(part in _WEAK_CIPHERS
+                                       for part in parts):
                     weak_ciphers.append(clean)
     if weak_protos:
         add(Severity.MEDIUM, "mail-weak-tls-protocol",
@@ -1237,7 +1241,9 @@ def analyze_chat_config(data: Any, *, source: str = "provided"
         text = str(entry.get("text") or entry.get("message") or
                    entry.get("content") or "")
         m = re.search(
-            r"(?i)\b(password|passwd|api[_-]?key|secret)\s*"
+            r"(?i)\b(password|passwd|api[_-]?key|client[_-]?secret|"
+            r"aws[_-]?secret[_-]?access[_-]?key|secret[_-]?access[_-]?key|"
+            r"private[_-]?key|secret)\s*"
             r"(?:[:=]|\bis\b)\s*(\S+)", text) if text else None
         # "password is required/expired/..." is policy prose, not a value.
         if m and m.group(2).strip(".,;!?'\"").lower() not in (

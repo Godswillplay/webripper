@@ -1596,8 +1596,12 @@ def _code_checks(res: Any, path: str, text: str) -> None:
          "Explicitly enabling file/content access widens local-file "
          "disclosure if attacker content reaches the WebView.",
          _first_match(lines, re.compile(
-             r"(?:setAllowFileAccess|setAllowContentAccess)\s*\(\s*true\s*\)"
-             r"|allowFileAccess\s*=\s*true|allowContentAccess\s*=\s*true")))
+             r"(?:setAllowFileAccess|setAllowContentAccess|"
+             r"setAllowUniversalAccessFromFileURLs|"
+             r"setAllowFileAccessFromFileURLs)\s*\(\s*true\s*\)"
+             r"|allowFileAccess\s*=\s*true|allowContentAccess\s*=\s*true"
+             r"|allowUniversalAccessFromFileURLs\s*=\s*true"
+             r"|allowFileAccessFromFileURLs\s*=\s*true")))
     emit("mobile.webview.javascript_enabled", Severity.INFO,
          f"WebView JavaScript enabled in {path}",
          "JavaScript-enabled WebViews need strict URL/bridge discipline.",
@@ -1650,15 +1654,24 @@ def _code_checks(res: Any, path: str, text: str) -> None:
          _first_match(lines, re.compile(
              r"""MessageDigest\.getInstance\(\s*["'](?:MD5|SHA-?1)["']"""
              r"|CC_MD5|Insecure\.MD5|DigestUtils\.md5")))
+    weak_random = _first_match(lines, re.compile(
+        r"\.setSeed\s*\(\s*(?:\d|L|\"|')"
+        r"|\b" + _SENSITIVE_WORD + r"\w*\s*=.*"
+        r"(?:java\.util\.Random|(?<!Secure)Random\s*\(\s*\)"
+        r"|Math\.random)",
+        re.IGNORECASE))
+    if weak_random is None and re.search(
+            r"java\.util\.Random|(?<!Secure)\bRandom\s*\(", joined):
+        # Sensitive value drawn from a weak Random instance declared
+        # on an earlier line (SecureRandom draws stay clean).
+        weak_random = _first_match(lines, re.compile(
+            r"\b" + _SENSITIVE_WORD + r"\w*\s*=.*"
+            r"\.next(?:Int|Long|Double|Float|Bytes)\s*\(",
+            re.IGNORECASE))
     emit("mobile.crypto.weak_random", Severity.MEDIUM,
          f"Weak or seeded randomness in {path}",
          "Fixed SecureRandom seeds and java.util.Random/Math.random are "
-         "predictable for tokens, OTPs and keys.",
-         _first_match(lines, re.compile(
-             r"\.setSeed\s*\(\s*(?:\d|L|\"|')"
-             r"|\b" + _SENSITIVE_WORD + r"\w*\s*=.*"
-             r"(?:java\.util\.Random|Random\s*\(\s*\)|Math\.random)",
-             re.IGNORECASE)))
+         "predictable for tokens, OTPs and keys.", weak_random)
     if re.search(r"KeyPairGenerator|RSA", joined):
         emit("mobile.crypto.small_rsa_key", Severity.LOW,
              f"Small RSA key size in {path}",
@@ -1676,7 +1689,12 @@ def _code_checks(res: Any, path: str, text: str) -> None:
              r"""putString\s*\(\s*["'][^"']*""" + _SENSITIVE_WORD +
              r"""[^"']*["']"""
              r"""|UserDefaults[^=\n]*\.set\([^)]*forKey:\s*["'][^"']*"""
-             + _SENSITIVE_WORD, re.IGNORECASE)))
+             + _SENSITIVE_WORD +
+             r"""[^"']*["']"""
+             r"|(?:AsyncStorage|localStorage|sessionStorage)"
+             r"\.setItem\s*\(\s*[\x22\x27\x60][^\x22\x27\x60]*"
+             + _SENSITIVE_WORD,
+             re.IGNORECASE)))
     emit("mobile.storage.keychain_always_accessible", Severity.MEDIUM,
          f"Keychain item always accessible in {path}",
          "kSecAttrAccessibleAlways exposes the item even while the "

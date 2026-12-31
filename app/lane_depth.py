@@ -46,7 +46,7 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("cloud", "D3", 15, 4, ("graph", "live"),
        "CIEM effective-permission/path analysis plus authorized live "
        "anonymous-exposure checks; GT still thin for the lane's size."),
-    _d("mobile", "D2.5", 57, 7, ("live",),
+    _d("mobile", "D2.5", 70, 9, ("live",),
        "APK/IPA + DEX/bundle/SDK inventory and live app-link checks; "
        "no bytecode taint or dynamic lane."),
     _d("supply_chain", "D3", 15, 1, ("graph", "intel"),
@@ -74,14 +74,14 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "Wi-Fi/BLE/Zigbee/Z-Wave survey and config analysis plus "
        "pcap/pcapng correlation (deauth, evil-twin, PMF, probe "
        "leakage), passive only by design; no live capture."),
-    _d("osint_defense", "D2.5", 58, 4, ("live",),
+    _d("osint_defense", "D2.5", 71, 6, ("live",),
        "Phishing-kit/lookalike/email-auth analysis plus authorized "
        "live DNS/CT checks; defensive only, nothing generated."),
     _d("physical", "D2.5", 54, 7, ("correlation",),
        "Badge/USB/BIOS/disk-encryption plus facility systems "
        "(CCTV/NVR, alarm, visitor management, tailgating, elevator/"
        "HVAC/BMS, key management) with negation-aware key=value "
-       "parsing and the largest GT corpus; provided data only, no "
+       "parsing; provided data only, no "
        "live controller or site checks."),
     _d("privacy", "D2.5", 22, 3, ("differential",),
        "Checksum-validated PII, tracker/consent differential analysis "
@@ -92,14 +92,14 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("database", "D2.5", 22, 4, ("graph",),
        "Multi-engine posture plus privilege-graph paths/choke points, "
        "RLS/masking/audit/TDE gaps; never connects to a database."),
-    _d("email_security", "D2.5", 57, 7, ("live",),
+    _d("email_security", "D2.5", 69, 9, ("live",),
        "Mail/chat config, header forensics and BEC heuristics plus "
        "authorized live DNS/SMTP banner checks; never sends mail."),
     _d("identity_sso", "D2.5", 55, 4, (),
-       "IdP/SAML/OIDC/SCIM/MFA/consent posture with the third-largest "
-       "GT corpus; no identity graph or live IdP checks."),
+       "IdP/SAML/OIDC/SCIM/MFA/consent posture; no identity graph "
+       "or live IdP checks."),
     _d("host_endpoint", "D2.5", 47, 3, (),
-       "Host hardening/EDR posture with the second-largest GT corpus; "
+       "Host hardening/EDR posture; "
        "export-based, no live host collection."),
     _d("cicd_pipeline", "D2.5", 39, 2, (),
        "Workflow/pipeline integrity checks (pwn-request, script "
@@ -115,7 +115,8 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "of the newer lanes, no plan/state graph depth yet."),
     _d("sast_whitebox", "D3", 47, 5, ("taint",),
        "Multi-language AST/taint source-to-sink analysis with "
-       "sanitizer awareness; POSSIBLE ceiling."),
+       "sanitizer awareness, plus sink-only shell-string/TLS-verify-off "
+       "checks; POSSIBLE ceiling."),
     _d("network_infra", "D3", 32, 4, ("sim", "graph"),
        "Reachability simulation (ordered ACL evaluation), multi-hop "
        "pivot/choke-point graph and segmentation checks on exports."),

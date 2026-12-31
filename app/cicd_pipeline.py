@@ -285,7 +285,7 @@ def _dedupe(findings: List[Finding]) -> List[Finding]:
             key = (check_id, f.file_path)
         else:
             key = (check_id, f.file_path, f.evidence,
-                   f.line_number)
+                   f.line_number, f.metadata.get("subject", ""))
         if key in seen:
             continue
         seen.add(key)
@@ -889,12 +889,16 @@ class CicdPipelineAnalysis:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "summary": self.summary,
             "sources": list(self.sources),
             "errors": list(self.errors),
+            "discovery": self.discovery,
+            "differential": self.differential,
             "findings": [
                 {"severity": f.severity.value, "category": f.category,
                  "title": f.title, "description": f.description,
@@ -916,15 +920,25 @@ class CicdPipelineAnalysis:
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
-                      "errors": list(self.errors)})
+                      "errors": list(self.errors),
+                      "discovery": self.discovery,
+                      "differential": self.differential})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
               Severity.LOW: 3, Severity.INFO: 4}
 
 
+def _catalog_ids() -> List[str]:
+    from .cicd_pipeline_diff import CHECK_IDS as _diff_ids
+    return list(CHECK_IDS) + list(_diff_ids)
+
+
 def _finalize(findings: List[Finding], sources: List[str],
-              errors: List[str], files: int) -> CicdPipelineAnalysis:
+              errors: List[str], files: int,
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None,
+              ) -> CicdPipelineAnalysis:
     unique = _dedupe(findings)
     unique.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9),
                                str(f.metadata.get("check_id")),
@@ -932,7 +946,8 @@ def _finalize(findings: List[Finding], sources: List[str],
     unique = unique[:MAX_FINDINGS]
     summary = {
         "files": files,
-        "status": "ran" if files else "no-input",
+        "status": "ran" if (files or discovery or differential)
+        else "no-input",
         "sources": list(sources),
         "findings": len(unique),
         "by_severity": dict(Counter(f.severity.value for f in unique)),
@@ -941,11 +956,13 @@ def _finalize(findings: List[Finding], sources: List[str],
         "by_platform": dict(Counter(
             str(f.metadata.get("platform")) for f in unique)),
         "by_tier": dict(Counter(f.tier for f in unique)),
-        "checks_catalog": list(CHECK_IDS),
-        "checks_total": len(CHECK_IDS),
+        "checks_catalog": _catalog_ids(),
+        "checks_total": len(_catalog_ids()),
     }
-    return CicdPipelineAnalysis(findings=unique, summary=summary,
-                                errors=errors, sources=sources)
+    return CicdPipelineAnalysis(
+        findings=unique, summary=summary, errors=errors,
+        sources=sources, discovery=discovery or {},
+        differential=differential or {})
 
 
 def _yaml_errors(raw_text: str, source: str) -> List[str]:
@@ -1056,24 +1073,128 @@ def _no_pipeline_finding(source: str,
         line_no=0)
 
 
+_CORPUS_KEYS = ("pipeline_corpus", "pipelines",
+                "pipeline_snapshots", "repo_corpus")
+_EVENT_KEYS = ("run_events", "pipeline_run_events",
+               "run_aggregates", "run_event_aggregates")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _EVENT_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_cicd_corpus(corpus, *, events=()):
+    """Corpus discovery over pipeline snapshots + run events
+    (app.cicd_pipeline_diff, corpus-seeded offline, nothing
+    executed or contacted)."""
+    from .cicd_pipeline_diff import discover_cicd_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_cicd_differential(baseline, current):
+    """Snapshot differential between two pipeline corpora
+    (app.cicd_pipeline_diff)."""
+    from .cicd_pipeline_diff import \
+        analyze_cicd_differential as _diff
+    return _diff(baseline, current)
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from definition data.
+
+    Returns (discovery, differential, extra_findings, rest) where
+    ``rest`` is the remaining definition/export data.
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    events = []
+    for key in _EVENT_KEYS:
+        if bundle.get(key):
+            events = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or events:
+        found, discovery = discover_cicd_corpus(
+            corpus if corpus is not None else [],
+            events=events if isinstance(events, list) else [events])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_cicd_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
+
+
 def analyze_cicd_pipeline(data: Any, source: str = ""
                           ) -> CicdPipelineAnalysis:
     """Analyse one provided pipeline definition / export.
 
     Accepted: raw YAML/text (GitHub/GitLab/Azure/Jenkins/CODEOWNERS),
     a JSON string (branch-protection / OIDC / GitLab exports), or a
-    dict/list export (flattened to ``path.key = value`` lines).
+    dict/list export (flattened to ``path.key = value`` lines).  A
+    dict may also carry ``pipeline_corpus``/``pipelines`` (pipeline
+    snapshots) plus ``run_events`` aggregates for Wave 20 corpus
+    discovery, and ``baseline_snapshot`` + ``current_snapshot`` for
+    the snapshot differential; those keys are analysed by
+    app.cicd_pipeline_diff and excluded from the definition
+    analysis.
     """
     src = source or "provided"
     if isinstance(data, str) and not data.strip():
         return _finalize([_no_pipeline_finding(src)], [src], [],
                          files=0)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+        except (ValueError, TypeError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = parsed
+    bundle_only = False
+    if isinstance(data, dict) and any(
+            k in data for k in _BUNDLE_KEYS):
+        discovery, differential, extra_findings, data = \
+            _split_bundle(data)
+        if not data:
+            data = None
+            bundle_only = True
+    if bundle_only:
+        return _finalize(extra_findings, [src], [], files=1,
+                         discovery=discovery,
+                         differential=differential)
     lines, errors, raw_text = _to_lines(data, src)
     errors = errors + _yaml_errors(raw_text, src)
     findings = _analyze_document(lines, src, raw_text) if lines else []
-    if not lines:
+    if not lines and not extra_findings \
+            and not discovery and not differential:
         findings = [_no_pipeline_finding(src)]
-    return _finalize(findings, [src], errors, files=1 if lines else 0)
+    return _finalize(findings + extra_findings, [src], errors,
+                     files=1 if lines else 0,
+                     discovery=discovery,
+                     differential=differential)
 
 
 _RECOGNISED_BASENAMES = ("codeowners", ".gitlab-ci.yml", ".gitlab-ci.yaml",
@@ -1149,6 +1270,8 @@ def analyze_cicd_pipeline_paths(paths: Sequence[str]
 
     findings: List[Finding] = []
     sources: List[str] = []
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
     analysed = 0
     for path in files[:MAX_FILES]:
         try:
@@ -1162,15 +1285,21 @@ def analyze_cicd_pipeline_paths(paths: Sequence[str]
             continue
         sources.append(path)
         analysed += 1
+        # Explicit JSON bundle files route to corpus discovery /
+        # differential inside analyze_cicd_pipeline.
         result = analyze_cicd_pipeline(text, source=path)
         findings.extend(result.findings)
         errors.extend(result.errors)
+        discovery = result.discovery or discovery
+        differential = result.differential or differential
     if analysed == 0:
         findings.append(_no_pipeline_finding(
             ", ".join(str(p) for p in list(paths or [])[:3])
             or "provided",
             release_artifact=_looks_like_release_artifact(paths)))
-    return _finalize(findings, sources, errors, files=analysed)
+    return _finalize(findings, sources, errors, files=analysed,
+                     discovery=discovery,
+                     differential=differential)
 
 
 class CicdPipelineScanner:

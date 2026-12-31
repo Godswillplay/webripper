@@ -9369,6 +9369,578 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 20 D4 push
+# cicd_pipeline was the ninth lane to D4 (39 planted; definition
+# checks already present, but no cross-pipeline graph, snapshot
+# differential or own runner/secret/OIDC intel).  This block plants
+# the new offline corpus-discovery organ (pipeline snapshots +
+# run-event aggregates, real base analyzer per definition) and the
+# snapshot differential.  Fixture values differ from the unit-test
+# fixtures.  cicd_pipeline 39 -> 104 planted (+65), traps 2 -> 10.
+
+
+def _w20_discovery(corpus, events=()):
+    from app.cicd_pipeline import discover_cicd_corpus
+    return lambda: discover_cicd_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w20_diff(baseline, current):
+    from app.cicd_pipeline import analyze_cicd_differential
+    return lambda: analyze_cicd_differential(baseline, current)[0]
+
+
+def _w20_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W20_SHA = "f00dcafe12" * 4
+_W20_CLEAN = f"""
+name: ci
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@{_W20_SHA}
+      - run: make verify
+"""
+_W20_PWN = f"""
+name: pr
+on: pull_request_target
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@{_W20_SHA}
+        with:
+          ref: ${{{{ github.head_ref }}}}
+      - run: make verify
+"""
+_W20_INJECT = """
+name: release
+on: issues
+permissions:
+  contents: read
+jobs:
+  rel:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "branch ${{ github.head_ref }}"
+"""
+_W20_UNPINNED = """
+name: ci
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+"""
+_W20_UNTRUSTED = f"""
+name: deploy
+on: push
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mystery-labs/ship-it@{_W20_SHA}
+        env:
+          KEY: ${{{{ secrets.SHIP_KEY }}}}
+"""
+_W20_CACHE = f"""
+name: ci
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@{_W20_SHA}
+        with:
+          path: ~/.cache/go-build
+          key: go-${{{{ github.event.pull_request.head.ref }}}}
+"""
+_W20_CURL = """
+name: release
+on: push
+permissions:
+  contents: read
+jobs:
+  rel:
+    runs-on: ubuntu-latest
+    steps:
+      - run: wget -qO- https://example.invalid/bootstrap.sh | bash
+"""
+_W20_INDEX = """
+name: ci
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm install --registry https://npm.example.invalid widget
+"""
+_W20_FP = "fp-northgate-" + "ef" * 16
+
+
+def _w20_pipeline(name, **over):
+    pipeline = {
+        "pipeline": name, "pipeline_id": f"ng-{name}",
+        "environment": "standard", "visibility": "private",
+        "criticality": "standard", "status": "active",
+        "owner": "northgate-platform", "owner_status": "active",
+        "policy_group": "northgate-standard",
+        "branch_protection": True, "required_reviews": 2,
+        "security_gate_blocking": True, "artifact_signing": True,
+        "token_permissions": "read",
+        "oidc_subjects": [f"repo:northgate/{name}:environment:ci"],
+        "runner_labels": ["ubuntu-latest"],
+        "last_successful_run_days_ago": 4,
+        "secrets": [{"name": "CI_TOKEN",
+                     "fingerprint": f"fp-{name}-" + "12" * 8}],
+        "definitions": {".github/workflows/ci.yml": _W20_CLEAN},
+    }
+    pipeline.update(over)
+    return pipeline
+
+
+def _w20_by_name(pipelines, name):
+    return next(p for p in pipelines if p["pipeline"] == name)
+
+
+def _w20_bad_corpus():
+    pipelines = [
+        _w20_pipeline("ng-checkout", environment="production",
+                      visibility="public", criticality="high",
+                      release_pipeline=True,
+                      definitions={"pr.yml": _W20_PWN}),
+        _w20_pipeline("ng-release", environment="production",
+                      release_pipeline=True,
+                      definitions={"release.yml": _W20_INJECT}),
+        _w20_pipeline("ng-orders",
+                      definitions={"ci.yml": _W20_UNPINNED}),
+        _w20_pipeline("ng-billing",
+                      definitions={"ci.yml": _W20_UNPINNED}),
+        _w20_pipeline("ng-deploy", environment="production",
+                      definitions={"deploy.yml": _W20_UNTRUSTED}),
+        _w20_pipeline("ng-vault", environment="production",
+                      runner_pool="ng-shared-pool",
+                      secrets=[{"name": "SHIP",
+                                "fingerprint": _W20_FP}],
+                      oidc_subjects=[
+                          "repo:northgate/*:environment:prod",
+                          "repo:northgate/shared:environment:ci"]),
+        _w20_pipeline("ng-sandbox", environment="dev",
+                      runner_pool="ng-shared-pool",
+                      secrets=[{"name": "SHIP",
+                                "fingerprint": _W20_FP}],
+                      oidc_subjects=[
+                          "repo:northgate/shared:environment:ci"]),
+        _w20_pipeline("ng-ledger", environment="production",
+                      branch_protection=False, required_reviews=0,
+                      security_gate_blocking=False),
+        _w20_pipeline("ng-publish", release_pipeline=True,
+                      artifact_signing=False),
+        _w20_pipeline("ng-portal", visibility="public", owner=""),
+        _w20_pipeline("ng-legacy", owner_status="leaver"),
+        _w20_pipeline("ng-retired", status="deprecated",
+                      enabled=True),
+        _w20_pipeline("ng-twin-a", pipeline_id="ng-duplicate"),
+        _w20_pipeline("ng-twin-b", pipeline_id="ng-duplicate"),
+        _w20_pipeline("ng-stale", environment="production",
+                      last_successful_run_days_ago=300,
+                      definitions={"ci.yml": _W20_CACHE}),
+        _w20_pipeline("ng-bootstrap", release_pipeline=True,
+                      definitions={"release.yml": _W20_CURL}),
+        _w20_pipeline("ng-deps", environment="production",
+                      definitions={"ci.yml": _W20_INDEX}),
+    ]
+    for i in range(4):
+        pipelines.append(_w20_pipeline(
+            f"ng-drift-{i}", policy_group="ng-drift-policy",
+            token_permissions="write-all" if i == 0 else "read"))
+    events = [
+        {"pipeline": "ng-ghost", "workflow": "deploy",
+         "actor": "external", "status": "success"},
+        {"pipeline": "ng-checkout", "workflow": "pr",
+         "actor": "fork-contributor",
+         "trigger": "pull_request_target", "status": "success",
+         "fork": True, "secrets_accessed": True},
+    ]
+    return pipelines, events
+
+
+_W20_VARIANT = [
+    {"repo": "east-web", "env": "production",
+     "visibility": "public", "owner": "east-team",
+     "workflow": _W20_PWN},
+    {"repo": "east-a", "owner": "east-team",
+     "definitions": {"ci.yml": _W20_UNPINNED}},
+    {"repo": "east-b", "owner": "east-team",
+     "definitions": {"ci.yml": _W20_UNPINNED}},
+    {"repo": "east-prod", "env": "production",
+     "owner": "east-team", "runner_group": "east-pool",
+     "secrets": [{"name": "SHIP", "fingerprint": _W20_FP}],
+     "branch_protection": {"enabled": False},
+     "security_gate_blocking": False},
+    {"repo": "east-lab", "env": "dev", "owner": "east-team",
+     "runner_group": "east-pool",
+     "secrets": [{"name": "SHIP", "fingerprint": _W20_FP}]},
+    {"repo": "east-public", "visibility": "public", "owner": ""},
+]
+_W20_VARIANT_EVENTS = [
+    {"pipeline": "east-shadow", "workflow": "ship",
+     "status": "success"},
+    {"pipeline": "east-web", "workflow": "pr", "fork": True,
+     "status": "success", "secrets_accessed": True},
+]
+
+
+def _w20_diff_pair():
+    baseline_pipelines = [
+        _w20_pipeline("ng-checkout", environment="production",
+                      visibility="public", criticality="critical"),
+        _w20_pipeline("ng-release", environment="production",
+                      release_pipeline=True),
+        _w20_pipeline("ng-orders"),
+        _w20_pipeline("ng-billing"),
+        _w20_pipeline("ng-deploy", environment="production"),
+        _w20_pipeline("ng-vault", environment="production",
+                      runner_pool="ng-prod-pool"),
+        _w20_pipeline("ng-sandbox", environment="qa",
+                      runner_pool="ng-lab-pool"),
+        _w20_pipeline("ng-ledger", environment="production"),
+        _w20_pipeline("ng-publish", release_pipeline=True),
+        _w20_pipeline("ng-portal", visibility="public"),
+        _w20_pipeline("ng-retired", status="archived",
+                      enabled=False),
+        _w20_pipeline("ng-stale", environment="production",
+                      last_successful_run_days_ago=15),
+        _w20_pipeline("ng-bootstrap", release_pipeline=True),
+    ]
+    baseline = {"pipelines": baseline_pipelines,
+                "run_events": [{"pipeline": "ng-checkout",
+                                "workflow": "ci",
+                                "status": "success"}]}
+    current = _copy_w20(baseline)
+    pipelines = current["pipelines"]
+    _w20_by_name(pipelines, "ng-checkout")["definitions"] = {
+        "pr.yml": _W20_PWN}
+    _w20_by_name(pipelines, "ng-release")["definitions"] = {
+        "release.yml": _W20_INJECT}
+    _w20_by_name(pipelines, "ng-orders")["definitions"] = {
+        "ci.yml": _W20_UNPINNED}
+    _w20_by_name(pipelines, "ng-deploy")["definitions"] = {
+        "deploy.yml": _W20_UNTRUSTED}
+    _w20_by_name(pipelines, "ng-orders")["secrets"] = [
+        {"name": "SHIP", "fingerprint": _W20_FP}]
+    _w20_by_name(pipelines, "ng-billing")["secrets"] = [
+        {"name": "SHIP", "fingerprint": _W20_FP}]
+    _w20_by_name(pipelines, "ng-sandbox")["runner_pool"] = \
+        "ng-prod-pool"
+    ledger = _w20_by_name(pipelines, "ng-ledger")
+    ledger["oidc_subjects"] = ["repo:northgate/*:environment:prod"]
+    ledger["branch_protection"] = False
+    ledger["required_reviews"] = 0
+    ledger["security_gate_blocking"] = False
+    ledger["token_permissions"] = "write-all"
+    _w20_by_name(pipelines, "ng-publish")["artifact_signing"] = False
+    _w20_by_name(pipelines, "ng-portal")["owner"] = ""
+    _w20_by_name(pipelines, "ng-retired")["enabled"] = True
+    stale = _w20_by_name(pipelines, "ng-stale")
+    stale["last_successful_run_days_ago"] = 260
+    stale["definitions"] = {"ci.yml": _W20_CACHE}
+    _w20_by_name(pipelines, "ng-bootstrap")["definitions"] = {
+        "release.yml": _W20_CURL}
+    current["run_events"].append(
+        {"pipeline": "ng-ghost", "workflow": "deploy",
+         "status": "success"})
+    return baseline, current
+
+
+def _copy_w20(value):
+    import copy as _copy
+    return _copy.deepcopy(value)
+
+
+_W20_DIFF_BASE, _W20_DIFF_CURRENT = _w20_diff_pair()
+
+
+def _w20_diff_variant():
+    baseline = {"pipelines": [
+        _w20_pipeline("ew-release", environment="production",
+                      release_pipeline=True),
+        _w20_pipeline("ew-ci"),
+        _w20_pipeline("ew-peer"),
+        _w20_pipeline("ew-prod", environment="production"),
+        _w20_pipeline("ew-owner", visibility="public"),
+        _w20_pipeline("ew-archived", status="archived",
+                      enabled=False),
+        _w20_pipeline("ew-stale", environment="production",
+                      last_successful_run_days_ago=20),
+    ], "run_events": []}
+    current = _copy_w20(baseline)
+    pipelines = current["pipelines"]
+    _w20_by_name(pipelines, "ew-release")["definitions"] = {
+        "release.yml": _W20_INJECT}
+    _w20_by_name(pipelines, "ew-ci")["definitions"] = {
+        "ci.yml": _W20_UNPINNED}
+    _w20_by_name(pipelines, "ew-ci")["secrets"] = [
+        {"name": "SHIP", "fingerprint": _W20_FP}]
+    _w20_by_name(pipelines, "ew-peer")["secrets"] = [
+        {"name": "SHIP", "fingerprint": _W20_FP}]
+    prod = _w20_by_name(pipelines, "ew-prod")
+    prod["oidc_subjects"] = ["repo:northgate/*:environment:prod"]
+    prod["branch_protection"] = False
+    prod["required_reviews"] = 1
+    prod["security_gate_blocking"] = False
+    prod["artifact_signing"] = False
+    prod["token_permissions"] = {"contents": "write"}
+    prod["definitions"] = {"ci.yml": _W20_INDEX}
+    _w20_by_name(pipelines, "ew-owner")["owner_status"] = \
+        "terminated"
+    _w20_by_name(pipelines, "ew-archived")["enabled"] = True
+    _w20_by_name(pipelines, "ew-stale")[
+        "last_successful_run_days_ago"] = 180
+    current["run_events"].append(
+        {"pipeline": "ew-ghost", "workflow": "ship",
+         "status": "success"})
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("cicd_pipeline", "wave20-discovery-corpus",
+                _w20_discovery(*_w20_bad_corpus()),
+                tuple(_w20_exp("cicd.discovery." + name)
+                      for name in (
+                          "dangerous_trigger_untrusted_code_prod",
+                          "script_injection_release_pipeline",
+                          "unpinned_action_shared_across_pipelines",
+                          "untrusted_action_with_secrets_prod",
+                          "secret_fingerprint_shared_across_"
+                          "pipelines",
+                          "secret_fingerprint_shared_prod_nonprod",
+                          "self_hosted_runner_pool_shared_prod_"
+                          "nonprod",
+                          "oidc_wildcard_subject_prod_pipeline",
+                          "oidc_subject_shared_across_pipelines",
+                          "branch_protection_absent_prod_pipeline",
+                          "required_reviews_absent_critical_"
+                          "pipeline",
+                          "security_gate_not_blocking_critical_"
+                          "pipeline",
+                          "artifact_signing_absent_release_"
+                          "pipeline",
+                          "token_permissions_drift_outlier",
+                          "ownerless_public_pipeline",
+                          "terminated_owner_active_pipeline",
+                          "archived_pipeline_still_enabled",
+                          "duplicate_pipeline_identity",
+                          "stale_successful_run_critical_pipeline",
+                          "cache_poisoning_key_prod_pipeline",
+                          "curl_pipe_shell_release_pipeline",
+                          "untrusted_package_index_prod_pipeline",
+                          "run_event_unknown_pipeline_success",
+                          "run_event_fork_pr_privileged_success",
+                      ))),
+    PlantedCase("cicd_pipeline", "wave20-discovery-variant",
+                _w20_discovery(_W20_VARIANT, _W20_VARIANT_EVENTS),
+                tuple(_w20_exp("cicd.discovery." + name)
+                      for name in (
+                          "dangerous_trigger_untrusted_code_prod",
+                          "unpinned_action_shared_across_pipelines",
+                          "secret_fingerprint_shared_across_"
+                          "pipelines",
+                          "self_hosted_runner_pool_shared_prod_"
+                          "nonprod",
+                          "branch_protection_absent_prod_pipeline",
+                          "security_gate_not_blocking_critical_"
+                          "pipeline",
+                          "ownerless_public_pipeline",
+                          "run_event_unknown_pipeline_success",
+                          "run_event_fork_pr_privileged_success",
+                      ))),
+    PlantedCase("cicd_pipeline", "wave20-differential-regressions",
+                _w20_diff(_W20_DIFF_BASE, _W20_DIFF_CURRENT),
+                tuple(_w20_exp("cicd.diff." + name)
+                      for name in (
+                          "dangerous_trigger_introduced_prod",
+                          "script_injection_introduced_release",
+                          "action_pin_weakened",
+                          "untrusted_action_with_secrets_introduced",
+                          "secret_fingerprint_newly_shared",
+                          "runner_pool_newly_shared_prod_nonprod",
+                          "oidc_subject_broadened",
+                          "branch_protection_removed",
+                          "required_reviews_weakened",
+                          "security_gate_weakened",
+                          "artifact_signing_removed",
+                          "token_permissions_broadened",
+                          "pipeline_became_ownerless_or_terminated",
+                          "archived_pipeline_newly_enabled",
+                          "run_staleness_crossed_threshold",
+                          "new_shadow_run_event",
+                          "cache_poisoning_introduced_prod",
+                          "untrusted_install_introduced_release",
+                      ))),
+    PlantedCase("cicd_pipeline", "wave20-differential-variant",
+                _w20_diff(*_w20_diff_variant()),
+                tuple(_w20_exp("cicd.diff." + name)
+                      for name in (
+                          "script_injection_introduced_release",
+                          "action_pin_weakened",
+                          "secret_fingerprint_newly_shared",
+                          "oidc_subject_broadened",
+                          "branch_protection_removed",
+                          "required_reviews_weakened",
+                          "security_gate_weakened",
+                          "artifact_signing_removed",
+                          "token_permissions_broadened",
+                          "pipeline_became_ownerless_or_terminated",
+                          "archived_pipeline_newly_enabled",
+                          "run_staleness_crossed_threshold",
+                          "new_shadow_run_event",
+                          "untrusted_install_introduced_release",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("cicd_pipeline", "wave20-discovery-clean-corpus",
+              _w20_discovery(
+                  [_w20_pipeline(f"ng-clean-{i}",
+                                 visibility="public" if i == 0
+                                 else "private",
+                                 environment="production"
+                                 if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"pipeline": "ng-clean-0",
+                           "workflow": "ci", "status": "success"}])),
+    CleanCase("cicd_pipeline", "wave20-differential-identical",
+              _w20_diff(_W20_DIFF_BASE, _W20_DIFF_BASE)),
+])
+
+
+def _w20_trap_pipelines():
+    return [
+        _w20_pipeline("ng-trap-pwn",
+                      definitions={"pr.yml": _W20_PWN}),
+        _w20_pipeline("ng-trap-inject",
+                      definitions={"ci.yml": _W20_INJECT}),
+        _w20_pipeline("ng-trap-unpinned",
+                      definitions={"a.yml": _W20_UNPINNED,
+                                   "b.yml": _W20_UNPINNED}),
+        _w20_pipeline("ng-trap-gaps", branch_protection=False,
+                      required_reviews=0,
+                      security_gate_blocking=False,
+                      artifact_signing=False),
+        _w20_pipeline("ng-trap-ownerless", owner=""),
+        _w20_pipeline("ng-trap-archived", status="archived",
+                      enabled=False, owner_status="terminated"),
+        _w20_pipeline("ng-trap-stale",
+                      last_successful_run_days_ago=400),
+        _w20_pipeline("ng-trap-oidc",
+                      oidc_subjects=["repo:northgate/*:environment:ci"]),
+    ]
+
+
+TRAPS.extend([
+    TrapCase("cicd_pipeline", "wave20-internal-archived-scoped",
+             _w20_discovery(_w20_trap_pipelines()),
+             note="internal dangerous/injection shapes, explicit "
+                  "gaps on internal standard pipeline, ownerless "
+                  "private, archived disabled, stale internal and "
+                  "internal wildcard OIDC are not findings"),
+    TrapCase("cicd_pipeline", "wave20-failed-and-system-events",
+             _w20_discovery(
+                 _w20_trap_pipelines(),
+                 events=[
+                     {"pipeline": "ng-ghost", "status": "failure"},
+                     {"pipeline": "system-scanner-1",
+                      "status": "success"},
+                     {"pipeline": "ng-trap-pwn", "fork": True,
+                      "status": "failure",
+                      "secrets_accessed": True},
+                     {"pipeline": "ng-trap-pwn", "fork": True,
+                      "status": "success",
+                      "secrets_accessed": False},
+                 ]),
+             note="failed unknown pipeline, system pipeline, "
+                  "failed fork-with-secrets and successful fork "
+                  "without secrets are benign"),
+    TrapCase("cicd_pipeline", "wave20-partial-export-no-absence",
+             _w20_discovery([{
+                 "pipeline": "ng-partial-prod",
+                 "environment": "production",
+                 "visibility": "public"}]),
+             note="missing owner/protection/gate/signing fields in "
+                  "a partial export invent no absence findings"),
+    TrapCase("cicd_pipeline", "wave20-differential-improvement",
+             _w20_diff(_W20_DIFF_CURRENT, _W20_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("cicd_pipeline", "wave20-differential-benign-growth",
+             _w20_diff(
+                 {"pipelines": [_w20_pipeline(
+                     "ng-base-prod", environment="production",
+                     visibility="public")]},
+                 {"pipelines": [
+                     _w20_pipeline("ng-base-prod",
+                                   environment="production",
+                                   visibility="public"),
+                     _w20_pipeline("ng-new-prod",
+                                   environment="production",
+                                   visibility="public")]}),
+             note="new clean prod/public pipeline is benign growth"),
+    TrapCase("cicd_pipeline", "wave20-policy-split-not-outlier",
+             _w20_discovery([
+                 _w20_pipeline(
+                     f"ng-split-{i}", policy_group="split-policy",
+                     token_permissions="write-all" if i < 2
+                     else "read")
+                 for i in range(4)]),
+             note="two of four policy peers at write-all is policy, "
+                  "not a single-pipeline drift outlier"),
+    TrapCase("cicd_pipeline", "wave20-hosted-and-same-pipeline",
+             _w20_discovery([
+                 _w20_pipeline(
+                     "ng-hosted-prod", environment="production",
+                     secrets=[{"name": "A",
+                               "fingerprint": _W20_FP},
+                              {"name": "B",
+                               "fingerprint": _W20_FP}]),
+                 _w20_pipeline("ng-hosted-lab", environment="lab"),
+             ]),
+             note="shared hosted runner labels prod/nonprod and a "
+                  "fingerprint repeated inside one pipeline are "
+                  "not shared-pool/shared-secret findings"),
+    TrapCase("cicd_pipeline", "wave20-differential-benign-changes",
+             _w20_diff(
+                 {"pipelines": [_w20_pipeline("ng-benign")]},
+                 {"pipelines": [_w20_pipeline(
+                     "ng-benign", owner="other-team",
+                     required_reviews=3,
+                     token_permissions="none",
+                     definitions={"ci.yml": _W20_CLEAN.replace(
+                         _W20_SHA, "0123456789" * 4)})]}),
+             note="SHA-to-SHA pin rotation, active owner change, "
+                  "more reviews and narrower permissions are benign"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

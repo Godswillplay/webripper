@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Eight lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Nine lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -36,7 +36,11 @@ host collection); and sast_whitebox (Wave 19) -- own offline
 corpus discovery over repository snapshots + scan-event
 aggregates, own supported/unsupported-language and
 security-ruleset intel, snapshot differential proof, and 104
-planted GT cases (no forge crawl).  Every other lane remains
+planted GT cases (no forge crawl); and cicd_pipeline (Wave 20) --
+own offline corpus discovery over pipeline snapshots + run-event
+aggregates, own trusted-action-owner/hosted-runner/system-pipeline
+intel, snapshot differential proof, and 104 planted GT cases (no
+forge crawl).  Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
@@ -213,9 +217,38 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "provided data (never VERIFIED), devices absent from "
        "supplied snapshots are invisible, and there is no live "
        "host collection."),
-    _d("cicd_pipeline", "D2.5", 39, 2, (),
-       "Workflow/pipeline integrity checks (pwn-request, script "
-       "injection, OIDC scope, runner exposure); provided data only."),
+    _d("cicd_pipeline", "D4", 104, 10,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (pipeline snapshots + "
+       "run-event aggregates -> pipeline/runner/secret graph, real "
+       "base analyzer per definition: dangerous triggers and "
+       "script injection in prod/release pipelines, unpinned "
+       "actions shared across pipelines, untrusted actions handed "
+       "secrets in prod, secret fingerprints shared across "
+       "pipelines or prod/non-prod, self-hosted runner pools "
+       "shared prod/non-prod, wildcard/shared OIDC trust subjects, "
+       "branch-protection/review/security-gate/signing gaps on "
+       "prod/critical/release pipelines, token-permission drift "
+       "outliers, ownerless public and terminated-owner pipelines, "
+       "archived-but-enabled pipelines, duplicate identities, "
+       "stale successful runs, PR-controlled cache keys, "
+       "curl-pipe-shell and untrusted package indexes in "
+       "prod/release pipelines, unknown-pipeline and fork-PR "
+       "privileged run events) with trusted-action-owner/"
+       "hosted-runner/system-pipeline intel, snapshot differential "
+       "proof (dangerous-trigger/script-injection/cache/"
+       "untrusted-install introduction, action-pin weakening, "
+       "untrusted-action secrets, newly shared secrets/runner "
+       "pools, OIDC broadening, protection/review/gate/signing/"
+       "permission regressions, owner/archived/staleness "
+       "regressions, new shadow run events), workflow/pipeline "
+       "integrity checks (pwn-request, script injection, OIDC "
+       "scope, runner exposure); discovery is corpus-seeded "
+       "offline, not a forge crawl, run-event aggregates are "
+       "provided data (never VERIFIED), pipelines absent from "
+       "supplied snapshots are invisible, and the POSSIBLE "
+       "ceiling holds."),
     _d("api_security", "D4", 104, 8,
        ("live", "discovery", "differential", "intel", "graph"),
        "Own offline corpus discovery (service-contract snapshots + "

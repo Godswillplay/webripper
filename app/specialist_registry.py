@@ -296,7 +296,11 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.cicd_pipeline", entry_point="CicdPipelineScanner",
         input_kind="GitHub Actions/GitLab CI/Jenkins/Azure DevOps pipeline "
                    "definitions, branch-protection/CODEOWNERS/OIDC-trust "
-                   "exports file or directory",
+                   "exports file or directory; "
+                   "Wave 20 D4: offline corpus discovery over "
+                   "pipeline snapshots + run-event aggregates + "
+                   "snapshot differential (app.cicd_pipeline_diff, "
+                   "corpus-seeded, no forge crawl)",
         cli_flags=("--cicd-pipeline", "--cicd"),
         settings_fields=("cicd_pipeline_paths",),
         report_field="cicd_pipeline", scanner_names=("cicd_pipeline",),

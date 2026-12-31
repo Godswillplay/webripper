@@ -6,6 +6,28 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 20 (2027-01-01): Ninth D4 lane: cicd_pipeline GT 39 -> 104
+  (offline corpus discovery over pipeline snapshots + run-event
+  aggregates in app/cicd_pipeline_diff.py -- pipeline/runner/secret
+  graph with the real base analyzer run per definition: dangerous
+  triggers and script injection in prod/release pipelines,
+  unpinned actions shared across pipelines, untrusted actions
+  handed secrets in prod, secret fingerprints shared across
+  pipelines or prod/non-prod, self-hosted runner pools shared
+  prod/non-prod, wildcard/shared OIDC trust subjects,
+  branch-protection/review/security-gate/signing gaps on
+  prod/critical/release pipelines, token-permission drift
+  outliers, ownerless public and terminated-owner pipelines,
+  archived-but-enabled pipelines, duplicate identities, stale
+  successful runs, PR-controlled cache keys, curl-pipe-shell and
+  untrusted package indexes in prod/release pipelines,
+  unknown-pipeline and fork-PR privileged run events --
+  trusted-action-owner/hosted-runner/system-pipeline intel,
+  snapshot differential; discovery corpus-seeded offline,
+  run-event aggregates are provided data and never VERIFIED,
+  POSSIBLE ceiling holds, no forge crawl).
+  Catalog 1867 -> 1909, GT 1373 -> 1438/1438, 0 clean/trap FP.
+
 - Wave 19 (2027-01-01): Eighth D4 lane: sast_whitebox GT 47 -> 104
   (offline corpus discovery over repository snapshots + scan-event
   aggregates in app/sast_whitebox_diff.py -- service/scan-coverage

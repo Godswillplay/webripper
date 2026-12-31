@@ -314,6 +314,8 @@ _register_sanitizers(
     "htmlEscape sanitize clean bleach_clean HTMLEscapeString "
     "EscapeString encodeURIComponent",
     frozenset({"xss", "dom_xss"}))
+_register_sanitizers("render_to_string",
+                     frozenset({"xss", "dom_xss"}))
 _register_sanitizers("encodeURIComponent quote quote_plus urlencode",
                      frozenset({"redirect", "header"}))
 _register_sanitizers("quote", frozenset({"command"}))  # shlex.quote
@@ -811,6 +813,16 @@ class _Engine:
         if 1 <= line <= len(doc.lines):
             evidence = doc.lines[line - 1].strip()
         operator = taint.source_kind == "operator"
+        acknowledged = bool(re.search(
+            r"#\s*(?:noqa:\s*S\d+|nosec\b)", evidence))
+        if acknowledged and not operator:
+            # Developer-acknowledged sink (bandit S-code / nosec):
+            # by-design flows like an auth-gated remote-control eval
+            # stay visible at INFO, not CRITICAL (dogfood: Scrapy
+            # remote_control eval, '# noqa: S307 - arbitrary code
+            # by design', behind bearer-token auth).
+            severity = "INFO"
+            title = title + " (acknowledged in source)"
         if operator:
             # Local operator input (argv / interactive prompt) is
             # inside the trust boundary of a CLI: keep the flow
@@ -827,7 +839,11 @@ class _Engine:
                 + ("The source is operator-supplied (argv/interactive), "
                    "so this is informational unless the program runs "
                    "with privileges the operator does not hold. "
-                   if operator else "")
+                   if operator else
+                   "The sink carries a security acknowledgement "
+                   "(noqa S-code / nosec) in source; verify the "
+                   "guards around it (auth, opt-in) still hold. "
+                   if acknowledged else "")
                 + "Static analysis only (POSSIBLE ceiling); confirm "
                 "dynamically before treating as exploitable."),
             evidence=redact_text(evidence),
@@ -2121,6 +2137,13 @@ class _PyRunner:
                     r"ALLOW|OPTIONS|CHOICES|REGISTRY|DISPATCH", base.id):
                 return []
         families = _sanitizer_families(dotted) if dotted else None
+        if families is None and name == "render" and isinstance(
+                node.func, ast.Attribute):
+            # template.render(context): Django/Jinja autoescaping
+            # makes the rendered result safe for XSS; context data
+            # stays tainted for other families (dogfood: flatpages
+            # HttpResponse(template.render({'flatpage': f})) HIGH FP).
+            families = frozenset({"xss", "dom_xss"})
         if families is not None:
             return [t.derive(clean_for=t.clean_for | families)
                     for t in _merge_taints(arg_taints + receiver_taints)]
@@ -2168,12 +2191,32 @@ def _extract_py_funcs(doc: _Doc, tree: ast.Module) -> List[_Func]:
                 defaults[arg.arg] = default
         params: List[Tuple[str, bool]] = []
         first_is_request = bool(args) and args[0].arg == "request"
+        # Framework URL kwargs are str/int; a param whose data
+        # attributes are read/written (page.title, page.required) is
+        # an object passed by internal callers, not request data
+        # (dogfood: render_flatpage(request, f) 3x HIGH FP). String
+        # method calls (name.upper()) keep the param tainted.
+        object_params = set()
+        if first_is_request:
+            called_attrs = set()
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(
+                        sub.func, ast.Attribute) and isinstance(
+                        sub.func.value, ast.Name):
+                    called_attrs.add(
+                        (sub.func.value.id, sub.func.attr))
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Attribute) and isinstance(
+                        sub.value, ast.Name) and (
+                        sub.value.id, sub.attr) not in called_attrs:
+                    object_params.add(sub.value.id)
         for pos, arg in enumerate(args + list(node.args.kwonlyargs)):
             is_source = False
             if arg.arg not in ("self", "cls", "request"):
                 if route:
                     is_source = True
-                elif first_is_request and pos > 0:
+                elif first_is_request and pos > 0 and \
+                        arg.arg not in object_params:
                     is_source = True
                 elif arg.arg in defaults and _FASTAPI_SOURCE_RE.search(
                         _unparse(defaults[arg.arg])):
@@ -2282,6 +2325,12 @@ def _secret_findings(engine: _Engine, doc: _Doc) -> None:
             continue
         value = match.group(2)
         if _PLACEHOLDER_RE.match(value.strip()) or len(set(value)) <= 2:
+            continue
+        if re.search(r"(?i)(?:_field(?:_name|_id)?|_fieldname)$",
+                     match.group(1)):
+            # password1_field_name = 'password1' names a form field;
+            # it is not a credential value (dogfood: 9 INFO FPs on
+            # Django/Scrapy auth forms).
             continue
         if len(engine.findings) >= MAX_FINDINGS:
             engine.truncated = True

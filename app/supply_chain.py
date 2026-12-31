@@ -3827,6 +3827,42 @@ def analyse_supply_chain_files(
             unpinned_by_spec[key] = issue
         deduped_issues.append(issue)
     result.issues = deduped_issues
+    # A pinned manifest without hashes is ONE issue, not one per
+    # package (dogfood: Scrapy's uv-compiled docs/requirements.txt
+    # produced 80 MEDIUM 'Missing hash' findings). Small manifests
+    # keep per-package findings; >=5 in one file aggregate with the
+    # full package list in metadata.
+    by_manifest: Dict[Tuple[str, str], List[SupplyChainIssue]] = {}
+    for issue in result.issues:
+        if issue.kind == "lockfile-missing-integrity":
+            by_manifest.setdefault(
+                (issue.file_path, issue.ecosystem), []).append(issue)
+    aggregated: List[SupplyChainIssue] = []
+    collapsed = set()
+    for issue in result.issues:
+        group = by_manifest.get((issue.file_path, issue.ecosystem), [])
+        if issue.kind == "lockfile-missing-integrity" and len(group) >= 5:
+            key = (issue.file_path, issue.ecosystem)
+            if key in collapsed:
+                continue
+            collapsed.add(key)
+            pkgs = sorted({f"{i.package}=={i.version}" if i.version
+                           else i.package for i in group})
+            issue.title = (
+                f"Missing hashes for {len(group)} pinned "
+                f"requirements in {issue.file_path}")
+            issue.description = (
+                f"{len(group)} pinned requirements in "
+                f"{issue.file_path} lack integrity hashes "
+                "(--hash=sha256:... / lockfile integrity), so a "
+                "compromised or substituted artifact would install "
+                "undetected. Packages: " + ", ".join(pkgs[:20])
+                + (" ..." if len(pkgs) > 20 else ""))
+            issue.metadata["packages"] = pkgs
+            issue.metadata["aggregated_count"] = len(group)
+            issue.evidence = f"{len(group)} entries without hashes"
+        aggregated.append(issue)
+    result.issues = aggregated
     for issue in result.issues:
         if is_fixture_path(issue.file_path):
             issue.metadata["fixture"] = True

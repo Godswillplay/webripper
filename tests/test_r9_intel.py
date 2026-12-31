@@ -327,7 +327,11 @@ def test_update_syncs_kev_json_snapshot_with_db(tmp_path):
     fresh = check_intel_freshness(db_path=db, kev_json_path=snapshot, now=NOW)
     assert fresh["kev_json_count"] == fresh["kev_db_count"] == 2
     assert fresh["kev_json_drift"] is False
-    assert verify_intel_db(db_path=db, now=NOW)["issues"] == []
+    # update_intel stamps data_as_of from the wall clock; verify at/after
+    # that stamp so this does not become a future-timestamp warning once
+    # the real date passes the fixed NOW above.
+    verify_now = max(NOW, datetime.now(timezone.utc) + timedelta(days=1))
+    assert verify_intel_db(db_path=db, now=verify_now)["issues"] == []
 
 
 def test_verify_warns_and_freshness_labels_db_when_snapshot_drifts(tmp_path):

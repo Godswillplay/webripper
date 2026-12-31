@@ -83,7 +83,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1688  # Wave15 api D4 (+33) + counterfactual anon-create (+1)
+    assert len(list_checks()) == 1689  # Wave15 api D4 (+33) + counterfactual (+1) + sast no-input (+1)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):
@@ -98,7 +98,7 @@ def test_sast_specialist_only_cli_run(tmp_path):
     assert data["sast_whitebox"], "empty sast_whitebox section"
     cov = {r["id"]: r for r in data["specialist_coverage"]["modules"]}
     assert cov["sast_whitebox"]["status"] == "ran"
-    assert cov["sast_whitebox"]["checks_total"] == 19
+    assert cov["sast_whitebox"]["checks_total"] == 20  # Wave15 sast no-input (+1)
     assert cov["sast_whitebox"]["checks_fired"] >= 2
     assert data["specialist_coverage"]["summary"]["total"] == 29
     check_ids = {
@@ -203,7 +203,7 @@ def test_scan_plan_family_and_coverage_accounting():
     rows = {r["id"]: r for r in cov["modules"]}
     assert len(rows) == 29
     assert rows["sast_whitebox"]["status"] == "ran"
-    assert rows["sast_whitebox"]["checks_total"] == 19
+    assert rows["sast_whitebox"]["checks_total"] == 20  # Wave15 sast no-input (+1)
     assert cov["summary"]["total"] == 29
 
 

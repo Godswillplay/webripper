@@ -73,7 +73,9 @@ def test_catalog_covers_wave3():
     from app.mobile_deep import CHECK_IDS as MOBILE_DEEP
     from app.mobile_diff import CHECK_IDS as MOBILE_DIFF
     MOBILE = MOBILE_DEEP + MOBILE_DIFF  # Wave13 D4 discovery/diff
-    from app.sast_whitebox import CHECK_IDS as SAST
+    from app.sast_whitebox import CHECK_IDS as SAST_ENGINE
+    from app.sast_whitebox_diff import CHECK_IDS as SAST_DIFF
+    SAST = SAST_ENGINE + SAST_DIFF  # Wave19 D4 discovery/diff
     from app.supply_chain import CHECK_IDS as SUPPLY
     from app.web3 import CHECK_IDS as WEB3
 
@@ -83,7 +85,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1825  # Wave18 host_endpoint D4 (+42)
+    assert len(list_checks()) == 1867  # Wave19 sast_whitebox D4 (+42)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):
@@ -98,7 +100,7 @@ def test_sast_specialist_only_cli_run(tmp_path):
     assert data["sast_whitebox"], "empty sast_whitebox section"
     cov = {r["id"]: r for r in data["specialist_coverage"]["modules"]}
     assert cov["sast_whitebox"]["status"] == "ran"
-    assert cov["sast_whitebox"]["checks_total"] == 20  # Wave15 sast no-input (+1)
+    assert cov["sast_whitebox"]["checks_total"] == 62  # Wave19 sast D4 (+42)
     assert cov["sast_whitebox"]["checks_fired"] >= 2
     assert data["specialist_coverage"]["summary"]["total"] == 29
     check_ids = {
@@ -203,7 +205,7 @@ def test_scan_plan_family_and_coverage_accounting():
     rows = {r["id"]: r for r in cov["modules"]}
     assert len(rows) == 29
     assert rows["sast_whitebox"]["status"] == "ran"
-    assert rows["sast_whitebox"]["checks_total"] == 20  # Wave15 sast no-input (+1)
+    assert rows["sast_whitebox"]["checks_total"] == 62  # Wave19 sast D4 (+42)
     assert cov["summary"]["total"] == 29
 
 
@@ -215,7 +217,7 @@ def test_groundtruth_wave3_ratchet():
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
     total_trap_fp = sum(s.trap_findings for s in scores.values())
-    assert total_p == 1316  # Wave18 host_endpoint D4 (+57)
+    assert total_p == 1373  # Wave19 sast_whitebox D4 (+57)
     assert total_f == total_p, {
         m: s.missed for m, s in scores.items() if s.missed}
     assert total_fp == 0

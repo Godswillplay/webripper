@@ -350,7 +350,11 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         input_kind="provided source file or directory (Python AST + "
                    "JS/TS/Go/Java/PHP dataflow, sanitizer-aware, offline, "
                    "POSSIBLE ceiling; distinct from --source-dir whitebox "
-                   "route/guard/sink candidates)",
+                   "route/guard/sink candidates); "
+                   "Wave 19 D4: offline corpus discovery over "
+                   "repository snapshots + scan-event aggregates + "
+                   "snapshot differential (app.sast_whitebox_diff, "
+                   "corpus-seeded, no forge crawl)",
         cli_flags=("--sast", "--sast-whitebox"),
         settings_fields=("sast_whitebox_paths",),
         report_field="sast_whitebox", scanner_names=("sast_whitebox",),

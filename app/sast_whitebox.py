@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 import re
 import time
@@ -2298,12 +2299,16 @@ class SastResult:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "summary": self.summary,
             "sources": list(self.sources),
             "errors": list(self.errors),
+            "discovery": self.discovery,
+            "differential": self.differential,
             "findings": [
                 {"severity": f.severity.value, "category": f.category,
                  "title": f.title, "description": f.description,
@@ -2323,7 +2328,9 @@ class SastResult:
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
-                      "errors": list(self.errors)})
+                      "errors": list(self.errors),
+                      "discovery": self.discovery,
+                      "differential": self.differential})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
@@ -2929,6 +2936,78 @@ def _docs_from_paths(paths: Sequence[str],
         unsupported_files
 
 
+_CORPUS_KEYS = ("repo_corpus", "codebase_corpus", "repositories",
+                "repos", "repo_snapshots")
+_EVENT_KEYS = ("scan_events", "finding_events",
+               "scan_finding_events", "finding_aggregates")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _EVENT_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_sast_corpus(corpus, *, events=()):
+    """Corpus discovery over repo snapshots + scan events
+    (app.sast_whitebox_diff, corpus-seeded offline, nothing
+    executed or contacted)."""
+    from .sast_whitebox_diff import discover_sast_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_sast_differential(baseline, current):
+    """Snapshot differential between two repo corpora
+    (app.sast_whitebox_diff)."""
+    from .sast_whitebox_diff import \
+        analyze_sast_differential as _diff
+    return _diff(baseline, current)
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from source data.
+
+    Returns (discovery, differential, extra_findings, rest) where
+    ``rest`` is the remaining {filename: content} source data.
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    events = []
+    for key in _EVENT_KEYS:
+        if bundle.get(key):
+            events = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or events:
+        found, discovery = discover_sast_corpus(
+            corpus if corpus is not None else [],
+            events=events if isinstance(events, list) else [events])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_sast_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
+
+
+
 def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
                  source: str = "",
                  include_test_fixtures: bool = False) -> SastResult:
@@ -2938,11 +3017,34 @@ def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
     of ``{"path": ..., "content": ...}`` records, a list of local paths,
     or a single local path.  ``paths`` are files/directories on disk
     (vendored/build dirs skipped).  Nothing is executed or contacted.
+
+    A dict may also carry ``repo_corpus``/``repos`` (repository
+    snapshots) plus ``scan_events`` aggregates for Wave 19 corpus
+    discovery, and ``baseline_snapshot`` + ``current_snapshot`` for
+    the snapshot differential; those keys are analysed by
+    app.sast_whitebox_diff and excluded from the source analysis.
     """
     docs: List[_Doc] = []
     errors: List[str] = []
     excluded: List[str] = []
     unsupported = 0
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+        except (ValueError, TypeError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = parsed
+    if isinstance(data, dict) and any(
+            k in data for k in _BUNDLE_KEYS):
+        discovery, differential, extra_findings, data = \
+            _split_bundle(data)
+        if not data:
+            data = None
     if paths:
         path_docs, path_errors, excluded, unsupported = \
             _docs_from_paths(
@@ -2953,12 +3055,23 @@ def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
         data_docs, data_errors = _docs_from_data(data, source)
         docs += data_docs
         errors += data_errors
-    if not docs and not errors:
+    if not docs and not errors and not extra_findings \
+            and not discovery and not differential:
         errors.append("no source documents in provided data")
-    return _run_engine(docs[:MAX_FILES], errors,
-                       include_test_fixtures=include_test_fixtures,
-                       excluded_fixture_dirs=excluded,
-                       unsupported_files=unsupported)
+    result = _run_engine(docs[:MAX_FILES], errors,
+                         include_test_fixtures=include_test_fixtures,
+                         excluded_fixture_dirs=excluded,
+                         unsupported_files=unsupported)
+    if extra_findings or discovery or differential:
+        result.findings = sorted(
+            result.findings + extra_findings,
+            key=lambda f: (_SEV_ORDER.get(f.severity, 9),
+                           str(f.metadata.get("check_id")),
+                           f.file_path, f.line_number))
+        result.discovery = discovery
+        result.differential = differential
+        result.summary["findings"] = len(result.findings)
+    return result
 
 
 def analyze_sast_paths(paths: Sequence[str],
@@ -2971,12 +3084,50 @@ def analyze_sast_paths(paths: Sequence[str],
     findings); pass ``include_test_fixtures=True`` to scan them
     tagged, or point at the tree itself.
     """
+    # Explicit JSON bundle files route to corpus discovery /
+    # differential instead of the source walk.
+    bundle_results: List[SastResult] = []
+    source_paths: List[str] = []
+    for path in list(paths or []):
+        parsed = None
+        if os.path.isfile(str(path)) \
+                and str(path).lower().endswith(".json"):
+            try:
+                with open(str(path), encoding="utf-8",
+                          errors="ignore") as fh:
+                    parsed = json.loads(
+                        fh.read(MAX_FILE_BYTES + 1))
+            except (OSError, ValueError, RecursionError):
+                parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _BUNDLE_KEYS):
+            bundle_results.append(analyze_sast(parsed))
+        else:
+            source_paths.append(path)
     docs, errors, excluded, unsupported = _docs_from_paths(
-        paths, include_test_fixtures=include_test_fixtures)
-    return _run_engine(docs, errors,
-                       include_test_fixtures=include_test_fixtures,
-                       excluded_fixture_dirs=excluded,
-                       unsupported_files=unsupported)
+        source_paths, include_test_fixtures=include_test_fixtures)
+    result = _run_engine(docs, errors,
+                         include_test_fixtures=include_test_fixtures,
+                         excluded_fixture_dirs=excluded,
+                         unsupported_files=unsupported)
+    for bundle_result in bundle_results:
+        result.findings.extend(bundle_result.findings)
+        result.errors.extend(bundle_result.errors)
+        result.discovery = bundle_result.discovery \
+            or result.discovery
+        result.differential = bundle_result.differential \
+            or result.differential
+    if bundle_results:
+        result.findings.sort(
+            key=lambda f: (_SEV_ORDER.get(f.severity, 9),
+                           str(f.metadata.get("check_id")),
+                           f.file_path, f.line_number))
+        result.summary["findings"] = len(result.findings)
+        # A bundle-only run is not a no-input source result.
+        result.errors = [
+            e for e in result.errors
+            if e != "no source documents in provided data"]
+    return result
 
 
 class SastWhiteboxScanner:

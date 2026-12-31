@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Seven lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Eight lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -32,7 +32,12 @@ controller/site checks); and host_endpoint (Wave 18) -- own
 offline corpus discovery over fleet snapshots + auth-event
 aggregates, own EOL-OS/critical-role/cleartext-protocol intel,
 snapshot differential proof, and 104 planted GT cases (no live
-host collection).  Every other lane remains below 100 planted
+host collection); and sast_whitebox (Wave 19) -- own offline
+corpus discovery over repository snapshots + scan-event
+aggregates, own supported/unsupported-language and
+security-ruleset intel, snapshot differential proof, and 104
+planted GT cases (no forge crawl).  Every other lane remains
+below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
 
@@ -237,10 +242,34 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("iac", "D2.5", 16, 1, (),
        "Terraform/CFN/ARM/Pulumi/Ansible analysis; smallest catalog "
        "of the newer lanes, no plan/state graph depth yet."),
-    _d("sast_whitebox", "D3", 47, 5, ("taint",),
-       "Multi-language AST/taint source-to-sink analysis with "
-       "sanitizer awareness, plus sink-only shell-string/TLS-verify-off "
-       "checks; POSSIBLE ceiling."),
+    _d("sast_whitebox", "D4", 104, 11,
+       ("taint", "discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (repository snapshots + "
+       "scan-event aggregates -> service/scan-coverage graph, real "
+       "taint engine per repo: taint flows in internet-facing "
+       "services, identical vulnerable files shared across "
+       "services or prod/non-prod, hardcoded-secret fingerprints "
+       "shared across repos, unsupported-language coverage gaps, "
+       "shell-string/TLS-off findings in critical/internet "
+       "services, SAST disabled or non-blocking on critical "
+       "services, severity-gate drift outliers, broad/expired/"
+       "unjustified suppressions, source-tree scan exclusions, "
+       "absent security rulesets, ownerless/terminated-owner/"
+       "archived-but-exposed services, duplicate identities, "
+       "stale scans, unknown-repo/aged/suppressed-no-expiry scan "
+       "events) with supported/unsupported-language and "
+       "security-ruleset intel, snapshot differential proof "
+       "(new/introduced taint, newly exposed tainted service, "
+       "newly shared vulnerable file/secret, SAST/gate/ruleset/"
+       "suppression/exclusion/owner/archived/staleness "
+       "regressions, new shadow scan events), multi-language "
+       "AST/taint source-to-sink analysis with sanitizer "
+       "awareness plus sink-only shell-string/TLS-verify-off "
+       "checks; discovery is corpus-seeded offline, not a forge "
+       "crawl, scan-event aggregates are provided data (never "
+       "VERIFIED), repos absent from supplied snapshots are "
+       "invisible, and the POSSIBLE ceiling holds."),
     _d("network_infra", "D3", 32, 4, ("sim", "graph"),
        "Reachability simulation (ordered ACL evaluation), multi-hop "
        "pivot/choke-point graph and segmentation checks on exports."),

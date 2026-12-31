@@ -8875,6 +8875,500 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 19 D4 push
+# sast_whitebox was the eighth lane to D4 (47 planted; taint engine
+# already present, but no cross-repo graph, snapshot differential or
+# own coverage intel).  This block plants the new offline
+# corpus-discovery organ (repository snapshots + scan-event
+# aggregates, real taint engine per repo) and the snapshot
+# differential.  Fixture values differ from the unit-test fixtures.
+# sast_whitebox 47 -> 104 planted (+57), traps 5 -> 11.
+
+
+def _w19_discovery(corpus, events=()):
+    from app.sast_whitebox import discover_sast_corpus
+    return lambda: discover_sast_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w19_diff(baseline, current):
+    from app.sast_whitebox import analyze_sast_differential
+    return lambda: analyze_sast_differential(baseline, current)[0]
+
+
+def _w19_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W19_CLEAN = (
+    "from flask import request\n"
+    "def handler(cur):\n"
+    "    term = request.args.get('term')\n"
+    "    cur.execute('SELECT * FROM docs WHERE t = ?', (term,))\n")
+_W19_VULN = (
+    "from flask import request\n"
+    "def handler(cur):\n"
+    "    term = request.args.get('term')\n"
+    "    cur.execute('SELECT * FROM docs WHERE t = ' + term)\n")
+_W19_HELPER = (
+    "from flask import request\n"
+    "def fetch(cur):\n"
+    "    ident = request.args.get('id')\n"
+    "    cur.execute('SELECT * FROM kv WHERE id = ' + ident)\n")
+_W19_SECRET = "auth_token = 'tok-example-0987654321fedcba'\n"
+
+
+def _w19_repo(name, **over):
+    repo = {
+        "service": name, "repo_id": f"git-{name}",
+        "environment": "standard", "exposure": "internal",
+        "criticality": "standard", "status": "active",
+        "owner": "platform-team", "owner_status": "active",
+        "policy_group": "org-standard", "languages": ["python"],
+        "sast": {"enabled": True, "blocking": True,
+                 "fail_on": "high",
+                 "rulesets": ["owasp-security", "style"],
+                 "excluded_paths": ["tests/**", "vendor/**"],
+                 "last_scan_days_ago": 6},
+        "suppressions": [
+            {"rule": "sast.xss_taint", "path": "web/views.py",
+             "severity": "high",
+             "justification": "autoescaped template",
+             "expires_in_days": 90}],
+        "files": {"main.py": _W19_CLEAN},
+    }
+    repo.update(over)
+    return repo
+
+
+def _w19_by_name(repos, name):
+    return next(r for r in repos if r["service"] == name)
+
+
+def _w19_bad_corpus():
+    repos = [
+        _w19_repo(
+            "ng-checkout", environment="production",
+            exposure="public", criticality="high",
+            files={
+                "main.py": _W19_VULN
+                + "import requests, subprocess, os\n"
+                + "requests.post('https://pay.example/hook', "
+                  "verify=False)\n"
+                + "subprocess.call('tar cf ' + os.environ['OUT'], "
+                  "shell=True)\n",
+                "shared.py": _W19_HELPER,
+                "settings.py": _W19_SECRET}),
+        _w19_repo("ng-orders", environment="production",
+                  files={"main.py": _W19_CLEAN,
+                         "shared.py": _W19_HELPER,
+                         "settings.py": _W19_SECRET}),
+        _w19_repo("ng-sandbox", environment="dev",
+                  files={"main.py": _W19_CLEAN,
+                         "shared.py": _W19_HELPER}),
+        _w19_repo("ng-portal", exposure="internet",
+                  languages=["scala"],
+                  files={"Main.scala": "object Main {}\n",
+                         "main.py": _W19_CLEAN}),
+        _w19_repo("ng-ledger", criticality="critical",
+                  languages=["swift"],
+                  files={"main.py": _W19_CLEAN}),
+        _w19_repo("ng-legacy", sast={
+            "enabled": False, "blocking": True, "fail_on": "high",
+            "rulesets": ["security"], "excluded_paths": ["tests/**"],
+            "last_scan_days_ago": 6}),
+        _w19_repo("ng-vault", criticality="critical", sast={
+            "enabled": True, "blocking": False, "fail_on": "high",
+            "rulesets": ["security"], "excluded_paths": ["tests/**"],
+            "last_scan_days_ago": 6}),
+        _w19_repo("ng-drift", sast={
+            "enabled": True, "blocking": True, "fail_on": "critical",
+            "rulesets": ["security"], "excluded_paths": ["tests/**"],
+            "last_scan_days_ago": 6}),
+        _w19_repo("ng-suppressed", suppressions=[
+            {"rule": "all", "path": "**", "severity": "critical",
+             "justification": "migration", "expires_in_days": 20},
+            {"rule": "sast.ssrf_taint", "path": "main.py",
+             "severity": "high", "justification": "allowlisted",
+             "expired_days_ago": 12},
+            {"rule": "sast.code_injection_taint", "path": "main.py",
+             "severity": "critical", "justification": "",
+             "expires_in_days": 20}]),
+        _w19_repo("ng-excluded", sast={
+            "enabled": True, "blocking": True, "fail_on": "high",
+            "rulesets": ["security"],
+            "excluded_paths": ["app/**", "tests/**"],
+            "last_scan_days_ago": 6}),
+        _w19_repo("ng-styleonly", exposure="internet", sast={
+            "enabled": True, "blocking": True, "fail_on": "high",
+            "rulesets": ["lint", "formatting"],
+            "excluded_paths": ["tests/**"],
+            "last_scan_days_ago": 6}),
+        _w19_repo("ng-ownerless", exposure="internet", owner=""),
+        _w19_repo("ng-departed", owner_status="leaver"),
+        _w19_repo("ng-retired", status="deprecated",
+                  exposure="internet", deployed=True),
+        _w19_repo("ng-twin-a", repo_id="git-duplicate"),
+        _w19_repo("ng-twin-b", repo_id="git-duplicate"),
+        _w19_repo("ng-unscanned", exposure="internet", sast={
+            "enabled": True, "blocking": True, "fail_on": "high",
+            "rulesets": ["security"], "excluded_paths": ["tests/**"],
+            "last_scan_days_ago": 240}),
+    ]
+    events = [
+        {"repo": "ng-ghost", "rule": "sast.command_injection_taint",
+         "severity": "high", "status": "open", "age_days": 3},
+        {"repo": "ng-checkout", "rule": "sast.sql_injection_taint",
+         "severity": "critical", "status": "reopened",
+         "age_days": 150},
+        {"repo": "ng-orders", "rule": "sast.xxe_taint",
+         "severity": "critical", "status": "accepted",
+         "age_days": 30, "expires_in_days": None},
+    ]
+    return repos, events
+
+
+_W19_VARIANT = [
+    {"repository": "east-web", "visibility": "public",
+     "environment": "production", "owner": "east-team",
+     "languages": ["javascript"],
+     "scan": {"enabled": True, "blocking": True,
+              "fail_on_severity": "high",
+              "rulesets": ["security"],
+              "ignore_paths": ["tests/**"],
+              "days_since_scan": 2},
+     "files": [{"path": "app.js", "content":
+                "app.get('/x', (req, res) => {"
+                " const q = req.query.q;"
+                " db.query('SELECT * FROM t WHERE x=' + q); });\n"}]},
+    {"repository": "east-off", "visibility": "internal",
+     "owner": "east-team", "languages": ["python"],
+     "scan": {"enabled": False},
+     "files": {"main.py": _W19_CLEAN}},
+    {"repository": "east-broad", "visibility": "internal",
+     "owner": "", "languages": ["python"],
+     "ignores": [{"check_id": "*", "scope": "**/*.py",
+                  "severity": "high", "reason": "wip",
+                  "expires_in_days": 10}],
+     "scan": {"enabled": True, "blocking": True,
+              "fail_on_severity": "high",
+              "rulesets": ["security"],
+              "ignore_paths": ["src/**"],
+              "days_since_scan": 2},
+     "files": {"main.py": _W19_CLEAN}},
+    {"repository": "east-rust", "visibility": "public",
+     "criticality": "critical", "owner": "east-team",
+     "languages": ["rust"],
+     "files": {"main.py": _W19_CLEAN}},
+]
+_W19_VARIANT_EVENTS = [
+    {"service": "east-shadow", "check_id": "sast.ssrf_taint",
+     "severity": "critical", "status": "open", "days_open": 4},
+    {"service": "east-web", "check_id": "sast.xss_taint",
+     "severity": "high", "status": "open", "days_open": 300},
+]
+
+
+def _w19_diff_pair():
+    import copy as _copy
+    baseline = {"repos": [
+        _w19_repo("ng-checkout", environment="production",
+                  exposure="internet", criticality="critical",
+                  files={"main.py": _W19_CLEAN,
+                         "shared.py": _W19_CLEAN}),
+        _w19_repo("ng-orders", environment="production",
+                  files={"main.py": _W19_VULN,
+                         "shared.py": _W19_CLEAN}),
+        _w19_repo("ng-sandbox", environment="qa"),
+        _w19_repo("ng-legacy"),
+        _w19_repo("ng-vault", criticality="critical"),
+        _w19_repo("ng-suppressed", suppressions=[
+            {"rule": "sast.xss_taint", "path": "main.py",
+             "severity": "high", "justification": "escaped",
+             "expires_in_days": 45}]),
+        _w19_repo("ng-excluded"),
+        _w19_repo("ng-styleonly", exposure="internet"),
+        _w19_repo("ng-portal", exposure="internet"),
+        _w19_repo("ng-ownerless", exposure="internet"),
+        _w19_repo("ng-retired", status="archived",
+                  exposure="internal", deployed=False),
+        _w19_repo("ng-unscanned", exposure="internet", sast={
+            "enabled": True, "blocking": True, "fail_on": "high",
+            "rulesets": ["security"], "excluded_paths": ["tests/**"],
+            "last_scan_days_ago": 20}),
+    ], "scan_events": [
+        {"repo": "ng-checkout", "rule": "sast.xss_taint",
+         "severity": "medium", "status": "open"}]}
+    current = _copy.deepcopy(baseline)
+    repos = current["repos"]
+    checkout = _w19_by_name(repos, "ng-checkout")
+    checkout["files"]["main.py"] = (
+        _W19_VULN
+        + "import requests, subprocess, os\n"
+        + "requests.get('https://api.example', verify=False)\n"
+        + "subprocess.run('zip ' + os.environ['OUT'], shell=True)\n")
+    checkout["files"]["shared.py"] = _W19_HELPER
+    checkout["files"]["settings.py"] = _W19_SECRET
+    orders = _w19_by_name(repos, "ng-orders")
+    orders["exposure"] = "internet"
+    orders["files"]["shared.py"] = _W19_HELPER
+    _w19_by_name(repos, "ng-sandbox")["files"]["settings.py"] = \
+        _W19_SECRET
+    _w19_by_name(repos, "ng-legacy")["sast"]["enabled"] = False
+    _w19_by_name(repos, "ng-vault")["sast"]["blocking"] = False
+    suppressed = _w19_by_name(repos, "ng-suppressed")
+    suppressed["suppressions"][0]["expires_in_days"] = -3
+    suppressed["suppressions"].append(
+        {"rule": "*", "path": "src/**", "severity": "high",
+         "justification": "migration", "expires_in_days": 20})
+    _w19_by_name(repos, "ng-excluded")["sast"]["excluded_paths"] = \
+        ["src/**"]
+    _w19_by_name(repos, "ng-styleonly")["sast"]["rulesets"] = \
+        ["lint"]
+    _w19_by_name(repos, "ng-portal")["files"]["Main.scala"] = \
+        "object Main {}\n"
+    _w19_by_name(repos, "ng-ownerless")["owner"] = ""
+    retired = _w19_by_name(repos, "ng-retired")
+    retired["exposure"] = "internet"
+    retired["deployed"] = True
+    _w19_by_name(repos, "ng-unscanned")["sast"][
+        "last_scan_days_ago"] = 200
+    current["scan_events"].append(
+        {"repo": "ng-ghost", "rule": "sast.ssrf_taint",
+         "severity": "critical", "status": "open"})
+    return baseline, current
+
+
+_W19_DIFF_BASE, _W19_DIFF_CURRENT = _w19_diff_pair()
+
+
+def _w19_diff_variant():
+    import copy as _copy
+    baseline = {"repos": [
+        _w19_repo("ew-gate", criticality="critical"),
+        _w19_repo("ew-internal"),
+        _w19_repo("ew-owner", exposure="internet"),
+        _w19_repo("ew-stale", exposure="internet", sast={
+            "enabled": True, "blocking": True, "fail_on": "high",
+            "rulesets": ["security"], "excluded_paths": ["tests/**"],
+            "last_scan_days_ago": 30}),
+        _w19_repo("ew-lang", exposure="internet"),
+        _w19_repo("ew-secret-a"),
+        _w19_repo("ew-secret-b"),
+        _w19_repo("ew-excluded"),
+        _w19_repo("ew-off"),
+    ]}
+    current = _copy.deepcopy(baseline)
+    repos = current["repos"]
+    _w19_by_name(repos, "ew-gate")["sast"]["fail_on"] = "none"
+    _w19_by_name(repos, "ew-internal")["files"]["main.py"] = \
+        _W19_VULN
+    _w19_by_name(repos, "ew-owner")["owner_status"] = "terminated"
+    _w19_by_name(repos, "ew-stale")["sast"][
+        "last_scan_days_ago"] = 120
+    _w19_by_name(repos, "ew-lang")["languages"] = ["python", "rust"]
+    _w19_by_name(repos, "ew-secret-a")["files"]["settings.py"] = \
+        _W19_SECRET
+    _w19_by_name(repos, "ew-secret-b")["files"]["settings.py"] = \
+        _W19_SECRET
+    _w19_by_name(repos, "ew-excluded")["sast"]["excluded_paths"] = \
+        ["**/*.py"]
+    _w19_by_name(repos, "ew-off")["sast"]["enabled"] = False
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("sast_whitebox", "wave19-discovery-corpus",
+                _w19_discovery(*_w19_bad_corpus()),
+                tuple(_w19_exp("sast.discovery." + name)
+                      for name in (
+                          "taint_flow_internet_facing_service",
+                          "vulnerable_file_shared_across_services",
+                          "vulnerable_file_shared_prod_nonprod",
+                          "hardcoded_secret_shared_across_repos",
+                          "unsupported_language_internet_facing",
+                          "shell_string_command_critical_service",
+                          "tls_verification_disabled_"
+                          "internet_facing",
+                          "sast_disabled_active_service",
+                          "sast_gate_not_blocking_critical_service",
+                          "severity_gate_outlier",
+                          "broad_suppression_scope",
+                          "expired_suppression_still_active",
+                          "suppression_without_justification",
+                          "excluded_path_covers_source_tree",
+                          "security_ruleset_absent_internet_facing",
+                          "ownerless_internet_facing_service",
+                          "terminated_owner_active_service",
+                          "archived_service_still_exposed",
+                          "duplicate_service_identity",
+                          "scan_stale_internet_facing",
+                          "declared_language_without_"
+                          "coverage_critical",
+                          "scan_event_unknown_repo_open_critical",
+                          "scan_event_aged_open_critical",
+                          "scan_event_suppressed_critical_"
+                          "no_expiry",
+                      ))),
+    PlantedCase("sast_whitebox", "wave19-discovery-variant",
+                _w19_discovery(_W19_VARIANT, _W19_VARIANT_EVENTS),
+                tuple(_w19_exp("sast.discovery." + name)
+                      for name in (
+                          "taint_flow_internet_facing_service",
+                          "sast_disabled_active_service",
+                          "broad_suppression_scope",
+                          "excluded_path_covers_source_tree",
+                          "declared_language_without_"
+                          "coverage_critical",
+                          "scan_event_unknown_repo_open_critical",
+                          "scan_event_aged_open_critical",
+                      ))),
+    PlantedCase("sast_whitebox", "wave19-differential-regressions",
+                _w19_diff(_W19_DIFF_BASE, _W19_DIFF_CURRENT),
+                tuple(_w19_exp("sast.diff." + name)
+                      for name in (
+                          "new_taint_flow_internet_facing",
+                          "taint_flow_introduced_existing_file",
+                          "service_newly_internet_exposed_with_taint",
+                          "vulnerable_file_newly_shared_"
+                          "across_services",
+                          "hardcoded_secret_newly_shared_"
+                          "across_repos",
+                          "sast_disabled_since_baseline",
+                          "blocking_gate_weakened",
+                          "broad_suppression_added",
+                          "suppression_expired_since_baseline",
+                          "excluded_path_broadened",
+                          "security_ruleset_removed",
+                          "unsupported_language_added_"
+                          "internet_facing",
+                          "tls_verification_newly_disabled",
+                          "shell_string_command_introduced_critical",
+                          "service_became_ownerless_or_terminated",
+                          "archived_service_newly_exposed",
+                          "scan_staleness_crossed_threshold",
+                          "new_shadow_scan_event",
+                      ))),
+    PlantedCase("sast_whitebox", "wave19-differential-variant",
+                _w19_diff(*_w19_diff_variant()),
+                tuple(_w19_exp("sast.diff." + name)
+                      for name in (
+                          "blocking_gate_weakened",
+                          "taint_flow_introduced_existing_file",
+                          "service_became_ownerless_or_terminated",
+                          "scan_staleness_crossed_threshold",
+                          "unsupported_language_added_"
+                          "internet_facing",
+                          "hardcoded_secret_newly_shared_"
+                          "across_repos",
+                          "excluded_path_broadened",
+                          "sast_disabled_since_baseline",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("sast_whitebox", "wave19-discovery-clean-corpus",
+              _w19_discovery(
+                  [_w19_repo(f"ng-clean-{i}",
+                             exposure="internet" if i == 0
+                             else "internal")
+                   for i in range(4)],
+                  events=[{"repo": "ng-clean-0",
+                           "rule": "sast.xss_taint",
+                           "severity": "low", "status": "open",
+                           "age_days": 2}])),
+    CleanCase("sast_whitebox", "wave19-differential-identical",
+              _w19_diff(_W19_DIFF_BASE, _W19_DIFF_BASE)),
+])
+
+
+def _w19_trap_repos():
+    repos = [
+        # Taint internal only; archived internal not deployed with
+        # SAST off; ownerless internal; stale scan internal;
+        # unsupported declared language on standard internal.
+        _w19_repo("ng-trap-internal",
+                  files={"main.py": _W19_VULN}),
+        _w19_repo("ng-trap-archived", status="archived",
+                  sast={"enabled": False}),
+        _w19_repo("ng-trap-ownerless", owner=""),
+        _w19_repo("ng-trap-stale", sast={
+            "enabled": True, "blocking": True, "fail_on": "high",
+            "rulesets": ["security"], "excluded_paths": ["tests/**"],
+            "last_scan_days_ago": 400}),
+        _w19_repo("ng-trap-rust", languages=["rust"]),
+        # Same vulnerable file + secret inside one repo only.
+        _w19_repo("ng-trap-copies", files={
+            "a/shared.py": _W19_HELPER, "b/shared.py": _W19_HELPER,
+            "settings.py": _W19_SECRET}),
+    ]
+    return repos
+
+
+TRAPS.extend([
+    TrapCase("sast_whitebox", "wave19-internal-archived-scoped",
+             _w19_discovery(_w19_trap_repos()),
+             note="internal taint, archived undeployed SAST-off, "
+                  "ownerless/stale internal, standard-internal "
+                  "rust declaration and same-repo copies are not "
+                  "findings"),
+    TrapCase("sast_whitebox", "wave19-fixed-and-system-events",
+             _w19_discovery(
+                 _w19_trap_repos(),
+                 events=[
+                     {"repo": "ng-ghost", "rule": "x",
+                      "severity": "critical", "status": "fixed",
+                      "age_days": 500},
+                     {"repo": "system-scanner-1", "rule": "x",
+                      "severity": "critical", "status": "open"},
+                     {"repo": "ng-trap-internal", "rule": "x",
+                      "severity": "critical", "status": "closed",
+                      "age_days": 500},
+                     {"repo": "ng-trap-internal", "rule": "y",
+                      "severity": "critical",
+                      "status": "suppressed",
+                      "expires_in_days": 90},
+                 ]),
+             note="fixed unknown-repo, system repo, closed aged "
+                  "and expiry-bearing suppressed critical events "
+                  "are benign"),
+    TrapCase("sast_whitebox", "wave19-partial-export-no-absence",
+             _w19_discovery([{
+                 "service": "ng-partial-web",
+                 "exposure": "internet"}]),
+             note="missing owner/scan/language fields in a partial "
+                  "export invent no absence findings"),
+    TrapCase("sast_whitebox", "wave19-differential-improvement",
+             _w19_diff(_W19_DIFF_CURRENT, _W19_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("sast_whitebox", "wave19-differential-benign-growth",
+             _w19_diff(
+                 {"repos": [_w19_repo("ng-base-web",
+                                      exposure="internet")]},
+                 {"repos": [_w19_repo("ng-base-web",
+                                      exposure="internet"),
+                            _w19_repo("ng-new-web",
+                                      exposure="internet")]}),
+             note="new clean internet-facing repo is benign growth"),
+    TrapCase("sast_whitebox", "wave19-gate-split-not-outlier",
+             _w19_discovery([
+                 _w19_repo(f"ng-split-{i}",
+                           policy_group="split-policy",
+                           sast={"enabled": True, "blocking": True,
+                                 "fail_on": "critical" if i < 2
+                                 else "high",
+                                 "rulesets": ["security"],
+                                 "excluded_paths": ["tests/**"],
+                                 "last_scan_days_ago": 3})
+                 for i in range(4)]),
+             note="two of four policy peers gating at critical is "
+                  "policy, not a single-repo drift outlier"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, List
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 # GET routes that mutate/reset server state by design (DB init/seed/
 # reset). Probing them as if they were read-only endpoints destroys
@@ -53,6 +53,69 @@ def is_destructive_path(url_or_path: str) -> bool:
     return bool(DESTRUCTIVE_PATH_RE.search(path)
                 or _DESTRUCTIVE_PATH_RE.search(path))
 
+# Templated cart/basket endpoints (e.g. /rest/basket/{id},
+# /api/BasketItems/{id}, /cart/items/:itemId) were dropped by every
+# consumer because of the "{" skip, so stateful cart checks never saw
+# the very endpoints they need. They are kept only on explicit opt-in
+# (business lane): the template must be instantiated with the test
+# account's OWN cart/item id before any request is sent -- never with
+# a guessed id, which could touch another user's cart.
+_TEMPLATE_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}|:([A-Za-z_][A-Za-z0-9_]*)")
+_CART_SEGMENTS = frozenset({
+    "cart", "carts", "basket", "baskets", "basketitems", "cartitems",
+    "basketitem", "cartitem", "checkout",
+})
+
+
+def template_params(url_or_path: str) -> List[str]:
+    """Path-template parameter names ({id} or :id segments), in order."""
+    path = urlparse(url_or_path or "").path or (url_or_path or "")
+    names: List[str] = []
+    for seg in path.split("/"):
+        m = _TEMPLATE_RE.fullmatch(seg)
+        if m:
+            names.append(m.group(1) or m.group(2))
+    return names
+
+
+def is_templated_cart_path(url_or_path: str) -> bool:
+    """True for a templated path under a cart/basket/checkout segment."""
+    path = urlparse(url_or_path or "").path or (url_or_path or "")
+    if "${" in path or not template_params(path):
+        return False
+    segs = [seg.lower().replace("-", "").replace("_", "")
+            for seg in path.split("/") if seg]
+    return any(seg in _CART_SEGMENTS for seg in segs)
+
+
+def instantiate_template(url: str, values) -> str:
+    """Substitute template params with safely quoted scalar values.
+
+    ``values`` is a dict by param name or a scalar for a single-param
+    template. Raises ValueError on a missing value or a value that is
+    not a plain id token (slashes, traversal, braces, whitespace) --
+    instantiation must never change the path shape.
+    """
+    names = template_params(url)
+    if not names:
+        return url
+    if not isinstance(values, dict):
+        values = {names[0]: values} if len(names) == 1 else {}
+    out = url
+    for name in names:
+        if name not in values or values[name] is None:
+            raise ValueError(f"missing template value: {name}")
+        raw = str(values[name]).strip()
+        if not raw or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]*", raw) \
+                or raw in (".", ".."):
+            raise ValueError(f"unsafe template value for {name}: {raw!r}")
+        quoted = quote(raw, safe="")
+        out = out.replace("{" + name + "}", quoted)
+        out = re.sub(r"(?<=/):" + re.escape(name) + r"(?=/|$)", quoted, out)
+    if "{" in out or template_params(out):
+        raise ValueError("unresolved template parameter")
+    return out
+
 
 def _clean_str_list(value: Any) -> List[str]:
     if not isinstance(value, (list, tuple, set)):
@@ -60,7 +123,8 @@ def _clean_str_list(value: Any) -> List[str]:
     return [str(v) for v in value if isinstance(v, str) and v.strip()]
 
 
-def iter_discovered(recon: Any, target_url: str = "") -> List[Dict[str, Any]]:
+def iter_discovered(recon: Any, target_url: str = "",
+                    include_templated_cart: bool = False) -> List[Dict[str, Any]]:
     """Yield normalized discovered-endpoint dicts from recon findings.
 
     Each dict: url, path, method, params, param_sources, inferred_params,
@@ -83,7 +147,11 @@ def iter_discovered(recon: Any, target_url: str = "") -> List[Dict[str, Any]]:
                 or (f.title if isinstance(getattr(f, "title", ""), str)
                     and f.title.startswith(("http://", "https://", "/")) else "")
             )
-            if not cand or "${" in cand or "{" in cand:
+            if not cand or "${" in cand:
+                continue
+            templated = bool(template_params(cand))
+            if templated and not (include_templated_cart
+                                  and is_templated_cart_path(cand)):
                 continue
             if is_destructive_path(cand):
                 continue  # never hand DB-init/reset routes to probers
@@ -111,6 +179,9 @@ def iter_discovered(recon: Any, target_url: str = "") -> List[Dict[str, Any]]:
                 "content_type": str(meta.get("content_type", "") or "").lower(),
                 "status_code": meta.get("status_code"),
                 "client_route": bool(meta.get("client_route")),
+                "templated": templated,
+                "template_params": template_params(cand),
+                "url_template": cand if templated else "",
                 "category": category,
             })
     return out

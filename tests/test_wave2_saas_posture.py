@@ -484,7 +484,9 @@ def test_api_summary_scan_result_and_scanner(tmp_path):
     result = analyze_saas_posture(PLANTED["saas_posture.github_2fa_not_enforced"],
                                   source="org.json")
     assert result.summary["findings"] == len(result.findings) >= 1
-    assert result.summary["checks_total"] == len(CHECK_IDS)
+    from app.saas_posture_diff import CHECK_IDS as DIFF_CHECK_IDS
+    assert result.summary["checks_total"] == len(CHECK_IDS) \
+        + len(DIFF_CHECK_IDS)  # Wave 21 D4 discovery/diff checks
     assert result.summary["by_check_id"][
         "saas_posture.github_2fa_not_enforced"] >= 1
     scan = result.to_scan_result()

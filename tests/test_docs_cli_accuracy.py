@@ -351,8 +351,10 @@ def _scanner_module_files() -> list[str]:
 
 def test_scanner_count_claims_match_code():
     modules = _scanner_module_files()
-    # discovery.py is a shared helper, not a dispatched scanner.
-    scanners = [m for m in modules if m != "discovery.py"]
+    # discovery.py / cart_stateful.py are shared helpers consumed by
+    # dispatched scanners, not dispatched scanners themselves.
+    scanners = [m for m in modules
+                if m not in ("discovery.py", "cart_stateful.py")]
     real = len(scanners)
     patterns = [
         r"(\d+)[- ](?:scanner modules?|Scanner Modules?|Module Scanner|"

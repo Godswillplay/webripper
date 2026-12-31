@@ -85,7 +85,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 1909  # Wave20 cicd_pipeline D4 (+42)
+    assert len(list_checks()) == 1955  # Wave21 cart (+2) + saas_posture D4 (+44)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):
@@ -217,7 +217,7 @@ def test_groundtruth_wave3_ratchet():
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
     total_trap_fp = sum(s.trap_findings for s in scores.values())
-    assert total_p == 1438  # Wave20 cicd_pipeline D4 (+65)
+    assert total_p == 1507  # Wave21 saas_posture D4 (+69)
     assert total_f == total_p, {
         m: s.missed for m, s in scores.items() if s.missed}
     assert total_fp == 0

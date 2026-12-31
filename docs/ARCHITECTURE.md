@@ -93,7 +93,7 @@ All scanners inherit from `BaseScanner` (`app/scanners/base.py`) providing stand
 25. `access.py`: Forwarding-header trust and SSRF canary checks (`--access`/`--no-access`).
 26. `api_security.py`: Excessive data exposure / BOPLA and bounded rate-limit absence checks (`--scanners api_security`).
 27. `auth_session.py`: Session fixation, logout invalidation, reset/MFA surface and enumeration-timing checks (`--auth-session`).
-28. `business.py`: Coupon reuse, negative values, mass assignment (`--business-logic`, state-changing opt-in).
+28. `business.py` (+ `cart_stateful.py` helper): Coupon reuse, negative values, price/total tampering, mass assignment, stateful cart differential (authorized + disposable session, own item, controls, persistence read-back, restore/delete, never checkout) (`--business-logic`, state-changing opt-in).
 29. `client_discovery.py`: Client-side JS/source-map discovery (`--no-client-discovery` opts out).
 30. `jwt.py`: JWT checks (`--jwt`/`--no-jwt`).
 31. `oauth.py`: OAuth/OIDC checks (`--oauth`/`--no-oauth`).

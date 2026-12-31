@@ -13,7 +13,11 @@ retention posture, admin-role sprawl, inactive accounts, GitHub-org
 settings (including its 2FA-enforcement switch, per plan), Salesforce
 connected apps / guest permissions / sharing rules, and Slack-admin
 settings.  Mail-forwarding rules are *flagged only* here; mail-flow
-analysis belongs to the email lane.
+analysis belongs to the email lane.  Wave 21 adds offline corpus
+discovery + snapshot differential over tenant snapshots and
+sharing/consent activity aggregates (``app.saas_posture_diff``);
+MFA/SSO there are tenant enforcement switches in the export, not
+IdP policy analysis.
 
 Tiering: config facts are ``observed`` and never ``VERIFIED`` from
 provided exports alone.  Direct facts (anyone-with-link on, a broad
@@ -566,7 +570,8 @@ def _dedupe(findings: List[Finding]) -> List[Finding]:
         if check_id in _SINGLETON_CHECKS:
             key = (check_id, f.file_path)
         else:
-            key = (check_id, f.file_path, f.evidence)
+            key = (check_id, f.file_path, f.evidence,
+                   f.metadata.get("subject", ""))
         if key in seen or per_check[check_id] >= MAX_PER_CHECK:
             continue
         seen.add(key)
@@ -1030,12 +1035,16 @@ class SaasPostureAnalysis:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "summary": self.summary,
             "sources": list(self.sources),
             "errors": list(self.errors),
+            "discovery": self.discovery,
+            "differential": self.differential,
             "findings": [
                 {"severity": f.severity.value, "category": f.category,
                  "title": f.title, "description": f.description,
@@ -1056,15 +1065,25 @@ class SaasPostureAnalysis:
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
-                      "errors": list(self.errors)})
+                      "errors": list(self.errors),
+                      "discovery": self.discovery,
+                      "differential": self.differential})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
               Severity.LOW: 3, Severity.INFO: 4}
 
 
+def _catalog_ids() -> List[str]:
+    from .saas_posture_diff import CHECK_IDS as _diff_ids
+    return list(CHECK_IDS) + list(_diff_ids)
+
+
 def _finalize(findings: List[Finding], sources: List[str],
-              errors: List[str], files: int) -> SaasPostureAnalysis:
+              errors: List[str], files: int,
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None,
+              ) -> SaasPostureAnalysis:
     unique = _dedupe(findings)
     unique.sort(key=lambda f: (_SEV_ORDER.get(f.severity, 9),
                                str(f.metadata.get("check_id")),
@@ -1080,11 +1099,86 @@ def _finalize(findings: List[Finding], sources: List[str],
         "by_platform": dict(Counter(
             str(f.metadata.get("platform")) for f in unique)),
         "by_tier": dict(Counter(f.tier for f in unique)),
-        "checks_catalog": list(CHECK_IDS),
-        "checks_total": len(CHECK_IDS),
+        "checks_catalog": _catalog_ids(),
+        "checks_total": len(_catalog_ids()),
     }
-    return SaasPostureAnalysis(findings=unique, summary=summary,
-                               errors=errors, sources=sources)
+    return SaasPostureAnalysis(
+        findings=unique, summary=summary, errors=errors,
+        sources=sources, discovery=discovery or {},
+        differential=differential or {})
+
+
+_CORPUS_KEYS = ("tenant_corpus", "saas_tenants",
+                "tenant_snapshots", "workspace_corpus",
+                "saas_corpus", "org_corpus")
+_EVENT_KEYS = ("activity_events", "saas_activity_events",
+               "sharing_events", "consent_events",
+               "activity_aggregates", "saas_events")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _EVENT_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_saas_corpus(corpus, *, events=()):
+    """Corpus discovery over tenant snapshots + activity aggregates
+    (app.saas_posture_diff, corpus-seeded offline, nothing
+    contacted or changed)."""
+    from .saas_posture_diff import discover_saas_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_saas_differential(baseline, current):
+    """Snapshot differential between two tenant corpora
+    (app.saas_posture_diff)."""
+    from .saas_posture_diff import \
+        analyze_saas_differential as _diff
+    return _diff(baseline, current)
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from export data.
+
+    Returns (discovery, differential, extra_findings, rest) where
+    ``rest`` is the remaining admin-export data.
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    events = []
+    for key in _EVENT_KEYS:
+        if bundle.get(key):
+            events = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or events:
+        found, discovery = discover_saas_corpus(
+            corpus if corpus is not None else [],
+            events=events if isinstance(events, list) else [events])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_saas_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
 
 
 def analyze_saas_posture(data: Any, source: str = ""
@@ -1093,14 +1187,46 @@ def analyze_saas_posture(data: Any, source: str = ""
 
     Accepted: a dict/list export (M365/Google Workspace/Salesforce/
     GitHub-org/Slack admin settings, users, apps/grants, policies),
-    a JSON string of the same, or YAML/CSV/text export content.
+    a JSON string of the same, or YAML/CSV/text export content.  A
+    dict may also carry ``tenant_corpus``/``saas_tenants`` (tenant
+    snapshots) plus ``activity_events`` aggregates for Wave 21
+    corpus discovery, and ``baseline_snapshot`` +
+    ``current_snapshot`` for the snapshot differential; those keys
+    are analysed by app.saas_posture_diff and excluded from the
+    export analysis.
     """
     src = source or "provided"
     if isinstance(data, str) and not data.strip():
         return _finalize([], [src], [], files=0)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    if isinstance(data, str):
+        try:
+            parsed = json.loads(data)
+        except (ValueError, TypeError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict) and any(
+                k in parsed for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = parsed
+    bundle_only = False
+    if isinstance(data, dict) and any(
+            k in data for k in _BUNDLE_KEYS):
+        discovery, differential, extra_findings, data = \
+            _split_bundle(data)
+        if not data:
+            data = None
+            bundle_only = True
+    if bundle_only:
+        return _finalize(extra_findings, [src], [], files=1,
+                         discovery=discovery,
+                         differential=differential)
     recs, errors = _to_records(data, src)
     findings = _analyze_document(recs, src) if recs else []
-    return _finalize(findings, [src], errors, files=1 if recs else 0)
+    return _finalize(findings + extra_findings, [src], errors,
+                     files=1 if recs else 0,
+                     discovery=discovery,
+                     differential=differential)
 
 
 _RECOGNISED_MARKERS = (
@@ -1165,6 +1291,8 @@ def analyze_saas_posture_paths(paths: Sequence[str]
 
     findings: List[Finding] = []
     sources: List[str] = []
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
     analysed = 0
     for path in files[:MAX_FILES]:
         try:
@@ -1178,10 +1306,16 @@ def analyze_saas_posture_paths(paths: Sequence[str]
             continue
         sources.append(path)
         analysed += 1
+        # Explicit JSON bundle files route to corpus discovery /
+        # differential inside analyze_saas_posture.
         result = analyze_saas_posture(text, source=path)
         findings.extend(result.findings)
         errors.extend(result.errors)
-    return _finalize(findings, sources, errors, files=analysed)
+        discovery = result.discovery or discovery
+        differential = result.differential or differential
+    return _finalize(findings, sources, errors, files=analysed,
+                     discovery=discovery,
+                     differential=differential)
 
 
 class SaasPostureScanner:

@@ -6547,6 +6547,305 @@ TRAPS.extend([
 ])
 
 
+# ------------------------------------------------------- Wave 14 D4 push
+# email_security was the next lane to D4 (69 planted, authorized live
+# DNS/SMTP checks already; identity_sso 55 / api_security 50 /
+# cicd_pipeline 39 were further from 100 and discovery there needs a
+# live IdP/registry the offline lane cannot seed as honestly).  This
+# block plants the new offline corpus-discovery organ (DMARC
+# aggregate sender graph + domain-portfolio graph) and the snapshot
+# differential.  Fixture values differ from the unit-test fixtures.
+# email_security 69 -> 104 planted (+35), traps 9 -> 13.
+
+
+def _w14_discovery(corpus, reports=(), owned=()):
+    from app.email_security import discover_email_corpus
+    return lambda: discover_email_corpus(
+        corpus, dmarc_reports=list(reports),
+        owned_domains=list(owned))[0]
+
+
+def _w14_diff(baseline, current):
+    from app.email_security import analyze_email_differential
+    return lambda: analyze_email_differential(baseline, current)[0]
+
+
+_W14_MAIN = {
+    "domain": "cedarline.example",
+    "mx": [{"host": "mail.cedarline.example", "starttls": False}],
+    "spf": "v=spf1 include:oldvendor.example -all",
+    "dmarc": "v=DMARC1; p=none; rua=mailto:reports@external-reports.example",
+    "dkim": {"s1": {"bits": 2048, "key_hash": "cd" * 32}},
+    "tls_rpt": "v=TLSRPTv1; rua=mailto:tls@external-reports.example",
+    "bimi": "v=BIMI1; l=https://cedarline.example/logo.svg",
+    "known_senders": ["known-esp"],
+}
+_W14_BASE = {
+    "domain": "cedarline.example",
+    "mx": [{"host": "mail1.cedarline.example", "starttls": True,
+            "auth_cleartext": False}],
+    "spf": "v=spf1 include:_spf.esp.example -all",
+    "dmarc": "v=DMARC1; p=reject; sp=reject; pct=100; adkim=s; aspf=s; "
+             "rua=mailto:dmarc@cedarline.example",
+    "dkim": {"s1": {"bits": 2048, "key_hash": "aa" * 32},
+             "s2": {"bits": 2048, "key_hash": "bb" * 32}},
+    "mta_sts": {"mode": "enforce", "mx": ["mail1.cedarline.example"],
+                "max_age": 604800},
+    "tls_rpt": "v=TLSRPTv1; rua=mailto:tls@cedarline.example",
+    "bimi": "v=BIMI1; l=https://cedarline.example/logo.svg; "
+            "a=https://cedarline.example/vmc.pem",
+    "caa": ['0 issue "letsencrypt.org"'],
+}
+_W14_CURRENT = {
+    "domain": "cedarline.example",
+    "mx": [{"host": "mail1.cedarline.example", "starttls": False,
+            "auth_cleartext": False},
+           {"host": "mail2.cedarline.example", "starttls": True}],
+    "spf": "v=spf1 include:_spf.esp.example include:newvendor.example ~all",
+    "dmarc": "v=DMARC1; p=quarantine; sp=none; pct=50; adkim=r; aspf=s; "
+             "rua=mailto:reports@newprocessor.example",
+    "dkim": {"s1": {"bits": 1024, "key_hash": "aa" * 32}},
+    "mta_sts": {"mode": "testing", "mx": ["mail1.cedarline.example"],
+                "max_age": 604800},
+    "caa": ['0 issue "letsencrypt.org"', '0 issue "digicert.com"'],
+}
+
+PLANTED.extend([
+    PlantedCase("email_security", "wave14-discovery-portfolio",
+                _w14_discovery([
+                    _W14_MAIN,
+                    {"domain": "oldvendor.example",
+                     "spf": "v=spf1 -all"},
+                    {"domain": "cedarline-old.example", "parked": True,
+                     "mx": ["mail.cedarline-old.example"],
+                     "spf": "v=spf1 ~all",
+                     "dmarc": "v=DMARC1; p=none"},
+                    {"domain": "unrelated-shop.example",
+                     "mx": ["mail.cedarline.example"],
+                     "dkim": {"s1": {"bits": 2048,
+                                     "key_hash": "cd" * 32}}},
+                    {"domain": "alerts.cedarline.example",
+                     "mx": ["mail.cedarline.example"],
+                     "spf": "v=spf1 -all"},
+                ], owned=["cedarline.example", "cedarline-old.example",
+                          "alerts.cedarline.example"]),
+                tuple(_exp(cid) for cid in (
+                    "email_security.discovery.mx_host_no_starttls",
+                    "email_security.discovery.stale_spf_include",
+                    "email_security.discovery."
+                    "dmarc_report_recipient_unauthorized",
+                    "email_security.discovery."
+                    "tls_report_recipient_unauthorized",
+                    "email_security.discovery."
+                    "bimi_without_dmarc_enforcement",
+                    "email_security.discovery.parked_domain_mail_capable",
+                    "email_security.discovery."
+                    "shared_dedicated_mx_foreign_domain",
+                    "email_security.discovery."
+                    "dkim_key_reused_across_domains",
+                    "email_security.discovery."
+                    "subdomain_without_dmarc_coverage"))),
+    PlantedCase("email_security", "wave14-discovery-aggregate-senders",
+                _w14_discovery([_W14_MAIN], reports=[{
+                    "domain": "cedarline.example", "records": [
+                        {"source_ip": "203.0.113.66", "count": 80,
+                         "spf_aligned": False, "dkim_aligned": False},
+                        {"source_org": "known-esp", "count": 40,
+                         "spf_aligned": False, "dkim_aligned": False},
+                        {"source_ip": "192.0.2.55", "count": 12,
+                         "spf_aligned": False, "dkim_aligned": True},
+                        {"source_org": "bulk-esp", "count": 500,
+                         "spf_aligned": True, "dkim_aligned": False},
+                    ]}]),
+                tuple(_exp(cid) for cid in (
+                    "email_security.discovery.unauthorized_sender_source",
+                    "email_security.discovery."
+                    "known_sender_alignment_failure",
+                    "email_security.discovery.forwarding_spf_break",
+                    "email_security.discovery.spf_only_sender_no_dkim"))),
+    PlantedCase("email_security", "wave14-discovery-variant",
+                _w14_discovery([
+                    {"domain": "aldergrove.example",
+                     "mx": ["mail.aldergrove.example"],
+                     "spf": "v=spf1 -all",
+                     "dmarc": "v=DMARC1; p=reject"},
+                    {"domain": "aldergrove-promo.example",
+                     "parked": True, "spf": "v=spf1 ?all"},
+                    {"domain": "copycat-shop.example",
+                     "mx": ["mail.aldergrove.example"]},
+                ], reports=[{"domain": "aldergrove.example",
+                             "source_ip": "198.51.100.23", "count": 9,
+                             "spf_aligned": False,
+                             "dkim_aligned": False}],
+                   owned=["aldergrove.example",
+                          "aldergrove-promo.example"]),
+                (_exp("email_security.discovery."
+                      "parked_domain_mail_capable", "HIGH"),
+                 _exp("email_security.discovery."
+                      "unauthorized_sender_source", "HIGH"),
+                 _exp("email_security.discovery."
+                      "shared_dedicated_mx_foreign_domain", "MEDIUM"))),
+    PlantedCase("email_security", "wave14-differential-regressions",
+                _w14_diff(_W14_BASE, _W14_CURRENT),
+                tuple(_exp(cid) for cid in (
+                    "email_security.diff.dmarc_policy_weakened",
+                    "email_security.diff.dmarc_alignment_relaxed",
+                    "email_security.diff.report_recipient_moved_foreign",
+                    "email_security.diff.spf_policy_weakened",
+                    "email_security.diff.spf_new_sender_authorized",
+                    "email_security.diff.dkim_selector_removed",
+                    "email_security.diff.dkim_key_weakened",
+                    "email_security.diff.mx_host_added",
+                    "email_security.diff.mx_transport_weakened",
+                    "email_security.diff.mta_sts_weakened",
+                    "email_security.diff.tls_rpt_removed",
+                    "email_security.diff.bimi_removed",
+                    "email_security.diff.caa_policy_weakened"))),
+    PlantedCase("email_security", "wave14-differential-variant",
+                _w14_diff(
+                    {"domains": [
+                        {"domain": "aldergrove.example",
+                         "mx": ["mail.aldergrove.example"],
+                         "spf": "v=spf1 -all",
+                         "dmarc": "v=DMARC1; p=reject; pct=100",
+                         "mta_sts": {"mode": "enforce",
+                                     "mx": ["mail.aldergrove.example"],
+                                     "max_age": 604800}},
+                        {"domain": "aldergrove-old.example",
+                         "parked": True, "mx": ["0 ."],
+                         "spf": "v=spf1 -all",
+                         "dmarc": "v=DMARC1; p=reject"}],
+                     "dmarc_reports": [{
+                         "domain": "aldergrove.example",
+                         "source_ip": "203.0.113.1", "count": 3,
+                         "spf_aligned": False, "dkim_aligned": False}]},
+                    {"domains": [
+                        {"domain": "aldergrove.example", "mx": [],
+                         "spf": "v=spf1 ip4:203.0.113.0/24 -all",
+                         "dmarc": "v=DMARC1; p=reject; pct=25",
+                         "mta_sts": {"mode": "enforce",
+                                     "mx": ["mail.aldergrove.example"],
+                                     "max_age": 86400}},
+                        {"domain": "aldergrove-old.example",
+                         "parked": True,
+                         "mx": ["mail.aldergrove-old.example"],
+                         "spf": "v=spf1 -all",
+                         "dmarc": "v=DMARC1; p=reject"}],
+                     "dmarc_reports": [{
+                         "domain": "aldergrove.example",
+                         "source_ip": "203.0.113.1", "count": 3,
+                         "spf_aligned": False, "dkim_aligned": False},
+                        {"domain": "aldergrove.example",
+                         "source_ip": "198.51.100.99", "count": 30,
+                         "spf_aligned": False, "dkim_aligned": False}]}),
+                tuple(_exp(cid) for cid in (
+                    "email_security.diff.dmarc_policy_weakened",
+                    "email_security.diff.spf_new_sender_authorized",
+                    "email_security.diff.mta_sts_weakened",
+                    "email_security.diff.mx_all_removed_or_null",
+                    "email_security.diff.parked_domain_activated",
+                    "email_security.diff."
+                    "new_unauthorized_sender_source"))),
+])
+
+CLEAN.extend([
+    CleanCase("email_security", "wave14-discovery-clean-portfolio",
+              _w14_discovery([
+                  {"domain": "cedarline.example",
+                   "mx": [{"host": "aspmx.l.google.com",
+                           "starttls": True}],
+                   "spf": "v=spf1 include:_spf.google.com -all",
+                   "dmarc": "v=DMARC1; p=reject; sp=reject; pct=100; "
+                            "rua=mailto:dmarc@cedarline.example",
+                   "dkim": {"google": {"bits": 2048,
+                                       "key_hash": "ef" * 32}},
+                   "tls_rpt": "v=TLSRPTv1; "
+                              "rua=mailto:tls@cedarline.example",
+                   "bimi": "v=BIMI1; l=https://cedarline.example/l.svg",
+                   "known_senders": ["203.0.113.9"]},
+                  {"domain": "alerts.cedarline.example",
+                   "mx": ["aspmx.l.google.com"],
+                   "spf": "v=spf1 -all"},
+                  {"domain": "cedarline-old.example", "parked": True,
+                   "mx": ["0 ."], "spf": "v=spf1 -all",
+                   "dmarc": "v=DMARC1; p=reject"},
+              ], reports=[{"domain": "cedarline.example",
+                           "source_ip": "203.0.113.9", "count": 100,
+                           "spf_aligned": True, "dkim_aligned": True}],
+                 owned=["cedarline.example", "alerts.cedarline.example",
+                        "cedarline-old.example"])),
+    CleanCase("email_security", "wave14-differential-identical",
+              _w14_diff(_W14_BASE, _W14_BASE)),
+])
+
+TRAPS.extend([
+    TrapCase("email_security", "wave14-discovery-shared-mx-provider",
+             _w14_discovery([
+                 {"domain": "cedarline.example",
+                  "mx": ["cedarline-example.mail.protection.outlook.com"]},
+                 {"domain": "unrelated-shop.example",
+                  "mx": ["cedarline-example.mail.protection.outlook.com"]},
+             ], owned=["cedarline.example"]),
+             note="multi-tenant MX provider legitimately serves "
+                  "unrelated domains"),
+    TrapCase("email_security", "wave14-differential-improvement",
+             _w14_diff(
+                 {"domain": "cedarline.example",
+                  "mx": [{"host": "mail.cedarline.example",
+                          "starttls": True}],
+                  "spf": "v=spf1 ~all",
+                  "dmarc": "v=DMARC1; p=none; pct=10",
+                  "mta_sts": {"mode": "testing", "max_age": 86400}},
+                 {"domain": "cedarline.example",
+                  "mx": [{"host": "mail.cedarline.example",
+                          "starttls": True}],
+                  "spf": "v=spf1 -all",
+                  "dmarc": "v=DMARC1; p=reject; pct=100; adkim=s",
+                  "mta_sts": {"mode": "enforce", "max_age": 604800},
+                  "tls_rpt": "v=TLSRPTv1; rua=mailto:t@cedarline.example",
+                  "bimi": "v=BIMI1; l=https://cedarline.example/l.svg",
+                  "caa": ['0 issue "letsencrypt.org"']}),
+             note="posture strengthening between snapshots is not a "
+                  "regression"),
+    TrapCase("email_security", "wave14-discovery-authorized-external-rua",
+             _w14_discovery([
+                 {"domain": "cedarline.example",
+                  "mx": [{"host": "mail.cedarline.example",
+                          "starttls": True}],
+                  "spf": "v=spf1 -all",
+                  "dmarc": "v=DMARC1; p=reject; "
+                           "rua=mailto:reports@processor.example",
+                  "tls_rpt": "v=TLSRPTv1; "
+                             "rua=mailto:tls@processor.example",
+                  "known_senders": ["192.0.2.10"],
+                  "report_authorizations": ["cedarline.example"]},
+             ], reports=[
+                 {"domain": "cedarline.example",
+                  "source_ip": "192.0.2.10", "count": 20,
+                  "spf_aligned": False, "dkim_aligned": True},
+                 {"domain": "cedarline.example",
+                  "source_org": "small-esp", "count": 3,
+                  "spf_aligned": True, "dkim_aligned": False}]),
+             note="authorised external report processor, known "
+                  "forwarder keeping DKIM, and low-volume SPF-only "
+                  "sender are not findings"),
+    TrapCase("email_security", "wave14-discovery-vendor-delegated-dkim",
+             _w14_discovery([
+                 {"domain": "cedarline.example",
+                  "dkim": {"esp": {"bits": 2048, "key_hash": "12" * 32,
+                                   "cname": "esp._domainkey.vendor.example"}}},
+                 {"domain": "cedarline-health.example",
+                  "dkim": {"esp": {"bits": 2048, "key_hash": "12" * 32,
+                                   "cname": "esp._domainkey.vendor.example"}}},
+                 {"domain": "cedarline-old.example", "parked": True,
+                  "mx": ["0 ."], "spf": "v=spf1 -all",
+                  "dmarc": "v=DMARC1; p=reject"},
+             ]),
+             note="same vendor CNAME-delegated DKIM across sister "
+                  "brands and a correctly parked domain are safe"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

@@ -6,15 +6,19 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Two lanes are D4 today: osint_defense (Wave 12) -- own offline
-seed-corpus discovery + permutation watchlist, own takeover/exfil
-intel, snapshot differential proof, authorized live DNS/CT checks,
-and 104 planted GT cases; and mobile (Wave 13) -- own offline corpus
-discovery over app snapshots/artifacts, own SDK/permission intel,
-version differential proof, authorized live app-link checks, and 104
-planted GT cases.  Every other lane remains below 100 planted cases
-and mostly analyses provided data.  Both D4 discoveries are
-corpus-seeded offline, not internet/store-wide.
+rung.  Three lanes are D4 today: osint_defense (Wave 12) -- own
+offline seed-corpus discovery + permutation watchlist, own
+takeover/exfil intel, snapshot differential proof, authorized live
+DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
+offline corpus discovery over app snapshots/artifacts, own
+SDK/permission intel, version differential proof, authorized live
+app-link checks, and 104 planted GT cases; and email_security
+(Wave 14) -- own offline corpus discovery over domain-portfolio
+snapshots + DMARC aggregate reports, own shared-MX/sender intel,
+snapshot differential proof, authorized live DNS/SMTP checks, and
+104 planted GT cases.  Every other lane remains below 100 planted
+cases and mostly analyses provided data.  All D4 discoveries are
+corpus-seeded offline, not internet/store/DNS-wide.
 
 ``gt_planted`` / ``gt_traps`` are a snapshot of
 ``tests/groundtruth_specialists.py``; catalog check counts are derived
@@ -106,9 +110,22 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("database", "D2.5", 22, 4, ("graph",),
        "Multi-engine posture plus privilege-graph paths/choke points, "
        "RLS/masking/audit/TDE gaps; never connects to a database."),
-    _d("email_security", "D2.5", 69, 9, ("live",),
-       "Mail/chat config, header forensics and BEC heuristics plus "
-       "authorized live DNS/SMTP banner checks; never sends mail."),
+    _d("email_security", "D4", 104, 13,
+       ("live", "discovery", "differential", "intel"),
+       "Own offline corpus discovery (domain-portfolio snapshots + "
+       "DMARC aggregate reports -> sender/dependency graph: "
+       "unauthorised and known-but-misaligned senders, forwarders, "
+       "SPF-only senders, DKIM key reuse, dedicated MX serving "
+       "foreign domains, parked mail-capable domains, subdomain "
+       "DMARC gaps, stale SPF includes, unauthorised report "
+       "recipients, MX without STARTTLS, BIMI without enforcement) "
+       "with shared-MX provider intel, snapshot differential proof "
+       "(DMARC/SPF/DKIM/MX/MTA-STS/TLS-RPT/BIMI/CAA/report-recipient/"
+       "transport regressions, parked activation, new unauthorised "
+       "senders), mail/chat config, header forensics and BEC "
+       "heuristics plus authorized live DNS/SMTP checks; never sends "
+       "mail, discovery is corpus-seeded offline, not a DNS crawl, "
+       "and senders absent from supplied reports are invisible."),
     _d("identity_sso", "D2.5", 55, 4, (),
        "IdP/SAML/OIDC/SCIM/MFA/consent posture; no identity graph "
        "or live IdP checks."),

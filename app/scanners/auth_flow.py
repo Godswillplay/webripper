@@ -423,6 +423,20 @@ class AuthFlowScanner(BaseScanner):
             meta = {"error": str(exc)}
         return self._build_result(start, **meta)
 
+    async def _register_isolated(self, register, login, extra=None):
+        """Register+login in a fresh cookie jar (see _refresh: sharing
+        a jar across identities can invalidate the first session)."""
+        timeout = aiohttp.ClientTimeout(
+            total=min(float(getattr(self._settings, "timeout", 15) or 15),
+                      15.0))
+        async with aiohttp.ClientSession(
+                cookie_jar=aiohttp.CookieJar(unsafe=True),
+                trace_configs=aiohttp_trace_configs(), timeout=timeout,
+                connector=lab_connector(),
+                headers=self._anon_headers()) as session:
+            return await self._register_and_login(
+                session, register, login, extra=extra)
+
     async def _run(self) -> Dict[str, Any]:
         s = self._settings
         endpoints = self._endpoints()
@@ -478,9 +492,9 @@ class AuthFlowScanner(BaseScanner):
             has_b = bool(getattr(s, "identity_b_token", "")
                          or getattr(s, "identity_b_cookie", ""))
             if not has_a:
-                ident_a = await self._register_and_login(session, register, login)
+                ident_a = await self._register_isolated(register, login)
             if not has_b:
-                ident_b = await self._register_and_login(session, register, login)
+                ident_b = await self._register_isolated(register, login)
             if ident_a is None and not has_a:
                 self._log("Disposable account registration/login failed")
                 return {"bootstrapped": False, "reason": "register_failed"}
@@ -789,8 +803,8 @@ class AuthFlowScanner(BaseScanner):
             headers={**self._anon_headers(), **self._bearer(token_a)})
         if base_status != 200 or _is_privileged(_privilege_state(base_body)):
             return  # no clean non-privileged baseline
-        ident_c = await self._register_and_login(
-            session, register, login, extra=dict(_PRIVILEGE_EXTRA))
+        ident_c = await self._register_isolated(
+            register, login, extra=dict(_PRIVILEGE_EXTRA))
         if not ident_c:
             return
         c_status, _, c_body = await self._req(
@@ -872,28 +886,35 @@ async def _refresh(settings) -> bool:
     scanner._anomaly_keys = set()
     scanner._ua_index = 0
 
-    async with aiohttp.ClientSession(
-        cookie_jar=aiohttp.CookieJar(unsafe=True),
-        trace_configs=aiohttp_trace_configs(), timeout=timeout,
-        connector=lab_connector(),
-        headers=scanner._anon_headers(),
-    ) as session:
-        # Probe first: a live session needs no re-login (avoids lockouts).
-        if profile_url and getattr(settings, "identity_a_token", ""):
+    def _session():
+        return aiohttp.ClientSession(
+            cookie_jar=aiohttp.CookieJar(unsafe=True),
+            trace_configs=aiohttp_trace_configs(), timeout=timeout,
+            connector=lab_connector(),
+            headers=scanner._anon_headers())
+
+    # Probe first: a live session needs no re-login (avoids lockouts).
+    if profile_url and getattr(settings, "identity_a_token", ""):
+        async with _session() as session:
             status, _, _ = await scanner._req(
                 session, "GET", profile_url,
                 headers={**scanner._anon_headers(),
                          **scanner._bearer(settings.identity_a_token)})
             if status == 200:
                 return True
-        login_ep = _Endpoint("POST", login_url, login_params)
-        register_ep = _Endpoint("POST", register_url, reg_params) if register_url else None
-        ok = True
-        for label in ("a", "b"):
-            username = str(getattr(settings, f"auto_auth_{label}_username", "") or "")
-            password = str(getattr(settings, f"auto_auth_{label}_password", "") or "")
-            if not username:
-                continue
+    login_ep = _Endpoint("POST", login_url, login_params)
+    register_ep = _Endpoint("POST", register_url, reg_params) if register_url else None
+    ok = True
+    for label in ("a", "b"):
+        username = str(getattr(settings, f"auto_auth_{label}_username", "") or "")
+        password = str(getattr(settings, f"auto_auth_{label}_password", "") or "")
+        if not username:
+            continue
+        # Fresh cookie jar per identity: logging B in while presenting
+        # A's session cookie can rotate/invalidate A's session
+        # (session-fixation protection), leaving downstream scanners
+        # with a dead identity A.
+        async with _session() as session:
             token = await scanner._login(session, login_ep, username, password)
             if not token and register_ep is not None:
                 ident = await scanner._register_and_login(session, register_ep, login_ep)
@@ -920,7 +941,7 @@ async def _refresh(settings) -> bool:
                         settings.auth_token = token
             else:
                 ok = False
-        return ok
+    return ok
 
 
 def refresh_auto_session(settings) -> bool:

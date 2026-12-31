@@ -47,6 +47,7 @@ SCANNER_FAMILIES: Dict[str, str] = {
     # Surface discovery
     "endpoints": "discovery",
     "paths": "discovery",
+    "spa_catalog": "discovery",
     "subdomains": "discovery",
     "github_dork": "discovery",
     # Active vulnerability & canary testing

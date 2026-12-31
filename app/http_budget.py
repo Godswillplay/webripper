@@ -27,6 +27,7 @@ from typing import Any, Dict, Iterator, Optional
 # Sources whose traffic counts against the discovery sub-cap.
 DISCOVERY_SOURCES = frozenset({
     "crawler", "endpoints", "paths", "client_discovery", "javascript",
+    "spa_catalog",
     "forms", "tech", "subdomains", "dns", "waf", "screenshots",
     "github_dork", "discovery", "auth",
 })

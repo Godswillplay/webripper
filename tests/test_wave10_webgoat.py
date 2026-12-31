@@ -218,3 +218,70 @@ def test_sqli_error_patterns_cover_hsqldb_h2():
         'org.h2.jdbc.JdbcSQLSyntaxErrorException: Table "USERS" not found',
     ):
         assert _SQLI_ERROR_PATTERNS.search(body), body
+
+
+def test_refresh_isolates_identity_sessions():
+    """Re-login of identity B in identity A's cookie jar can rotate /
+    invalidate A's session (Spring session fixation). Each disposable
+    identity must refresh in its own jar so both stay valid."""
+    import urllib.request
+
+    valid = {}
+    counter = [0]
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length).decode()
+            if self.path == "/ctx/login":
+                user = "u1" if "u1" in body else "u2"
+                # Logging in while presenting another session kills it.
+                presented = self.headers.get("Cookie") or ""
+                for token in list(valid):
+                    if token in presented and valid[token] != user:
+                        del valid[token]
+                counter[0] += 1
+                token = f"sess{counter[0]}"
+                valid[token] = user
+                self.send_response(302)
+                self.send_header("Location", "/ctx/welcome")
+                self.send_header("Set-Cookie", f"JSESSIONID={token}; Path=/ctx")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404); self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            cookie = self.headers.get("Cookie") or ""
+            ok = any(t in cookie for t in valid)
+            body = b"ok" if ok else b"no"
+            self.send_response(200 if ok else 401)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers(); self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        from app.scanners.auth_flow import refresh_auto_session
+
+        base = f"http://127.0.0.1:{srv.server_port}/ctx"
+        settings = RipperSettings(url=base, timeout=5)
+        settings.auto_auth_flow = True
+        settings.auto_auth_login_url = base + "/login"
+        settings.auto_auth_a_username = "u1"
+        settings.auto_auth_a_password = "p"
+        settings.auto_auth_b_username = "u2"
+        settings.auto_auth_b_password = "p"
+        assert refresh_auto_session(settings) is True
+        for cookie in (settings.identity_a_cookie,
+                       settings.identity_b_cookie):
+            req = urllib.request.Request(base + "/me",
+                                         headers={"Cookie": cookie})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200, cookie
+    finally:
+        srv.shutdown(); srv.server_close()

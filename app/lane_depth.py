@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Four lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Five lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -16,11 +16,15 @@ app-link checks, and 104 planted GT cases; and email_security
 (Wave 14) -- own offline corpus discovery over domain-portfolio
 snapshots + DMARC aggregate reports, own shared-MX/sender intel,
 snapshot differential proof, authorized live DNS/SMTP checks, and
-104 planted GT cases; and api_security (Wave 15) -- own offline
+104 planted GT cases; api_security (Wave 15) -- own offline
 corpus discovery over service-contract snapshots + gateway-traffic
 aggregates, own managed-gateway/deprecated-auth intel, snapshot
 differential proof, authorized live schema/shadow checks, and 104
-planted GT cases.  Every other lane remains below 100 planted
+planted GT cases; and identity_sso (Wave 16) -- own offline
+corpus discovery over tenant snapshots + sign-in aggregates, own
+privileged-role/high-privilege-scope/weak-auth intel, snapshot
+differential proof, authorized live OIDC/JWKS/SAML metadata
+checks, and 104 planted GT cases.  Every other lane remains below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
 
@@ -130,9 +134,25 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "heuristics plus authorized live DNS/SMTP checks; never sends "
        "mail, discovery is corpus-seeded offline, not a DNS crawl, "
        "and senders absent from supplied reports are invisible."),
-    _d("identity_sso", "D2.5", 55, 4, (),
-       "IdP/SAML/OIDC/SCIM/MFA/consent posture; no identity graph "
-       "or live IdP checks."),
+    _d("identity_sso", "D4", 104, 10,
+       ("live", "discovery", "differential", "intel", "graph"),
+       "Own offline corpus discovery (tenant snapshots + sign-in "
+       "aggregates -> identity graph: guests/dormant/weak-MFA "
+       "privileged accounts, service principals holding directory "
+       "roles, orphaned and unverified-publisher high-privilege "
+       "apps, credentials shared across tenants or prod/non-prod, "
+       "stale app credentials, group-owner/dynamic-group escalation "
+       "paths, federation MFA-claim trust, foreign redirect hosts, "
+       "legacy/privileged-without-MFA/unknown/disabled/high-risk "
+       "successful sign-ins) with privileged-role/high-privilege-"
+       "scope/weak-auth intel, snapshot differential proof "
+       "(privilege/consent/MFA/legacy-auth/guest/password/session/"
+       "CA/federation/group/app/SAML-OIDC regressions, new shadow "
+       "sign-in principals), IdP/SAML/OIDC/SCIM/MFA/consent posture "
+       "plus authorized live OIDC/JWKS/SAML metadata checks; "
+       "discovery is corpus-seeded offline, not a directory crawl, "
+       "sign-in aggregates are provided data (never VERIFIED), and "
+       "principals absent from supplied snapshots are invisible."),
     _d("host_endpoint", "D2.5", 47, 3, (),
        "Host hardening/EDR posture; "
        "export-based, no live host collection."),

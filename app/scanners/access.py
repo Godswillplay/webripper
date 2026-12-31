@@ -120,6 +120,11 @@ class _CanaryHandler(http.server.BaseHTTPRequestHandler):
 class _CanaryServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # socketserver's default listen backlog is 5, but up to
+    # _MAX_SSRF_PARAMS probes can fetch the canary near-simultaneously.
+    # Under load the accept thread lags and overflow connections are
+    # reset before the handler records the hit, silently losing proof.
+    request_queue_size = 128
 
     def __init__(self, server_address, RequestHandlerClass):
         self.hits: List[str] = []
@@ -645,6 +650,17 @@ class AccessScanner(BaseScanner):
                         pairs.append((param, canary_url))
                     probe_url = urlunparse(parsed._replace(query=urlencode(pairs)))
                     resp = await self._fetch(session, probe_url)
+                if resp is None:
+                    # Transport failure (reset/refused/timeout): a single
+                    # dropped connection under load must not void the
+                    # probe. Retry once with the same token; a duplicate
+                    # fetch is harmless (one finding per probe).
+                    await asyncio.sleep(0.2)
+                    if form_fields is not None:
+                        resp = await self._fetch(
+                            session, probe_url, method=method, data=data)
+                    else:
+                        resp = await self._fetch(session, probe_url)
                 return (url, param, method, probe_url, token, parsed), \
                     (resp[0] if resp else 0)
 
@@ -666,11 +682,18 @@ class AccessScanner(BaseScanner):
             if probes and all(s in (404, 405, 410)
                                for s in probe_statuses):
                 return
-            deadline = time.time() + _SSRF_WAIT_SECONDS
-            while time.time() < deadline:
+            # Only live probes can fetch: dead hypotheses (404/405/410)
+            # never hit the canary, so waiting for *every* probe token
+            # always burned the full wait even after proof arrived.
+            live_tokens = [probe[4] for probe, status
+                           in zip(probes, probe_statuses)
+                           if status not in (404, 405, 410)]
+            deadline = time.monotonic() + _SSRF_WAIT_SECONDS
+            while time.monotonic() < deadline:
                 with server.lock:
                     hits = list(server.hits)
-                if all(any(tok in h for h in hits) for *_, tok, _p in probes):
+                if live_tokens and all(
+                        any(tok in h for h in hits) for tok in live_tokens):
                     break
                 await asyncio.sleep(0.1)
             with server.lock:

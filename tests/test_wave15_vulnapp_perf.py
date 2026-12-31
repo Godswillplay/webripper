@@ -25,8 +25,18 @@ from urllib.parse import parse_qs, urlparse
 from app.models import RipperSettings
 
 
+class _FixtureServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    # Default listen backlog is 5; the SSRF check fires 6 concurrent
+    # probes (candidate + path hypotheses), so under full-suite load a
+    # starved accept thread resets a probe connection and the canary
+    # is never fetched (the Wave15/16 load flake). Size the backlog
+    # for the burst instead of relying on accept-thread scheduling.
+    request_queue_size = 128
+
+
 def _serve(handler):
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    srv = _FixtureServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
@@ -253,6 +263,8 @@ def test_access_ssrf_async_fetch_still_caught():
     for non-dead probes)."""
     from app.scanners.access import AccessScanner
 
+    fetch_errors = []
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -265,9 +277,15 @@ def test_access_ssrf_async_fetch_still_caught():
                 def _later():
                     time.sleep(0.4)
                     try:
-                        urllib.request.urlopen(target, timeout=5).read()
-                    except Exception:
-                        pass
+                        # No env proxies: earlier tests mutate
+                        # HTTP_PROXY/NO_PROXY process-wide, and the
+                        # simulated server-side fetch must not inherit
+                        # that shared state.
+                        opener = urllib.request.build_opener(
+                            urllib.request.ProxyHandler({}))
+                        opener.open(target, timeout=5).read()
+                    except Exception as exc:  # surfaced in assert below
+                        fetch_errors.append(repr(exc))
 
                 threading.Thread(target=_later, daemon=True).start()
                 body = b"queued"
@@ -290,12 +308,77 @@ def test_access_ssrf_async_fetch_still_caught():
                 await scanner._check_ssrf_params(
                     session, [f"{base}/fetch?url=test"])
 
+        t0 = time.time()
         asyncio.run(_run())
+        elapsed = time.time() - t0
+        assert any(f.confidence == "VERIFIED"
+                   for f in scanner._findings), (
+            scanner._findings, fetch_errors)
+        # Proof ends the wait: dead hypothesis probes must not force
+        # the full 5s canary wait after the live fetch lands (~0.4s).
+        assert elapsed < 4.0, elapsed
+    finally:
+        srv.shutdown()
+
+
+
+def test_access_ssrf_probe_retry_after_dropped_connection():
+    """First probe connection dropped (load reset): the retry with the
+    same token must still land and verify. Also pins canary backlog
+    above the max concurrent probe count."""
+    from app.scanners.access import AccessScanner, _CanaryServer
+    from app.scanners.access import _MAX_SSRF_PARAMS
+
+    assert _CanaryServer.request_queue_size > _MAX_SSRF_PARAMS
+    state = {"fetch_hits": 0}
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/fetch":
+                with lock:
+                    state["fetch_hits"] += 1
+                    hit = state["fetch_hits"]
+                if hit == 1:
+                    self.connection.close()  # dropped, no response
+                    return
+                target = parse_qs(parsed.query)["url"][0]
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}))
+                try:
+                    opener.open(target, timeout=5).read()
+                except Exception:
+                    pass
+                body = b"fetched"
+                self.send_response(200)
+            else:
+                body = b"not found"
+                self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, base = _serve(Handler)
+    try:
+        cfg = RipperSettings(url=base + "/")
+        scanner = AccessScanner(None, cfg, lambda event: None)
+
+        async def _run():
+            import aiohttp
+            async with aiohttp.ClientSession() as session:
+                await scanner._check_ssrf_params(
+                    session, [f"{base}/fetch?url=test"])
+
+        asyncio.run(_run())
+        assert state["fetch_hits"] >= 2, state
         assert any(f.confidence == "VERIFIED"
                    for f in scanner._findings), scanner._findings
     finally:
         srv.shutdown()
-
 
 
 # ---------------------------------------------------------------------------

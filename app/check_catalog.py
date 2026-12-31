@@ -239,12 +239,14 @@ class CheckCatalog:
                 # fake-item + valid-quantity controls, restore/delete,
                 # never checkout; twin-fixture gated).
                 ("cart_quantity_persisted", "api_security",
-                 "Negative/zero/huge cart quantity persisted on own "
-                 "item (stateful differential)",
+                 "Negative/zero/fractional/huge cart quantity persisted "
+                 "on own item via update/PATCH/string/add path "
+                 "(stateful differential)",
                  "HIGH", "CWE-20", "wave21-cart-quantity"),
                 ("cart_price_field_persisted", "api_security",
-                 "Client-supplied cart price field persisted on own "
-                 "item (stateful differential)",
+                 "Client-supplied cart price/total field persisted on "
+                 "own item, read back via nested price/basket total "
+                 "(stateful differential)",
                  "HIGH", "CWE-472", "wave21-cart-price"),
             ):
                 self.register(CheckDefinition(

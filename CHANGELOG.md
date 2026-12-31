@@ -6,6 +6,20 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 22 cart quantity/price variants (2027-01-01): stateful cart
+  differential now probes fractional quantity (1.5), and where the
+  update path rejects a value retries it via PATCH (verb-bound
+  validation), as a string (type confusion), and via the add/create
+  path; price/total tamper is probed even without an item price
+  field and read back through the nested basket product price and
+  basket total, with implied line total in evidence. Live Juice
+  (fresh DB, disposable account): fractional quantity VERIFIED
+  (2 -> 3 VERIFIED business-logic findings); huge quantity honestly
+  blocked on every variant (int/string/array/object/overflow/
+  duplicate-key, add+update, PATCH unrouted) and client price/total
+  on the basket item ignored -- both stay silent, no false claim.
+  Twin fixtures: juice-shape, PATCH/add/string bypass, total
+  tamper, patched zero-FP.
 - Wave 21 stateful cart differential (2027-01-01): templated
   cart/basket endpoints kept on explicit business-lane opt-in;
   authorized + disposable-session differential (negative/zero/

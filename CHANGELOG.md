@@ -6,6 +6,23 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 14 intel refresh (2026-12-31): bundled intel refreshed via
+  `intel update` from official feeds — CISA KEV 1,874 -> 1,882
+  (catalog 2026.12.30, newest `dateAdded` 2026-12-30), FIRST EPSS
+  10,000 scores dated 2026-12-30 (was 2026-12-29), total records
+  40,380 -> 40,388, `intel verify --deep` clean. HackerOne/Nuclei
+  feed URLs still 404 and fall back offline (counts unchanged:
+  15,219 / 11,835). Fixed the bundled `cisa_kev.json` header lag
+  (snapshot was stuck at catalog 2026.11.20 / 1,790 entries while the
+  DB moved on): live update now atomically rewrites the snapshot from
+  the fetched catalog, freshness labels warnings with the DB's newest
+  KEV row when the snapshot drifts, and `intel verify` warns on
+  snapshot/DB count drift. Full-feed snapshots also prune
+  CISA-removed KEV entries (DB + FTS) and older-dated EPSS scores
+  (5 stale EPSS rows pruned this refresh); small delta payloads never
+  prune. `intel update` prints per-source status; scans remain
+  offline and never auto-download intel.
+
 - Wave 13 mobile D4 + npm range-unpinned FN fix: offline corpus
   discovery (`discover_mobile_corpus`: app snapshots/artifact paths ->
   package/signer/scheme/domain/endpoint/SDK graph; lookalike packages,

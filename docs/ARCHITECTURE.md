@@ -6,7 +6,7 @@ WebRipper Recon 5.0 is engineered as a **pure-CLI, agent-native security reconna
 1. **Programmatic Orchestration**: Seamless integration with autonomous AI coding agents (Claude Code, Cursor, Antigravity) via JSON-RPC 2.0 Model Context Protocol (MCP) and NDJSON streaming.
 2. **Stealth & Anti-Fingerprinting**: Intelligent browser automation that mimics human navigation patterns, bypasses automated detection, and dynamically throttles requests.
 3. **Comprehensive Vulnerability Coverage**: A 37-module scanner audit matrix evaluating application logic, infrastructure perimeter, cryptographic standards, and real-world exploit scenarios.
-4. **Offline Intelligence**: Instant full-text search across 30,380 bug bounty records and exploit recipes without external network dependencies.
+4. **Offline Intelligence**: Instant full-text search across 30,388 bug bounty records and exploit recipes without external network dependencies.
 5. **Correlation-First Reporting**: Connecting isolated, lower-severity signals into high-impact multi-stage attack chains with CVSS 3.1 scoring.
 
 ---

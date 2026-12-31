@@ -77,6 +77,13 @@ CORE_TABLES = [
     "epss_scores",
 ]
 
+# The official CISA KEV catalog and FIRST EPSS feed are full snapshots,
+# not deltas. A payload at least this large is treated as a full
+# snapshot (removed KEV entries / older-dated EPSS scores are pruned);
+# smaller payloads are ingested as deltas and never prune, so a partial
+# or test payload cannot wipe the local tables.
+_FULL_SNAPSHOT_MIN_ROWS = 100
+
 
 def resolve_intel_db_path(custom_path: Optional[Union[str, Path]] = None) -> Path:
     """Resolve target intel.db path from parameter, env var, or package default."""
@@ -86,6 +93,88 @@ def resolve_intel_db_path(custom_path: Optional[Union[str, Path]] = None) -> Pat
     if env_path:
         return Path(env_path).expanduser().resolve()
     return _DEFAULT_INTEL_DB.resolve()
+
+
+def kev_snapshot_path(db_path: Optional[Union[str, Path]] = None) -> Path:
+    """Bundled KEV JSON snapshot that accompanies an intel DB.
+
+    For the default DB this is ``app/intelligence/data/cisa_kev.json``
+    (the offline fallback for template KEV selection and the freshness
+    fallback header). Custom DBs keep their snapshot alongside them.
+    """
+    return resolve_intel_db_path(db_path).parent / "data" / "cisa_kev.json"
+
+
+def _read_kev_snapshot_header(path: Path) -> Dict[str, Any]:
+    """Read catalogVersion/dateReleased/count from a KEV snapshot header.
+
+    Only the head of the file is read; missing/unparseable fields come
+    back as None. Never raises.
+    """
+    header: Dict[str, Any] = {
+        "catalog_version": None, "date_released": None, "count": None}
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return header
+    ver_m = re.search(r'"catalogVersion"\s*:\s*"([^"]+)"', head)
+    if ver_m:
+        header["catalog_version"] = ver_m.group(1).strip()
+    rel_m = re.search(r'"dateReleased"\s*:\s*"([^"]+)"', head)
+    if rel_m:
+        header["date_released"] = rel_m.group(1).strip()
+    count_m = re.search(r'"count"\s*:\s*(\d+)', head)
+    if count_m:
+        header["count"] = int(count_m.group(1))
+    return header
+
+
+def _write_kev_snapshot(db_path: Path, raw_data: Any,
+                        vulnerabilities: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Atomically rewrite the bundled cisa_kev.json from a fetched catalog.
+
+    Keeps the snapshot (offline fallback + freshness header) in sync with
+    the DB rows ingested from the same payload; previously the DB was
+    refreshed while the JSON header lagged months behind. The official
+    header fields are preserved; ``count`` is reconciled to the actual
+    list length. Raises OSError on write failure (caller records it).
+    """
+    if isinstance(raw_data, dict):
+        payload = dict(raw_data)
+        payload["vulnerabilities"] = vulnerabilities
+    else:
+        dates = sorted(
+            d for d in (_clean_date(v.get("dateAdded") or v.get("date_added"))
+                        for v in vulnerabilities if isinstance(v, dict)) if d)
+        latest = dates[-1] if dates else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        payload = {
+            "title": "CISA Catalog of Known Exploited Vulnerabilities",
+            "catalogVersion": latest.replace("-", "."),
+            "dateReleased": datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.000Z"),
+            "vulnerabilities": vulnerabilities,
+        }
+    # Header first, count reconciled to the payload actually written.
+    ordered: Dict[str, Any] = {}
+    for key in ("title", "catalogVersion", "dateReleased"):
+        if key in payload:
+            ordered[key] = payload.pop(key)
+    ordered["count"] = len(vulnerabilities)
+    payload.pop("count", None)
+    ordered.update(payload)
+
+    target = kev_snapshot_path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(ordered, fh, indent=4)
+        fh.write("\n")
+    os.replace(tmp, target)
+    return {"status": "written", "path": f"data/{target.name}",
+            "count": len(vulnerabilities),
+            "catalog_version": ordered.get("catalogVersion"),
+            "date_released": ordered.get("dateReleased")}
 
 
 def ensure_intel_schema(conn: sqlite3.Connection) -> None:
@@ -483,20 +572,25 @@ def check_intel_freshness(
     epss_latest_date: Optional[str] = None
     kev_version: Optional[str] = None
     kev_date_released: Optional[str] = None
+    kev_json_count: Optional[int] = None
+    kev_db_count: Optional[int] = None
 
     if resolved_db.is_file():
         try:
             conn = sqlite3.connect(f"file:{resolved_db}?mode=ro", uri=True, timeout=5.0)
             try:
                 for sql, attr in (("SELECT MAX(date_added) FROM cisa_kev", "kev"),
-                                  ("SELECT MAX(score_date) FROM epss_scores", "epss")):
+                                  ("SELECT MAX(score_date) FROM epss_scores", "epss"),
+                                  ("SELECT COUNT(*) FROM cisa_kev", "kev_count")):
                     try:
                         row = conn.execute(sql).fetchone()
                     except sqlite3.Error:
                         row = None
-                    if row and row[0]:
+                    if row and row[0] is not None and str(row[0]).strip() != "":
                         if attr == "kev":
                             kev_latest_date = str(row[0]).strip()
+                        elif attr == "kev_count":
+                            kev_db_count = int(row[0])
                         else:
                             epss_latest_date = str(row[0]).strip()
             finally:
@@ -509,20 +603,24 @@ def check_intel_freshness(
         json_candidate = Path(kev_json_path)
     elif is_default_db:
         json_candidate = _DEFAULT_INTEL_DB.resolve().parent / "data" / "cisa_kev.json"
+    else:
+        # Custom DBs keep their snapshot alongside them (see
+        # kev_snapshot_path); read it when present for drift checks.
+        sibling = kev_snapshot_path(resolved_db)
+        if sibling.is_file():
+            json_candidate = sibling
 
     if json_candidate is not None and json_candidate.is_file():
-        try:
-            # Read only the top header fields to avoid loading the full catalog JSON
-            with open(json_candidate, "r", encoding="utf-8", errors="ignore") as fh:
-                head = fh.read(1024)
-            ver_m = re.search(r'"catalogVersion"\s*:\s*"([^"]+)"', head)
-            if ver_m:
-                kev_version = ver_m.group(1).strip()
-            rel_m = re.search(r'"dateReleased"\s*:\s*"([^"]+)"', head)
-            if rel_m:
-                kev_date_released = rel_m.group(1).strip()
-        except Exception:
-            pass
+        header = _read_kev_snapshot_header(json_candidate)
+        kev_version = header["catalog_version"]
+        kev_date_released = header["date_released"]
+        kev_json_count = header["count"]
+
+    # Snapshot/DB drift: the bundled JSON lagging (or leading) the DB
+    # means its header must not be presented as the DB's KEV version.
+    kev_json_drift: Optional[bool] = None
+    if kev_json_count is not None and kev_db_count is not None:
+        kev_json_drift = kev_json_count != kev_db_count
 
     def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
         if not value:
@@ -565,7 +663,10 @@ def check_intel_freshness(
         checked_source = "cisa_kev.json.catalogVersion"
         checked_dt = _parse_iso_dt(kev_version)
 
-    kev_label = kev_version or kev_latest_date or ""
+    # A drifted snapshot header is not the DB's catalog version; label
+    # warnings with the newest KEV row actually in the DB instead.
+    kev_label = (kev_latest_date or kev_version or "") if kev_json_drift \
+        else (kev_version or kev_latest_date or "")
     age_days: Optional[int] = None
     stale = False
     warning: Optional[str] = None
@@ -631,6 +732,9 @@ def check_intel_freshness(
         "kev_version": kev_version,
         "kev_latest_date": kev_latest_date,
         "kev_date_released": kev_date_released,
+        "kev_json_count": kev_json_count,
+        "kev_db_count": kev_db_count,
+        "kev_json_drift": kev_json_drift,
         "refresh_command": refresh_command,
         "database_path": str(resolved_db),
         "warning": warning,
@@ -1011,10 +1115,44 @@ def update_intel(
 
                     if not vulns:
                         raise ValueError("empty CISA KEV payload")
+                    removed = 0
                     with conn:
                         added = ingest_cisa_kev_delta(conn, vulns)
+                        if len(vulns) >= _FULL_SNAPSHOT_MIN_ROWS:
+                            # Full catalog snapshot: entries CISA removed
+                            # must not linger in the DB or FTS index.
+                            keep = {
+                                str(v.get("cveID") or v.get("cve_id") or "")
+                                .strip().upper()
+                                for v in vulns if isinstance(v, dict)}
+                            keep = {c for c in keep if _CVE_ID_RE.fullmatch(c)}
+                            stale_ids = [r[0] for r in conn.execute(
+                                "SELECT cve_id FROM cisa_kev") if r[0] not in keep]
+                            for cve_id in stale_ids:
+                                conn.execute(
+                                    "DELETE FROM cisa_kev WHERE cve_id = ?",
+                                    (cve_id,))
+                                try:
+                                    conn.execute(
+                                        "DELETE FROM intel_fts WHERE source = ? "
+                                        "AND ref_id = ?", ("cisa_kev", cve_id))
+                                except sqlite3.OperationalError:
+                                    pass
+                            removed = len(stale_ids)
                     delta_counts["cisa_kev"] = added
-                    source_report["cisa_kev"] = {"status": "updated", "records_processed": added}
+                    source_report["cisa_kev"] = {
+                        "status": "updated", "records_processed": added,
+                        "removed_stale": removed}
+                    # Keep the bundled JSON snapshot in sync with the DB
+                    # (offline fallback + freshness header). A write
+                    # failure does not fail the DB refresh, but is
+                    # recorded and surfaced by `intel verify` drift.
+                    try:
+                        source_report["cisa_kev"]["snapshot"] = \
+                            _write_kev_snapshot(target_db, raw_data, vulns)
+                    except OSError as exc:
+                        source_report["cisa_kev"]["snapshot"] = {
+                            "status": "write_failed", "error": str(exc)}
                 except Exception as e:
                     source_report["cisa_kev"] = {"status": "offline_fallback", "error": str(e), "records_processed": 0}
 
@@ -1060,10 +1198,27 @@ def update_intel(
                     rows = _parse_epss_payload(_invoke_fetch(EPSS_FEED_URL))
                     if not rows:
                         raise ValueError("empty EPSS payload")
+                    pruned = 0
                     with conn:
                         added = ingest_epss_delta(conn, rows)
+                        if len(rows) >= _FULL_SNAPSHOT_MIN_ROWS:
+                            # Full daily snapshot: scores dated before the
+                            # feed's latest date belong to CVEs that fell
+                            # out of the feed; keeping them lets stale
+                            # scores accumulate behind a fresh MAX(date).
+                            feed_dates = sorted(
+                                d for d in (_clean_date(
+                                    r.get("date") or r.get("score_date"))
+                                    for r in rows if isinstance(r, dict)) if d)
+                            if feed_dates:
+                                pruned = conn.execute(
+                                    "DELETE FROM epss_scores "
+                                    "WHERE score_date < ?",
+                                    (feed_dates[-1],)).rowcount
                     delta_counts["epss_scores"] = added
-                    source_report["epss"] = {"status": "updated", "records_processed": added}
+                    source_report["epss"] = {
+                        "status": "updated", "records_processed": added,
+                        "pruned_stale": pruned}
                 except Exception as e:
                     source_report["epss"] = {"status": "offline_fallback", "error": str(e), "records_processed": 0}
 
@@ -1092,6 +1247,13 @@ def update_intel(
             details=details,
             data_as_of=None if kev_refreshed else "",
         )
+
+        # Reclaim freelist pages from replace/prune churn so the bundled
+        # DB does not grow on every refresh. Best-effort maintenance.
+        try:
+            conn.execute("VACUUM")
+        except sqlite3.Error:
+            pass
 
         return {
             "status": "success",
@@ -1202,6 +1364,19 @@ def verify_intel_db(
             if table in counts and counts[table] != recorded:
                 issue("warning", "count_drift",
                       f"{table}: metadata records {recorded}, actual {counts[table]}")
+
+        # Bundled KEV JSON snapshot drift (warning: DB refreshed without
+        # resyncing data/cisa_kev.json, so the offline fallback and the
+        # freshness fallback header lag the DB).
+        snapshot = kev_snapshot_path(resolved)
+        if snapshot.is_file() and "cisa_kev" in counts:
+            header = _read_kev_snapshot_header(snapshot)
+            if header["count"] is not None and header["count"] != counts["cisa_kev"]:
+                issue("warning", "kev_json_drift",
+                      f"cisa_kev.json snapshot records {header['count']} KEV "
+                      f"entries (catalog {header['catalog_version'] or '?'}) but "
+                      f"the DB holds {counts['cisa_kev']}; run "
+                      "'py -m app.main intel update' to resync the snapshot")
 
         ref_now = now or datetime.now(timezone.utc)
         if "cisa_kev" in tables:
@@ -1336,6 +1511,19 @@ def main_update_cli(argv: Optional[List[str]] = None) -> int:
 
     print(f"[+] Intelligence Database Updated: Version {result['version']}")
     print(f"    Timestamp: {result['updated_at']}")
+    for name, report in (result.get("sources") or {}).items():
+        line = (f"    Source {name}: {report.get('status')} "
+                f"({report.get('records_processed', 0):,} records)")
+        if report.get("error"):
+            line += f" — {report['error']}"
+        snapshot = report.get("snapshot") or {}
+        if snapshot.get("status") == "written":
+            line += (f"; cisa_kev.json snapshot synced "
+                     f"({snapshot.get('count', 0):,} entries, "
+                     f"catalog {snapshot.get('catalog_version') or '?'})")
+        elif snapshot.get("status") == "write_failed":
+            line += f"; cisa_kev.json snapshot write failed — {snapshot.get('error')}"
+        print(line)
     print("    Indexed Records by Dataset:")
     for tbl, count in result["table_counts"].items():
         print(f"      - {tbl}: {count:,}")

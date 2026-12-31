@@ -34,3 +34,7 @@ desktop.ini
 
 # Packaging artifacts
 *.egg-info/
+
+# SQLite WAL sidecars (bundled intel.db is tracked, its WAL is not)
+app/intelligence/intel.db-wal
+app/intelligence/intel.db-shm

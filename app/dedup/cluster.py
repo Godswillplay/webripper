@@ -31,8 +31,9 @@ def _rep_rank(f: Any) -> Tuple[int, int, int, int]:
     """Rank cluster candidate representatives: VERIFIED > proof_attached > severity > confidence."""
     conf = str(getattr(f, "confidence", "") or "").strip().upper()
     is_verified = 1 if conf == "VERIFIED" else 0
-    meta = getattr(f, "metadata", {}) if isinstance(getattr(f, "metadata", None), dict) else {}
-    has_proof = 1 if (meta.get("proof_attached") is True or bool(meta.get("proof"))) else 0
+    meta = getattr(f, "metadata", None)
+    has_proof = 1 if isinstance(meta, dict) and (
+        meta.get("proof_attached") is True or meta.get("proof")) else 0
     sev = getattr(f, "severity", None)
     sev_weight = getattr(sev, "weight", 0) if sev is not None else 0
     conf_tier = _CONFIDENCE_RANK.get(conf, 1)
@@ -71,7 +72,9 @@ class _FindingCluster:
 def _extract_location(f: Any) -> Dict[str, Any]:
     """Extract location dictionary from finding."""
     url = getattr(f, "url", "")
-    metadata = getattr(f, "metadata", {}) if isinstance(getattr(f, "metadata", None), dict) else {}
+    metadata = getattr(f, "metadata", None)
+    if not isinstance(metadata, dict):
+        metadata = {}
     method = metadata.get("method", "GET")
 
     # Try attribute, then metadata
@@ -88,6 +91,158 @@ def _extract_location(f: Any) -> Dict[str, Any]:
         "parameter": param,
         "evidence": evidence,
     }
+
+
+# ---------------------------------------------------------------------------
+# Exact Hamming index selection
+# ---------------------------------------------------------------------------
+# Simhashes from one scan are strongly correlated: shared
+# title/category/evidence features make many fingerprint bits
+# constant across the batch and the rest biased, so a fixed
+# contiguous chunking (the wave-22 index) puts most member hashes
+# in a few huge buckets and candidate distance checks dominate
+# cluster_findings.  For large batches we therefore choose the
+# index from the batch itself:
+#
+#   * Bits constant across the batch never affect any pairwise
+#     distance inside it, so they are dropped (compressed out).
+#   * The remaining bits are partitioned into m chunks balancing
+#     per-bit discrimination (-log(p^2+(1-p)^2)); any partition is
+#     exact by the pigeonhole principle: hashes within
+#     max_distance agree within floor(max_distance/m) bits on at
+#     least one chunk, so enumerating chunk values within that
+#     radius cannot miss a match.
+#   * m is chosen by an explicit cost model (variant lookups +
+#     expected candidate checks from per-bit flip probabilities +
+#     insertion), so uniform hashes keep the cheap exact-chunk
+#     index (m = max_distance+1, radius 0) while correlated hashes
+#     get wider chunks with radius >= 1 and far smaller buckets.
+#
+# The choice affects only speed: clustering semantics (rep-distance
+# definition, tie-breaking by lowest cluster index) are unchanged
+# and pinned against a brute-force reference in tests.
+
+_BIT_TABLES = tuple(
+    bytes(1 if (b >> k) & 1 else 0 for b in range(256)) for k in range(8))
+_ADAPTIVE_MIN_FINDINGS = 256
+
+
+def _legacy_chunk_specs(max_distance: int):
+    """Fixed contiguous chunks, radius 0 (small batches)."""
+    num_chunks = max(5, max_distance + 1)
+    specs = []
+    base_width = 64 // num_chunks
+    rem = 64 % num_chunks
+    shift = 0
+    for idx in range(num_chunks):
+        width = base_width + (1 if idx < rem else 0)
+        specs.append((shift, (1 << width) - 1, (0,)))
+        shift += width
+    return specs
+
+
+def _adaptive_index(hashes, cat_counts, max_distance):
+    """Return (chunk_specs, transform_tables, single_cluster_per_cat).
+
+    chunk_specs: list of (shift, mask, flip_masks) over compressed
+    hashes; transform_tables maps raw hash bytes to compressed
+    hashes.  single_cluster_per_cat is True when max_distance
+    covers every varying bit, so each category forms one cluster.
+    """
+    from itertools import combinations
+    from math import comb, log
+
+    n = len(hashes)
+    data = b"".join(h.to_bytes(8, "little") for h in hashes)
+    varying = []  # (bit, discrimination weight, flip probability)
+    for pos in range(8):
+        column = data[pos::8]
+        for k in range(8):
+            count = sum(column.translate(_BIT_TABLES[k]))
+            if 0 < count < n:
+                p = count / n
+                varying.append((pos * 8 + k,
+                                -log(p * p + (1.0 - p) * (1.0 - p)),
+                                2.0 * p * (1.0 - p)))
+    width_total = len(varying)
+    if max_distance >= width_total:
+        return None, None, True
+
+    # Expected earlier same-category members per query.
+    avg_inserted = sum(c * (c - 1) for c in cat_counts.values()) / (2.0 * n)
+    candidates = {max_distance + 1, max_distance // 2 + 1}
+    candidates.update(m for m in range(1, 17)
+                      if max_distance // m >= 2)
+    ordered = sorted(varying, key=lambda item: item[1], reverse=True)
+
+    best = None  # (cost, chunks, radius)
+    for m in sorted(candidates):
+        if m < 1 or m > width_total:
+            continue
+        radius = max_distance // m
+        chunks: List[List[int]] = [[] for _ in range(m)]
+        chunk_flips: List[List[float]] = [[] for _ in range(m)]
+        scores = [0.0] * m
+        for bit, weight, flip_p in ordered:
+            ci = min(range(m), key=scores.__getitem__)
+            chunks[ci].append(bit)
+            chunk_flips[ci].append(flip_p)
+            scores[ci] += weight
+        lookups = sum(
+            sum(comb(len(ch), k)
+                for k in range(min(radius, len(ch)) + 1))
+            for ch in chunks)
+        if lookups > 512:
+            continue
+        pool = 0.0
+        for flips in chunk_flips:
+            # Distribution of chunk Hamming distance between two
+            # random batch hashes, capped at radius.
+            dist = [1.0]
+            for s in flips:
+                nd = [0.0] * min(len(dist) + 1, radius + 1)
+                for k, v in enumerate(dist):
+                    nd[k] += v * (1.0 - s)
+                    if k + 1 <= radius:
+                        nd[k + 1] += v * s
+                dist = nd
+            pool += sum(dist)
+        cost = lookups + 0.9 * avg_inserted * pool + 0.6 * m
+        if best is None or cost < best[0]:
+            best = (cost, chunks, radius)
+    if best is None:
+        return _legacy_chunk_specs(max_distance), None, False
+
+    _cost, chunks, radius = best
+    specs = []
+    compressed_pos: Dict[int, int] = {}
+    shift = 0
+    for ch in chunks:
+        w = len(ch)
+        for j, bit in enumerate(ch):
+            compressed_pos[bit] = shift + j
+        flips = [0]
+        for k in range(1, radius + 1):
+            for combo in combinations(range(w), k):
+                mask = 0
+                for j in combo:
+                    mask |= 1 << j
+                flips.append(mask)
+        specs.append((shift, (1 << w) - 1, tuple(flips)))
+        shift += w
+
+    tables = []
+    for pos in range(8):
+        contrib = []
+        for k in range(8):
+            cpos = compressed_pos.get(pos * 8 + k)
+            contrib.append(1 << cpos if cpos is not None else 0)
+        table = [0] * 256
+        for b in range(1, 256):
+            lsb = b & -b
+            table[b] = table[b ^ lsb] | contrib[lsb.bit_length() - 1]
+        tables.append(tuple(table))
+    return specs, tuple(tables), False
 
 
 def cluster_findings(
@@ -110,82 +265,129 @@ def cluster_findings(
     if not findings:
         return []
 
+    # Precompute hashes/shapes/categories: the adaptive index needs
+    # the whole batch's bit distribution before clustering starts.
+    # Sequential semantics are preserved -- findings are still
+    # clustered in input order against earlier members only.
+    hashes: List[int] = []
+    shapes: List[str] = []
+    cat_norms: List[str] = []
+    cat_norm_cache: Dict[Any, str] = {}
+    _extract_shape = extract_endpoint_shape
+    _compute_simhash = compute_finding_simhash
+    for f in findings:
+        category = getattr(f, "category", "")
+        shape = _extract_shape(getattr(f, "url", ""))
+        f_hash = _compute_simhash(
+            category=category,
+            title=getattr(f, "title", ""),
+            endpoint_shape=shape,
+            evidence=getattr(f, "evidence", ""),
+        )
+        metadata = getattr(f, "metadata", None)
+        if isinstance(metadata, dict):
+            metadata["simhash"] = f_hash
+            metadata["endpoint_shape"] = shape
+        hashes.append(f_hash)
+        shapes.append(shape)
+        if isinstance(category, str) or category is None:
+            cat_norm = cat_norm_cache.get(category)
+            if cat_norm is None:
+                cat_norm = (category or "").lower().strip()
+                cat_norm_cache[category] = cat_norm
+        else:
+            cat_norm = (category or "").lower().strip()
+        cat_norms.append(cat_norm)
+
+    use_index = 0 <= max_distance <= 15
+    single_per_cat = False
+    specs = None
+    if use_index and len(findings) >= _ADAPTIVE_MIN_FINDINGS:
+        cat_counts: Dict[str, int] = {}
+        for cat_norm in cat_norms:
+            cat_counts[cat_norm] = cat_counts.get(cat_norm, 0) + 1
+        specs, tables, single_per_cat = _adaptive_index(
+            hashes, cat_counts, max_distance)
+        if tables is not None:
+            t0, t1, t2, t3, t4, t5, t6, t7 = tables
+            hashes = [
+                t0[h & 0xFF] | t1[(h >> 8) & 0xFF]
+                | t2[(h >> 16) & 0xFF] | t3[(h >> 24) & 0xFF]
+                | t4[(h >> 32) & 0xFF] | t5[(h >> 40) & 0xFF]
+                | t6[(h >> 48) & 0xFF] | t7[(h >> 56) & 0xFF]
+                for h in hashes
+            ]
+    elif use_index:
+        specs = _legacy_chunk_specs(max_distance)
+
     clusters: List[_FindingCluster] = []
-    # Exact multi-index hashing (pigeonhole principle) for 64-bit
-    # Hamming <= max_distance: with more chunks than max_distance, two
-    # hashes within max_distance share at least one identical chunk.
-    # The index is at member-hash level (not cluster level): a query
-    # only distance-checks member hashes sharing a chunk, instead of
-    # scanning every member of every candidate cluster -- correlated
-    # simhashes (shared title/evidence features) make cluster buckets
-    # huge and member scans quadratic in practice.
-    use_lsh_index = 0 <= max_distance <= 15
-    num_chunks = max(5, max_distance + 1) if use_lsh_index else 0
-    # Chunk (shift, mask) specs, widest-first split of the 64 bits.
-    chunk_specs: List[Tuple[int, int]] = []
-    if use_lsh_index:
-        base_width = 64 // num_chunks
-        rem = 64 % num_chunks
-        shift = 0
-        for idx in range(num_chunks):
-            width = base_width + (1 if idx < rem else 0)
-            chunk_specs.append((shift, (1 << width) - 1))
-            shift += width
-    # buckets[cat_norm] -> list of dicts[chunk_val, list[(cluster_idx, hash)]]
-    cat_buckets: Dict[str, List[Dict[int, List[Tuple[int, int]]]]] = {}
+    # Per category: (chunk buckets, member hash -> cluster indices).
+    # Buckets store (cluster index, member hash): an identical hash
+    # can belong to several clusters in one category, because the
+    # effective distance to a cluster containing it is the rep
+    # distance (when the rep matches), which another cluster can
+    # beat -- so a hash must not be resolved to a single cluster.
+    cat_states: Dict[str, Tuple[
+        List[Tuple[Dict[int, List[Tuple[int, int]]], int, int,
+                   Tuple[int, ...]]],
+        Dict[int, List[int]]]] = {}
     cat_clusters: Dict[str, List[int]] = {}
 
-    for f in findings:
-        url = getattr(f, "url", "")
-        category = getattr(f, "category", "")
-        title = getattr(f, "title", "")
-        evidence = getattr(f, "evidence", "")
-
-        shape = extract_endpoint_shape(url)
-        f_hash = compute_finding_simhash(
-            category=category,
-            title=title,
-            endpoint_shape=shape,
-            evidence=evidence,
-        )
-
-        # Store simhash in metadata if finding has metadata
-        if hasattr(f, "metadata") and isinstance(f.metadata, dict):
-            f.metadata["simhash"] = f_hash
-            f.metadata["endpoint_shape"] = shape
-
-        # Find best matching cluster within max_distance
+    for f, f_hash, shape, cat_norm in zip(
+            findings, hashes, shapes, cat_norms):
         best_cluster_idx = -1
         best_dist = max_distance + 1
 
-        cat_norm = (category or "").lower().strip()
-        chunks: List[int] = []
-        if use_lsh_index:
-            chunks = [(f_hash >> shift) & mask
-                      for shift, mask in chunk_specs]
-            buckets = cat_buckets.get(cat_norm)
-            if buckets is not None:
-                # Closest member distance per candidate cluster.  Any
-                # member within max_distance shares a chunk with the
-                # query, so it is examined here; members not examined
-                # are > max_distance away and cannot affect the result.
-                closest: Dict[int, int] = {}
-                for c_idx, c_val in enumerate(chunks):
-                    for cl_idx, mh in buckets[c_idx].get(c_val, ()):
-                        d = (f_hash ^ mh).bit_count()
-                        if d <= max_distance and d < closest.get(cl_idx, 99):
-                            closest[cl_idx] = d
-                for cl_idx, min_m in closest.items():
-                    c = clusters[cl_idx]
-                    rep_dist = (f_hash ^ c.rep_hash).bit_count()
-                    # Preserve original distance definition: rep
-                    # distance when the rep itself matches, else the
-                    # closest member distance.
-                    dist = rep_dist if rep_dist <= max_distance else min_m
-                    if dist < best_dist or (
-                            dist == best_dist and cl_idx < best_cluster_idx):
-                        best_dist = dist
-                        best_cluster_idx = cl_idx
+        if single_per_cat:
+            existing = cat_clusters.get(cat_norm)
+            if existing:
+                best_cluster_idx = existing[0]
+        elif use_index:
+            state = cat_states.get(cat_norm)
+            if state is not None:
+                indexes, hash_to_clusters = state
+                exact_idxs = hash_to_clusters.get(f_hash)
+                if exact_idxs:
+                    # Effective distance is rep_dist when the rep
+                    # matches, else the closest member distance.
+                    # An exact member therefore gives effective
+                    # distance 0 only when rep_dist is 0 or
+                    # > max_distance; if some cluster containing
+                    # this hash has effective distance 0 it cannot
+                    # be beaten (ties keep the lowest index), so
+                    # the candidate scan can be skipped.  Otherwise
+                    # another cluster may beat rep_dist.
+                    for cl_idx in exact_idxs:
+                        rep_dist = (f_hash
+                                    ^ clusters[cl_idx].rep_hash) \
+                            .bit_count()
+                        if rep_dist == 0 or rep_dist > max_distance:
+                            if best_cluster_idx < 0 or \
+                                    cl_idx < best_cluster_idx:
+                                best_cluster_idx = cl_idx
+                                best_dist = 0
+                if best_cluster_idx < 0:
+                    closest: Dict[int, int] = {}
+                    for bucket, shift, mask, flips in indexes:
+                        chunk_val = (f_hash >> shift) & mask
+                        for flip in flips:
+                            members = bucket.get(chunk_val ^ flip)
+                            if members:
+                                for cl_idx, mh in members:
+                                    d = (f_hash ^ mh).bit_count()
+                                    if d <= max_distance and d < \
+                                            closest.get(cl_idx, 99):
+                                        closest[cl_idx] = d
+                    for cl_idx, min_m in closest.items():
+                        rep_dist = (f_hash
+                                    ^ clusters[cl_idx].rep_hash).bit_count()
+                        dist = rep_dist if rep_dist <= max_distance \
+                            else min_m
+                        if dist < best_dist or (
+                                dist == best_dist
+                                and cl_idx < best_cluster_idx):
+                            best_dist = dist
+                            best_cluster_idx = cl_idx
         else:
             for cl_idx in cat_clusters.get(cat_norm, []):
                 if best_dist == 0:
@@ -212,30 +414,60 @@ def cluster_findings(
             c = clusters[best_cluster_idx]
             is_new_hash = f_hash not in c._member_hash_set
             c.add_member(f, f_hash)
-            if use_lsh_index and is_new_hash:
-                buckets = cat_buckets[cat_norm]
-                for c_idx, c_val in enumerate(chunks):
-                    buckets[c_idx].setdefault(c_val, []).append(
-                        (best_cluster_idx, f_hash))
+            if use_index and not single_per_cat and is_new_hash:
+                indexes, hash_to_clusters = cat_states[cat_norm]
+                hash_to_clusters.setdefault(
+                    f_hash, []).append(best_cluster_idx)
+                entry = (best_cluster_idx, f_hash)
+                for bucket, shift, mask, _flips in indexes:
+                    bucket.setdefault(
+                        (f_hash >> shift) & mask, []).append(entry)
         else:
             new_idx = len(clusters)
-            clusters.append(_FindingCluster(rep=f, rep_hash=f_hash, shape=shape, category=cat_norm))
+            clusters.append(_FindingCluster(
+                rep=f, rep_hash=f_hash, shape=shape, category=cat_norm))
             cat_clusters.setdefault(cat_norm, []).append(new_idx)
-            if use_lsh_index:
-                buckets = cat_buckets.get(cat_norm)
-                if buckets is None:
-                    buckets = [{} for _ in range(num_chunks)]
-                    cat_buckets[cat_norm] = buckets
-                for c_idx, c_val in enumerate(chunks):
-                    buckets[c_idx].setdefault(c_val, []).append(
-                        (new_idx, f_hash))
+            if use_index and not single_per_cat:
+                state = cat_states.get(cat_norm)
+                if state is None:
+                    state = ([({}, shift, mask, flips)
+                              for shift, mask, flips in specs], {})
+                    cat_states[cat_norm] = state
+                indexes, hash_to_clusters = state
+                hash_to_clusters.setdefault(f_hash, []).append(new_idx)
+                entry = (new_idx, f_hash)
+                for bucket, shift, mask, _flips in indexes:
+                    bucket.setdefault(
+                        (f_hash >> shift) & mask, []).append(entry)
 
     # Assemble deduplicated findings
     deduplicated: List[Any] = []
     for c in clusters:
-        rep = max(c.members, key=_rep_rank)
-        if not hasattr(rep, "metadata") or not isinstance(rep.metadata, dict):
-            rep.metadata = {}
+        if len(c.members) == 1:
+            rep = c.members[0]
+            if not hasattr(rep, "metadata") \
+                    or not isinstance(rep.metadata, dict):
+                rep.metadata = {}
+            meta = rep.metadata
+            if not isinstance(meta.get("grouped_locations"), list):
+                # Singleton with no pre-grouped locations: no
+                # grouped_locations/cluster_size, only parameter
+                # info from its single location.
+                param = getattr(rep, "parameter", None)
+                if param is None:
+                    param = meta.get("parameter", "")
+                if param:
+                    param_str = str(param)
+                    if not meta.get("parameter"):
+                        meta["parameter"] = param_str
+                    meta["parameters"] = [param_str]
+                deduplicated.append(rep)
+                continue
+        else:
+            rep = max(c.members, key=_rep_rank)
+            if not hasattr(rep, "metadata") \
+                    or not isinstance(rep.metadata, dict):
+                rep.metadata = {}
 
         # Collect and deduplicate all locations from cluster members
         locations: List[Dict[str, Any]] = []

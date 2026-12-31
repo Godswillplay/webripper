@@ -452,7 +452,11 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         input_kind="SIP/RTP/SRTP, registrar/proxy, SBC, PBX dialplan, "
                    "voicemail, phone-provisioning or UC (Teams/Zoom/Webex) "
                    "config/export file or directory (provided data only; "
-                   "offline, never VERIFIED, never registers or calls)",
+                   "offline, never VERIFIED, never registers or calls); "
+                   "Wave 22 D4: offline corpus discovery over "
+                   "voice-system snapshots + call/CDR aggregates + "
+                   "snapshot differential (app.voip_diff, "
+                   "corpus-seeded, never registers/calls/probes)",
         cli_flags=("--voip-uc", "--voip"),
         settings_fields=("voip_uc_paths",),
         report_field="voip_uc", scanner_names=("voip_uc",),

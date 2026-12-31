@@ -14,6 +14,11 @@ bounded in files, bytes, lines, flatten nodes and findings.  Absence
 is not flagged: a partial export only yields findings for settings it
 actually states (commented lines and placeholder/env references are
 ignored).
+
+Wave 22 adds offline corpus discovery + snapshot differential over
+voice-system snapshots and call/CDR event aggregates
+(``app.voip_diff``); call aggregates are provided data, never
+VERIFIED, and discovery is corpus-seeded offline.
 """
 
 from __future__ import annotations
@@ -663,12 +668,112 @@ def _analyze_text(text: str, collector: _Collector, source: str) -> None:
                               f"{um.group(1)}://{um.group(2)}", loc)
 
 
+def _catalog_ids() -> List[str]:
+    from .voip_diff import CHECK_IDS as _diff_ids
+    return list(CHECK_IDS) + list(_diff_ids)
+
+
+_CORPUS_KEYS = ("voice_corpus", "voice_systems", "system_snapshots",
+                "voice_tenants", "pbx_corpus", "uc_corpus")
+_EVENT_KEYS = ("call_events", "cdr_events", "call_aggregates",
+               "cdr_aggregates", "voip_events")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _EVENT_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_voip_corpus(corpus, *, events=()):
+    """Corpus discovery over voice-system snapshots + call-event
+    aggregates (app.voip_diff, corpus-seeded offline, nothing
+    contacted, registered or called)."""
+    from .voip_diff import discover_voip_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_voip_differential(baseline, current):
+    """Snapshot differential between two voice-system corpora
+    (app.voip_diff)."""
+    from .voip_diff import analyze_voip_differential as _diff
+    return _diff(baseline, current)
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from export data.
+
+    Returns (discovery, differential, extra_findings, rest).
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    events = []
+    for key in _EVENT_KEYS:
+        if bundle.get(key):
+            events = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or events:
+        found, discovery = discover_voip_corpus(
+            corpus if corpus is not None else [],
+            events=events if isinstance(events, list) else [events])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_voip_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
+
+
+
 def analyze_voip_uc(data: Any, *, source: str = "") -> ScanResult:
-    """Run offline VoIP/UC analysis on a dict, list, or config text."""
+    """Run offline VoIP/UC analysis on a dict, list, or config text.
+
+    A dict (or JSON string) may also carry ``voice_corpus``/
+    ``voice_systems`` (voice-system snapshots) plus ``call_events``
+    aggregates for Wave 22 corpus discovery, and
+    ``baseline_snapshot`` + ``current_snapshot`` for the snapshot
+    differential; those keys are analysed by app.voip_diff and
+    excluded from the export analysis.
+    """
     started = time.time()
     collector = _Collector()
     errors: List[str] = []
     state = {"nodes": 0}
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    if isinstance(data, str) and data.lstrip().startswith("{"):
+        try:
+            parsed_bundle = json.loads(data)
+        except (ValueError, RecursionError):
+            parsed_bundle = None
+        if isinstance(parsed_bundle, dict) and any(
+                k in parsed_bundle
+                for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = parsed_bundle
+    if isinstance(data, dict) and any(k in data for k in _BUNDLE_KEYS):
+        discovery, differential, extra_findings, data = \
+            _split_bundle(data)
+        if not data:
+            data = None
     if isinstance(data, dict):
         _walk_dict(data, collector, source, state)
     elif isinstance(data, list):
@@ -691,11 +796,13 @@ def analyze_voip_uc(data: Any, *, source: str = "") -> ScanResult:
     elif data is not None:
         errors.append(f"unsupported voip_uc input: {type(data).__name__}")
 
+    findings = collector.findings + extra_findings
     summary = {
-        "findings": len(collector.findings),
+        "findings": len(findings),
         "checks_fired": len({f.metadata["check_id"]
-                             for f in collector.findings}),
-        "checks_total": len(CHECK_IDS),
+                             for f in findings}),
+        "checks_catalog": _catalog_ids(),
+        "checks_total": len(_catalog_ids()),
         "truncated": collector.truncated,
         "tier": TIER,
     }
@@ -704,8 +811,10 @@ def analyze_voip_uc(data: Any, *, source: str = "") -> ScanResult:
         description="VoIP/UC audit of provided SIP/RTP/SBC/PBX/UC "
                     "configuration (offline, observed tier)",
         scan_time=time.time() - started,
-        findings=collector.findings,
+        findings=findings,
         metadata={"summary": summary, "errors": errors, "tier": TIER,
+                  "discovery": discovery,
+                  "differential": differential,
                   "sources": [source] if source else []})
 
 
@@ -761,6 +870,8 @@ class VoipUcScanner:
         files, errors = _walk_paths(paths)
         findings: List[Finding] = []
         sources: List[str] = []
+        discovery: Dict[str, Any] = {}
+        differential: Dict[str, Any] = {}
         for fp in files:
             try:
                 if os.path.getsize(fp) > MAX_FILE_BYTES:
@@ -773,6 +884,9 @@ class VoipUcScanner:
                 continue
             res = analyze_voip_uc(content, source=fp)
             findings.extend(res.findings)
+            discovery = res.metadata.get("discovery") or discovery
+            differential = res.metadata.get("differential") \
+                or differential
             errors.extend(res.metadata.get("errors") or [])
             sources.append(fp)
             if len(findings) >= MAX_FINDINGS:
@@ -782,11 +896,13 @@ class VoipUcScanner:
             "files_scanned": len(sources),
             "findings": len(findings),
             "checks_fired": len({f.metadata["check_id"] for f in findings}),
-            "checks_total": len(CHECK_IDS),
+            "checks_total": len(_catalog_ids()),
             "tier": TIER,
         }
         return ScanResult(
             scanner_name=CATEGORY, description=self.description,
             scan_time=time.time() - started, findings=findings,
             metadata={"summary": summary, "errors": errors, "tier": TIER,
+                      "discovery": discovery,
+                      "differential": differential,
                       "sources": sources})

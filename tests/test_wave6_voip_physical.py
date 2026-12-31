@@ -315,7 +315,9 @@ def test_wave6_registry_catalog_cli_universal_mcp(tmp_path):
         assert cid in catalog, cid
         assert catalog[cid].cwe.startswith("CWE-"), cid
         assert catalog[cid].remediation, cid
-    assert len(list_checks("voip_uc")) == len(CHECK_IDS)
+    from app.voip_diff import CHECK_IDS as VOIP_DIFF_IDS
+    assert len(list_checks("voip_uc")) == \
+        len(CHECK_IDS) + len(VOIP_DIFF_IDS)  # Wave22 D4 (+46)
 
     assert "voip_uc" in _handle_list_specialist_lanes({})
 

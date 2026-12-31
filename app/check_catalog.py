@@ -130,6 +130,15 @@ class CheckCatalog:
                  "Foreign-key child object readable by unauthorized "
                  "identity (multi-resource counterfactual proof)",
                  "HIGH", "proof-gated", "counterfactual-multi-child"),
+                ("counterfactual.lesson_profile_leak",
+                 "Private lesson profile marker readable by stranger "
+                 "identity (twin-calibrated counterfactual proof)",
+                 "HIGH", "proof-gated", "counterfactual-lesson-profile"),
+                ("counterfactual.lesson_profile_anon_leak",
+                 "Private lesson profile marker readable anonymously "
+                 "(twin-calibrated counterfactual proof)",
+                 "CRITICAL", "proof-gated",
+                 "counterfactual-lesson-profile-anon"),
                 ("counterfactual.collection_canary_leak",
                  "Private canary object present in unauthorized "
                  "collection listing (auto-discovered invariant)",

@@ -88,6 +88,11 @@ CHECK_IDS = (
     # under shared twin calibration (app.counterfactual_multi).
     "counterfactual.multi_resource_container_leak",
     "counterfactual.multi_resource_child_leak",
+    # Wave 11 lesson-catalog: per-user profile marker leak under a
+    # lesson prefix, catalog trap calibrated
+    # (app.counterfactual_lesson).
+    "counterfactual.lesson_profile_leak",
+    "counterfactual.lesson_profile_anon_leak",
 )
 
 _ROLES = ("owner", "stranger", "anonymous")

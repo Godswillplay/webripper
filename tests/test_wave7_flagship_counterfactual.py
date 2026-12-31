@@ -588,8 +588,8 @@ def test_counterfactual_is_registered_specialist_lane(tmp_path):
     assert lane.report_field == "counterfactual_experiments"
     assert {c.lane for c in list_checks()} == {
         m.id for m in SPECIALIST_MODULES}
-    assert LANE_DEPTH["counterfactual"].gt_planted == 11
-    assert LANE_DEPTH["counterfactual"].gt_traps == 12
+    assert LANE_DEPTH["counterfactual"].gt_planted == 13
+    assert LANE_DEPTH["counterfactual"].gt_traps == 14
     assert LANE_FRAMEWORKS["counterfactual"]
     assert "counterfactual" in mapping_summary()["lanes"]
 
@@ -606,5 +606,5 @@ def test_counterfactual_is_registered_specialist_lane(tmp_path):
     cov = {r["id"]: r for r in
            data["specialist_coverage"]["modules"]}
     assert cov["counterfactual"]["status"] == "ran"
-    assert cov["counterfactual"]["checks_total"] == 11  # +Wave10 multi container/child
+    assert cov["counterfactual"]["checks_total"] == 13  # +Wave10 multi, +Wave11 lesson profile
     assert CANARY not in out.read_text()

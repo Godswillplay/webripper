@@ -1057,7 +1057,7 @@ cannot silently go stale.
 | `api_security` | D3 | 51 | 50 | 2 | Schema + auth-matrix differential analysis and lifecycle/shadow-endpoint checks; live probing stays in the web lane. |
 | `saas_posture` | D2.5 | 35 | 35 | 1 | M365/Workspace/Salesforce/GitHub-org/Slack tenant posture; export-based, no live tenant collection. |
 | `iac` | D2.5 | 17 | 16 | 1 | Terraform/CFN/ARM/Pulumi/Ansible analysis; smallest catalog of the newer lanes, no plan/state graph depth yet. |
-| `sast_whitebox` | D3 | 19 | 47 | 5 | Multi-language AST/taint source-to-sink analysis with sanitizer awareness, plus sink-only shell-string/TLS-verify-off checks; POSSIBLE ceiling. |
+| `sast_whitebox` | D3 | 20 | 47 | 5 | Multi-language AST/taint source-to-sink analysis with sanitizer awareness, plus sink-only shell-string/TLS-verify-off checks; POSSIBLE ceiling. |
 | `network_infra` | D3 | 32 | 32 | 4 | Reachability simulation (ordered ACL evaluation), multi-hop pivot/choke-point graph and segmentation checks on exports. |
 | `detection_soc` | D2.5 | 28 | 28 | 4 | ATT&CK coverage mapping, rule-quality and alert-tuning analysis; no live SIEM collection. |
 | `binary_malware` | D2.5 | 31 | 31 | 4 | PE/ELF static triage with YARA-like rule evaluation; no unpacking, emulation or detonation. |

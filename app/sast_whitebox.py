@@ -37,7 +37,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .fixture_scope import is_fixture_dir_name, is_fixture_path
+from .fixture_scope import (is_fixture_dir_name, is_fixture_path,
+                            is_test_filename)
 from .models import Finding, ScanResult, Severity
 
 MAX_FILES = 500
@@ -161,6 +162,11 @@ _CATALOG = (
      "INFO", "CWE-798",
      "Move the value to a secret manager / environment, rotate it, and "
      "purge it from history; the secrets lane owns confirmation."),
+    ("unsupported", "sast.unsupported_language",
+     "Source language not covered by SAST lane (no-input result)",
+     "INFO", "CWE-1059",
+     "Run a language-specific SAST tool for this source; a zero "
+     "finding count here means not analysed, not clean."),
 )
 CHECK_DEFS = tuple(
     (cid, LANE, title, severity, cwe, remediation)
@@ -585,6 +591,15 @@ _EXT_LANG = {
     ".ts": "ts", ".tsx": "ts", ".go": "go", ".java": "java",
     ".php": "php", ".kt": "java", ".cs": "java",
 }
+# Source languages the taint engine does not cover. Dogfood (Wave
+# 15): tokio (.rs) and activerecord (.rb) release artifacts scored
+# a silent 0 findings, indistinguishable from clean. Counted and,
+# when nothing supported was analysed, reported as INFO no-input.
+_UNSUPPORTED_EXTS = frozenset({
+    ".rs", ".rb", ".swift", ".scala", ".sc", ".ex", ".exs", ".erl",
+    ".hs", ".lua", ".pl", ".pm", ".dart", ".groovy", ".clj", ".ml",
+    ".fs", ".r",
+})
 _SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "vendor", "venv",
               ".venv", "__pycache__", "dist", "build", "target", ".next",
               ".nuxt", "coverage", ".tox", ".mypy_cache", ".pytest_cache"}
@@ -594,6 +609,8 @@ def _detect_lang(name: str, text: str) -> str:
     ext = os.path.splitext(str(name).lower())[1]
     if ext in _EXT_LANG:
         return _EXT_LANG[ext]
+    if ext in _UNSUPPORTED_EXTS:
+        return "unsupported"
     head = text[:4000]
     if "<?php" in head:
         return "php"
@@ -2625,7 +2642,11 @@ def _sink_only_lexical(engine: _Engine, doc: _Doc) -> None:
 
 def _run_engine(docs: List[_Doc], errors: List[str],
                 include_test_fixtures: bool = False,
-                excluded_fixture_dirs: Sequence[str] = ()) -> SastResult:
+                excluded_fixture_dirs: Sequence[str] = (),
+                unsupported_files: int = 0) -> SastResult:
+    unsupported_docs = [d for d in docs if d.lang == "unsupported"]
+    unsupported_files += len(unsupported_docs)
+    docs = [d for d in docs if d.lang != "unsupported"]
     engine = _Engine(docs)
     engine._suppress = False
     py_trees: Dict[str, ast.Module] = {}
@@ -2712,6 +2733,23 @@ def _run_engine(docs: List[_Doc], errors: List[str],
                 current.severity, 9):
             best[key] = finding
     deduped = list(best.values())
+    if unsupported_files and not docs:
+        _fam, cid, title, _sev, cwe, remediation = \
+            _BY_FAMILY["unsupported"]
+        deduped.append(Finding(
+            severity=Severity.INFO, category=CATEGORY, title=title,
+            description=(
+                f"{unsupported_files} source file(s) in languages "
+                "this lane does not analyse (supported: Python, "
+                "JS/TS, Go, Java/Kotlin/C#, PHP) and no supported "
+                "source, so nothing was audited. This is a "
+                "no-input result, not evidence the code is clean."),
+            evidence=f"unsupported_files={unsupported_files}",
+            file_path="", line_number=0, remediation=remediation,
+            confidence="POSSIBLE", tier=TIER,
+            metadata={"check_id": cid, "lane": LANE,
+                      "mode_lane": LANE, "cwe": cwe,
+                      "unsupported_files": unsupported_files}))
     for finding in deduped:
         if is_fixture_path(finding.file_path):
             finding.metadata["fixture"] = True
@@ -2744,6 +2782,7 @@ def _run_engine(docs: List[_Doc], errors: List[str],
         "headline_by_severity": dict(Counter(
             f.severity.value for f in headline)),
         "fixture_findings": len(fixture_findings),
+        "unsupported_files": unsupported_files,
     }
     return SastResult(findings=findings, summary=summary, errors=errors,
                       sources=[d.name for d in docs])
@@ -2803,7 +2842,8 @@ def _docs_from_data(data: Any, source: str = "") -> Tuple[List[_Doc],
             text = value.decode("utf-8", errors="ignore") \
                 if isinstance(value, bytes) else value
             if "\n" not in text and os.path.exists(text):
-                sub_docs, sub_errors, _excl = _docs_from_paths([text])
+                sub_docs, sub_errors, _excl, _unsup = \
+                    _docs_from_paths([text])
                 docs.extend(sub_docs[:MAX_FILES - len(docs)])
                 errors.extend(sub_errors)
                 return
@@ -2817,10 +2857,11 @@ def _docs_from_data(data: Any, source: str = "") -> Tuple[List[_Doc],
 
 def _docs_from_paths(paths: Sequence[str],
                      include_test_fixtures: bool = False
-                     ) -> Tuple[List[_Doc], List[str], List[str]]:
+                     ) -> Tuple[List[_Doc], List[str], List[str], int]:
     docs: List[_Doc] = []
     errors: List[str] = []
     excluded_fixture_dirs: List[str] = []
+    unsupported_files = 0
     total = 0
     for raw in list(paths or [])[:MAX_FILES]:
         path = str(raw)
@@ -2841,7 +2882,18 @@ def _docs_from_paths(paths: Sequence[str],
                          or not is_fixture_dir_name(d)))
                 for name in sorted(names):
                     full = os.path.join(root, name)
-                    if os.path.splitext(name.lower())[1] in _EXT_LANG:
+                    ext = os.path.splitext(name.lower())[1]
+                    if ext in _UNSUPPORTED_EXTS:
+                        unsupported_files += 1
+                    elif ext in _EXT_LANG:
+                        # Test files beside the code (gin *_test.go)
+                        # are fixture scope in a walk; naming one
+                        # explicitly below remains the opt-in.
+                        if not include_test_fixtures and \
+                                is_test_filename(name):
+                            excluded_fixture_dirs.append(
+                                os.path.relpath(full, path))
+                            continue
                         candidates.append((full, os.path.relpath(full,
                                                                  path)))
                 if len(candidates) >= MAX_FILES:
@@ -2873,7 +2925,8 @@ def _docs_from_paths(paths: Sequence[str],
             name = display if os.path.isdir(path) else full
             docs.append(_Doc(name=name, text=text,
                              lang=_detect_lang(name, text)))
-    return docs, errors, sorted(set(excluded_fixture_dirs))
+    return docs, errors, sorted(set(excluded_fixture_dirs)), \
+        unsupported_files
 
 
 def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
@@ -2889,9 +2942,11 @@ def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
     docs: List[_Doc] = []
     errors: List[str] = []
     excluded: List[str] = []
+    unsupported = 0
     if paths:
-        path_docs, path_errors, excluded = _docs_from_paths(
-            paths, include_test_fixtures=include_test_fixtures)
+        path_docs, path_errors, excluded, unsupported = \
+            _docs_from_paths(
+                paths, include_test_fixtures=include_test_fixtures)
         docs += path_docs
         errors += path_errors
     if data is not None:
@@ -2902,7 +2957,8 @@ def analyze_sast(data: Any = None, paths: Optional[Sequence[str]] = None,
         errors.append("no source documents in provided data")
     return _run_engine(docs[:MAX_FILES], errors,
                        include_test_fixtures=include_test_fixtures,
-                       excluded_fixture_dirs=excluded)
+                       excluded_fixture_dirs=excluded,
+                       unsupported_files=unsupported)
 
 
 def analyze_sast_paths(paths: Sequence[str],
@@ -2915,11 +2971,12 @@ def analyze_sast_paths(paths: Sequence[str],
     findings); pass ``include_test_fixtures=True`` to scan them
     tagged, or point at the tree itself.
     """
-    docs, errors, excluded = _docs_from_paths(
+    docs, errors, excluded, unsupported = _docs_from_paths(
         paths, include_test_fixtures=include_test_fixtures)
     return _run_engine(docs, errors,
                        include_test_fixtures=include_test_fixtures,
-                       excluded_fixture_dirs=excluded)
+                       excluded_fixture_dirs=excluded,
+                       unsupported_files=unsupported)
 
 
 class SastWhiteboxScanner:

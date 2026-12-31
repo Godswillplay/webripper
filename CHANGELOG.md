@@ -6,6 +6,32 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 17 webgoat-live (2026-12-31): SSRF, deserialization and
+  path-traversal assignment classes converted live on WebGoat
+  2023.8 (fresh DB per run). SSRF fetch forms are whitelisted
+  (loopback rejected): proof now also tries page-named sibling
+  resources for relative fetch values and page-named fetch URLs
+  (fetch-verb context only), with benign/closed-port/nonexistent
+  controls silent. Deserialization: the gadget class printed in
+  the catalog page is parsed and a serialized object constructed
+  generically (action-shaped String field, current java.time
+  fields, printed UID plus small stale-UID variants); proof is a
+  harmless sleep differential and/or oracle flip with garbage and
+  echo controls fast/silent. Path traversal: multipart file forms
+  are group-probed (file part name/id differential, text fields
+  dual-sent under name and id, manual multipart so filename
+  slashes are not quoted) across text-field, filename and
+  zip-entry traversal variants; benign upload silent, variant
+  flip is proof. Assignment budget fair-share raised
+  (max(800, 6*targets+100)). Live authorized scan: 190 findings,
+  28 VERIFIED, 25 lesson VERIFIED (Wave16: 184/22/19; +SSRF x2,
+  +deserialization, +profile-upload, +profile-upload-fix,
+  +remove-user-input, +zip-slip; one duplicate-param SQLi title
+  on an already-proven assignment not re-emitted). Catalog
+  unchanged 1743; GT unchanged 1209/1209 (assignment-proof shapes
+  are not specialist check ids). Random-picture secret retrieval
+  remains unconverted (image/OCR-shaped, no oracle flip).
+
 - Wave 16 counterfactual delete-op auto (2026-12-31): delete
   operations are auto-discovered from empty recon in exact-REST,
   action-suffix/prefix and body-id shapes across OpenAPI, shell JS

@@ -29,7 +29,7 @@ from ..localhost_resolver import lab_connector
 
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*\b")
 _MAX_TOKENS = 20
@@ -558,7 +558,7 @@ class JWTScanner(BaseScanner):
                             endpoint, headers=headers, proxy=self._get_proxy(),
                             allow_redirects=False,
                         ) as resp:
-                            raw = await resp.content.read(4000)
+                            raw = await read_body_capped(resp, 4000)
                             results[label] = (resp.status, raw.decode("utf-8", errors="replace"))
                     except Exception:
                         results[label] = (0, "")

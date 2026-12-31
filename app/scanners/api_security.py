@@ -73,7 +73,7 @@ import aiohttp
 
 from ..localhost_resolver import lab_connector
 
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 from .discovery import is_destructive_path, iter_discovered
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
@@ -584,7 +584,7 @@ class APISecurityScanner(BaseScanner):
             async with session.get(url, proxy=self._get_proxy(), allow_redirects=False) as resp:
                 if resp.status < 200 or resp.status >= 300:
                     return
-                raw = await resp.content.read(_MAX_BODY_BYTES)
+                raw = await read_body_capped(resp, _MAX_BODY_BYTES)
                 ct = (resp.headers.get("Content-Type", "") or "").lower()
                 text = raw.decode("utf-8", errors="ignore").strip()
                 if not text or ("json" not in ct and not text.startswith(("{", "["))):
@@ -677,7 +677,7 @@ class APISecurityScanner(BaseScanner):
             req_t0 = time.perf_counter()
             try:
                 async with session.get(url, proxy=self._get_proxy(), allow_redirects=False) as resp:
-                    raw = await resp.content.read(4096)
+                    raw = await read_body_capped(resp, 4096)
                     statuses.append(resp.status)
                     latencies.append((time.perf_counter() - req_t0) * 1000.0)
                     for h in _has_rate_limit_headers(dict(resp.headers)):
@@ -820,7 +820,7 @@ class APISecurityScanner(BaseScanner):
                 method, url, headers=headers or {}, json=json_body,
                 proxy=self._get_proxy(), allow_redirects=False, **extra,
             ) as resp:
-                raw = await resp.content.read(_MAX_BODY_BYTES)
+                raw = await read_body_capped(resp, _MAX_BODY_BYTES)
                 return (int(resp.status),
                         {str(k).lower(): str(v) for k, v in resp.headers.items()},
                         raw.decode("utf-8", errors="replace"),

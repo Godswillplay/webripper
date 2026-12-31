@@ -22,7 +22,8 @@ from urllib.parse import urlparse
 import aiohttp
 from ..ledger import aiohttp_trace_configs
 
-from .base import BaseScanner, extract_base_domain
+from .base import (BaseScanner, extract_base_domain,
+                   read_body_capped)
 from ..models import Finding, ScanResult, Severity
 
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -393,7 +394,7 @@ class SubdomainScanner(BaseScanner):
             url = f"{scheme}://{subdomain}/"
             try:
                 async with session.get(url, allow_redirects=True, ssl=False, proxy=proxy) as resp:
-                    raw = await resp.content.read(512 * 1024)
+                    raw = await read_body_capped(resp, 512 * 1024)
                     body = raw.decode("utf-8", errors="ignore")
                     if _fingerprint_matches(fingerprint, resp.status, body.lower()):
                         return True

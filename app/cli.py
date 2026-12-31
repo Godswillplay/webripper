@@ -4131,6 +4131,11 @@ def _scan_target(
                     print(f"\n{_cyan(msg_text)}")
                 elif opts.verbose and not (intel_warning_printed and "intel data is stale" in msg_text.lower()):
                     print(f"  {_dim(msg_text)}")
+            elif event.event_type == EventType.SCAN_PROGRESS:
+                # Scanner _log lines (phase budgets, catalog counts):
+                # verbose only, previously dropped entirely.
+                if opts.verbose:
+                    print(f"  {_dim(event.message or '')}")
             elif event.event_type == EventType.SCAN_FINDING:
                 f = event.finding
                 if f:

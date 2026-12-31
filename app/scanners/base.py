@@ -72,6 +72,24 @@ def extract_base_domain(hostname: str) -> str:
     return ".".join(parts[-2:])
 
 
+async def read_body_capped(resp: Any, max_bytes: int) -> bytes:
+    """Read a response body to EOF, bounded at ``max_bytes``.
+
+    ``resp.content.read(n)`` returns one buffered chunk, not n
+    bytes, so single-read call sites truncated bodies wherever TCP
+    chunking split them -- discovery nondeterminism (forms late in
+    a page found only sometimes). Iterate chunks instead.
+    """
+    chunks: List[bytes] = []
+    total = 0
+    async for chunk in resp.content.iter_chunked(65536):
+        chunks.append(chunk)
+        total += len(chunk)
+        if total >= max_bytes:
+            break
+    return b"".join(chunks)[:max_bytes]
+
+
 class BaseScanner(ABC):
     """Abstract base class for all scanner modules.
 

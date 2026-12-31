@@ -42,7 +42,7 @@ from ..client_discovery import analyze_client_code
 from ..ledger import aiohttp_trace_configs
 from ..localhost_resolver import lab_connector
 from ..models import Finding, ScanResult, Severity
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 
 _MAX_BODY = 1_048_576
 _MAX_JS = 30
@@ -89,7 +89,7 @@ class SpaCatalogScanner(BaseScanner):
             async with session.get(
                     url, proxy=self._get_proxy(),
                     allow_redirects=True) as resp:
-                raw = await resp.content.read(_MAX_BODY)
+                raw = await read_body_capped(resp, _MAX_BODY)
                 return (int(resp.status), str(resp.url),
                         (resp.headers.get("Content-Type") or "").lower(),
                         raw.decode("utf-8", errors="replace"))

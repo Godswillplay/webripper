@@ -430,7 +430,7 @@ class AgentToolbox:
             else:
                 req_headers = {}
 
-            req_headers.setdefault("User-Agent", "Mozilla/5.0 WebRipper-AI-Agent/5.0")
+            req_headers.setdefault("User-Agent", "Mozilla/5.0 WebRipper-AI-Agent/6.0")
             payload = None
             if data:
                 if isinstance(data, dict):

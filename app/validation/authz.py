@@ -81,7 +81,7 @@ class _Sender:
         except BudgetExceeded as exc:
             return 0, "", f"budget exhausted: {exc.reason}"
         req_headers = {"User-Agent": getattr(self.settings, "user_agent", "")
-                       or "WebRipper-Retest/5.0", "Accept": "*/*"}
+                       or "WebRipper-Retest/6.0", "Accept": "*/*"}
         req_headers.update(headers or {})
         handlers: List[Any] = [urllib.request.HTTPSHandler(context=self._ctx)]
 

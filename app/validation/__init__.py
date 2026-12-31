@@ -1,10 +1,10 @@
 """
-WebRipper Recon 5.0 — Proof-Based Validator Layer.
+WebRipper Recon 6.0 — Proof-Based Validator Layer.
 
 This package provides deterministic, non-destructive, proof-based verification
 for candidate security findings discovered by upstream scanners.
 
-In WebRipper Recon 5.0, scanners ONLY produce candidate findings (LIKELY or POSSIBLE).
+In WebRipper Recon 6.0, scanners ONLY produce candidate findings (LIKELY or POSSIBLE).
 Only a validator in this package may elevate a finding to VERIFIED by attaching
 machine-checkable proof (request, response hash/snippet, and observed delta).
 """

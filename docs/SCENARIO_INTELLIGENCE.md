@@ -1,8 +1,8 @@
-# WebRipper Recon 5.0 — Vulnerability Scenario Intelligence Engine
+# WebRipper Recon 6.0 — Vulnerability Scenario Intelligence Engine
 
 ## 1. Engine Overview
 
-WebRipper Recon 5.0 includes an offline vulnerability intelligence engine powered by an embedded SQLite database ([`app/intelligence/intel.db`](../app/intelligence/intel.db)) utilizing **Full-Text Search (FTS5)**. 
+WebRipper Recon 6.0 includes an offline vulnerability intelligence engine powered by an embedded SQLite database ([`app/intelligence/intel.db`](../app/intelligence/intel.db)) utilizing **Full-Text Search (FTS5)**. 
 
 The catalog contains **30,388 indexed intelligence records** curated from primary cybersecurity sources:
 - **11,835 Nuclei Community Templates**: Signatures, matchers, CVEs, and CVSS vectors.

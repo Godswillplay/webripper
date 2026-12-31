@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
+from . import __version__
 from .fixture_scope import is_fixture_path
 from .models import Severity
 from .supply_reachability import (  # noqa: F401  (re-exported lane API)
@@ -3360,7 +3361,7 @@ def generate_cyclonedx_sbom(
         "version": 1,
         "metadata": {
             "timestamp": ts,
-            "tools": [{"vendor": "WebRipper", "name": "WebRipper-Recon", "version": "5.0"}],
+            "tools": [{"vendor": "WebRipper", "name": "WebRipper-Recon", "version": __version__}],
             "component": {
                 "type": "application",
                 "bom-ref": root_ref,
@@ -3492,7 +3493,7 @@ def generate_spdx_sbom(
         "documentNamespace": f"https://webripper.local/spdx/{quote(project_name, safe='-._')}/{ns_uuid}",
         "creationInfo": {
             "created": ts,
-            "creators": ["Tool: WebRipper-Recon-5.0"],
+            "creators": [f"Tool: WebRipper-Recon-{__version__}"],
         },
         "packages": packages,
         "relationships": relationships,

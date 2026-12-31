@@ -1263,7 +1263,7 @@ class BOLAScanner(BaseScanner):
     ) -> Dict[str, str]:
         """Build request headers isolated to the requested identity context."""
         headers = {
-            "User-Agent": getattr(self._settings, "user_agent", "WebRipper-Recon/5.0"),
+            "User-Agent": getattr(self._settings, "user_agent", "WebRipper-Recon/6.0"),
             "Accept": "*/*",
         }
         id_upper = identity.upper()

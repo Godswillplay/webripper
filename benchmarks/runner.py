@@ -1,5 +1,5 @@
 """
-WebRipper Recon 5.0 — Benchmark Runner & Deterministic Scorecard Engine.
+WebRipper Recon 6.0 — Benchmark Runner & Deterministic Scorecard Engine.
 
 Executes scans against deterministic local fixtures modelled on target vulnerability classes
 (OWASP Juice Shop, WebGoat, crAPI) and generates deterministic
@@ -47,6 +47,7 @@ _project_root = _current_dir.parent
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
+from app import __version__
 from app.models import Finding, ReconReport, RipperSettings, ScanResult, Severity
 from benchmarks.fixtures import (
     ALL_GROUND_TRUTH,
@@ -281,7 +282,7 @@ class TestbedScorecard:
 @dataclass
 class BenchmarkSuiteReport:
     """Full benchmark suite execution report aggregating all testbeds."""
-    version: str = "5.0.0-phase9"
+    version: str = __version__
     timestamp: str = ""
     mode: str = "fixture"  # "fixture" or "live"
     testbeds: Dict[str, TestbedScorecard] = field(default_factory=dict)
@@ -331,7 +332,7 @@ class BenchmarkRunner:
     def __init__(
         self,
         testbeds: Optional[List[str]] = None,
-        version: str = "5.0.0-phase9",
+        version: str = __version__,
     ):
         self.version = version
         self.testbed_keys = testbeds or get_all_testbed_keys()
@@ -1034,7 +1035,7 @@ def generate_markdown_scorecard(report: BenchmarkSuiteReport) -> str:
     mode_desc = "Deterministic Local Fixture Suite (Offline / CI)" if report.mode == "fixture" else "Live Scan Target"
 
     lines: List[str] = [
-        "# WebRipper Recon 5.0 — Benchmark Scorecard",
+        f"# WebRipper Recon {'.'.join(__version__.split('.')[:2])} — Benchmark Scorecard",
         "",
         f"- **Harness Version:** `{report.version}`",
         f"- **Execution Timestamp:** `{report.timestamp}`",
@@ -1172,7 +1173,7 @@ def run_benchmarks(
 def build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m benchmarks.runner",
-        description="WebRipper Recon 5.0 — Benchmark Harness & Deterministic Accuracy Scorecards",
+        description="WebRipper Recon 6.0 — Benchmark Harness & Deterministic Accuracy Scorecards",
     )
     parser.add_argument(
         "--fixture-mode",
@@ -1264,7 +1265,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.quiet:
         print("\n" + "=" * 78)
-        print(" WebRipper Recon 5.0 — Accuracy Benchmark Results")
+        print(" WebRipper Recon 6.0 — Accuracy Benchmark Results")
         print("=" * 78)
         print(f" Testbeds Audited: {', '.join(sc.testbed_name for sc in report.testbeds.values())}")
         print(f" Ground Truth:     {report.total_ground_truth}")

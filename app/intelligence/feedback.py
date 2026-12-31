@@ -1,5 +1,5 @@
 """
-Local False-Positive Feedback Loop and Finding Dismissal Store for WebRipper Recon 5.0.
+Local False-Positive Feedback Loop and Finding Dismissal Store for WebRipper Recon 6.0.
 
 Provides a strictly local, per-user SQLite feedback database stored at
 ~/.webripper/feedback.db (or configured via WEBRIPPER_FEEDBACK_DB env var or parameter).

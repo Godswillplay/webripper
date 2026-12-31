@@ -1,4 +1,4 @@
-# WebRipper Recon 5.0 — Correlated Attack Chains Catalog
+# WebRipper Recon 6.0 — Correlated Attack Chains Catalog
 
 ## 1. Overview & Correlation Theory
 

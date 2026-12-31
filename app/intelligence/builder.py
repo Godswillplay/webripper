@@ -1,5 +1,5 @@
 """
-Intelligence Database Builder & Ingestion Engine for WebRipper Recon 5.0.
+Intelligence Database Builder & Ingestion Engine for WebRipper Recon 6.0.
 
 Compiles external security intelligence datasets into an indexed local
 SQLite FTS5 database (app/intelligence/intel.db):
@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
+from .. import __version__
 from .catalog import CORE_SCENARIOS
 from .models import ScenarioRecipe
 
@@ -769,7 +770,7 @@ def build_full_intelligence_database(db_path: Path = _DB_PATH) -> Dict[str, int]
             stats["takeovers"] = ingest_takeovers(conn, to_json)
 
         from .updater import stamp_intel_version
-        stamp_intel_version(conn, version="5.0.0", source_status="built")
+        stamp_intel_version(conn, version=__version__, source_status="built")
     finally:
         conn.close()
     return stats

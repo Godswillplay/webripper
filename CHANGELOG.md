@@ -6,6 +6,26 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 19 (2027-01-01): Eighth D4 lane: sast_whitebox GT 47 -> 104
+  (offline corpus discovery over repository snapshots + scan-event
+  aggregates in app/sast_whitebox_diff.py -- service/scan-coverage
+  graph with the real taint engine run per repo: taint flows in
+  internet-facing services, identical vulnerable files shared
+  across services or prod/non-prod, hardcoded-secret fingerprints
+  shared across repos, unsupported-language coverage gaps,
+  shell-string/TLS-off findings in critical/internet services,
+  SAST disabled or non-blocking on critical services,
+  severity-gate drift outliers, broad/expired/unjustified
+  suppressions, source-tree scan exclusions, absent security
+  rulesets, ownerless/terminated-owner/archived-but-exposed
+  services, duplicate identities, stale scans,
+  unknown-repo/aged/suppressed-no-expiry scan events --
+  supported/unsupported-language and security-ruleset intel,
+  snapshot differential; discovery corpus-seeded offline,
+  scan-event aggregates are provided data and never VERIFIED,
+  POSSIBLE ceiling holds, no forge crawl).
+  Catalog 1825 -> 1867, GT 1316 -> 1373/1373, 0 clean/trap FP.
+
 - Wave 18 (2026-12-31): Seventh D4 lane: host_endpoint GT 47 -> 104
   (offline corpus discovery over fleet snapshots + auth-event
   aggregates in app/host_endpoint_diff.py -- device/policy/

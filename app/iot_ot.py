@@ -10,6 +10,11 @@ provided evidence is reported as what it is, never dressed up as verified
 exploitability.  Secret values are redacted to a SHA-256 fingerprint
 before they can reach evidence, descriptions, metadata or summaries, and
 all inputs are size/count bounded.
+
+Wave 23 adds offline corpus discovery + snapshot differential over
+device snapshots and device-event aggregates (``app.iot_diff``);
+event aggregates are provided data, never VERIFIED, and discovery
+is corpus-seeded offline.
 """
 
 from __future__ import annotations
@@ -2275,6 +2280,8 @@ class IoTOtResult:
     errors: List[str] = field(default_factory=list)
     components: List[Dict[str, Any]] = field(default_factory=list)
     upnp_services: List[Dict[str, str]] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -2283,6 +2290,8 @@ class IoTOtResult:
             "errors": list(self.errors),
             "components": list(self.components),
             "upnp_services": list(self.upnp_services),
+            "discovery": self.discovery,
+            "differential": self.differential,
             "findings": [
                 {"severity": f.severity.value, "category": f.category,
                  "title": f.title, "description": f.description,
@@ -2303,7 +2312,9 @@ class IoTOtResult:
                       "sources": list(self.sources),
                       "errors": list(self.errors),
                       "components": list(self.components),
-                      "upnp_services": list(self.upnp_services)})
+                      "upnp_services": list(self.upnp_services),
+                      "discovery": self.discovery,
+                      "differential": self.differential})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1,
@@ -2313,7 +2324,9 @@ _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1,
 def _finalize(findings: List[Finding], sources: List[str],
               errors: List[str], components: List[Dict[str, Any]],
               upnp_services: List[Dict[str, str]],
-              extra_summary: Optional[Dict[str, Any]] = None
+              extra_summary: Optional[Dict[str, Any]] = None,
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None
               ) -> IoTOtResult:
     seen = set()
     unique: List[Finding] = []
@@ -2338,6 +2351,7 @@ def _finalize(findings: List[Finding], sources: List[str],
                              key=lambda c: (c["component"],
                                             c["version"])),
         "upnp_services": len(upnp_services),
+        "checks_total": _catalog_total(),
         "tier": TIER,
     }
     if extra_summary:
@@ -2345,7 +2359,83 @@ def _finalize(findings: List[Finding], sources: List[str],
     return IoTOtResult(
         findings=unique, summary=summary, sources=sources,
         errors=errors, components=summary["components"],
-        upnp_services=upnp_services)
+        upnp_services=upnp_services,
+        discovery=discovery or {}, differential=differential or {})
+
+
+
+def _catalog_total() -> int:
+    from .check_catalog import list_checks
+    return len(list_checks(CATEGORY))
+
+
+_CORPUS_KEYS = ("device_corpus", "devices", "device_snapshots",
+                "fleet_snapshots", "iot_corpus", "ot_corpus")
+_EVENT_KEYS = ("device_events", "event_aggregates", "iot_events",
+               "ot_events")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _EVENT_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_iot_corpus(corpus, *, events=()):
+    """Corpus discovery over device snapshots + device-event
+    aggregates (app.iot_diff, corpus-seeded offline, nothing
+    contacted or probed)."""
+    from .iot_diff import discover_iot_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_iot_differential(baseline, current):
+    """Snapshot differential between two device corpora
+    (app.iot_diff)."""
+    from .iot_diff import analyze_iot_differential as _diff
+    return _diff(baseline, current)
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from export data.
+
+    Returns (discovery, differential, extra_findings, rest).
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    events = []
+    for key in _EVENT_KEYS:
+        if bundle.get(key):
+            events = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or events:
+        found, discovery = discover_iot_corpus(
+            corpus if corpus is not None else [],
+            events=events if isinstance(events, list) else [events])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_iot_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
 
 
 def analyze_iot_ot(data: Any) -> IoTOtResult:
@@ -2357,6 +2447,13 @@ def analyze_iot_ot(data: Any) -> IoTOtResult:
     ``topics``, ``modbus``/``registers``, ``ot``/``ot_config``,
     ``upnp`` (text or list), ``passwd``/``shadow``, ``blobs``/
     ``binary`` ({name: bytes|str}), ``text``.
+
+    A dict (or JSON string) may also carry ``device_corpus``/
+    ``devices`` (device snapshots) plus ``device_events``
+    aggregates for Wave 23 corpus discovery, and
+    ``baseline_snapshot`` + ``current_snapshot`` for the snapshot
+    differential; those keys are analysed by app.iot_diff and
+    excluded from the artifact analysis.
     """
     findings: List[Finding] = []
     sources: List[str] = []
@@ -2365,8 +2462,23 @@ def analyze_iot_ot(data: Any) -> IoTOtResult:
     upnp_services: List[Dict[str, str]] = []
     counts: Dict[str, int] = {}
 
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    if isinstance(data, str) and data.lstrip().startswith("{"):
+        try:
+            parsed_bundle = json.loads(data)
+        except (ValueError, RecursionError):
+            parsed_bundle = None
+        if isinstance(parsed_bundle, dict) and any(
+                k in parsed_bundle
+                for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = parsed_bundle
     if isinstance(data, str):
         data = {"text": data}
+    if isinstance(data, dict) and any(k in data for k in _BUNDLE_KEYS):
+        discovery, differential, extra_findings, data = \
+            _split_bundle(data)
     if not isinstance(data, dict):
         return _finalize([], [], [f"unsupported iot_ot input: "
                                   f"{type(data).__name__}"], [], [])
@@ -2507,8 +2619,10 @@ def analyze_iot_ot(data: Any) -> IoTOtResult:
         findings += analyze_text_artifact("text", data["text"])
         components += extract_components(data["text"])
 
-    return _finalize(findings, sources, errors, components,
-                     upnp_services, counts)
+    return _finalize(findings + extra_findings, sources, errors,
+                     components, upnp_services, counts,
+                     discovery=discovery,
+                     differential=differential)
 
 
 _BINARY_EXTS = (".bin", ".elf", ".img", ".fw", ".so", ".ko", ".exe",
@@ -2531,7 +2645,10 @@ def _analyze_json_artifact(name: str, doc: Any) -> Tuple[
                                "passwd", "shadow", "blobs", "text",
                                "firmware_image", "firmware_images",
                                "update_package", "ot_protocols",
-                               "protocol_pack")):
+                               "protocol_pack", "device_corpus",
+                               "devices", "device_snapshots",
+                               "device_events", "baseline_snapshot",
+                               "current_snapshot")):
         result = analyze_iot_ot(doc)
         return result.findings, result.components, result.upnp_services
     if isinstance(doc, dict) and ("registers" in doc or
@@ -2654,6 +2771,8 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
 
     examined = 0
     skipped = 0
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
     firmware_summaries: List[Dict[str, Any]] = []
     for path in files[:MAX_FILES]:
         name = os.path.basename(path)
@@ -2714,6 +2833,16 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
                 findings += analyze_text_artifact(name, text)
                 components += extract_components(text)
                 continue
+            if isinstance(doc, dict) and any(
+                    k in doc for k in _BUNDLE_KEYS):
+                bundle_result = analyze_iot_ot(doc)
+                findings += bundle_result.findings
+                components += bundle_result.components
+                upnp_services += bundle_result.upnp_services
+                discovery = bundle_result.discovery or discovery
+                differential = bundle_result.differential or \
+                    differential
+                continue
             sub_findings, sub_components, sub_upnp = \
                 _analyze_json_artifact(name, doc)
             findings += sub_findings
@@ -2730,7 +2859,9 @@ def analyze_iot_ot_paths(paths: Sequence[str]) -> IoTOtResult:
                       "skipped_files": skipped,
                       "firmware_images": len(firmware_summaries),
                       "firmware": firmware_summaries,
-                      "inventory_entries": len(inventory)})
+                      "inventory_entries": len(inventory)},
+                     discovery=discovery,
+                     differential=differential)
 
 
 class IoTOtScanner:

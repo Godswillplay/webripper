@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Eleven lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twelve lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -48,7 +48,11 @@ tenant collection); and voip_uc (Wave 22) -- own offline corpus
 discovery over voice-system snapshots + call/CDR aggregates, own
 premium-prefix/system-trunk intel, snapshot differential proof,
 and 104 planted GT cases (never registers, calls or probes live
-SIP).  Every other lane remains
+SIP); and iot_ot (Wave 23) -- own offline corpus discovery over
+device snapshots + device-event aggregates, own EOL/default-
+community/known-device intel, snapshot differential proof, and
+104 planted GT cases (no protocol fuzzing or live OT probing).
+Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
@@ -108,11 +112,38 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("forensics", "D2.5", 28, 5, ("correlation",),
        "EVTX/binary-artifact parsers, Sigma-rule subset and cross-"
        "source correlation; no memory/disk forensics."),
-    _d("iot_ot", "D2.5", 34, 4, ("correlation",),
-       "Bounded in-memory firmware unpacking (zip/tar/cpio listing, "
-       "squashfs/uImage headers) plus OT protocol packs (S7/DNP3/"
-       "BACnet/Modbus/EtherNet-IP/IEC 104); no protocol fuzzing or "
-       "live OT probing."),
+    _d("iot_ot", "D4", 104, 11,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (device snapshots + "
+       "device-event aggregates -> device/credential graph, real "
+       "base analyzer per export: internet-exposed, "
+       "cleartext-management, default-credential, "
+       "authentication-disabled, unsigned-update, "
+       "cleartext-update, debug-interface, anonymous-MQTT, "
+       "unauthenticated OT-protocol, unsegmented, UPnP "
+       "port-mapping, weak-crypto, default-SNMP-community and "
+       "unrestricted remote-access prod devices, writable safety "
+       "registers and end-of-life/stale firmware on critical "
+       "devices, credential fingerprints shared across devices "
+       "or prod/non-prod, management-policy drift outliers, "
+       "ownerless/terminated-owner/decommissioned-but-enabled "
+       "devices, duplicate identities, stale access reviews, "
+       "unknown-device and unauthenticated-control events) with "
+       "EOL/default-community/known-device intel, snapshot "
+       "differential proof "
+       "(internet-exposure/cleartext-management/default-credential/authentication/unsigned-update/debug/MQTT/OT-protocol/segmentation/UPnP/weak-crypto/SNMP "
+       "regressions, remote-access broadening, firmware-support "
+       "end, credential newly shared, owner/archived/review "
+       "regressions, new shadow device events), bounded "
+       "in-memory firmware unpacking (zip/tar/cpio listing, "
+       "squashfs/uImage headers) plus OT protocol packs "
+       "(S7/DNP3/BACnet/Modbus/EtherNet-IP/IEC 104); discovery "
+       "is corpus-seeded offline, not a "
+       "network/broker/controller crawl, device-event aggregates "
+       "are provided data (never VERIFIED), devices absent from "
+       "supplied snapshots are invisible, and there is no "
+       "protocol fuzzing or live OT probing."),
     _d("wireless", "D2.5", 27, 5, ("correlation",),
        "Wi-Fi/BLE/Zigbee/Z-Wave survey and config analysis plus "
        "pcap/pcapng correlation (deauth, evil-twin, PMF, probe "

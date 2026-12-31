@@ -6,6 +6,26 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 23 (2027-01-01): Twelfth D4 lane: iot_ot GT 34 -> 104
+  (offline corpus discovery over device snapshots + device-event
+  aggregates in app/iot_diff.py -- device/credential graph with the
+  real base analyzer run per export: internet-exposed, cleartext-
+  management, default-credential, authentication-disabled, unsigned-
+  update, cleartext-update, debug-interface, anonymous-MQTT,
+  unauthenticated OT-protocol, unsegmented, UPnP port-mapping,
+  weak-crypto, default-SNMP-community and unrestricted remote-access
+  prod devices, writable safety registers and end-of-life/stale
+  firmware on critical devices, credential fingerprints shared
+  across devices or prod/non-prod, management-policy drift outliers,
+  ownerless/terminated-owner/decommissioned-but-enabled devices,
+  duplicate identities, stale access reviews, unknown-device and
+  unauthenticated-control events -- EOL/default-community/known-
+  device intel, snapshot differential; discovery corpus-seeded
+  offline, event aggregates are provided data and never VERIFIED,
+  POSSIBLE ceiling holds, never probes a device, broker or
+  controller). Catalog 2001 -> 2047 (iot_ot +46), GT 1577 ->
+  1647/1647, 0 clean/trap FP.
+
 - Wave 22 (2027-01-01): Eleventh D4 lane: voip_uc GT 34 -> 104
   (offline corpus discovery over voice-system snapshots + call/CDR
   aggregates in app/voip_diff.py -- system/trunk/credential graph

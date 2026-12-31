@@ -207,8 +207,16 @@ class SpaCatalogScanner(BaseScanner):
                         self._harvest_js(fh.read(1_000_000), base, add, meta)
                 except OSError:
                     pass
-        for js_url in js_urls[:_MAX_JS]:
-            status, _final, _ctype, body = await self._get(session, js_url)
+        # Parallel fetch, harvest in original order (deterministic
+        # candidate ordering, ~8x less wall time on slow shells).
+        sem = asyncio.Semaphore(8)
+
+        async def _fetch_js(js_url):
+            async with sem:
+                return await self._get(session, js_url)
+
+        for status, _final, _ctype, body in await asyncio.gather(
+                *(_fetch_js(u) for u in js_urls[:_MAX_JS])):
             if status == 200 and body:
                 self._harvest_js(body, base, add, meta)
         # 3. Generic catalog patterns under the context, then root.
@@ -241,39 +249,55 @@ class SpaCatalogScanner(BaseScanner):
     async def _fetch_catalogs(self, session, candidates, base, meta):
         entries: List[Dict[str, Any]] = []
         seen_keys: Set[Any] = set()
-        for url in candidates:
+        # Batch-parallel candidate probing; results processed in
+        # candidate order so catalog choice stays deterministic.
+        sem = asyncio.Semaphore(8)
+
+        async def _fetch(url):
+            async with sem:
+                return url, await self._get(session, url)
+
+        fetched: Dict[str, Any] = {}
+        for i in range(0, len(candidates), 8):
             if meta["catalogs_found"] >= 3:
                 break
-            meta["catalog_urls_tried"] += 1
-            status, final, ctype, body = await self._get(session, url)
-            if status != 200 or not body:
-                continue
-            if "/login" in urlparse(final).path.lower():
-                continue  # bounced to login: not a catalog (cold)
-            text = body.lstrip()
-            if text.startswith(")]}'"):
-                text = text[4:].lstrip()
-            if not text.startswith(("{", "[")):
-                continue
-            try:
-                data = json.loads(text)
-            except ValueError:
-                continue
-            found = extract_catalog_entries(data, base)
-            # A real catalog lists several linked items; a random JSON
-            # document with one link-ish field is not enumeration.
-            linked = [e for e in found if e["content_url"] or e["name"]]
-            if len(linked) < 2:
-                continue
-            meta["catalogs_found"] += 1
-            self._emit(url, urlparse(url).path or url,
-                       extra={"catalog_service": True,
-                              "catalog_entry_count": len(linked)})
-            for entry in linked:
-                key = (entry["content_url"] or entry["url"], entry["name"])
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    entries.append(entry)
+            batch = candidates[i:i + 8]
+            for url, result in await asyncio.gather(
+                    *(_fetch(u) for u in batch)):
+                fetched[url] = result
+            for url in batch:
+                if meta["catalogs_found"] >= 3:
+                    break
+                meta["catalog_urls_tried"] += 1
+                status, final, ctype, body = fetched[url]
+                if status != 200 or not body:
+                    continue
+                if "/login" in urlparse(final).path.lower():
+                    continue  # bounced to login: not a catalog (cold)
+                text = body.lstrip()
+                if text.startswith(")]}'"):
+                    text = text[4:].lstrip()
+                if not text.startswith(("{", "[")):
+                    continue
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    continue
+                found = extract_catalog_entries(data, base)
+                # A real catalog lists several linked items; a random JSON
+                # document with one link-ish field is not enumeration.
+                linked = [e for e in found if e["content_url"] or e["name"]]
+                if len(linked) < 2:
+                    continue
+                meta["catalogs_found"] += 1
+                self._emit(url, urlparse(url).path or url,
+                           extra={"catalog_service": True,
+                                  "catalog_entry_count": len(linked)})
+                for entry in linked:
+                    key = (entry["content_url"] or entry["url"], entry["name"])
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        entries.append(entry)
         meta["catalog_entries"] = len(entries)
         return entries
 

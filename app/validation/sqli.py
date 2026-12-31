@@ -89,6 +89,14 @@ class SQLiValidator(BaseValidator):
     def can_validate(self, finding: Finding) -> bool:
         """Match SQLi candidates without hijacking unrelated vulnerability types."""
         meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
+        # Assignment-proof findings already carry a primed
+        # differential proof with controls; the recorded proof is
+        # authoritative (unprimed replay would 500 on stateful
+        # assignment endpoints and downgrade a proven hit).
+        _proof = meta.get("proof") if isinstance(meta.get("proof"), dict) else {}
+        if meta.get("assignment_proof") and \
+                _proof.get("validator") == "assignment_proof":
+            return False
         title = (finding.title or "").lower()
         desc = (finding.description or "").lower()
         cat = (finding.category or "").lower()

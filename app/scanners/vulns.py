@@ -199,7 +199,8 @@ class VulnScanner(BaseScanner):
                 f"{t.get('method')}:{t.get('content_type')}:"
                 f"{t.get('base_url')}|{t.get('param')}|"
                 f"{sorted((t.get('all_params') or {}).items())}"),
-            cap=100)
+            cap=max(100, min(160, sum(
+                1 for t in targets if t.get("catalog")) + 20)))
         if not targets:
             self._log("No parameterized URLs found to test")
             return self._build_result(start, tested=0, authorized=authorized, requests_sent=0)
@@ -285,11 +286,13 @@ class VulnScanner(BaseScanner):
 
         inferred_targets: List[Dict] = []
         inferred_by_key: Dict[str, Dict] = {}
+        by_key: Dict[str, Dict] = {}
 
         def _add_target(base_url: str, param: str, original: str, all_params: Dict[str, str],
                         source: str, method: str = "GET", content_type: str = "query",
                         inferred: bool = False, csrf_header: str = "",
-                        page_url: str = "") -> None:
+                        page_url: str = "", catalog: bool = False,
+                        path_template: bool = False) -> None:
             if not _is_valid_http_url(base_url) or not param:
                 return
             # Never fuzz session-ending / destructive actions:
@@ -306,6 +309,14 @@ class VulnScanner(BaseScanner):
             norm_base = base_url.rstrip("/") or base_url
             key = f"{method.upper()}:{content_type}:{norm_base}|{param}"
             if key in seen:
+                # Same surface seen again with richer provenance
+                # (catalog form + its page): merge, don't drop it.
+                existing = by_key.get(key)
+                if existing is not None:
+                    if catalog and not existing.get("catalog"):
+                        existing["catalog"] = True
+                    if page_url and not existing.get("page_url"):
+                        existing["page_url"] = page_url
                 # Upgrade an earlier inferred candidate when an explicit observation arrives
                 if not inferred and key in inferred_by_key:
                     old_entry = inferred_by_key.pop(key)
@@ -322,6 +333,8 @@ class VulnScanner(BaseScanner):
                         "inferred": False,
                         "csrf_header": csrf_header,
                         "page_url": page_url,
+                        "catalog": catalog,
+                        "path_template": path_template,
                     })
                 return
             seen.add(key)
@@ -336,7 +349,10 @@ class VulnScanner(BaseScanner):
                 "inferred": bool(inferred),
                 "csrf_header": csrf_header,
                 "page_url": page_url,
+                "catalog": catalog,
+                "path_template": path_template,
             }
+            by_key[key] = entry
             if inferred:
                 inferred_targets.append(entry)
                 inferred_by_key[key] = entry
@@ -522,7 +538,8 @@ class VulnScanner(BaseScanner):
                     if is_destructive_path(cand):
                         continue
                     parsed = urlparse(cand)
-                    if "{" in parsed.path or "}" in parsed.path:
+                    if ("{" in parsed.path or "}" in parsed.path) \
+                            and not meta.get("catalog_form"):
                         continue
                     full_base = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
                     source_tag = "endpoints_scanner" if f.category == "endpoints" else "paths_scanner"
@@ -591,7 +608,20 @@ class VulnScanner(BaseScanner):
                                 csrf_header=str(
                                     meta.get("csrf_header", "") or ""),
                                 page_url=str(meta.get("page_url", "") or ""),
+                                catalog=bool(meta.get("catalog_form")),
                             )
+
+                    # Catalog path-template form (/profile/{userId}):
+                    # the template variable is the testable parameter.
+                    if meta.get("catalog_form") and "{" in parsed.path:
+                        for var in re.findall(r"\{([^}/]+)\}", parsed.path):
+                            _add_target(
+                                full_base, var, "", {},
+                                f"{source_tag}_form",
+                                method=req_method,
+                                content_type="query",
+                                page_url=str(meta.get("page_url", "") or ""),
+                                catalog=True, path_template=True)
 
                     # Wire discovered link query parameters
                     for lp in (meta.get("link_params") or []):
@@ -651,6 +681,7 @@ class VulnScanner(BaseScanner):
                                 csrf_header=str(
                                     meta.get("csrf_header", "") or ""),
                                 page_url=str(meta.get("page_url", "") or ""),
+                                catalog=bool(meta.get("catalog_form")),
                             )
                     elif inferred_set:
                         all_p = {p: "test" for p in sorted(inferred_set)}
@@ -695,6 +726,25 @@ class VulnScanner(BaseScanner):
                 score -= 20
             if str(t.get("method", "GET")).upper() == "POST":
                 score += 5
+            if t.get("catalog"):
+                # Authenticated catalog/assignment forms are observed
+                # attack surface; provenance must survive re-scoring
+                # or inferred endpoints crowd them out of the cap.
+                score += 30
+                # Within catalog forms, spend the cap on injectable /
+                # tamperable fields, not answer/flag/quantity filler.
+                param = str(t.get("param", "")).lower()
+                if re.search(r"field|query|user|total|price|amount|"
+                             r"url|name|search|input|text|comment|"
+                             r"review|message|email|id", param):
+                    score += 12
+                if re.search(r"^(qty|quantity|stars|rating|checkbox|"
+                             r"radio|select|agree|remember|success|"
+                             r"answer|flag|hidden|validate|error|"
+                             r"network|magic|change)", param):
+                    score -= 18
+                if t.get("path_template"):
+                    score += 15
             return score
 
         combined.sort(key=_target_score, reverse=True)
@@ -706,14 +756,22 @@ class VulnScanner(BaseScanner):
         capped: List[Dict] = []
         for t in combined:
             key = f"{t.get('method', 'GET')}:{t.get('base_url', '')}"
-            if per_endpoint.get(key, 0) >= 3:
+            # Catalog assignment forms carry many fields (qty/field
+            # grids); the injectable one is often past slot 3.
+            limit = 6 if t.get("catalog") else 3
+            if per_endpoint.get(key, 0) >= limit:
                 continue
             per_endpoint[key] = per_endpoint.get(key, 0) + 1
             capped.append(t)
         combined = capped
         # Seeded mode collects wider; the capped candidate filter in
         # scan() enforces the same 100-target testing cap on new work.
-        cap = 1000 if getattr(self, "_perf_cache", None) else 100
+        # Catalog assignment targets get cheap primed differentials
+        # (budget-capped in the phase), so a wider cap there does
+        # not re-create the generic-matrix request blowup.
+        n_catalog = sum(1 for t in combined if t.get("catalog"))
+        cap = 1000 if getattr(self, "_perf_cache", None) else \
+            max(100, min(160, n_catalog + 20))
         return combined[:cap]
 
     async def _run_tests(self, targets: List[Dict]) -> None:
@@ -740,28 +798,506 @@ class VulnScanner(BaseScanner):
             delay = float(getattr(self._settings, "delay", 0.0) or 0.0)
             sem = asyncio.Semaphore(5)  # Conservative to avoid overwhelming target
 
-            async def _run_target(i: int, target: Dict) -> None:
+            async def _run_target(i: int, target: Dict,
+                                  gated_only: bool = False) -> None:
                 if i % 10 == 0:
                     self._log(f"  Testing {i+1}/{len(targets)}: {target['param']}@{target['base_url'][:50]}")
                 baseline_cache: Dict[str, Tuple[int, Dict[str, str], str, str]] = {}
                 async with sem:
-                    await self._test_xss(session, None, target, proxy)
-                    await self._test_sqli(session, None, target, proxy, baseline_cache=baseline_cache)
+                    if not gated_only:
+                        await self._test_xss(session, None, target, proxy)
+                        await self._test_sqli(session, None, target, proxy, baseline_cache=baseline_cache)
+                    # Param-name-gated families stay: an assignment
+                    # oracle verdict on SQLi/XSS says nothing about a
+                    # url/file/redirect-shaped parameter.
                     await self._test_lfi(session, None, target, proxy, baseline_cache=baseline_cache)
                     await self._test_ssrf(session, None, target, proxy, baseline_cache=baseline_cache)
                     await self._test_redirect(session, None, target, proxy)
-                    await self._test_ssti(session, None, target, proxy, baseline_cache=baseline_cache)
-                    await self._test_crlf(session, None, target, proxy, baseline_cache=baseline_cache)
-                    await self._test_command_injection(session, None, target, proxy, baseline_cache=baseline_cache)
+                    if not gated_only:
+                        await self._test_ssti(session, None, target, proxy, baseline_cache=baseline_cache)
+                    if not gated_only or any(
+                            h in target["param"].lower() for h in
+                            ("url", "redirect", "next", "return", "header")):
+                        await self._test_crlf(session, None, target, proxy, baseline_cache=baseline_cache)
+                    if not gated_only:
+                        await self._test_command_injection(session, None, target, proxy, baseline_cache=baseline_cache)
 
-            if delay > 0 or len(targets) <= 1:
-                for i, target in enumerate(targets):
+            # Catalog/assignment forms are stateful: the endpoint may
+            # only work after its content page was opened in-session,
+            # and concurrent probing of other pages clobbers that
+            # state. Drive them grouped by page, one group at a time,
+            # with cheap primed differential proof probes first.
+            catalog = [t for t in targets
+                       if t.get("catalog") and t.get("page_url")]
+            catalog_ids = {id(t) for t in catalog}
+            rest = [t for t in targets if id(t) not in catalog_ids]
+            oracle_targets: List[Dict] = []
+            _t0 = time.time()
+            if catalog and getattr(self._settings, "authorized", False):
+                oracle_targets = await self._assignment_proof_phase(
+                    session, catalog, proxy)
+            self._log(f"Vuln phases: assignment "
+                      f"{time.time() - _t0:.1f}s/"
+                      f"{getattr(self, '_requests_sent', 0)} req, "
+                      f"oracle={len(oracle_targets)}/"
+                      f"catalog={len(catalog)} rest={len(rest)}")
+            _t0 = time.time()
+            _r0 = getattr(self, "_requests_sent", 0)
+            oracle_ids = {id(t) for t in oracle_targets}
+            catalog_rest = [t for t in catalog if id(t) not in oracle_ids]
+            # Assignment-oracle targets already got SQLi/XSS/IDOR/auth
+            # differentials; only param-gated families remain, still
+            # primed per page group.
+            for group in self._page_groups(oracle_targets):
+                gated = [t for t in group if not t.get("path_template")]
+                if not gated:
+                    continue
+                await self._prime_page(session, group[0], proxy)
+                await asyncio.gather(
+                    *(_run_target(i, t, gated_only=True)
+                      for i, t in enumerate(gated)),
+                    return_exceptions=True)
+            for group in self._page_groups(catalog_rest):
+                await self._prime_page(session, group[0], proxy)
+                if delay > 0:
+                    for i, t in enumerate(group):
+                        await _run_target(i, t)
+                else:
+                    await asyncio.gather(
+                        *(_run_target(i, t) for i, t in enumerate(group)),
+                        return_exceptions=True)
+            self._log(f"Vuln phases: catalog generic "
+                      f"{time.time() - _t0:.1f}s/"
+                      f"{getattr(self, '_requests_sent', 0) - _r0} req")
+            _t0 = time.time()
+            _r0 = getattr(self, "_requests_sent", 0)
+            if delay > 0 or len(rest) <= 1:
+                for i, target in enumerate(rest):
                     await _run_target(i, target)
             else:
                 await asyncio.gather(
-                    *(_run_target(i, target) for i, target in enumerate(targets)),
+                    *(_run_target(i, target)
+                      for i, target in enumerate(rest)),
                     return_exceptions=True,
                 )
+            self._log(f"Vuln phases: non-catalog generic "
+                      f"{time.time() - _t0:.1f}s/"
+                      f"{getattr(self, '_requests_sent', 0) - _r0} req")
+
+    # ------------------------------------------------------------------
+    # Assignment-form proof phase (catalog forms, authorized only)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _page_groups(targets: List[Dict]) -> List[List[Dict]]:
+        groups: Dict[str, List[Dict]] = {}
+        for t in targets:
+            groups.setdefault(t.get("page_url") or "", []).append(t)
+        return list(groups.values())
+
+    async def _prime_page(self, session, target, proxy) -> None:
+        """Open the form's content page in-session before submitting.
+
+        Stateful assignment/wizard endpoints key off server-side
+        session context set by viewing the page; submitting cold
+        500s or silently no-ops and every payload family misses.
+        """
+        page_url = target.get("page_url") or ""
+        if not page_url:
+            return
+        try:
+            self._requests_sent = getattr(self, "_requests_sent", 0) + 1
+            async with session.get(page_url, proxy=proxy,
+                                   allow_redirects=True) as resp:
+                await resp.text(errors="ignore")
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+
+    def _emit_assignment(self, target, *, title, severity, vuln_type,
+                         payload, status, body, quote, delta, controls,
+                         cwe, remediation):
+        from ..assignment_proof import build_proof
+
+        proof = build_proof(
+            method=target.get("method", "GET"), url=target["base_url"],
+            page_url=target.get("page_url", ""), payload=payload,
+            status=status, body=body, evidence_quote=quote,
+            delta=delta, controls=controls)
+        self._add_finding(Finding(
+            severity=severity, category="vulns", title=title,
+            description=(f"{vuln_type} proven on assignment form "
+                         f"parameter '{target['param']}' by primed "
+                         f"differential probes with benign/false "
+                         f"controls."),
+            evidence=(f"Payload: {payload}\nPrimed page: "
+                      f"{target.get('page_url', '')}\n"
+                      f"Evidence: {quote[:200]}\nDelta: {delta}"),
+            # Candidate only: the validation engine elevates to
+            # VERIFIED after the receipt gate checks this proof.
+            url=target["base_url"][:2000], confidence="LIKELY",
+            remediation=remediation,
+            metadata={
+                "vuln_type": vuln_type,
+                "parameter": target["param"],
+                "payload": payload,
+                "original": target.get("original", ""),
+                "method": target.get("method", "GET"),
+                "content_type": target.get("content_type", "query"),
+                "all_params": dict(target.get("all_params") or {}),
+                "page_url": target.get("page_url", ""),
+                "assignment_proof": True,
+                "proof": proof,
+                "proof_attached": True,
+                "cwe": cwe,
+                "owasp": "A03:2021 Injection",
+            }))
+
+    async def _assignment_proof_phase(self, session, catalog,
+                                      proxy) -> List[Dict]:
+        """Cheap primed differentials per catalog target.
+
+        Returns targets whose endpoint answered with a structured
+        assignment oracle (success boolean): those skip the generic
+        ungated family matrix, which is where the request budget
+        used to burn (~40 req/target, mostly against 500s).
+        """
+        oracle: List[Dict] = []
+        budget = 700
+        groups = self._page_groups(catalog)
+        self._log(f"Assignment proof: {len(catalog)} catalog targets "
+                  f"in {len(groups)} page groups")
+        # Two lanes when a second disposable identity exists: page
+        # context is per-session state, so groups sharing a session
+        # must stay sequential, but distinct sessions can interleave.
+        lanes = [(session, groups)]
+        cookie_b = (getattr(self._settings, "identity_b_cookie", "")
+                    or "").strip()
+        cookie_a = (getattr(self._settings, "identity_a_cookie", "")
+                    or getattr(self._settings, "auth_cookie", "")
+                    or "").strip()
+        session_b = None
+        if cookie_b and cookie_b != cookie_a and len(groups) > 1:
+            headers = self._build_headers()
+            headers["Cookie"] = cookie_b
+            session_b = aiohttp.ClientSession(
+                cookie_jar=aiohttp.DummyCookieJar(),
+                trace_configs=aiohttp_trace_configs(),
+                timeout=aiohttp.ClientTimeout(
+                    total=min(self._settings.timeout, 10)),
+                connector=lab_connector(), headers=headers,
+                max_line_size=131072, max_field_size=131072)
+            lanes = [(session, groups[0::2]),
+                     (session_b, groups[1::2])]
+
+        async def _lane(sess, lane_groups):
+            for group in lane_groups:
+                await self._prime_page(sess, group[0], proxy)
+                for target in group:
+                    if getattr(self, "_requests_sent", 0) >= budget:
+                        return
+                    try:
+                        if await self._assignment_probe(
+                                sess, target, proxy, group=group):
+                            oracle.append(target)
+                    except (aiohttp.ClientError,
+                            asyncio.TimeoutError):
+                        continue
+
+        try:
+            await asyncio.gather(
+                *(_lane(sess, gs) for sess, gs in lanes),
+                return_exceptions=True)
+        finally:
+            if session_b is not None:
+                await session_b.close()
+        self._log(f"Assignment proof: {len(oracle)} oracle targets, "
+                  f"{len(catalog) - len(oracle)} fall through to "
+                  f"generic families")
+        return oracle
+
+    async def _assignment_probe(self, session, target, proxy,
+                                group=None) -> bool:
+        from ..assignment_proof import identity_fields, is_id_param, \
+            success_state
+        from ..injection_probes import pick_auth_fields
+
+        param = target["param"]
+        path = urlparse(target["base_url"]).path
+        if target.get("path_template"):
+            return await self._assignment_idor(
+                session, target, proxy, group=group)
+
+        auth_fields = pick_auth_fields(
+            param, target.get("all_params") or {}, path)
+        if auth_fields and param != auth_fields[0]:
+            # Password sibling: the identity target drives the form.
+            return True
+        probe = dict(target)
+        overrides: Dict[str, str] = {}
+        if auth_fields:
+            probe["param"] = auth_fields[0]
+            if auth_fields[1]:
+                overrides[auth_fields[1]] = "WrWrong1234"
+
+        async def send(value):
+            return await self._dispatch_target_probe(
+                session, probe, value, proxy, allow_redirects=True,
+                overrides=overrides or None)
+
+        original = str(target.get("original") or "")
+        benign = original or ("1" if is_id_param(param) else "wrcontrol123")
+        if auth_fields:
+            benign = "wr_no_such_user_1234"
+        b_status, _h, b_body, _u = await send(benign)
+        oracle = success_state(b_body) is not None
+        controls = {"benign_status": b_status,
+                    "benign_success": success_state(b_body)}
+        proven = False
+
+        # Price/total tampering: a client-supplied total the server
+        # trusts. Baseline carries the form's own total; a tiny
+        # total flipping the assignment oracle is proof.
+        if re.search(r"total|price|amount|cost|sum", param, re.I) \
+                and success_state(b_body) is False:
+            for tiny in ("0.01", "0", "-1"):
+                status, _h, body, _u = await send(tiny)
+                oracle = oracle or success_state(body) is not None
+                if success_state(body) is True:
+                    quote = next(
+                        (ln.strip()[:160] for ln in body.splitlines()
+                         if "true" in ln.lower()), body[:160])
+                    self._emit_assignment(
+                        target,
+                        title=f"Price Tampering: {param} @ {path}",
+                        severity=Severity.HIGH,
+                        vuln_type="Business Logic (assignment price "
+                                  "tampering)",
+                        payload=tiny, status=status, body=body,
+                        quote=quote,
+                        delta=(f"Form total {benign!r} success=False; "
+                               f"tampered total {tiny!r} "
+                               f"success=True"),
+                        controls=controls, cwe="CWE-472",
+                        remediation="Compute totals server-side from "
+                                    "catalog prices; never trust a "
+                                    "client-supplied total.")
+                    proven = True
+                    break
+
+        # XSS: unencoded reflection + success flip (or executable
+        # HTML context when there is no assignment oracle).
+        if not auth_fields:
+            canary = f"wrx{secrets.token_hex(4)}"
+            payload = f"<script>alert({canary})</script>"
+            status, headers, body, _u = await send(payload)
+            oracle = oracle or success_state(body) is not None
+            reflected = payload in body or \
+                f"alert({canary})" in body and "<script>" in body
+            flip = success_state(b_body) is False and \
+                success_state(body) is True
+            ct = headers.get("content-type", "").lower()
+            executable = False
+            if "html" in ct and canary in body:
+                from ..validation.xss import \
+                    _find_executable_xss_context
+                executable = bool(_find_executable_xss_context(
+                    body, canary, payload, expect_context="script"))
+            if reflected and canary not in b_body and (flip or executable):
+                quote = payload if payload in body else canary
+                self._emit_assignment(
+                    target, title=f"XSS: {param} @ {path}",
+                    severity=Severity.HIGH,
+                    vuln_type="Reflected XSS (assignment proof)",
+                    payload=payload, status=status, body=body,
+                    quote=quote,
+                    delta=("Benign control success=False; script "
+                           "payload reflected unencoded and "
+                           "success=True" if flip else
+                           "Script payload reflected unencoded in "
+                           "executable HTML context; benign control "
+                           "carried no canary"),
+                    controls=controls, cwe="CWE-79",
+                    remediation="Encode output for the HTML context; "
+                                "never reflect input as markup.")
+                proven = True
+
+        # SQLi boolean/auth differential: true condition flips the
+        # assignment oracle, false twin does not.
+        true_payload = "' OR '1'='1"
+        false_payload = "' OR '1'='2"
+        if auth_fields:
+            true_payload, false_payload = "' OR '1'='1'--", "' OR '1'='2'--"
+        t_status, _h, t_body, _u = await send(true_payload)
+        oracle = oracle or success_state(t_body) is not None
+        if success_state(b_body) is False and \
+                success_state(t_body) is True:
+            f_status, _h, f_body, _u = await send(false_payload)
+            if success_state(f_body) is not True:
+                quote = next(
+                    (ln.strip()[:160] for ln in t_body.splitlines()
+                     if "true" in ln.lower()), t_body[:160])
+                self._emit_assignment(
+                    target,
+                    title=(f"SQLi: {probe['param']} @ {path}"),
+                    severity=Severity.CRITICAL,
+                    vuln_type=("SQL Injection (assignment auth-bypass "
+                               "differential)" if auth_fields else
+                               "SQL Injection (assignment boolean "
+                               "differential)"),
+                    payload=true_payload, status=t_status, body=t_body,
+                    quote=quote,
+                    delta=("Benign success=False, true-condition "
+                           "success=True, false-condition "
+                           f"success={success_state(f_body)}"),
+                    controls={**controls,
+                              "false_status": f_status,
+                              "false_success": success_state(f_body)},
+                    cwe="CWE-89",
+                    remediation="Use parameterized queries for all "
+                                "database access.")
+                proven = True
+
+        # SQLi error oracle: quote breaker errors, escaped control
+        # and benign do not. A parameter that exists to accept SQL
+        # text (query/statement) errors on malformed SQL by design;
+        # that is not injection, so error-only proof is skipped
+        # there (a success flip above still counts).
+        if not proven and param.lower() not in (
+                "query", "sql", "statement", "sqlquery", "sql_query"):
+            q_status, _h, q_body, _u = await send("'")
+            oracle = oracle or success_state(q_body) is not None
+            match = _SQLI_ERROR_PATTERNS.search(q_body)
+            if match and not _SQLI_ERROR_PATTERNS.search(b_body):
+                c_status, _h, c_body, _u = await send("''")
+                if not _SQLI_ERROR_PATTERNS.search(c_body):
+                    self._emit_assignment(
+                        target, title=f"SQLi: {param} @ {path}",
+                        severity=Severity.CRITICAL,
+                        vuln_type="SQL Injection (assignment error "
+                                  "differential)",
+                        payload="'", status=q_status, body=q_body,
+                        quote=match.group(0)[:200],
+                        delta=("Quote breaker produced SQL error "
+                               f"{match.group(0)[:80]!r}; benign and "
+                               "escaped-quote controls clean"),
+                        controls={**controls,
+                                  "escaped_status": c_status},
+                        cwe="CWE-89",
+                        remediation="Use parameterized queries for "
+                                    "all database access.")
+                    proven = True
+        return oracle
+
+    async def _assignment_idor(self, session, target, proxy,
+                               group=None) -> bool:
+        """Path-template IDOR: own record vs neighbouring ids."""
+        from ..assignment_proof import identity_fields, success_state
+
+        template = target["base_url"]
+        param = target["param"]
+        sibling = re.sub(r"/\{[^}/]+\}", "", template)
+
+        async def get(url):
+            self._requests_sent = getattr(self, "_requests_sent", 0) + 1
+            try:
+                async with session.get(url, proxy=proxy,
+                                       allow_redirects=True) as resp:
+                    return resp.status, await resp.text(errors="ignore")
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                return 0, ""
+
+        _st, own_body = await get(sibling)
+        own = identity_fields(own_body)
+        if not own and group:
+            # Own record is empty until the area's own login form is
+            # driven. Training/assignment pages routinely disclose
+            # the test credentials in the page text ("the id and
+            # password ... are 'x' and 'y'"); use only credentials
+            # the page itself publishes, never guess.
+            login_target = next(
+                (t for t in group
+                 if "login" in urlparse(t["base_url"]).path.lower()
+                 and any("pass" in k.lower()
+                         for k in (t.get("all_params") or {}))),
+                None)
+            page_url = target.get("page_url") or ""
+            if login_target is not None and page_url:
+                _st, page_body = await get(page_url)
+                text = re.sub(r"<[^>]+>", " ", page_body)
+                m = re.search(
+                    r"(?:id|user(?:name)?|account)[^'\"]{0,60}"
+                    r"password[^'\"]{0,40}['\"]([^'\"]{1,40})"
+                    r"['\"]\s*(?:and|,|/)\s*['\"]([^'\"]{1,40})"
+                    r"['\"]", text, re.IGNORECASE)
+                if m:
+                    fields = dict(login_target.get("all_params") or {})
+                    for key in fields:
+                        if "pass" in key.lower():
+                            fields[key] = m.group(2)
+                        elif "user" in key.lower() or "name" in key.lower():
+                            fields[key] = m.group(1)
+                    self._requests_sent = getattr(
+                        self, "_requests_sent", 0) + 1
+                    try:
+                        async with session.post(
+                                login_target["base_url"], data=fields,
+                                proxy=proxy,
+                                allow_redirects=True) as resp:
+                            await resp.text(errors="ignore")
+                    except (aiohttp.ClientError,
+                            asyncio.TimeoutError):
+                        pass
+                    await self._prime_page(session, target, proxy)
+                    _st, own_body = await get(sibling)
+                    own = identity_fields(own_body)
+        own_id = next((str(own[k]) for k in
+                       ("userid", "user_id", "id", "accountid",
+                        "account_id") if k in own), "")
+        candidates: List[str] = []
+        if own_id.isdigit():
+            base_id = int(own_id)
+            candidates = [str(base_id + d) for d in (1, 2, -1, 3, -2)]
+        candidates += [c for c in ("1", "2", "3") if c not in candidates]
+        oracle = success_state(own_body) is not None
+        for cand in candidates[:6]:
+            if cand == own_id:
+                continue
+            url = template.replace("{" + param + "}", cand)
+            status, body = await get(url)
+            oracle = oracle or success_state(body) is not None
+            other = identity_fields(body)
+            if not other:
+                continue
+            other_id = next((str(other[k]) for k in
+                             ("userid", "user_id", "id", "accountid",
+                              "account_id") if k in other), "")
+            differs = bool(other_id and own_id and other_id != own_id) \
+                or (own.get("name") and other.get("name")
+                    and other["name"] != own["name"])
+            if differs and (success_state(body) is True or other_id):
+                quote = next(
+                    (ln.strip()[:160] for ln in body.splitlines()
+                     if str(other.get("name", "\0")) in ln
+                     or other_id in ln), body[:160])
+                emit_target = dict(target)
+                emit_target["base_url"] = url
+                self._emit_assignment(
+                    emit_target,
+                    title=f"IDOR: {param} @ {urlparse(template).path}",
+                    severity=Severity.HIGH,
+                    vuln_type="IDOR (assignment adjacent-id proof)",
+                    payload=cand, status=status, body=body, quote=quote,
+                    delta=(f"Own record id={own_id or '?'} "
+                           f"name={own.get('name', '?')!r}; template "
+                           f"id={cand} returned id={other_id or '?'} "
+                           f"name={other.get('name', '?')!r}"),
+                    controls={"own_id": own_id,
+                              "own_name": own.get("name", "")},
+                    cwe="CWE-639",
+                    remediation="Enforce per-object authorization on "
+                                "every record access.")
+                return True
+        return oracle
 
     _CSRF_FIELD_HINTS = ("csrf", "xsrf", "__requestverificationtoken",
                          "authenticity_token")

@@ -58,6 +58,26 @@ class ValidationEngine:
             self._canary_validator,
         ]
 
+    def _elevate_assignment_proof(self, finding: Finding) -> bool:
+        """Elevate a primed assignment-differential candidate.
+
+        The scanner phase already ran benign/false controls against
+        the stateful endpoint; replaying unprimed would 500 and
+        downgrade a proven hit. Elevation still passes the receipt
+        gate: proof artifact + verbatim evidence quote required.
+        """
+        meta = finding.metadata if isinstance(
+            getattr(finding, "metadata", None), dict) else {}
+        proof = meta.get("proof") if isinstance(
+            meta.get("proof"), dict) else {}
+        if not meta.get("assignment_proof") or \
+                proof.get("validator") != "assignment_proof":
+            return False
+        finding.confidence = "VERIFIED"
+        eff_conf, _reason, _receipt = enforce_receipt_gate(
+            finding, mutate=True)
+        return eff_conf == "VERIFIED"
+
     def _select_validator(self, finding: Finding) -> Optional[BaseValidator]:
         """Select the highest-priority validator for a finding.
 
@@ -132,6 +152,11 @@ class ValidationEngine:
                 if meta.get("downranked") is True:
                     continue
 
+                if self._elevate_assignment_proof(finding):
+                    candidates_evaluated += 1
+                    verified_count += 1
+                    continue
+
                 matching_validator = self._select_validator(finding)
 
                 if matching_validator:
@@ -160,6 +185,16 @@ class ValidationEngine:
                             finding.metadata.setdefault(k, v)
                         continue
                     try:
+                        # Stateful assignment/wizard forms only work
+                        # after their content page was opened in the
+                        # same session; replay must prime it or the
+                        # proof probe 500s and downgrades a real hit.
+                        page_url = str(meta.get("page_url") or "")
+                        if page_url.startswith(("http://", "https://")):
+                            try:
+                                matching_validator.send_request(page_url)
+                            except Exception:
+                                pass
                         matching_validator.validate(finding)
                         eff_conf, downgrade_reason, _ = enforce_receipt_gate(finding, mutate=True)
                         # Cache only the post-gate verdict.
@@ -222,11 +257,19 @@ class ValidationEngine:
         if meta.get("downranked") is True:
             return finding
 
+        if self._elevate_assignment_proof(finding):
+            return finding
         matching_validator = self._select_validator(finding)
         if not matching_validator:
             enforce_receipt_gate(finding, mutate=True)
             return finding
         try:
+            page_url = str(meta.get("page_url") or "")
+            if page_url.startswith(("http://", "https://")):
+                try:
+                    matching_validator.send_request(page_url)
+                except Exception:
+                    pass
             result = matching_validator.validate(finding)
             enforce_receipt_gate(result, mutate=True)
             return result

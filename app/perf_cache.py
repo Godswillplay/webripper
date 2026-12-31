@@ -25,9 +25,12 @@ Auth material is only ever hashed into fingerprints, never stored.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
+import ipaddress
 import re
 import threading
+from collections import OrderedDict
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, urlparse
 
@@ -427,3 +430,98 @@ def filter_new_candidates(scanner: Any, candidates: List[Any],
         except Exception:
             pass
     return kept
+
+
+# ---------------------------------------------------------------------------
+# Content-hash memoization for pure bundle/text analyzers
+# ---------------------------------------------------------------------------
+# Cold SPA scans re-analyze the same bundle text in several scanners
+# (endpoints + client_discovery both run analyze_bundle per chunk;
+# spa_catalog re-runs analyze_client_code; js_forms re-joins every
+# script text per HTML page). Those analyzers are pure functions of
+# their text input, so a bounded content-hash cache removes the
+# duplicate CPU without changing any result. Values are deep-copied
+# in and out so caller mutation can never poison a later hit.
+
+class ContentCache:
+    """Bounded LRU memo for pure text analyzers (thread-safe)."""
+
+    def __init__(self, max_entries: int = 64) -> None:
+        self._max = max(1, max_entries)
+        self._lock = threading.Lock()
+        self._entries: "OrderedDict[str, Any]" = OrderedDict()
+        self._hits = 0
+        self._misses = 0
+
+    @staticmethod
+    def key_for(*texts: str) -> str:
+        digest = hashlib.sha256()
+        for text in texts:
+            raw = (text or "").encode("utf-8", "ignore")
+            digest.update(str(len(raw)).encode())
+            digest.update(b"\x00")
+            digest.update(raw)
+            digest.update(b"\x00")
+        return digest.hexdigest()
+
+    def get(self, key: str) -> Any:
+        with self._lock:
+            value = self._entries.get(key)
+            if value is None:
+                self._misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self._hits += 1
+            return copy.deepcopy(value)
+
+    def put(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._entries[key] = copy.deepcopy(value)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max:
+                self._entries.popitem(last=False)
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {"hits": self._hits, "misses": self._misses,
+                    "entries": len(self._entries)}
+
+
+# ---------------------------------------------------------------------------
+# Active-probe concurrency
+# ---------------------------------------------------------------------------
+
+def is_loopback_url(url: str) -> bool:
+    host = (urlparse(url or "").hostname or "").lower()
+    if host in ("localhost",) or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def active_probe_concurrency(settings: Any, url: str,
+                             default: int = 5) -> int:
+    """Concurrent active-probe targets for one scanner run.
+
+    Remote targets keep the conservative ``default`` (program rate
+    limits are the operator's ``delay``/``workers`` to set, never
+    silently raised). Loopback lab targets with no operator delay
+    and no proxy get a higher cap: the wave10 Juice cold vulns lane
+    spent 86-112s on 1,973 mostly-fast local probes serialized five
+    targets at a time. An explicit ``workers`` above the default is
+    honored anywhere, capped at 16.
+    """
+    delay = float(getattr(settings, "delay", 0.0) or 0.0)
+    if delay > 0:
+        return 1
+    workers = int(getattr(settings, "workers", 0) or 0)
+    if workers == 1:
+        return 1
+    cap = default
+    if workers > default:
+        cap = workers
+    elif is_loopback_url(url) and not getattr(settings, "proxy", ""):
+        cap = max(default, 12)
+    return max(1, min(cap, 16))

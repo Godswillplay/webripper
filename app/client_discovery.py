@@ -332,8 +332,48 @@ class ClientSurface:
         }
 
 
+_CLIENT_CACHE = None
+
+
+def client_cache_stats() -> Dict[str, int]:
+    return _client_cache().stats()
+
+
+def _client_cache():
+    global _CLIENT_CACHE
+    if _CLIENT_CACHE is None:
+        from .perf_cache import ContentCache
+        _CLIENT_CACHE = ContentCache(max_entries=64)
+    return _CLIENT_CACHE
+
+
 def analyze_client_code(text: str, *, source: str = "") -> ClientSurface:
-    """Extract routes/API/GraphQL/flags/keys from one JS/TS text blob."""
+    """Extract routes/API/GraphQL/flags/keys from one JS/TS text blob.
+
+    Memoized by content hash (client_discovery + spa_catalog analyze
+    the same bundles in one scan); ``source`` labels are re-stamped
+    on the cached copy.
+    """
+    if not text:
+        return ClientSurface(sources=[source] if source else [])
+    cache = _client_cache()
+    key = cache.key_for(text[:MAX_TEXT_BYTES])
+    cached = cache.get(key)
+    if cached is not None:
+        cached.sources = [source] if source else []
+        for group in (cached.api_calls, cached.graphql_operations,
+                      cached.hardcoded_keys):
+            for entry in group:
+                if isinstance(entry, dict) and "source" in entry:
+                    entry["source"] = source
+        return cached
+    surface = _analyze_client_code_uncached(text, source=source)
+    cache.put(key, surface)
+    return surface
+
+
+def _analyze_client_code_uncached(text: str, *,
+                                  source: str = "") -> ClientSurface:
     surface = ClientSurface(sources=[source] if source else [])
     if not text:
         return surface

@@ -264,12 +264,51 @@ def _csrf_header_from_options(entries: Dict[str, str]) -> str:
     return m.group(1) if m else ""
 
 
+_JS_FORMS_CACHE = None
+
+
+def js_forms_cache_stats() -> Dict[str, int]:
+    return _js_forms_cache().stats()
+
+
+def _js_forms_cache():
+    global _JS_FORMS_CACHE
+    if _JS_FORMS_CACHE is None:
+        from ..perf_cache import ContentCache
+        _JS_FORMS_CACHE = ContentCache(max_entries=32)
+    return _JS_FORMS_CACHE
+
+
 def extract_js_form_requests(
         html_content: str,
         script_texts: Optional[List[str]] = None,
         page_url: str = "",
 ) -> List[Dict[str, Any]]:
-    """Replayable JS-driven form requests from a page + its scripts."""
+    """Replayable JS-driven form requests from a page + its scripts.
+
+    Memoized by (html, script texts) content hash: the endpoints
+    scanner calls this per HTML page with the same full script corpus
+    each time, so SPA-fallback duplicate pages were re-analyzing
+    every bundle per page. ``page_url`` is only stamped on results.
+    """
+    cache = _js_forms_cache()
+    key = cache.key_for(html_content or "", *(script_texts or []))
+    cached = cache.get(key)
+    if cached is not None:
+        for entry in cached:
+            entry["page_url"] = page_url
+        return cached
+    results = _extract_js_form_requests_uncached(
+        html_content, script_texts, page_url)
+    cache.put(key, results)
+    return results
+
+
+def _extract_js_form_requests_uncached(
+        html_content: str,
+        script_texts: Optional[List[str]] = None,
+        page_url: str = "",
+) -> List[Dict[str, Any]]:
     ep = _helpers()
     forms = _parse_forms(html_content)
     corpus_parts = list(script_texts or []) + _inline_scripts(html_content)

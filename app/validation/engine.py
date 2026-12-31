@@ -146,87 +146,162 @@ class ValidationEngine:
                     for f in sr.findings]
         _ordered.sort(key=lambda f: _sev_rank.get(
             str(getattr(f.severity, "value", f.severity)).upper(), 5))
+
+        # Group duplicates up front so unique representatives can
+        # validate concurrently (loopback labs: hundreds of sequential
+        # proof probes were a top cold-scan wall-time cost) without
+        # ever re-probing a duplicate. Timing-sensitive validators
+        # (cmdi sleep differentials) always run sequentially, and
+        # remote targets keep the old sequential behaviour unless the
+        # operator raised workers.
+        representatives: List[tuple] = []  # (finding, validator, key)
+        duplicates: List[tuple] = []       # (finding, key)
+        seen_keys = set()
         for finding in _ordered:
-            if True:
-                meta = finding.metadata if isinstance(getattr(finding, "metadata", None), dict) else {}
-                if meta.get("downranked") is True:
-                    continue
+            meta = finding.metadata if isinstance(
+                getattr(finding, "metadata", None), dict) else {}
+            if meta.get("downranked") is True:
+                continue
+            if self._elevate_assignment_proof(finding):
+                candidates_evaluated += 1
+                verified_count += 1
+                continue
+            matching_validator = self._select_validator(finding)
+            if not matching_validator:
+                eff_conf, downgrade_reason, _ = enforce_receipt_gate(
+                    finding, mutate=True)
+                if downgrade_reason:
+                    self._emit(
+                        EventType.LOG,
+                        f"\u26a0 [DOWNGRADED] {finding.title} — VERIFIED -> POSSIBLE ({downgrade_reason}).",
+                    )
+                continue
+            candidates_evaluated += 1
+            # CORS verdict is an origin policy: identical observed
+            # ACAO findings across hundreds of asset URLs validate
+            # once per origin, not per URL.
+            _cache_url = finding.url
+            if matching_validator.name == "cors":
+                from urllib.parse import urlparse as _up
+                _p = _up(finding.url or "")
+                _cache_url = f"{_p.scheme}://{_p.netloc}"
+            cache_key = (
+                matching_validator.name, finding.title,
+                _cache_url, str(finding.evidence or "")[:500],
+                str(meta.get("parameter") or ""),
+                str(meta.get("payload") or ""),
+                str(meta.get("method") or ""))
+            if cache_key in seen_keys:
+                duplicates.append((finding, cache_key))
+            else:
+                seen_keys.add(cache_key)
+                representatives.append(
+                    (finding, matching_validator, cache_key))
 
-                if self._elevate_assignment_proof(finding):
-                    candidates_evaluated += 1
+        def _finish(finding, validator, cache_key, error=None):
+            nonlocal verified_count
+            if error is not None:
+                logger.error(
+                    "Validation error on finding '%s' with %s: %s",
+                    finding.title, validator.name, error)
+                finding.confidence = "POSSIBLE"
+                if not isinstance(getattr(finding, "metadata", None),
+                                  dict):
+                    finding.metadata = {}
+                finding.metadata["validation_error"] = str(error)
+            else:
+                eff_conf, downgrade_reason, _ = enforce_receipt_gate(
+                    finding, mutate=True)
+                if downgrade_reason:
+                    self._emit(
+                        EventType.LOG,
+                        f"\u26a0 [DOWNGRADED] {finding.title} — VERIFIED -> POSSIBLE ({downgrade_reason}).",
+                    )
+                elif eff_conf == "VERIFIED":
                     verified_count += 1
-                    continue
+                    self._emit(
+                        EventType.LOG,
+                        f"\u2713 [VERIFIED] {finding.title} — machine-checkable proof attached by {validator.name} validator.",
+                    )
+            if error is not None:
+                # Old behaviour: an errored verdict was not cached,
+                # so duplicates retry instead of inheriting it.
+                return
+            validated_cache[cache_key] = (
+                finding.confidence,
+                {k: v for k, v in (finding.metadata or {}).items()
+                 if k in ("proof", "validation_note",
+                          "validated_by", "validator")})
 
-                matching_validator = self._select_validator(finding)
+        def _prime_and_validate(finding, validator):
+            # Stateful assignment/wizard forms only work after their
+            # content page was opened in the same session; replay
+            # must prime it or the proof probe 500s.
+            meta = finding.metadata if isinstance(
+                getattr(finding, "metadata", None), dict) else {}
+            page_url = str(meta.get("page_url") or "")
+            if page_url.startswith(("http://", "https://")):
+                try:
+                    validator.send_request(page_url)
+                except Exception:
+                    pass
+            return validator.validate(finding)
 
-                if matching_validator:
-                    candidates_evaluated += 1
-                    # CORS verdict is an origin policy: identical
-                    # observed ACAO findings across hundreds of asset
-                    # URLs validate once per origin, not per URL.
-                    _cache_url = finding.url
-                    if matching_validator.name == "cors":
-                        from urllib.parse import urlparse as _up
-                        _p = _up(finding.url or "")
-                        _cache_url = f"{_p.scheme}://{_p.netloc}"
-                    cache_key = (
-                        matching_validator.name, finding.title,
-                        _cache_url, str(finding.evidence or "")[:500],
-                        str(meta.get("parameter") or ""),
-                        str(meta.get("payload") or ""),
-                        str(meta.get("method") or ""))
-                    cached = validated_cache.get(cache_key)
-                    if cached is not None:
-                        validation_cache_hits += 1
-                        finding.confidence = cached[0]
-                        if finding.metadata is None:
-                            finding.metadata = {}
-                        for k, v in cached[1].items():
-                            finding.metadata.setdefault(k, v)
-                        continue
+        from ..perf_cache import active_probe_concurrency
+        concurrency = min(8, active_probe_concurrency(
+            self.settings,
+            getattr(self.settings, "url", "") or recon.url or "",
+            default=1))
+        parallel = [r for r in representatives
+                    if r[1].name != "cmdi"]
+        sequential = [r for r in representatives
+                      if r[1].name == "cmdi"]
+        if concurrency > 1 and len(parallel) > 1:
+            from concurrent.futures import (
+                ThreadPoolExecutor, as_completed)
+            with ThreadPoolExecutor(
+                    max_workers=concurrency) as pool:
+                futures = {
+                    pool.submit(_prime_and_validate, finding, validator):
+                        (finding, validator, cache_key)
+                    for finding, validator, cache_key in parallel}
+                for future in as_completed(futures):
+                    finding, validator, cache_key = futures[future]
                     try:
-                        # Stateful assignment/wizard forms only work
-                        # after their content page was opened in the
-                        # same session; replay must prime it or the
-                        # proof probe 500s and downgrades a real hit.
-                        page_url = str(meta.get("page_url") or "")
-                        if page_url.startswith(("http://", "https://")):
-                            try:
-                                matching_validator.send_request(page_url)
-                            except Exception:
-                                pass
-                        matching_validator.validate(finding)
-                        eff_conf, downgrade_reason, _ = enforce_receipt_gate(finding, mutate=True)
-                        # Cache only the post-gate verdict.
-                        validated_cache[cache_key] = (
-                            finding.confidence,
-                            {k: v for k, v in
-                             (finding.metadata or {}).items()
-                             if k in ("proof", "validation_note",
-                                      "validated_by", "validator")})
-                        if downgrade_reason:
-                            self._emit(
-                                EventType.LOG,
-                                f"⚠ [DOWNGRADED] {finding.title} — VERIFIED -> POSSIBLE ({downgrade_reason}).",
-                            )
-                        elif eff_conf == "VERIFIED":
-                            verified_count += 1
-                            self._emit(
-                                EventType.LOG,
-                                f"✓ [VERIFIED] {finding.title} — machine-checkable proof attached by {matching_validator.name} validator.",
-                            )
+                        future.result()
+                        _finish(finding, validator, cache_key)
                     except Exception as exc:
-                        logger.error("Validation error on finding '%s' with %s: %s", finding.title, matching_validator.name, exc)
-                        finding.confidence = "POSSIBLE"
-                        finding.metadata["validation_error"] = str(exc)
-                else:
-                    # Enforce receipt-verbatim gate on any pre-marked VERIFIED findings
-                    eff_conf, downgrade_reason, _ = enforce_receipt_gate(finding, mutate=True)
-                    if downgrade_reason:
-                        self._emit(
-                            EventType.LOG,
-                            f"⚠ [DOWNGRADED] {finding.title} — VERIFIED -> POSSIBLE ({downgrade_reason}).",
-                        )
+                        _finish(finding, validator, cache_key,
+                                error=exc)
+        else:
+            sequential = parallel + sequential
+        for finding, validator, cache_key in sequential:
+            try:
+                _prime_and_validate(finding, validator)
+                _finish(finding, validator, cache_key)
+            except Exception as exc:
+                _finish(finding, validator, cache_key, error=exc)
+
+        validator_by_key = {key: val for _f, val, key
+                            in representatives}
+        for finding, cache_key in duplicates:
+            cached = validated_cache.get(cache_key)
+            if cached is None:
+                validator = validator_by_key.get(cache_key)
+                if validator is not None:
+                    try:
+                        _prime_and_validate(finding, validator)
+                        _finish(finding, validator, cache_key)
+                    except Exception as exc:
+                        _finish(finding, validator, cache_key,
+                                error=exc)
+                continue
+            validation_cache_hits += 1
+            finding.confidence = cached[0]
+            if finding.metadata is None:
+                finding.metadata = {}
+            for k, v in cached[1].items():
+                finding.metadata.setdefault(k, v)
 
         # Drain operational anomalies observed during validation probes into recon.anomalies
         try:

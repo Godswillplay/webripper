@@ -767,8 +767,44 @@ def well_known_candidates(text: str,
 # Main entry
 # ---------------------------------------------------------------------------
 
+_BUNDLE_CACHE = None
+
+
+def bundle_cache_stats() -> Dict[str, int]:
+    return _bundle_cache().stats()
+
+
+def _bundle_cache():
+    global _BUNDLE_CACHE
+    if _BUNDLE_CACHE is None:
+        from .perf_cache import ContentCache
+        _BUNDLE_CACHE = ContentCache(max_entries=64)
+    return _BUNDLE_CACHE
+
+
 def analyze_bundle(text: str, *, source: str = "") -> BundleSurface:
-    """Extract routes/API calls/paths/chunks/maps/hints from a bundle."""
+    """Extract routes/API calls/paths/chunks/maps/hints from a bundle.
+
+    Memoized by content hash: endpoints and client_discovery analyze
+    the same chunks in one cold scan. ``source`` is only a label, so
+    it is re-stamped on the cached copy instead of keying the cache.
+    """
+    if not text:
+        return BundleSurface(source=source)
+    cache = _bundle_cache()
+    key = cache.key_for(text[:MAX_TEXT_BYTES])
+    cached = cache.get(key)
+    if cached is not None:
+        cached.source = source
+        for call in cached.api_calls:
+            call["source"] = source
+        return cached
+    surface = _analyze_bundle_uncached(text, source=source)
+    cache.put(key, surface)
+    return surface
+
+
+def _analyze_bundle_uncached(text: str, *, source: str = "") -> BundleSurface:
     surface = BundleSurface(source=source)
     if not text:
         return surface

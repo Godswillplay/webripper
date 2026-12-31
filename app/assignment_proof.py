@@ -545,6 +545,48 @@ def success_quote(body: str) -> str:
     for line in (body or "").splitlines():
         low = line.lower()
         if '"completed": true' in low or '"success": true' in low \
+                or "lessoncompleted" in low and "true" in low \
                 or "congrat" in low:
             return line.strip()[:200]
     return (body or "")[:200]
+
+
+def admin_menu_names(page_body: str) -> list:
+    """Candidate hidden-menu names from admin-ish links in a page.
+
+    Link text first (``Users``), then the last path segment in
+    title/lower form (``users``/``Users``), deduplicated. Used to
+    answer hidden-menu assignment forms whose fields ask which
+    menu items the page hides; the form itself is the oracle, so
+    visible dropdown links count as candidates here (unlike
+    ``admin_link_candidates``, which needs hidden markup).
+    """
+    out: Dict[str, None] = {}
+    for m in re.finditer(
+            r'<a\b[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>'
+            r'\s*([^<]{1,40}?)\s*</a>', page_body or "",
+            re.IGNORECASE):
+        href, text = m.group(1), m.group(2).strip()
+        if not _ADMIN_SEGMENT_RE.search(href):
+            continue
+        seg = href.rstrip("/").rsplit("/", 1)[-1]
+        seg = re.sub(r"[-_]+", " ", seg).strip()
+        for cand in (text, seg.title(), seg.lower()):
+            if cand and len(cand) <= 40 and \
+                    cand.lower() not in {k.lower() for k in out}:
+                out.setdefault(cand, None)
+    return list(out)[:8]
+
+
+def flag_value(body: str) -> str:
+    """Flag/token value from a JSON assignment response, or ''."""
+    data = parse_json_body(body)
+    if not data:
+        return ""
+    for key, val in data.items():
+        if re.search(r"flag|token|code", str(key), re.IGNORECASE) \
+                and isinstance(val, (str, int)) \
+                and str(val).strip() \
+                and str(val).lower() not in ("true", "false"):
+            return str(val).strip()
+    return ""

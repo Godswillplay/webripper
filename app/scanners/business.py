@@ -34,7 +34,7 @@ import aiohttp
 from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 from .discovery import input_params, is_destructive_path, iter_discovered
 from ..models import Finding, ScanResult, Severity
 
@@ -559,7 +559,7 @@ class BusinessLogicScanner(BaseScanner):
             async with session.request(
                 verb, url, proxy=self._get_proxy(), allow_redirects=False, **kwargs
             ) as resp:
-                body = (await resp.content.read(_MAX_BODY_BYTES)).decode("utf-8", "ignore")
+                body = (await read_body_capped(resp, _MAX_BODY_BYTES)).decode("utf-8", "ignore")
                 return resp.status, body, (resp.headers.get("Content-Type", "") or "")
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return None

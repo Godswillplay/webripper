@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urljoin, urlparse
 
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 from ..bundle_discovery import (
     analyze_bundle, extract_chunk_refs, extract_source_map_refs,
     well_known_candidates)
@@ -2994,7 +2994,7 @@ class EndpointScanner(BaseScanner):
                         ct = resp.headers.get("Content-Type", "") or ""
                         parsed_resp["content_type"] = ct
                         if 200 <= resp.status < 300:
-                            raw_body = await resp.content.read(_MAX_DISCOVERED_FETCH_BYTES)
+                            raw_body = await read_body_capped(resp, _MAX_DISCOVERED_FETCH_BYTES)
                             parsed_resp.update(
                                 parse_endpoint_response(
                                     raw_body,
@@ -3010,8 +3010,8 @@ class EndpointScanner(BaseScanner):
                             # (Spring 400 "Required parameter 'x' ...");
                             # mine them instead of discarding the body.
                             try:
-                                raw_body = await resp.content.read(
-                                    _MAX_DISCOVERED_FETCH_BYTES)
+                                raw_body = await read_body_capped(
+                                    resp,                                     _MAX_DISCOVERED_FETCH_BYTES)
                                 err_parsed = parse_endpoint_response(
                                     raw_body,
                                     final_url,
@@ -3205,7 +3205,7 @@ class EndpointScanner(BaseScanner):
                             continue
                         if not self._is_in_scope_url(str(resp.url)):
                             continue
-                        raw = await resp.content.read(_MAX_SPEC_BYTES + 1)
+                        raw = await read_body_capped(resp, _MAX_SPEC_BYTES + 1)
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
                     continue
                 if len(raw) > _MAX_SPEC_BYTES:
@@ -3448,7 +3448,7 @@ class EndpointScanner(BaseScanner):
                         url, allow_redirects=True, proxy=proxy) as resp:
                     if not self._is_in_scope_url(str(resp.url)):
                         return None
-                    raw = await resp.content.read(65536)
+                    raw = await read_body_capped(resp, 65536)
                     return (resp.status,
                             hashlib.sha256(raw).hexdigest())
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
@@ -4082,7 +4082,7 @@ class EndpointScanner(BaseScanner):
                             allow_redirects=False, proxy=proxy)
                     async with cm as resp:
                         status = resp.status
-                        raw = await resp.content.read(262_144)
+                        raw = await read_body_capped(resp, 262_144)
                         location = resp.headers.get("Location", "") or ""
                         if location:
                             lab_url = urljoin(full_u, location)
@@ -4171,7 +4171,7 @@ class EndpointScanner(BaseScanner):
                     if urlparse(final_url).netloc.lower() != lab_netloc:
                         continue
                     ct = (resp.headers.get("Content-Type", "") or "").lower()
-                    raw = await resp.content.read(1_000_000)
+                    raw = await read_body_capped(resp, 1_000_000)
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
                 continue
             text = raw.decode("utf-8", errors="ignore")

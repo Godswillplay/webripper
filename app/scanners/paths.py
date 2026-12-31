@@ -20,7 +20,7 @@ import aiohttp
 from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 from .endpoints import infer_params_for_path, parse_endpoint_response
 from ..models import Finding, ScanResult, Severity
 from ..wordlists.paths import load_wordlist
@@ -931,7 +931,7 @@ class PathScanner(BaseScanner):
                 await asyncio.sleep(self._settings.delay)
             async with session.get(url, allow_redirects=False, proxy=proxy) as resp:
                 baseline["status"] = resp.status
-                body = await resp.content.read(2 * 1024 * 1024)
+                body = await read_body_capped(resp, 2 * 1024 * 1024)
                 baseline["content_length"] = len(body)
                 baseline["body_hash"] = hashlib.md5(body[:4096]).hexdigest()
                 ct_b = (resp.headers.get("Content-Type", "") or "").lower()
@@ -954,7 +954,7 @@ class PathScanner(BaseScanner):
             elif self._settings.delay > 0:
                 await asyncio.sleep(self._settings.delay)
             async with session.get(base_url + "/", allow_redirects=True, proxy=proxy) as resp:
-                body = await resp.content.read(2 * 1024 * 1024)
+                body = await read_body_capped(resp, 2 * 1024 * 1024)
                 baseline["home_status"] = resp.status
                 baseline["home_length"] = len(body)
                 baseline["home_hash"] = hashlib.md5(body[:4096]).hexdigest()
@@ -1023,7 +1023,7 @@ class PathScanner(BaseScanner):
 
                     # ---- 200 OK ----
                     if status == 200:
-                        body = await resp.content.read(2 * 1024 * 1024)
+                        body = await read_body_capped(resp, 2 * 1024 * 1024)
                         body_text = body.decode("utf-8", errors="ignore")
                         self._record_response_anomalies(status=status, body=body_text, url=url, metadata={"path": path})
                         body_len = len(body)
@@ -1187,7 +1187,7 @@ class PathScanner(BaseScanner):
 
                     # ---- 5xx SERVER ERROR (recorded as anomaly, never a finding) ----
                     if 500 <= status <= 599:
-                        body_5xx = await resp.content.read(512 * 1024)
+                        body_5xx = await read_body_capped(resp, 512 * 1024)
                         self._record_response_anomalies(
                             status=status,
                             body=body_5xx.decode("utf-8", errors="ignore"),

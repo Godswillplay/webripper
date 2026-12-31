@@ -38,7 +38,7 @@ import aiohttp
 from ..localhost_resolver import lab_connector
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 from .discovery import (
     endpoint_value_score, is_destructive_path, iter_discovered,
     normalized_shape, prioritize_urls,
@@ -125,7 +125,7 @@ class ColdProofScanner(BaseScanner):
             async with session.get(
                     url, proxy=self._get_proxy(),
                     allow_redirects=False) as resp:
-                raw = await resp.content.read(_MAX_BODY)
+                raw = await read_body_capped(resp, _MAX_BODY)
                 return (resp.status,
                         raw.decode("utf-8", errors="ignore"),
                         (resp.headers.get("Content-Type", "") or ""))

@@ -25,7 +25,7 @@ from ..localhost_resolver import lab_connector
 
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 
 _URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
 _MAX_AUTHORIZE_URLS = 10
@@ -266,7 +266,7 @@ class OAuthScanner(BaseScanner):
                                    allow_redirects=False) as resp:
                 if resp.status != 200:
                     return
-                body = (await resp.content.read(20000)).decode("utf-8", errors="replace")
+                body = (await read_body_capped(resp, 20000)).decode("utf-8", errors="replace")
                 doc = json.loads(body)
         except Exception:
             return
@@ -332,7 +332,7 @@ class OAuthScanner(BaseScanner):
                     await asyncio.sleep(delay)
                 async with session.get(url, proxy=self._get_proxy(),
                                        allow_redirects=False) as resp:
-                    raw = await resp.content.read(4000)
+                    raw = await read_body_capped(resp, 4000)
                     return resp.status, resp.headers.get("Location", ""), raw.decode("utf-8", errors="replace")
             except Exception:
                 return 0, "", ""

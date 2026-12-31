@@ -39,7 +39,7 @@ from ..localhost_resolver import lab_connector
 
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 from .discovery import iter_discovered
 
 _MAX_BODY_BYTES = 128_000
@@ -520,7 +520,7 @@ class AuthSessionScanner(BaseScanner):
                 proxy=self._get_proxy(),
                 allow_redirects=False,
             ) as resp:
-                raw = await resp.content.read(_MAX_BODY_BYTES)
+                raw = await read_body_capped(resp, _MAX_BODY_BYTES)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0 if measure else 0.0
                 return (
                     int(resp.status),

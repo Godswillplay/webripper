@@ -52,7 +52,7 @@ import aiohttp
 
 from ..localhost_resolver import lab_connector
 
-from .base import BaseScanner, run_coro_sync
+from .base import BaseScanner, read_body_capped, run_coro_sync
 from ..ledger import aiohttp_trace_configs
 from ..models import Finding, ScanResult, Severity
 
@@ -298,7 +298,7 @@ class AuthFlowScanner(BaseScanner):
                 data=form_body,
                 proxy=self._get_proxy(), allow_redirects=False,
             ) as resp:
-                raw = await resp.content.read(_MAX_BODY)
+                raw = await read_body_capped(resp, _MAX_BODY)
                 return (int(resp.status),
                         {str(k).lower(): str(v) for k, v in resp.headers.items()},
                         raw.decode("utf-8", errors="replace"))

@@ -31,7 +31,7 @@ from ..localhost_resolver import lab_connector
 from yarl import URL
 from ..ledger import aiohttp_trace_configs
 
-from .base import BaseScanner
+from .base import BaseScanner, read_body_capped
 from .discovery import input_params, is_destructive_path, iter_discovered
 from ..models import Finding, ScanResult, Severity
 
@@ -304,7 +304,7 @@ class AccessScanner(BaseScanner):
                 proxy=self._get_proxy(),
                 allow_redirects=False,
             ) as resp:
-                body = (await resp.content.read(_MAX_BODY_BYTES)).decode("utf-8", "ignore")
+                body = (await read_body_capped(resp, _MAX_BODY_BYTES)).decode("utf-8", "ignore")
                 return resp.status, body
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
             return None
@@ -481,7 +481,7 @@ class AccessScanner(BaseScanner):
                         proxy=self._get_proxy(),
                         allow_redirects=False,
                     ) as resp:
-                        body = (await resp.content.read(_MAX_BODY_BYTES)).decode("utf-8", "ignore")
+                        body = (await read_body_capped(resp, _MAX_BODY_BYTES)).decode("utf-8", "ignore")
                         status = resp.status
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
                     continue

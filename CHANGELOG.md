@@ -6,6 +6,20 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 14 (2026-12-31): Juice Shop UNION extraction converts live
+  (error-oracle column count, single reflecting position, schema
+  position walk, count-only credential proof -- no credential values
+  requested or stored): cold real-bundle 562 findings / 18 VERIFIED,
+  16/118 challenges, 118.7s uncontended wall. WebGoat catalog
+  requests 1,534 -> ~1,014 (-34%) with 15 lesson VERIFIED retained;
+  duplicate POSSIBLE CSRF/HTTP-login/autocomplete collapse to one
+  systemic finding per origin (findings 269 -> 181). VulnerableApp
+  redirect LEVEL_7 proven not browser-exploitable (8/9 is the honest
+  ceiling; slash-strip/tab/C0/scheme-colon bypass family added, secure
+  variants silent). Third D4 lane: email_security GT 69 -> 104
+  (DMARC-report corpus discovery + portfolio differential, offline).
+  Catalog 1625 -> 1654, GT 1069 -> 1104/1104, 0 clean/trap FP.
+
 - Wave 14 intel refresh (2026-12-31): bundled intel refreshed via
   `intel update` from official feeds — CISA KEV 1,874 -> 1,882
   (catalog 2026.12.30, newest `dateAdded` 2026-12-30), FIRST EPSS

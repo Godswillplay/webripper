@@ -399,7 +399,8 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit) as exc:
         run_cli(["--version"])
     assert exc.value.code == 0
-    assert "5.0" in capsys.readouterr().out
+    from app import __version__
+    assert __version__ in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- wizard

@@ -230,7 +230,8 @@ def test_custom_webripper_user_agent_preserved(tmp_path):
     assert custom_headers["User-Agent"] == "WebRipper-BugBounty-Handle"
     assert "Sec-Ch-Ua" not in custom_headers
 
-    default_headers = generate_browser_headers("WebRipper-Recon/5.0")
+    from app import __version__
+    default_headers = generate_browser_headers(f"WebRipper-Recon/{__version__.rsplit('.',1)[0]}")
     assert "Chrome/" in default_headers["User-Agent"]
 
     seen_uas = []

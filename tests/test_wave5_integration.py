@@ -54,7 +54,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 1572  # Wave11 counterfactual lesson profile stranger+anon
+    assert len(list_checks()) == 1573  # Wave11 counterfactual lesson (+2) + privacy source-tree (+1)
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

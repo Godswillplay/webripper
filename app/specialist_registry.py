@@ -180,7 +180,9 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="osint_defense", title="OSINT / social-engineering defense",
         module="app.osint_defense", entry_point="OsintDefenseScanner",
-        input_kind="artifact file or directory (defensive only), "
+        input_kind="artifact file or directory (defensive only; "
+                   "sitemap/robots/corpus files feed offline "
+                   "seed-corpus discovery + snapshot differential), "
                    "or live domain/CT target (authorized, dry-run default)",
         cli_flags=("--osint-defense", "--live-osint-target",
                    "--live-ct-endpoint"),

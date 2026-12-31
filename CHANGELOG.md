@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 12 osint_defense D4: offline seed-corpus discovery
+  (`discover_assets`: CT/zone/sitemap/robots/crawl corpus -> classified
+  asset graph with dependency edges, discovered lookalikes,
+  mail-capable lookalikes, sensitive subdomains, takeover-prone
+  CNAMEs, brand-on-foreign-host, corpus exfil/cleartext signals),
+  generated permutation watchlist (`generate_lookalike_watchlist`,
+  monitoring/intersection only -- nothing resolved or registered),
+  snapshot differential proof (`analyze_osint_differential`: new
+  lookalikes/subdomains/CNAMEs/dependencies, lookalike became
+  mail-capable, DMARC/SPF/DKIM/MTA-STS regressions; identical
+  snapshots silent), and detector gaps (script-URL credential form
+  action, formless password-input exfil script, credential-page
+  meta-refresh bounce, MTA-STS MX mismatch, malformed CAA).
+  Catalog 1573 -> 1598 (+25 osint checks, lane 63 -> 88); specialist
+  GT 1000 -> 1033 planted (osint 71 -> 104, traps 6 -> 10, clean
+  controls +2), 0 clean/trap FP.  Lane depth: osint_defense D2.5 ->
+  D4 (own discovery + own intel + GT >= 100; discovery is
+  corpus-seeded offline, not internet-wide), first D4 lane.
+
 - Wave 9 counterfactual auto-discovery (`app/counterfactual_auto.py`):
   bare `--counterfactual` no longer needs a hand-written universe spec.
   Operations/auth/owned-object resources are modelled from the

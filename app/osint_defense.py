@@ -553,6 +553,8 @@ class _PageParser(HTMLParser):
         self.forms: List[Dict[str, Any]] = []
         self.assets: List[str] = []
         self.scripts: List[str] = []
+        self.all_inputs: List[Dict[str, Any]] = []
+        self.refresh_urls: List[str] = []
         self._form: Optional[Dict[str, Any]] = None
         self._in_script = False
 
@@ -563,11 +565,15 @@ class _PageParser(HTMLParser):
                           "method": (a.get("method") or "get").lower(),
                           "inputs": []}
             self.forms.append(self._form)
-        elif tag == "input" and self._form is not None:
-            self._form["inputs"].append({
+        elif tag == "input":
+            entry = {
                 "type": (a.get("type") or "text").lower(),
                 "name": a.get("name", ""),
-                "autocomplete": a.get("autocomplete", "")})
+                "autocomplete": a.get("autocomplete", ""),
+                "in_form": self._form is not None}
+            self.all_inputs.append(entry)
+            if self._form is not None:
+                self._form["inputs"].append(entry)
         elif tag in ("img", "link", "script", "iframe"):
             src = a.get("src") or a.get("href") or ""
             if src:
@@ -576,6 +582,10 @@ class _PageParser(HTMLParser):
                 self._in_script = True
         elif tag == "meta" and a.get("http-equiv", "").lower() == "refresh":
             self.assets.append(a.get("content", ""))
+            refresh = re.search(r"url\s*=\s*['\"]?([^'\";\s]+)",
+                                a.get("content", ""), re.I)
+            if refresh:
+                self.refresh_urls.append(refresh.group(1))
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "form":
@@ -666,6 +676,15 @@ def analyze_page_html(html: str, *, name: str = "",
                 "this is your identity provider.",
                 evidence=f"action-host={action_host}",
                 action_host=action_host)
+        if re.match(r"(?i)\s*(javascript|data|vbscript)\s*:", action):
+            add(Severity.HIGH, "credential-form-javascript-action",
+                f"Credential form action is a script URL ({label})",
+                "A password/sensitive form whose action is a "
+                "javascript:/data: URL hands credentials to inline "
+                "script instead of a verifiable endpoint -- a harvest "
+                "construction, never a legitimate login post.",
+                evidence=f"action-scheme="
+                         f"{action.strip().split(':', 1)[0].lower()}:")
         if form["method"] == "get" and has_password:
             add(Severity.MEDIUM, "credential-form-get",
                 f"Password form uses GET ({label})",
@@ -682,11 +701,13 @@ def analyze_page_html(html: str, *, name: str = "",
                               'sensitive').lower()) for i in sensitive})),
                 sensitive_field_count=len(sensitive))
 
+    has_password_input = any(i["type"] == "password"
+                             for i in parser.all_inputs)
     # exfil endpoints anywhere in markup/scripts (token never reproduced)
     for url in _URL_RE.findall(text)[:200]:
         low = url.lower()
         hit = next((h for h in _EXFIL_HOSTS if h in low), "")
-        if hit and password_forms and not any(
+        if hit and (password_forms or has_password_input) and not any(
                 f.metadata.get("kind") == "credential-exfil-endpoint"
                 for f in findings):
             host = _host_of(url)
@@ -754,6 +775,56 @@ def analyze_page_html(html: str, *, name: str = "",
                 "obfuscated script; review what it does before trusting "
                 "the page.",
                 evidence="obfuscation=True")
+
+    # password input with no form: script-driven harvest shape.  A
+    # same-origin SPA login fetch is legitimate, so this requires the
+    # script send to target an external/exfil host.
+    orphan_password = any(i["type"] == "password" and not i["in_form"]
+                          for i in parser.all_inputs)
+    if orphan_password and script_text:
+        sends = bool(re.search(
+            r"fetch\s*\(|XMLHttpRequest|sendBeacon|\$\.ajax|axios\.",
+            script_text))
+        script_urls = _URL_RE.findall(script_text)[:50]
+        external_urls = [u for u in script_urls
+                         if _host_of(u)
+                         and not _is_owned_host(_host_of(u), owned)
+                         and _host_of(u) != page_host_n]
+        exfil_script = any(h in u.lower() for u in script_urls
+                           for h in _EXFIL_HOSTS)
+        if sends and (external_urls or exfil_script):
+            host = _host_of(external_urls[0]) if external_urls else ""
+            add(Severity.HIGH, "credential-input-exfil-script",
+                f"Password input outside a form posts via script "
+                f"({label})",
+                "Provided page collects a password outside any form "
+                "and its script sends data to an external host -- the "
+                "formless harvest shape that form-action checks miss.",
+                evidence=f"script-host={host or '(exfil service)'}",
+                action_host=host)
+
+    # meta-refresh bounce off a credential page to a foreign host
+    if has_password_input:
+        for refresh_url in parser.refresh_urls[:10]:
+            refresh_host = _host_of(refresh_url)
+            if not refresh_host or refresh_host == page_host_n or \
+                    _is_owned_host(refresh_host, owned):
+                continue
+            lookalike_refresh = any(
+                score_lookalike(own, refresh_host)["score"] >= 40
+                for own in owned)
+            add(Severity.HIGH if lookalike_refresh else Severity.MEDIUM,
+                "credential-page-meta-refresh-external",
+                f"Credential page meta-refreshes to foreign host "
+                f"({label})",
+                f"Provided credential page bounces visitors to "
+                f"{refresh_host}"
+                + (" (a lookalike of the owned domain)"
+                   if lookalike_refresh else "")
+                + " via meta refresh.",
+                evidence=f"refresh-host={refresh_host}",
+                action_host=refresh_host)
+            break
     return findings[:MAX_FINDINGS]
 
 
@@ -1266,6 +1337,41 @@ def analyze_email_auth(data: Any, *, domain: str = ""
                     f"MTA-STS max_age is short ({max_age}s) for {dom}",
                     "Short policy lifetimes weaken downgrade protection "
                     "between fetches.", dom, max_age=max_age)
+            mx_patterns = [str(p).lower().rstrip(".")
+                           for p in parsed_policy.get("mx") or []]
+            mx_hosts = [v.split()[-1].lower().rstrip(".")
+                        for v in mx_values if v.split()
+                        and v.split()[-1] != "."]
+            if mx_patterns and mx_hosts and not any(
+                    host == pattern or
+                    (pattern.startswith("*.") and
+                     host.endswith(pattern[1:]))
+                    for host in mx_hosts for pattern in mx_patterns):
+                add(Severity.MEDIUM, "mta-sts-mx-mismatch",
+                    f"MTA-STS policy MX patterns match no MX host "
+                    f"for {dom}",
+                    "Provided MTA-STS policy authorises MX patterns "
+                    "that match none of the provided MX hosts; "
+                    "enforcing senders will refuse delivery or ignore "
+                    "the policy.",
+                    dom, f"domain={dom} mx-patterns="
+                         f"{','.join(mx_patterns[:3])}")
+        # ---- CAA (only malformed records: absence is not claimed
+        # from a partial inventory)
+        for record in [r for r in recs if r["type"] == "CAA"][:20]:
+            caa_match = re.match(
+                r'^\s*(\d+)\s+(issuewild|issue|iodef)\s+(.+)$',
+                record["value"], re.I)
+            caa_value = caa_match.group(3).strip() if caa_match else ""
+            if not caa_match or not (
+                    caa_value.startswith('"') or caa_value == ";"):
+                add(Severity.LOW, "caa-malformed",
+                    f"Malformed CAA record for {dom}",
+                    "Provided CAA record does not parse as "
+                    "'flags tag \"value\"'; CAs may ignore it, losing "
+                    "issuance restriction.",
+                    dom, f"domain={dom} caa-tag="
+                         f"{caa_match.group(2).lower() if caa_match else 'unknown'}")
         if inventory and not tlsrpt_values and has_mx and not no_mail:
             add(Severity.LOW, "tls-rpt-missing",
                 f"No TLS-RPT record for {dom}",
@@ -1330,12 +1436,20 @@ def _spf_lookup_count(value: str, domain: str,
 def _parse_mta_sts_policy(policy: Any) -> Dict[str, Any]:
     if isinstance(policy, dict):
         out = {str(k).lower(): v for k, v in policy.items()}
+        if isinstance(out.get("mx"), str):
+            out["mx"] = [out["mx"]]
     else:
         out = {}
+        mx_patterns: List[str] = []
         for line in str(policy or "").splitlines():
             if ":" in line:
                 k, v = line.split(":", 1)
-                out[k.strip().lower()] = v.strip()
+                if k.strip().lower() == "mx":
+                    mx_patterns.append(v.strip().lower().rstrip("."))
+                else:
+                    out[k.strip().lower()] = v.strip()
+        if mx_patterns:
+            out["mx"] = mx_patterns
     if "max_age" in out:
         try:
             out["max_age"] = int(out["max_age"])
@@ -1592,6 +1706,741 @@ def analyze_exposure(texts: Any, *, metadata: Any = None
 
 
 # --------------------------------------------------------------------------
+# Offline discovery: seed-corpus asset discovery + permutation watchlist
+# --------------------------------------------------------------------------
+# D4 discovery for this lane is corpus-seeded and offline by design: the
+# operator supplies a seed corpus they already hold (CT-log dump, zone
+# export, sitemap/robots, crawl or log text, saved pages) and the lane
+# discovers the asset graph inside it -- owned subdomains, lookalikes
+# nobody listed as candidates, mail-capable lookalikes, takeover-prone
+# CNAMEs, third-party dependencies -- instead of only scoring a
+# candidate list it was handed.  The permutation watchlist is the
+# monitoring counterpart: generated lookalike permutations are only
+# intersected with the corpus (or reported as a watchlist); nothing is
+# resolved, registered, fetched or contacted.
+
+OSINT_INTEL_VERSION = "2026-12-31.1"
+MAX_CORPUS_TEXTS = 500
+MAX_DISCOVERED_HOSTS = 20000
+MAX_WATCHLIST = 10000
+
+# Subdomain-takeover-prone service suffixes (offline fingerprint intel):
+# a CNAME into one of these is only a risk if the target resource was
+# released, which provided data cannot prove -- hence MEDIUM/POSSIBLE.
+_TAKEOVER_SUFFIXES = (
+    "github.io", "gitlab.io", "bitbucket.io", "herokuapp.com",
+    "herokudns.com", "s3.amazonaws.com", "s3-website", "azurewebsites.net",
+    "cloudapp.net", "cloudapp.azure.com", "trafficmanager.net",
+    "ghost.io", "surge.sh", "netlify.app", "vercel.app", "firebaseapp.com",
+    "web.app", "readthedocs.io", "gitbook.io", "zendesk.com",
+    "freshdesk.com", "helpscoutdocs.com", "uservoice.com",
+    "statuspage.io", "tumblr.com", "wordpress.com", "pantheonsite.io",
+    "acquia-sites.com", "fastly.net", "shopify.com", "myshopify.com",
+    "unbouncepages.com", "cargocollective.com", "smugmug.com",
+    "strikingly.com", "tilda.ws", "webflow.io", "framer.website",
+    "bubbleapps.io", "softr.app", "glide.page",
+)
+_SENSITIVE_LABELS = frozenset((
+    "admin", "staging", "stage", "dev", "development", "internal",
+    "intranet", "jenkins", "gitlab", "vpn", "vault", "grafana",
+    "kibana", "debug", "preprod", "uat", "phpmyadmin", "db", "corp",
+    "backup", "backups", "test", "testing", "qa", "sandbox", "beta",
+    "old", "legacy", "private", "secure-admin", "console", "panel",
+    "cpanel", "webmin", "prometheus", "elastic", "solr", "redis",
+    "mongo", "mysql", "postgres", "jira", "confluence", "bitbucket",
+    "ci", "build", "deploy", "ops", "monitor", "status-internal",
+))
+_WATCHLIST_TLDS = ("com", "net", "org", "io", "co", "info", "online",
+                   "site", "app", "login", "support", "secure", "example",
+                   "invalid")
+_WATCHLIST_KEYWORDS = ("login", "secure", "verify", "account", "support",
+                       "auth", "sso", "portal", "mail", "update")
+_HOMOGLYPH_SUBS = {"o": "0", "l": "1", "i": "1", "e": "3", "s": "5",
+                   "a": "@", "m": "rn", "w": "vv", "d": "cl"}
+
+
+def generate_lookalike_watchlist(owned_domains: Sequence[str], *,
+                                 limit: int = 2000
+                                 ) -> List[Dict[str, str]]:
+    """Defensive permutation watchlist for owned domains (offline).
+
+    dnstwist-class techniques -- omission, transposition, doubling,
+    keyboard-adjacent substitution, hyphen/keyword combosquat, TLD swap,
+    homoglyph substitution, TLD-in-label -- generated locally for
+    monitoring/intersection with a supplied corpus.  Nothing here is
+    resolved or registered.  Deterministic and bounded.
+    """
+    limit = max(0, min(int(limit or 0), MAX_WATCHLIST))
+    out: List[Dict[str, str]] = []
+    seen: set = set()
+    owned_norm = [normalize_domain(d) for d in
+                  _str_list(list(owned_domains or []), MAX_OWNED)]
+    owned_norm = [d for d in owned_norm if d]
+
+    def emit(domain: str, owned: str, technique: str) -> bool:
+        domain = normalize_domain(domain)
+        if not domain or domain in seen or len(out) >= limit:
+            return len(out) < limit
+        if any(domain == o or domain.endswith("." + o)
+               for o in owned_norm):
+            return True
+        seen.add(domain)
+        out.append({"domain": domain, "owned": owned,
+                    "technique": technique})
+        return len(out) < limit
+
+    for owned in owned_norm:
+        brand, tld, _ = _registrable(decode_punycode(owned))
+        if not brand or not tld:
+            continue
+        suffix = "." + tld
+        # omission / transposition / doubling
+        for i in range(len(brand)):
+            if not emit(brand[:i] + brand[i + 1:] + suffix,
+                        owned, "omission"):
+                return out
+        for i in range(len(brand) - 1):
+            swapped = brand[:i] + brand[i + 1] + brand[i] + brand[i + 2:]
+            if not emit(swapped + suffix, owned, "transposition"):
+                return out
+        for i in range(len(brand)):
+            if not emit(brand[:i + 1] + brand[i] + brand[i + 1:] + suffix,
+                        owned, "doubling"):
+                return out
+        # keyboard-adjacent substitution
+        for i, ch in enumerate(brand):
+            for row in _KEYBOARD_ROWS:
+                if ch not in row:
+                    continue
+                idx = row.index(ch)
+                for neighbour in (idx - 1, idx + 1):
+                    if 0 <= neighbour < len(row):
+                        variant = brand[:i] + row[neighbour] + brand[i + 1:]
+                        if not emit(variant + suffix, owned,
+                                    "keyboard-adjacent"):
+                            return out
+        # hyphen / keyword combosquat
+        for keyword in _WATCHLIST_KEYWORDS:
+            for variant in (f"{brand}-{keyword}", f"{keyword}-{brand}",
+                            f"{brand}{keyword}", f"{keyword}{brand}"):
+                if not emit(variant + suffix, owned, "hyphen-keyword"):
+                    return out
+        # TLD swap + TLD-in-label
+        for other_tld in _WATCHLIST_TLDS:
+            if other_tld != tld:
+                if not emit(f"{brand}.{other_tld}", owned, "tld-swap"):
+                    return out
+        if not emit(f"{brand}{tld}.com", owned, "tld-in-label"):
+            return out
+        if not emit(f"{brand}-{tld}.com", owned, "tld-in-label"):
+            return out
+        # homoglyph substitution (ASCII skeleton variants)
+        for i, ch in enumerate(brand):
+            sub = _HOMOGLYPH_SUBS.get(ch)
+            if sub:
+                if not emit(brand[:i] + sub + brand[i + 1:] + suffix,
+                            owned, "homoglyph"):
+                    return out
+    return out
+
+
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![\w.-])(\*\.)?((?:xn--[a-z0-9-]{2,59}|[a-z0-9](?:[a-z0-9-]{0,61}"
+    r"[a-z0-9])?)(?:\.(?:xn--[a-z0-9-]{2,59}|[a-z0-9](?:[a-z0-9-]{0,61}"
+    r"[a-z0-9])?))*\.(?:com|net|org|io|co|info|biz|me|app|dev|site|"
+    r"online|cloud|security|support|login|example|invalid|local|corp|"
+    r"internal|lan|home|private|uk|de|fr|nl|au|ca|in|jp|br|xyz|top|"
+    r"click|link|live|tech|ai|gg|tv|cc|us|eu|asia|pro|name|mobi))\b",
+    re.I)
+
+
+def _corpus_parts(corpus: Any, _depth: int = 0) -> Dict[str, Any]:
+    """Normalise a seed corpus into texts/pages/dns/ct/listing parts."""
+    parts: Dict[str, Any] = {"texts": [], "pages": [], "dns": [],
+                             "ct_entries": [], "listing": []}
+    if _depth > 4 or corpus is None:
+        return parts
+    if isinstance(corpus, str):
+        parts["texts"].append(corpus)
+        return parts
+    if isinstance(corpus, (list, tuple)):
+        for item in list(corpus)[:MAX_CORPUS_TEXTS]:
+            sub = _corpus_parts(item, _depth + 1)
+            for key in parts:
+                parts[key].extend(sub[key])
+        return parts
+    if not isinstance(corpus, dict):
+        return parts
+    for key in ("corpus", "seed_corpus", "discovery_corpus",
+                "baseline_corpus"):
+        if corpus.get(key) is not None:
+            sub = _corpus_parts(corpus[key], _depth + 1)
+            for part_key in parts:
+                parts[part_key].extend(sub[part_key])
+    for key in ("texts", "documents", "docs", "text", "sitemap",
+                "robots", "robots_txt"):
+        value = corpus.get(key)
+        if isinstance(value, str):
+            parts["texts"].append(value)
+        elif isinstance(value, (list, tuple)):
+            parts["texts"].extend(str(v) for v in list(value)[:200])
+    pages = corpus.get("pages") or corpus.get("html_pages") or []
+    if corpus.get("html"):
+        pages = list(pages) + [corpus["html"]]
+    for page in list(pages)[:MAX_PAGES]:
+        if isinstance(page, dict):
+            parts["pages"].append(str(page.get("html") or
+                                      page.get("content") or
+                                      page.get("body") or ""))
+            host = normalize_domain(page.get("host") or
+                                    page.get("url") or "")
+            if host:
+                parts["texts"].append(host)
+        else:
+            parts["pages"].append(str(page or ""))
+    for key in ("dns", "dns_records", "records"):
+        if corpus.get(key) is not None:
+            parts["dns"].append(corpus[key])
+    for key in ("ct_entries", "ct", "certificates", "cert_transparency"):
+        value = corpus.get(key)
+        if isinstance(value, list):
+            parts["ct_entries"].extend(
+                e for e in value[:5000] if isinstance(e, dict))
+        elif isinstance(value, dict):
+            parts["ct_entries"].append(value)
+    for key in ("files", "file_listing", "listing", "web_root",
+                "artifacts"):
+        if corpus.get(key):
+            parts["listing"].extend(_listing_paths(corpus[key]))
+    return parts
+
+
+def _hosts_in_text(text: str) -> List[str]:
+    hosts: List[str] = []
+    seen: set = set()
+    for match in _BARE_DOMAIN_RE.finditer(text or ""):
+        host = normalize_domain(match.group(2))
+        if host and host not in seen:
+            seen.add(host)
+            hosts.append(host)
+        if len(hosts) >= MAX_DISCOVERED_HOSTS:
+            break
+    return hosts
+
+
+def discover_assets(corpus: Any, *,
+                    owned_domains: Sequence[str] = (),
+                    supplied_candidates: Sequence[str] = ()
+                    ) -> Tuple[List[Finding], Dict[str, Any]]:
+    """Discover the exposed-asset graph inside a supplied seed corpus.
+
+    Offline and bounded: hosts are extracted from corpus text/pages/CT
+    entries/DNS records, classified against the owned domains and the
+    generated permutation watchlist, and dependency edges (CNAME/MX/SPF
+    include/DMARC rua/BIMI logo/form+asset hosts) are recorded.  A
+    lookalike found here was *discovered*, not handed in as a candidate.
+    """
+    parts = _corpus_parts(corpus)
+    owned = [normalize_domain(d) for d in
+             _str_list(list(owned_domains or []), MAX_OWNED)]
+    owned = [d for d in owned if d]
+    supplied = {normalize_domain(c) for c in
+                _str_list(list(supplied_candidates or []), MAX_CANDIDATES)}
+    watchlist = generate_lookalike_watchlist(owned, limit=MAX_WATCHLIST)
+    watch_by_domain = {w["domain"]: w for w in watchlist}
+
+    hosts: Dict[str, set] = defaultdict(set)   # host -> sources
+    dependencies: List[Dict[str, str]] = []
+    dep_seen: set = set()
+
+    def note(host: str, source: str) -> str:
+        host = normalize_domain(host)
+        if host and len(hosts) < MAX_DISCOVERED_HOSTS:
+            hosts[host].add(source)
+        return host
+
+    def edge(src: str, dst: str, kind: str) -> None:
+        src, dst = normalize_domain(src), normalize_domain(dst)
+        if not src or not dst or (src, dst, kind) in dep_seen:
+            return
+        dep_seen.add((src, dst, kind))
+        if len(dependencies) < 5000:
+            dependencies.append({"from": src, "to": dst, "kind": kind})
+        note(dst, kind)
+
+    texts = (parts["texts"] + parts["pages"])[:MAX_CORPUS_TEXTS]
+    joined = "\n".join(str(t)[:MAX_TEXT_CHARS] for t in texts)
+    joined = joined[:MAX_TEXT_CHARS]
+    for host in _hosts_in_text(joined):
+        note(host, "corpus-text")
+    for local, dom in _EMAIL_RE.findall(joined):
+        note(dom, "email")
+
+    wildcard_sans: set = set()
+    for entry in parts["ct_entries"]:
+        raw_vals = [str(entry.get("common_name") or "")]
+        name_value = entry.get("name_value")
+        if isinstance(name_value, list):
+            raw_vals.extend(str(x) for x in name_value)
+        elif name_value:
+            raw_vals.extend(str(name_value).splitlines())
+        for raw in raw_vals:
+            clean = raw.strip().lower().rstrip(".")
+            if clean.startswith("*."):
+                wildcard_sans.add(clean)
+                note(clean[2:], "ct-wildcard")
+            elif clean:
+                note(clean, "ct")
+
+    # DNS records inside the corpus: names, targets, mail capability.
+    dns_records: List[Dict[str, str]] = []
+    dns_complete = False
+    for dns_data in parts["dns"]:
+        records, extras = _parse_records(dns_data)
+        dns_records.extend(records[:MAX_RECORDS])
+        dns_complete = dns_complete or bool(
+            extras.get("inventory_complete") or extras.get("complete"))
+    record_names = {r["name"] for r in dns_records}
+    address_names = {r["name"] for r in dns_records
+                     if r["type"] in ("A", "AAAA", "CNAME")}
+    mail_capable: set = set()
+    cnames: List[Tuple[str, str]] = []
+    mx_targets: List[Tuple[str, str]] = []
+    wildcard_records: List[str] = []
+    for record in dns_records:
+        name, rtype, value = record["name"], record["type"], record["value"]
+        if name.startswith("*."):
+            wildcard_records.append(name)
+            note(name[2:], "dns-wildcard")
+        elif name:
+            note(name, "dns")
+        if rtype == "CNAME":
+            target = note(value, "cname")
+            cnames.append((name, target))
+            edge(name, target, "cname")
+        elif rtype == "MX":
+            target = value.split()[-1] if value.split() else ""
+            if target and target != ".":
+                target = note(target, "mx")
+                mx_targets.append((name, target))
+                edge(name, target, "mx")
+                mail_capable.add(name)
+        elif rtype == "NS":
+            edge(name, value, "ns")
+        elif rtype == "TXT":
+            low = value.lower()
+            if low.startswith("v=spf1"):
+                mail_capable.add(name)
+                for _q, mech, arg in _spf_tokens(value):
+                    if mech in ("include", "redirect") and arg:
+                        edge(name, arg, "spf-" + mech)
+            elif low.startswith("v=dmarc1"):
+                mail_capable.add(name.replace("_dmarc.", "", 1)
+                                 if name.startswith("_dmarc.") else name)
+                for mailto in re.findall(r"mailto:([^,;!\s]+)", value, re.I):
+                    edge(name, mailto.split("@")[-1], "dmarc-rua")
+            elif low.startswith("v=bimi1"):
+                logo = _tags(value).get("l", "")
+                if logo:
+                    edge(name, _host_of(logo), "bimi-logo")
+            elif "._domainkey." in name:
+                mail_capable.add(name.split("._domainkey.", 1)[1])
+
+    # classification
+    owned_subdomains: List[str] = []
+    sensitive_subdomains: List[str] = []
+    lookalikes: List[Dict[str, Any]] = []
+    third_party: List[str] = []
+    internal: List[str] = []
+    for host in sorted(hosts):
+        if any(host == o for o in owned):
+            continue
+        if _is_owned_host(host, owned):
+            owned_subdomains.append(host)
+            labels = set()
+            for own in owned:
+                if host.endswith("." + own):
+                    labels.update(p for p in re.split(
+                        r"[.-]", host[:-(len(own) + 1)]) if p)
+            if labels & _SENSITIVE_LABELS:
+                sensitive_subdomains.append(host)
+            continue
+        if host.rsplit(".", 1)[-1] in ("local", "corp", "internal",
+                                       "intranet", "lan", "home",
+                                       "private"):
+            internal.append(host)
+            continue
+        best: Optional[Dict[str, Any]] = None
+        for own in owned:
+            hit = score_lookalike(own, host)
+            if best is None or hit["score"] > best["score"]:
+                best = hit
+        if best and best["score"] >= 40:
+            best = dict(best)
+            watch = watch_by_domain.get(host)
+            best["watchlist_technique"] = \
+                watch["technique"] if watch else ""
+            best["sources"] = sorted(hosts[host])
+            lookalikes.append(best)
+        else:
+            third_party.append(host)
+    # One lookalike asset per registrable domain: mx.corp-login.example
+    # is the same impersonation asset as corp-login.example, not a
+    # second discovery.  Keep the highest score, shortest host on ties.
+    by_registrable: Dict[str, Dict[str, Any]] = {}
+    for hit in lookalikes:
+        sld, tld, _labels = _registrable(
+            decode_punycode(hit["candidate"]))
+        key = f"{sld}.{tld}" if tld else hit["candidate"]
+        current = by_registrable.get(key)
+        if current is None or (hit["score"], -len(hit["candidate"])) > \
+                (current["score"], -len(current["candidate"])):
+            by_registrable[key] = hit
+    lookalikes = sorted(by_registrable.values(),
+                        key=lambda h: (-h["score"], h["candidate"]))
+    lookalike_hosts = {hit["candidate"] for hit in lookalikes}
+    mail_capable_lookalikes = sorted(
+        h for h in lookalike_hosts
+        if h in mail_capable or any(
+            m == h or m.endswith("." + h) for m in mail_capable))
+    takeover_cnames = [(name, target) for name, target in cnames
+                       if _is_owned_host(name, owned) and any(
+                           target == s or target.endswith("." + s)
+                           or s in target for s in _TAKEOVER_SUFFIXES)]
+
+    findings: List[Finding] = []
+
+    def add(sev, kind, title, desc, evidence="", **meta):
+        findings.append(_finding(
+            sev, kind, title, desc, evidence=evidence,
+            confidence="LIKELY" if sev in (Severity.HIGH,
+                                           Severity.CRITICAL)
+            else "POSSIBLE",
+            remediation=_REMEDIATION["domain"], **meta))
+
+    supplied_registrable = set()
+    for cand in supplied:
+        sld, tld, _labels = _registrable(decode_punycode(cand))
+        supplied_registrable.add(f"{sld}.{tld}" if tld else cand)
+    for hit in lookalikes[:MAX_FINDINGS]:
+        sld, tld, _labels = _registrable(
+            decode_punycode(hit["candidate"]))
+        if hit["candidate"] in supplied or \
+                (f"{sld}.{tld}" if tld else hit["candidate"]) in \
+                supplied_registrable:
+            continue
+        sev = (Severity.HIGH if hit["score"] >= 80 else
+               Severity.MEDIUM if hit["score"] >= 60 else Severity.LOW)
+        add(sev, "discovered-lookalike-domain",
+            f"Lookalike domain discovered in seed corpus: "
+            f"{hit['candidate']} (score {hit['score']})",
+            f"Corpus discovery found {hit['candidate']} resembling owned "
+            f"domain {hit['owned']}: {'; '.join(hit['reasons'])}"
+            + (f"; matches generated watchlist permutation "
+               f"({hit['watchlist_technique']})"
+               if hit["watchlist_technique"] else "")
+            + ". It was not supplied as a candidate; registration/"
+              "resolution were not checked (offline).",
+            evidence=f"candidate={hit['candidate']} owned={hit['owned']} "
+                     f"sources={','.join(hit['sources'])}",
+            candidate=hit["candidate"], owned=hit["owned"],
+            score=hit["score"], reasons=hit["reasons"],
+            watchlist_technique=hit["watchlist_technique"])
+    for host in mail_capable_lookalikes:
+        add(Severity.HIGH, "discovered-lookalike-mail-capable",
+            f"Discovered lookalike is mail-capable: {host}",
+            "Corpus DNS records give this lookalike MX/SPF/DMARC/DKIM "
+            "presence, so it can send (and plausibly receive) mail "
+            "impersonating the owned domain.",
+            evidence=f"candidate={host}", candidate=host)
+    for host in sensitive_subdomains[:200]:
+        add(Severity.LOW, "discovered-sensitive-subdomain",
+            f"Sensitive subdomain discovered in seed corpus: {host}",
+            "Corpus discovery reveals internal/sensitive naming under "
+            "the owned domain; assume attackers enumerate it too.",
+            evidence=f"subdomain={host}", subdomain=host)
+    for name in sorted(wildcard_sans):
+        if _is_owned_host(name[2:], owned):
+            add(Severity.LOW, "discovered-wildcard-san",
+                f"Wildcard certificate name in corpus: {name}",
+                "A wildcard SAN in the supplied CT/corpus data broadens "
+                "blast radius if a private key is compromised.",
+                evidence=f"san={name}", san=name)
+    for name, target in takeover_cnames:
+        add(Severity.MEDIUM, "discovered-takeover-prone-cname",
+            f"Owned name CNAMEs to takeover-prone service: {name}",
+            f"{name} points at {target}, a service where released "
+            "resources can be re-claimed by third parties. Provided "
+            "data cannot prove the target is dangling; verify the "
+            "resource is still claimed by you.",
+            evidence=f"name={name} cname={target}", name=name,
+            cname=target)
+    if dns_complete:
+        for name, target in cnames:
+            if _is_owned_host(target, owned) and \
+                    target not in address_names:
+                add(Severity.MEDIUM, "dns-dangling-cname",
+                    f"Dangling CNAME in provided inventory: {name}",
+                    f"{name} CNAMEs to {target}, which has no A/AAAA/"
+                    "CNAME record in the complete provided inventory.",
+                    evidence=f"name={name} cname={target}", name=name,
+                    cname=target)
+    for name in sorted(set(wildcard_records)):
+        if _is_owned_host(name[2:], owned):
+            add(Severity.LOW, "dns-wildcard-record",
+                f"Wildcard DNS record in provided inventory: {name}",
+                "A wildcard record answers for every subdomain, "
+                "masking dangling names and easing impersonation "
+                "subdomains.",
+                evidence=f"name={name}", name=name)
+    cname_names = {name for name, _ in cnames}
+    for name, target in mx_targets:
+        if target in cname_names:
+            add(Severity.MEDIUM, "mx-points-to-cname",
+                f"MX target is a CNAME: {name} -> {target}",
+                "MX records must point at address records, not CNAMEs "
+                "(RFC 2181); delivery and alignment checks break "
+                "unpredictably.",
+                evidence=f"name={name} mx={target}", name=name, mx=target)
+
+    # URL-level corpus signals: brand on foreign host, cleartext, exfil.
+    brands = [_registrable(decode_punycode(o))[0] for o in owned]
+    brands = [b for b in brands if len(b) >= 3]
+    seen_url_kinds: set = set()
+    for url in _URL_RE.findall(joined)[:2000]:
+        host = _host_of(url)
+        if not host:
+            continue
+        low_url = url.lower()
+        path = urllib.parse.urlsplit(url).path.lower()
+        if url.lower().startswith("http://") and (
+                _is_owned_host(host, owned) or host in lookalike_hosts) \
+                and ("cleartext", host) not in seen_url_kinds:
+            seen_url_kinds.add(("cleartext", host))
+            add(Severity.LOW, "discovered-cleartext-brand-url",
+                f"Cleartext brand URL in seed corpus: {host}",
+                "Corpus references the owned/lookalike brand over "
+                "plain HTTP, where credentials and content can be "
+                "intercepted or rewritten.",
+                evidence=f"host={host}", host=host)
+        if brands and not _is_owned_host(host, owned) and \
+                host not in lookalike_hosts:
+            segments = [s for s in re.split(r"[^a-z0-9]+", path) if s]
+            if any(b in segments for b in brands) and any(
+                    k in path for k in ("login", "verify", "secure",
+                                        "signin", "account", "password")) \
+                    and ("brand-foreign", host) not in seen_url_kinds:
+                seen_url_kinds.add(("brand-foreign", host))
+                add(Severity.MEDIUM, "discovered-brand-on-foreign-host",
+                    f"Brand credential path on foreign host: {host}",
+                    "Corpus URL puts the owned brand label plus a "
+                    "credential keyword in the path of a host that is "
+                    "neither owned nor a scored lookalike -- a common "
+                    "impersonation construction.",
+                    evidence=f"host={host}", host=host)
+        exfil = next((h for h in _EXFIL_HOSTS if h in low_url), "")
+        if exfil and ("exfil", exfil) not in seen_url_kinds:
+            seen_url_kinds.add(("exfil", exfil))
+            add(Severity.MEDIUM, "discovered-exfil-endpoint-in-corpus",
+                f"Exfil endpoint referenced in seed corpus "
+                f"({exfil.split('/')[0]})",
+                "Corpus references a known message/webhook exfil "
+                "service; any embedded token is redacted. Confirm a "
+                "legitimate integration owns this reference.",
+                evidence=f"service={exfil.split('/')[0]} host={host}",
+                host=host, service=exfil.split("/")[0])
+
+    inventory: Dict[str, Any] = {
+        "intel_version": OSINT_INTEL_VERSION,
+        "hosts": sorted(hosts)[:MAX_DISCOVERED_HOSTS],
+        "owned_subdomains": owned_subdomains,
+        "sensitive_subdomains": sensitive_subdomains,
+        "lookalikes": [hit["candidate"] for hit in lookalikes],
+        "lookalike_detail": lookalikes[:200],
+        "mail_capable_lookalikes": mail_capable_lookalikes,
+        "third_party": third_party,
+        "internal": internal,
+        "takeover_cnames": [{"name": n, "cname": t}
+                            for n, t in takeover_cnames],
+        "dependencies": dependencies,
+        "watchlist_size": len(watchlist),
+        "watchlist_hits": sorted(h for h in lookalike_hosts
+                                 if h in watch_by_domain),
+        "wildcard_sans": sorted(wildcard_sans),
+        "sources": {
+            "texts": len(parts["texts"]), "pages": len(parts["pages"]),
+            "ct_entries": len(parts["ct_entries"]),
+            "dns_records": len(dns_records),
+            "listing_entries": len(parts["listing"]),
+        },
+    }
+    return findings[:MAX_FINDINGS], inventory
+
+
+def _auth_snapshot(corpus: Any) -> Dict[str, Dict[str, Any]]:
+    """Per-domain mail-auth posture of one snapshot (for differential)."""
+    parts = _corpus_parts(corpus)
+    snapshot: Dict[str, Dict[str, Any]] = {}
+    for dns_data in parts["dns"]:
+        _findings, posture = analyze_email_auth(dns_data)
+        records, extras = _parse_records(dns_data)
+        terminators: Dict[str, str] = {}
+        for record in records:
+            if record["type"] == "TXT" and \
+                    record["value"].lower().startswith("v=spf1"):
+                all_tok = [q for q, m, _a in _spf_tokens(record["value"])
+                           if m == "all"]
+                terminators[record["name"]] = all_tok[0] if all_tok else ""
+        for dom, posture_entry in posture.items():
+            entry = dict(posture_entry)
+            entry["spf_terminator"] = terminators.get(dom, "")
+            policy = extras.get("mta_sts_policy")
+            if policy:
+                entry["mta_sts_mode"] = _parse_mta_sts_policy(
+                    policy).get("mode", "")
+            snapshot[dom] = entry
+    return snapshot
+
+
+def analyze_osint_differential(baseline: Any, current: Any, *,
+                               owned_domains: Sequence[str] = ()
+                               ) -> Tuple[List[Finding], Dict[str, Any]]:
+    """Differential proof over two seed-corpus snapshots (offline).
+
+    Discovers both snapshots and reports only what changed: new
+    lookalikes/sensitive subdomains/takeover CNAMEs/third-party
+    dependencies, a lookalike becoming mail-capable, and mail-auth
+    regressions (DMARC/SPF weakening, DKIM selector removal, MTA-STS
+    enforcement loss).  Identical snapshots produce no findings --
+    the negative control that makes a diff finding evidence, not noise.
+    """
+    _base_findings, base_inv = discover_assets(
+        baseline, owned_domains=owned_domains)
+    _cur_findings, cur_inv = discover_assets(
+        current, owned_domains=owned_domains)
+    findings: List[Finding] = []
+
+    def add(sev, kind, title, desc, evidence="", **meta):
+        findings.append(_finding(
+            sev, kind, title, desc, evidence=evidence,
+            confidence="LIKELY" if sev in (Severity.HIGH,
+                                           Severity.CRITICAL)
+            else "POSSIBLE",
+            remediation=_REMEDIATION["domain"], **meta))
+
+    new_lookalikes = sorted(set(cur_inv["lookalikes"]) -
+                            set(base_inv["lookalikes"]))
+    for host in new_lookalikes:
+        add(Severity.HIGH, "diff-new-lookalike-domain",
+            f"New lookalike domain since baseline: {host}",
+            "Present in the current corpus snapshot, absent from the "
+            "baseline; differential evidence of a newly appearing "
+            "impersonation asset.",
+            evidence=f"candidate={host}", candidate=host)
+    for host in sorted(set(cur_inv["sensitive_subdomains"]) -
+                       set(base_inv["sensitive_subdomains"])):
+        add(Severity.MEDIUM, "diff-new-sensitive-subdomain",
+            f"New sensitive subdomain since baseline: {host}",
+            "Sensitive owned naming appeared between snapshots; "
+            "confirm it is authorised and hardened.",
+            evidence=f"subdomain={host}", subdomain=host)
+    base_takeover = {t["name"] for t in base_inv["takeover_cnames"]}
+    for entry in cur_inv["takeover_cnames"]:
+        if entry["name"] not in base_takeover:
+            add(Severity.MEDIUM, "diff-new-takeover-prone-cname",
+                f"New takeover-prone CNAME since baseline: "
+                f"{entry['name']}",
+                f"{entry['name']} now CNAMEs to {entry['cname']}, a "
+                "re-claimable service suffix; verify the resource is "
+                "claimed and monitored.",
+                evidence=f"name={entry['name']} cname={entry['cname']}",
+                name=entry["name"], cname=entry["cname"])
+    for host in sorted(set(cur_inv["third_party"]) -
+                       set(base_inv["third_party"]))[:200]:
+        add(Severity.LOW, "diff-new-third-party-dependency",
+            f"New third-party dependency since baseline: {host}",
+            "A new external host appeared in the corpus; confirm the "
+            "dependency is intended and assessed.",
+            evidence=f"host={host}", host=host)
+    for host in sorted(set(cur_inv["mail_capable_lookalikes"]) -
+                       set(base_inv["mail_capable_lookalikes"])):
+        if host in base_inv["lookalikes"]:
+            add(Severity.HIGH, "diff-lookalike-became-mail-capable",
+                f"Known lookalike became mail-capable: {host}",
+                "The lookalike existed in the baseline without mail "
+                "records and now publishes MX/SPF/DMARC/DKIM -- the "
+                "step that turns a parked name into a spoofing "
+                "platform.",
+                evidence=f"candidate={host}", candidate=host)
+
+    base_auth = _auth_snapshot(baseline)
+    cur_auth = _auth_snapshot(current)
+    dmarc_strength = {"": -1, "none": 0, "quarantine": 1, "reject": 2}
+    spf_strength = {"+": 0, "": 0, "?": 1, "~": 2, "-": 3}
+    for dom in sorted(set(base_auth) & set(cur_auth)):
+        before, after = base_auth[dom], cur_auth[dom]
+        if dmarc_strength.get(after.get("dmarc_policy", ""), -1) < \
+                dmarc_strength.get(before.get("dmarc_policy", ""), -1) or \
+                (before.get("dmarc_policy") and
+                 after.get("dmarc_policy") == before.get("dmarc_policy")
+                 and int(after.get("dmarc_pct", "100") or 100) <
+                 int(before.get("dmarc_pct", "100") or 100)):
+            add(Severity.HIGH, "diff-dmarc-regression",
+                f"DMARC enforcement regressed for {dom}",
+                f"DMARC moved from p={before.get('dmarc_policy') or 'none'}"
+                f" pct={before.get('dmarc_pct', '100')} to "
+                f"p={after.get('dmarc_policy') or 'none'} "
+                f"pct={after.get('dmarc_pct', '100')} between snapshots.",
+                evidence=f"domain={dom}", domain=dom)
+        if before.get("spf_present") and (
+                not after.get("spf_present") or
+                spf_strength.get(after.get("spf_terminator", ""), 0) <
+                spf_strength.get(before.get("spf_terminator", ""), 0)):
+            add(Severity.HIGH, "diff-spf-regression",
+                f"SPF enforcement regressed for {dom}",
+                f"SPF terminator moved from "
+                f"{before.get('spf_terminator') or '(none)'}all to "
+                f"{after.get('spf_terminator') or '(none)'}all"
+                + (" (record removed)" if not after.get("spf_present")
+                   else "") + " between snapshots.",
+                evidence=f"domain={dom}", domain=dom)
+        removed_selectors = sorted(
+            set(before.get("dkim_selectors") or []) -
+            set(after.get("dkim_selectors") or []))
+        if removed_selectors:
+            add(Severity.MEDIUM, "diff-dkim-selector-removed",
+                f"DKIM selector(s) removed for {dom}: "
+                f"{', '.join(removed_selectors)}",
+                "Selectors present in the baseline are gone from the "
+                "current snapshot; mail signed with them now fails "
+                "alignment.",
+                evidence=f"domain={dom} selectors="
+                         f"{','.join(removed_selectors)}",
+                domain=dom, selectors=removed_selectors)
+        if before.get("mta_sts_mode") == "enforce" and \
+                after.get("mta_sts_mode") != "enforce":
+            add(Severity.MEDIUM, "diff-mta-sts-regression",
+                f"MTA-STS enforcement regressed for {dom}",
+                f"MTA-STS mode moved from enforce to "
+                f"{after.get('mta_sts_mode') or '(absent)'} between "
+                "snapshots, reopening TLS downgrade.",
+                evidence=f"domain={dom}", domain=dom)
+
+    summary = {
+        "new_lookalikes": new_lookalikes,
+        "new_sensitive_subdomains": sorted(
+            set(cur_inv["sensitive_subdomains"]) -
+            set(base_inv["sensitive_subdomains"])),
+        "new_third_party": sorted(set(cur_inv["third_party"]) -
+                                  set(base_inv["third_party"])),
+        "baseline_hosts": len(base_inv["hosts"]),
+        "current_hosts": len(cur_inv["hosts"]),
+        "intel_version": OSINT_INTEL_VERSION,
+    }
+    return findings[:MAX_FINDINGS], summary
+
+
+# --------------------------------------------------------------------------
 # Orchestration
 # --------------------------------------------------------------------------
 
@@ -1601,6 +2450,7 @@ class OsintDefenseResult:
     lookalikes: List[Dict[str, Any]] = field(default_factory=list)
     email_auth: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     exposure: Dict[str, Any] = field(default_factory=dict)
+    discovery: Dict[str, Any] = field(default_factory=dict)
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
@@ -1618,6 +2468,7 @@ class OsintDefenseResult:
             "lookalikes": self.lookalikes,
             "email_auth": self.email_auth,
             "exposure": self.exposure,
+            "discovery": self.discovery,
         }
 
     def to_scan_result(self) -> ScanResult:
@@ -1631,6 +2482,7 @@ class OsintDefenseResult:
                       "lookalikes": self.lookalikes,
                       "email_auth": self.email_auth,
                       "exposure": self.exposure,
+                      "discovery": self.discovery,
                       "sources": list(self.sources),
                       "errors": list(self.errors)})
 
@@ -1648,7 +2500,10 @@ def analyze_osint_defense(data: Any, *,
     ``files``/``artifacts``/``file_listing``/``web_root`` (listing),
     ``pages`` (list of {name, host/url, html} or HTML strings) / ``html``,
     ``dns``/``dns_records``/``records``, ``texts``/``documents``/``docs``,
-    ``metadata``.  A bare string is treated as page HTML if it contains
+    ``metadata``, ``corpus``/``seed_corpus``/``ct_entries``/``sitemap``/
+    ``robots_txt`` (offline seed-corpus discovery), and
+    ``baseline_corpus``/``baseline`` (snapshot differential against the
+    corpus).  A bare string is treated as page HTML if it contains
     markup, else as a document.
     """
     findings: List[Finding] = []
@@ -1657,6 +2512,7 @@ def analyze_osint_defense(data: Any, *,
     lookalikes: List[Dict[str, Any]] = []
     email_auth: Dict[str, Dict[str, Any]] = {}
     exposure: Dict[str, Any] = {}
+    discovery: Dict[str, Any] = {}
     candidates_examined = 0
 
     if isinstance(data, str):
@@ -1731,6 +2587,41 @@ def analyze_osint_defense(data: Any, *,
             texts or [], metadata=data.get("metadata"))
         findings.extend(found)
 
+    corpus = None
+    for key in ("corpus", "seed_corpus", "discovery_corpus"):
+        if data.get(key) is not None:
+            corpus = data[key]
+            break
+    if corpus is None and any(data.get(key) is not None for key in
+                              ("ct_entries", "sitemap", "robots_txt",
+                               "robots")):
+        corpus = {key: data[key] for key in
+                  ("ct_entries", "sitemap", "robots_txt", "robots")
+                  if data.get(key) is not None}
+    if corpus is not None:
+        sources.append("corpus_discovery")
+        found, discovery = discover_assets(
+            corpus, owned_domains=owned,
+            supplied_candidates=candidates)
+        findings.extend(found)
+    baseline = None
+    for key in ("baseline_corpus", "baseline", "previous_snapshot"):
+        if data.get(key) is not None:
+            baseline = data[key]
+            break
+    if baseline is not None:
+        sources.append("snapshot_differential")
+        current_snapshot = corpus if corpus is not None else {
+            key: data[key] for key in
+            ("texts", "documents", "pages", "dns", "dns_records",
+             "records", "ct_entries", "files")
+            if data.get(key) is not None}
+        found, diff_summary = analyze_osint_differential(
+            baseline, current_snapshot, owned_domains=owned)
+        findings.extend(found)
+        discovery = dict(discovery)
+        discovery["differential"] = diff_summary
+
     # dedupe + bound + sort
     seen: set = set()
     unique: List[Finding] = []
@@ -1751,12 +2642,22 @@ def analyze_osint_defense(data: Any, *,
         "owned_domains": owned,
         "candidates_examined": candidates_examined,
         "lookalikes": len(lookalikes),
+        "discovery": {
+            "hosts": len(discovery.get("hosts") or []),
+            "lookalikes": len(discovery.get("lookalikes") or []),
+            "owned_subdomains": len(
+                discovery.get("owned_subdomains") or []),
+            "watchlist_size": discovery.get("watchlist_size", 0),
+            "watchlist_hits": len(discovery.get("watchlist_hits") or []),
+            "intel_version": discovery.get("intel_version", ""),
+        } if discovery else {},
         "email_auth_domains": sorted(email_auth),
         "sources": list(sources),
         "tier": TIER,
     }
     return OsintDefenseResult(findings=unique, lookalikes=lookalikes,
                               email_auth=email_auth, exposure=exposure,
+                              discovery=discovery,
                               summary=summary, errors=errors,
                               sources=sources)
 
@@ -1764,7 +2665,8 @@ def analyze_osint_defense(data: Any, *,
 def _merge_bundle(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
     for key in ("owned_domains", "candidate_domains", "candidates",
                 "files", "artifacts", "file_listing", "pages", "texts",
-                "documents"):
+                "documents", "corpus", "seed_corpus", "ct_entries",
+                "baseline_corpus"):
         if src.get(key):
             dst.setdefault(key, [])
             value = src[key]
@@ -1860,6 +2762,11 @@ def analyze_osint_defense_paths(paths: Sequence[str], *,
                                      "file-list")):
             bundle.setdefault("files", []).extend(
                 line.strip() for line in text.splitlines() if line.strip())
+        elif base.startswith(("sitemap", "robots")) or \
+                "corpus" in base or base in ("ct-entries.txt",):
+            # Seed-corpus files feed offline discovery, not exposure
+            # aggregation: sitemap/robots/CT dumps are asset inventory.
+            bundle.setdefault("corpus", []).append(text)
         else:
             bundle.setdefault("texts", []).append(text)
 
@@ -1915,6 +2822,7 @@ class OsintDefenseScanner:
                 "lookalikes": analysis.lookalikes,
                 "email_auth": analysis.email_auth,
                 "exposure": analysis.exposure,
+                "discovery": analysis.discovery,
                 "sources": list(analysis.sources),
                 "errors": list(analysis.errors),
             })

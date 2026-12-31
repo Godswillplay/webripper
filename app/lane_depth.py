@@ -6,9 +6,11 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  No lane is D4 today: the largest ground-truth corpus is far
-below 100 planted cases per lane and lanes analyse provided data
-rather than discovering assets themselves.
+rung.  One lane is D4 today: osint_defense (Wave 12) -- own offline
+seed-corpus discovery + permutation watchlist, own takeover/exfil
+intel, snapshot differential proof, authorized live DNS/CT checks,
+and 104 planted GT cases.  Every other lane remains below 100
+planted cases and mostly analyses provided data.
 
 ``gt_planted`` / ``gt_traps`` are a snapshot of
 ``tests/groundtruth_specialists.py``; catalog check counts are derived
@@ -74,9 +76,17 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "Wi-Fi/BLE/Zigbee/Z-Wave survey and config analysis plus "
        "pcap/pcapng correlation (deauth, evil-twin, PMF, probe "
        "leakage), passive only by design; no live capture."),
-    _d("osint_defense", "D2.5", 71, 6, ("live",),
-       "Phishing-kit/lookalike/email-auth analysis plus authorized "
-       "live DNS/CT checks; defensive only, nothing generated."),
+    _d("osint_defense", "D4", 104, 10,
+       ("live", "discovery", "differential", "intel"),
+       "Own offline seed-corpus discovery (CT/zone/sitemap/robots/"
+       "crawl corpus -> asset graph, discovered lookalikes, "
+       "mail-capable lookalikes, takeover-prone CNAMEs) with a "
+       "generated permutation watchlist and takeover/exfil intel, "
+       "snapshot differential proof (new assets + mail-auth "
+       "regressions), phishing-kit/lookalike/email-auth analysis "
+       "plus authorized live DNS/CT checks; defensive only, "
+       "nothing generated for deception, discovery is "
+       "corpus-seeded offline, not internet-wide."),
     _d("physical", "D2.5", 54, 7, ("correlation",),
        "Badge/USB/BIOS/disk-encryption plus facility systems "
        "(CCTV/NVR, alarm, visitor management, tailgating, elevator/"

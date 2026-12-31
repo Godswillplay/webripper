@@ -141,7 +141,7 @@ def test_readme_depth_table_matches_derived_rows():
             f"{row['catalog_checks']}, GT {row['gt_planted']}, "
             f"traps {row['gt_traps']}")
     # Scale definition + honesty limits are published, not just numbers.
-    for token in ("D1", "D5", "ten lanes are D4", "corpus-seeded"):
+    for token in ("D1", "D5", "twelve lanes are D4", "corpus-seeded"):
         assert token.lower() in README.lower(), token
     assert "lane_depth" in AGENT_GUIDE
 

@@ -2082,7 +2082,6 @@ CLEAN: List[CleanCase] = [
               _wave4_osint_live_clean()),
     CleanCase("privacy", "consent-flow-clean", _privacy_consent_clean()),
 ]
-
 MODULES = [c.module for c in PLANTED]
 
 # ------------------------------------------------------------------- traps
@@ -10931,6 +10930,448 @@ TRAPS.extend([
              note="fingerprint repeated inside one system and a "
                   "member external call are not shared-credential "
                   "or anonymous-call findings"),
+])
+
+
+
+
+# ------------------------------------------------------- Wave 23 D4 push
+# iot_ot was the twelfth lane to D4 (34 planted; single-artifact
+# checks already present, but no cross-device graph, snapshot
+# differential or own EOL/default-community/known-device intel).
+# This block plants the new offline corpus-discovery organ (device
+# snapshots + device-event aggregates, real base analyzer per
+# export) and the snapshot differential.  Fixture values differ
+# from the unit-test fixtures.
+# iot_ot 34 -> 104 planted (+70), traps 4 -> 11.
+
+
+def _w23_discovery(corpus, events=()):
+    from app.iot_ot import discover_iot_corpus
+    return lambda: discover_iot_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w23_diff(baseline, current):
+    from app.iot_ot import analyze_iot_differential
+    return lambda: analyze_iot_differential(baseline, current)[0]
+
+
+def _w23_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W23_FP = "fp-harbor-device-" + "7b" * 16
+
+
+def _w23_device(name, **over):
+    device = {
+        "device": name, "device_id": f"hb-{name}",
+        "device_type": "gateway", "environment": "standard",
+        "criticality": "standard", "status": "active",
+        "owner": "harbor-ot", "owner_status": "active",
+        "internet_exposed": False, "management_protocol": "https",
+        "default_credentials": False,
+        "authentication_enabled": True,
+        "update_signature_verification": True,
+        "update_protocol": "https",
+        "debug_interface_enabled": False,
+        "mqtt_allow_anonymous": False,
+        "protocol_authentication_enabled": True,
+        "safety_register_writable": False, "segmented": True,
+        "upnp_port_mapping": False, "support_status": "supported",
+        "days_since_firmware_update": 45, "weak_crypto": False,
+        "snmp_default_community": False,
+        "remote_access": "restricted",
+        "last_access_review_days_ago": 45,
+        "credential_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    device.update(over)
+    return device
+
+
+def _w23_bad_corpus():
+    devices = [
+        _w23_device("hb-wan", environment="prod",
+                    export={"ot": {"internet_exposed": True,
+                                   "segmented": True}}),
+        _w23_device("hb-clear", environment="production",
+                    admin_protocol="telnet"),
+        _w23_device("hb-default", environment="production",
+                    factory_credentials=True),
+        _w23_device("hb-noauth", environment="production",
+                    auth_disabled=True),
+        _w23_device("hb-unsigned", environment="production",
+                    allow_unsigned_update=True),
+        _w23_device("hb-updhttp", environment="production",
+                    ota_url="http://updates.harbor.example/fw.bin"),
+        _w23_device("hb-debug", environment="production",
+                    jtag_enabled=True),
+        _w23_device("hb-mqtt", environment="production",
+                    export={"mqtt_config": {"allow_anonymous": True}}),
+        _w23_device("hb-otproto", environment="production",
+                    unauthenticated_control=True),
+        _w23_device("hb-safety", criticality="high",
+                    writable_safety_registers=True),
+        _w23_device("hb-flat", environment="production",
+                    network_segmentation="flat"),
+        _w23_device("hb-upnp", environment="production",
+                    upnp_igd_enabled=True),
+        _w23_device("hb-cred-prod", environment="production",
+                    credentials=[{"fingerprint": _W23_FP}]),
+        _w23_device("hb-cred-lab", environment="lab",
+                    credential_fingerprints=[_W23_FP]),
+        _w23_device("hb-eol", criticality="critical",
+                    vendor_support_ended=True),
+        _w23_device("hb-stalefw", criticality="critical",
+                    firmware_age_days=900),
+        _w23_device("hb-weakcrypto", environment="production",
+                    tls_version="tls1.0"),
+        _w23_device("hb-snmp", environment="production",
+                    snmp_community="public"),
+        _w23_device("hb-remote", environment="production",
+                    vendor_remote_access="always-on"),
+        _w23_device("hb-ownerless", environment="production",
+                    owner=""),
+        _w23_device("hb-legacy", owner_status="departed"),
+        _w23_device("hb-retired", status="archived", enabled=True),
+        _w23_device("hb-twin-a", device_id="hb-duplicate"),
+        _w23_device("hb-twin-b", device_id="hb-duplicate"),
+        _w23_device("hb-stale", criticality="critical",
+                    last_access_review_days_ago=800),
+    ]
+    for i in range(4):
+        devices.append(_w23_device(
+            f"hb-drift-{i}", policy_group="hb-mgmt-policy",
+            management_protocol="http" if i == 0 else "https"))
+    events = [
+        {"device": "hb-ghost", "action": "program_download",
+         "status": "applied", "actor_type": "operator"},
+        {"device": "hb-clear", "action": "control_command",
+         "actor_type": "guest", "status": "executed"},
+    ]
+    return devices, events
+
+
+def _w23_variant():
+    devices = [
+        _w23_device("ew-wan", environment="production",
+                    wan_facing=True),
+        _w23_device("ew-clear", environment="production",
+                    cleartext_management=True),
+        _w23_device("ew-default", environment="production",
+                    default_password_in_use=True),
+        _w23_device("ew-cred-prod", environment="production",
+                    credential_fingerprints=[_W23_FP]),
+        _w23_device("ew-cred-dev", environment="dev",
+                    credentials=[{"fingerprint": _W23_FP}]),
+        _w23_device("ew-unsigned", environment="production",
+                    firmware_signed=False),
+        _w23_device("ew-mqtt", environment="production",
+                    mqtt_anonymous=True),
+        _w23_device("ew-flat", environment="production",
+                    flat_network=True),
+        _w23_device("ew-ownerless", environment="production",
+                    owner=""),
+        _w23_device("ew-snmp", environment="production",
+                    default_snmp_community=True),
+    ]
+    events = [{"device": "east-shadow-plc",
+               "action": "setpoint_write", "status": "completed"}]
+    return devices, events
+
+
+def _w23_by_name(devices, name):
+    return next(d for d in devices if d["device"] == name)
+
+
+def _copy_w23(value):
+    import copy as _copy
+    return _copy.deepcopy(value)
+
+
+def _w23_diff_pair():
+    baseline_devices = [
+        _w23_device("hb-wan", environment="production"),
+        _w23_device("hb-controls", environment="production"),
+        _w23_device("hb-cred-a",
+                    credential_fingerprints=["fp-hb-a-" + "55" * 8]),
+        _w23_device("hb-cred-b",
+                    credential_fingerprints=["fp-hb-b-" + "66" * 8]),
+        _w23_device("hb-owner"),
+        _w23_device("hb-retired", status="decommissioned",
+                    enabled=False),
+        _w23_device("hb-review", last_access_review_days_ago=200),
+    ]
+    baseline = {"devices": baseline_devices,
+                "device_events": [{"device": "hb-wan",
+                                   "action": "telemetry_read",
+                                   "status": "completed"}]}
+    current = _copy_w23(baseline)
+    devices = current["devices"]
+    _w23_by_name(devices, "hb-wan")["internet_exposed"] = True
+    _w23_by_name(devices, "hb-controls").update(
+        management_protocol="http", default_credentials=True,
+        authentication_enabled=False,
+        update_signature_verification=False,
+        debug_interface_enabled=True, mqtt_allow_anonymous=True,
+        protocol_authentication_enabled=False, segmented=False,
+        upnp_port_mapping=True, remote_access="unrestricted",
+        support_status="eol", weak_crypto=True,
+        snmp_default_community=True)
+    _w23_by_name(devices, "hb-cred-a")[
+        "credential_fingerprints"] = [_W23_FP]
+    _w23_by_name(devices, "hb-cred-b")[
+        "credential_fingerprints"] = [_W23_FP]
+    _w23_by_name(devices, "hb-owner")["owner"] = ""
+    _w23_by_name(devices, "hb-retired")["enabled"] = True
+    _w23_by_name(devices, "hb-review")[
+        "last_access_review_days_ago"] = 700
+    current["device_events"].append(
+        {"device": "hb-shadow", "action": "control_write",
+         "status": "succeeded"})
+    return baseline, current
+
+
+_W23_DIFF_BASE, _W23_DIFF_CURRENT = _w23_diff_pair()
+
+
+def _w23_diff_variant():
+    baseline_devices = [
+        _w23_device("ew-wan", environment="production"),
+        _w23_device("ew-controls", remote_access="disabled"),
+        _w23_device("ew-default"),
+        _w23_device("ew-cred-a",
+                    credential_fingerprints=["fp-ew-a-" + "77" * 8]),
+        _w23_device("ew-cred-b",
+                    credential_fingerprints=["fp-ew-b-" + "88" * 8]),
+        _w23_device("ew-owner"),
+    ]
+    baseline = {"devices": baseline_devices, "device_events": []}
+    current = _copy_w23(baseline)
+    devices = current["devices"]
+    _w23_by_name(devices, "ew-wan")["wan_facing"] = True
+    _w23_by_name(devices, "ew-controls").update(
+        management_protocol="telnet", authentication_enabled=False,
+        debug_interface_enabled=True, mqtt_allow_anonymous=True,
+        segmented=False, remote_access="allowlist",
+        weak_crypto=True, snmp_community="private")
+    _w23_by_name(devices, "ew-default")["factory_credentials"] = True
+    _w23_by_name(devices, "ew-cred-a")[
+        "credential_fingerprints"] = [_W23_FP]
+    _w23_by_name(devices, "ew-cred-b")[
+        "credential_fingerprints"] = [_W23_FP]
+    _w23_by_name(devices, "ew-owner")["owner_status"] = "terminated"
+    current["device_events"].append(
+        {"device": "ew-shadow", "action": "program_download",
+         "status": "success"})
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("iot_ot", "wave23-discovery-corpus",
+                _w23_discovery(*_w23_bad_corpus()),
+                tuple(_w23_exp("iot.discovery." + name)
+                      for name in (
+                          "internet_exposed_prod_device",
+                          "cleartext_management_prod_device",
+                          "default_credentials_prod_device",
+                          "authentication_disabled_prod_device",
+                          "unsigned_firmware_update_prod_device",
+                          "cleartext_update_channel_prod_device",
+                          "debug_interface_enabled_prod_device",
+                          "mqtt_anonymous_prod_device",
+                          "ot_protocol_unauthenticated_prod_device",
+                          "writable_safety_register_critical_device",
+                          "unsegmented_prod_device",
+                          "upnp_port_mapping_prod_device",
+                          "credential_fingerprint_shared_"
+                          "across_devices",
+                          "credential_fingerprint_shared_prod_"
+                          "nonprod",
+                          "firmware_eol_critical_device",
+                          "stale_firmware_critical_device",
+                          "management_policy_drift_outlier",
+                          "weak_crypto_prod_device",
+                          "snmp_default_community_prod_device",
+                          "remote_access_unrestricted_prod_device",
+                          "ownerless_prod_device",
+                          "terminated_owner_active_device",
+                          "decommissioned_device_still_enabled",
+                          "duplicate_device_identity",
+                          "stale_access_review_critical_device",
+                          "device_event_unknown_device",
+                          "device_event_unauthenticated_control",
+                      ))),
+    PlantedCase("iot_ot", "wave23-discovery-variant",
+                _w23_discovery(*_w23_variant()),
+                tuple(_w23_exp("iot.discovery." + name)
+                      for name in (
+                          "internet_exposed_prod_device",
+                          "cleartext_management_prod_device",
+                          "default_credentials_prod_device",
+                          "credential_fingerprint_shared_"
+                          "across_devices",
+                          "credential_fingerprint_shared_prod_"
+                          "nonprod",
+                          "unsigned_firmware_update_prod_device",
+                          "mqtt_anonymous_prod_device",
+                          "unsegmented_prod_device",
+                          "ownerless_prod_device",
+                          "snmp_default_community_prod_device",
+                          "device_event_unknown_device",
+                      ))),
+    PlantedCase("iot_ot", "wave23-differential-regressions",
+                _w23_diff(_W23_DIFF_BASE, _W23_DIFF_CURRENT),
+                tuple(_w23_exp("iot.diff." + name)
+                      for name in (
+                          "internet_exposure_introduced_prod",
+                          "cleartext_management_introduced",
+                          "default_credentials_introduced",
+                          "authentication_disabled_since_baseline",
+                          "unsigned_update_introduced",
+                          "debug_interface_enabled_since_baseline",
+                          "mqtt_anonymous_introduced",
+                          "ot_protocol_unauthenticated_introduced",
+                          "segmentation_removed",
+                          "upnp_port_mapping_introduced",
+                          "credential_fingerprint_newly_shared",
+                          "remote_access_broadened",
+                          "firmware_support_ended_since_baseline",
+                          "weak_crypto_introduced",
+                          "snmp_default_community_introduced",
+                          "device_became_ownerless_or_terminated",
+                          "decommissioned_device_newly_enabled",
+                          "access_review_staleness_crossed_"
+                          "threshold",
+                          "new_shadow_device_event",
+                      ))),
+    PlantedCase("iot_ot", "wave23-differential-variant",
+                _w23_diff(*_w23_diff_variant()),
+                tuple(_w23_exp("iot.diff." + name)
+                      for name in (
+                          "internet_exposure_introduced_prod",
+                          "cleartext_management_introduced",
+                          "default_credentials_introduced",
+                          "authentication_disabled_since_baseline",
+                          "debug_interface_enabled_since_baseline",
+                          "mqtt_anonymous_introduced",
+                          "segmentation_removed",
+                          "credential_fingerprint_newly_shared",
+                          "remote_access_broadened",
+                          "weak_crypto_introduced",
+                          "snmp_default_community_introduced",
+                          "device_became_ownerless_or_terminated",
+                          "new_shadow_device_event",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("iot_ot", "wave23-discovery-clean-corpus",
+              _w23_discovery(
+                  [_w23_device(
+                      f"hb-clean-{i}",
+                      environment="production" if i == 0
+                      else "standard",
+                      criticality="critical" if i == 1
+                      else "standard")
+                   for i in range(4)],
+                  events=[{"device": "hb-clean-0",
+                           "action": "telemetry_read",
+                           "actor_type": "operator",
+                           "status": "completed"}])),
+    CleanCase("iot_ot", "wave23-differential-identical",
+              _w23_diff(_W23_DIFF_BASE, _W23_DIFF_BASE)),
+])
+
+
+def _w23_trap_devices():
+    return [
+        _w23_device("hb-trap-dev", environment="dev",
+                    internet_exposed=True,
+                    management_protocol="http",
+                    default_credentials=True,
+                    authentication_enabled=False, owner="",
+                    update_signature_verification=False,
+                    mqtt_allow_anonymous=True, segmented=False),
+        _w23_device("hb-trap-retired", status="decommissioned",
+                    enabled=False, owner_status="terminated"),
+        _w23_device("hb-trap-ownerless", owner=""),
+    ]
+
+
+TRAPS.extend([
+    TrapCase("iot_ot", "wave23-nonprod-decommissioned-scoped",
+             _w23_discovery(_w23_trap_devices()),
+             note="bad shapes on a dev device, decommissioned "
+                  "disabled terminated-owner and ownerless standard "
+                  "device are not prod findings"),
+    TrapCase("iot_ot", "wave23-failed-and-system-events",
+             _w23_discovery(
+                 [_w23_device("hb-trap-clean",
+                              environment="production")],
+                 events=[
+                     {"device": "hb-ghost",
+                      "action": "control_write",
+                      "status": "failed"},
+                     {"device": "monitoring-plc-1",
+                      "action": "health_check",
+                      "status": "completed"},
+                     {"device": "hb-trap-clean",
+                      "action": "telemetry_read",
+                      "actor_type": "anonymous",
+                      "status": "completed"},
+                     {"device": "hb-trap-clean",
+                      "action": "setpoint_write",
+                      "actor_type": "operator",
+                      "status": "completed"},
+                 ]),
+             note="failed unknown device, monitoring collector, "
+                  "anonymous telemetry read and operator control "
+                  "are benign aggregates"),
+    TrapCase("iot_ot", "wave23-partial-export-no-absence",
+             _w23_discovery([{
+                 "device": "hb-partial-prod",
+                 "environment": "production"}]),
+             note="missing exposure/management/update/owner fields "
+                  "in a partial export invent no absence findings"),
+    TrapCase("iot_ot", "wave23-differential-improvement",
+             _w23_diff(_W23_DIFF_CURRENT, _W23_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("iot_ot", "wave23-differential-benign-growth",
+             _w23_diff(
+                 {"devices": [_w23_device(
+                     "hb-base-prod", environment="production")]},
+                 {"devices": [
+                     _w23_device("hb-base-prod",
+                                 environment="production"),
+                     _w23_device("hb-new-prod",
+                                 environment="production")]}),
+             note="new clean prod device is benign growth"),
+    TrapCase("iot_ot", "wave23-policy-split-not-outlier",
+             _w23_discovery([
+                 _w23_device(
+                     f"hb-split-{i}", policy_group="split-policy",
+                     management_protocol="http" if i < 2
+                     else "https")
+                 for i in range(4)]),
+             note="two of four policy peers cleartext is policy, "
+                  "not a single-device drift outlier"),
+    TrapCase("iot_ot", "wave23-same-device-fingerprint",
+             _w23_discovery([
+                 _w23_device("hb-same-a",
+                             credential_fingerprints=[_W23_FP,
+                                                      _W23_FP]),
+                 _w23_device("hb-same-b"),
+             ], events=[{"device": "hb-same-a",
+                         "action": "telemetry_read",
+                         "actor_type": "operator",
+                         "status": "completed"}]),
+             note="fingerprint repeated inside one device and an "
+                  "operator telemetry read are not shared-"
+                  "credential or unauthenticated-control findings"),
 ])
 
 

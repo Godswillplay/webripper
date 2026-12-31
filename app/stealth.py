@@ -509,7 +509,12 @@ class AutoThrottle:
         """Synchronous delay update calculation."""
         curr = self.get_delay(domain, floor)
         is_blocked = status_code in (403, 429, 503)
-        ok = status_code < 400 or status_code in (401, 404)
+        # Client errors are path-level answers (bad/missing params,
+        # wrong method, gone resource), not domain rate-limiting:
+        # discovered endpoint-assets routinely answer 400/405 to a
+        # bare GET, and pacing the whole domain for them serialized
+        # the download phase at the error floor per asset.
+        ok = status_code < 500
 
         target_delay = latency / self.target_concurrency
         new_delay = max((curr + target_delay) / 2.0, target_delay)
@@ -523,14 +528,17 @@ class AutoThrottle:
                     penalty = max(curr * BLOCK_BACKOFF_FACTOR, 2.0)
                 new_delay = max(curr, penalty)
         elif not ok:
-            # Path-level errors (400/500 on one route) are not domain
-            # rate-limiting: a handful of 500s must not exponentially
-            # pace every later request to the domain (measured: 11
-            # garbage-link 500s on Juice Shop /api/Products/ drove the
-            # delay to the 30s cap and serialized crawl+download).
-            # Bounded nudge only; 403/429/503 above keep full backoff,
-            # and latency/operator floor still apply via new_delay.
-            new_delay = max(new_delay, min(max(curr * 1.5, 0.25), 1.0))
+            # Path-level 5xx on one route is not domain
+            # rate-limiting: a handful of 500s must not pace every
+            # later request to the domain (measured: 11 garbage-link
+            # 500s on Juice Shop /api/Products/ drove the delay to
+            # the 30s cap and serialized crawl+download; later, an
+            # absolute 0.25s nudge floor serialized ~200 endpoint
+            # downloads answering 400/405/500 at ~0.4s each).
+            # Relative nudge only, capped at 1.0s; 403/429/503 above
+            # keep full backoff, latency/operator floor still apply.
+            new_delay = max(new_delay,
+                            min(max(curr * 1.5, curr + 0.01), 1.0))
 
         new_delay = min(max(new_delay, floor), self.max_delay)
         self._delays[domain] = new_delay

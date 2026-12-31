@@ -624,7 +624,9 @@ class AccessScanner(BaseScanner):
             # Send all probes first, then one shared canary wait, so
             # non-fetching params cost one wait total, not one each.
             probes = []
-            for url, param, method, form_fields in targets:
+            probe_statuses = []
+
+            async def _send(url, param, method, form_fields):
                 token = _secrets.token_hex(8)
                 canary_url = f"http://127.0.0.1:{port}/wrcanary/{token}"
                 parsed = urlparse(url)
@@ -632,7 +634,8 @@ class AccessScanner(BaseScanner):
                     probe_url = url
                     data = dict(form_fields)
                     data[param] = canary_url
-                    await self._fetch(session, probe_url, method=method, data=data)
+                    resp = await self._fetch(
+                        session, probe_url, method=method, data=data)
                 else:
                     pairs = [
                         (k, canary_url if k == param else v)
@@ -641,8 +644,28 @@ class AccessScanner(BaseScanner):
                     if param not in [k for k, _ in pairs]:
                         pairs.append((param, canary_url))
                     probe_url = urlunparse(parsed._replace(query=urlencode(pairs)))
-                    await self._fetch(session, probe_url)
-                probes.append((url, param, method, probe_url, token, parsed))
+                    resp = await self._fetch(session, probe_url)
+                return (url, param, method, probe_url, token, parsed), \
+                    (resp[0] if resp else 0)
+
+            if self._effective_delay() > 0 or len(targets) <= 1:
+                for target in targets:
+                    probe, status = await _send(*target)
+                    probes.append(probe)
+                    probe_statuses.append(status)
+            else:
+                for probe, status in await asyncio.gather(
+                        *(_send(*target) for target in targets)):
+                    probes.append(probe)
+                    probe_statuses.append(status)
+            # Early termination: every probe endpoint answered
+            # 404/405/410 -- no handler exists to fetch the canary,
+            # synchronously or asynchronously, so the shared wait
+            # can only burn wall time. Any live (or unreachable)
+            # probe keeps the full wait for async fetchers.
+            if probes and all(s in (404, 405, 410)
+                               for s in probe_statuses):
+                return
             deadline = time.time() + _SSRF_WAIT_SECONDS
             while time.time() < deadline:
                 with server.lock:

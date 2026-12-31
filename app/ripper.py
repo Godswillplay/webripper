@@ -436,10 +436,13 @@ class WebRipper:
         _noise = resolve_noise_profile(
             getattr(settings, "noise_profile", "normal") or "normal",
             ua_rotation=bool(getattr(settings, "ua_rotation", False)))
+        from .perf_cache import download_concurrency
+        self._download_workers = download_concurrency(
+            settings, settings.url or "")
         self._throttle = AutoThrottle(
             start_delay=settings.delay,
             max_delay=30.0,
-            target_concurrency=max(settings.workers, 1),
+            target_concurrency=max(self._download_workers, 1),
             jitter=_noise.jitter,
         )
 
@@ -561,7 +564,7 @@ class WebRipper:
                     )
 
                     # Phase 10: Download (concurrently)
-                    self._emit_phase(f"Downloading assets ({self._settings.workers} workers)")
+                    self._emit_phase(f"Downloading assets ({self._download_workers} workers)")
                     await self._download_all(session, download_list)
 
                 if self._is_cancelled():
@@ -2115,7 +2118,9 @@ class WebRipper:
         if not urls:
             return
         total = len(urls) + self._downloaded_count
-        worker_count = min(max(1, self._settings.workers), len(urls))
+        worker_count = min(
+            max(1, getattr(self, "_download_workers",
+                           self._settings.workers)), len(urls))
         queue: asyncio.Queue[str] = asyncio.Queue()
         for u in urls:
             queue.put_nowait(u)

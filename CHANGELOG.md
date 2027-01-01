@@ -16,6 +16,17 @@ Juice challenges surveyed to the constraint ceiling
 chased). Live rerun pending explicit approval; conversion
 unmeasured. Tests: tests/test_wave46_juice_generic.py.
 
+Wave 46 (variance lane): repeat-run variance guard
+(`python -m benchmarks.variance`, docs/BENCHMARK_VARIANCE.md)
+comparing findings/VERIFIED/wall spread and normalized
+finding-identity stability across fresh-DB reruns; any
+VERIFIED identity present in some but not all runs trips it.
+Measured on a774ae1: WebGoat authorized x2 = 194/32 both
+runs, VulnerableApp cold x2 (+1 confirmation) = 330/40 every
+run, zero unstable identities; wall spread (VulnerableApp
+66-335s) tracked shared-host load, not scanner work.
+Tests: tests/test_benchmark_variance.py.
+
 Wave 45 (Juice challenge conversion): cross-owner object
 mutation (address/feedback update+delete, card correctly
 denied) and review-edit ownership proofs on disposable

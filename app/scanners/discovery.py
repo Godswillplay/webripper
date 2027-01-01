@@ -40,7 +40,7 @@ INPUT_PARAM_SOURCES = frozenset({
 # for every later target, and stop/delete are state-changing.
 _DESTRUCTIVE_PATH_RE = re.compile(
     r"(?:^|/)(?:logout|signout|sign-out|log-out|stop|delete|destroy|"
-    r"remove|terminate|shutdown)(?:[/_\-]|$)", re.IGNORECASE)
+    r"remove|terminate|shutdown)(?:[/_\-.]|$)", re.IGNORECASE)
 
 
 def is_destructive_path(url_or_path: str) -> bool:

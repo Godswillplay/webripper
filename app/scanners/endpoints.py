@@ -2129,9 +2129,9 @@ _LAB_START_PATH_RE = re.compile(
     r"[\-_/](?:start|launch|provision|create|open)",
     re.IGNORECASE)
 _DESTRUCTIVE_PATH_RE = re.compile(
-    r"(?:stop|delete|destroy|remove|terminate|logout|signout|shutdown)"
-    r"(?:[\-_/]|$)|[\-_/](?:stop|delete|destroy|remove|terminate)"
-    r"(?:[\-_/]|$)",
+    r"(?:stop|delete|destroy|remove|terminate|logout|signout|sign-out|log-out|shutdown)"
+    r"(?:[\-_/.]|$)|[\-_/](?:stop|delete|destroy|remove|terminate)"
+    r"(?:[\-_/.]|$)",
     re.IGNORECASE)
 _MAX_LAB_STARTS = 8
 _MAX_LAB_PAGES = 16

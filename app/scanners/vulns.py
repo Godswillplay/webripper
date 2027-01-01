@@ -436,7 +436,7 @@ class VulnScanner(BaseScanner):
             if re.search(
                     r"(?:^|/)(?:logout|signout|sign-out|log-out|stop|"
                     r"delete|destroy|remove|terminate|shutdown)"
-                    r"(?:[/_\-]|$)",
+                    r"(?:[/_\-.]|$)",
                     urlparse(base_url).path or "", re.IGNORECASE):
                 return
             # Shape dedup: /rest/products/search and .../search/ are
@@ -2994,7 +2994,7 @@ class VulnScanner(BaseScanner):
                 break
             path = urlparse(action).path
             if re.search(r"(?:logout|signout|delete|destroy|remove|"
-                         r"terminate|shutdown)(?:[/_\-]|$)", path,
+                         r"terminate|shutdown)(?:[/_\-.]|$)", path,
                          re.IGNORECASE):
                 continue
             if action in emitted:

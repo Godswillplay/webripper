@@ -14314,6 +14314,481 @@ TRAPS.extend([
              "flagged"),
 ])
 
+# ------------------------------------------------------- Wave 31 D4 push
+# container_k8s was the twentieth lane to D4 (22 planted;
+# manifest/RBAC/NetworkPolicy audit, image config/SBOM and live
+# anonymous-exposure checks already present, but no
+# cross-workload graph, snapshot differential or own
+# floating-tag/public-registry/dangerous-capability/EOL-base-
+# image/privileged-deploy intel).  This block plants the new
+# offline corpus-discovery organ (cluster/workload/image/
+# registry snapshots + admission/deploy/pull aggregates, real
+# base analyzer per export) and the snapshot differential.
+# Fixture values differ from unit tests.
+# container_k8s 22 -> 104 planted (+82), traps 1 -> 12.
+
+
+def _w31_discovery(corpus, events=()):
+    from app.container_k8s import discover_container_corpus
+    return lambda: discover_container_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w31_diff(baseline, current):
+    from app.container_k8s import analyze_container_differential
+    return lambda: analyze_container_differential(
+        baseline, current)[0]
+
+
+def _w31_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W31_FP = "fp-harbor-pull-" + "7a" * 16
+_W31_POLICY = "policy-harbor-" + "8b" * 16
+
+
+def _w31_workload(name, **over):
+    workload = {
+        "workload": name, "workload_id": f"hb-{name}",
+        "namespace": f"hb-ns-{name}",
+        "environment": "standard", "criticality": "standard",
+        "status": "active", "owner": "harbor-platform",
+        "owner_status": "active", "enabled": True,
+        "image": "registry.example.invalid/harbor:4.5.6@sha256:"
+                 + "c" * 64,
+        "base_image": "debian:12",
+        "image_signature_verification_enabled": True,
+        "admission_policy_enforced": True,
+        "pod_security_enforced": True,
+        "network_policy_default_deny_enabled": True,
+        "runtime_monitoring_enabled": True,
+        "registry_scanning_enabled": True,
+        "audit_logging_enabled": True,
+        "audit_retention_days": 730,
+        "service_account_token_age_days": 20,
+        "namespace_count": 12,
+        "support_status": "supported",
+        "last_review_days_ago": 45, "last_activity_days_ago": 0,
+        "image_pull_secret_fingerprints": [
+            f"fp-hb-{name}-" + "34" * 8],
+    }
+    workload.update(over)
+    return workload
+
+
+def _w31_bad_corpus():
+    prod = {"environment": "production"}
+    unpinned_export = {"deployment.yaml": (
+        "apiVersion: apps/v1\nkind: Deployment\n"
+        "metadata: {name: hb-unpinned, namespace: harbor}\n"
+        "spec:\n  template:\n    metadata: "
+        "{labels: {app: hb}}\n    spec:\n"
+        "      hostNetwork: true\n"
+        "      containers:\n      - name: c\n"
+        "        image: redis:latest\n"
+        "        securityContext: {privileged: true, "
+        "runAsUser: 0}\n")}
+    workloads = [
+        _w31_workload("hb-sig", cosign_enforced=False, **prod),
+        _w31_workload("hb-admission",
+                      gatekeeper_enforced=False, **prod),
+        _w31_workload("hb-pss", pss_enforced=False, **prod),
+        _w31_workload("hb-netpol", default_deny_enabled=False,
+                      **prod),
+        _w31_workload("hb-runtime", falco_enabled=False, **prod),
+        _w31_workload("hb-scan", image_scanning_enabled=False,
+                      **prod),
+        _w31_workload("hb-audit", kube_audit_enabled=False,
+                      **prod),
+        _w31_workload("hb-retention", log_retention_days=30,
+                      **prod),
+        _w31_workload("hb-token", sa_token_age_days=200, **prod),
+        _w31_workload("hb-namespaces", namespaces_count=90,
+                      **prod),
+        _w31_workload("hb-unpinned", export=unpinned_export,
+                      **prod),
+        _w31_workload("hb-privileged",
+                      capabilities=["NET_ADMIN"], **prod),
+        _w31_workload("hb-root", user="root", **prod),
+        _w31_workload("hb-hostns", host_pid=True, **prod),
+        _w31_workload("hb-eol", base_image="node:14", **prod),
+        _w31_workload("hb-vuln", containers=[
+            {"name": "hb-c", "vuln_ids": ["VULN-HB-1"]}], **prod),
+        _w31_workload("hb-cred-prod", namespace="harbor-prod",
+                      image_pull_secret_fingerprints=[_W31_FP],
+                      **prod),
+        _w31_workload("hb-cred-lab", namespace="harbor-lab",
+                      environment="staging",
+                      image_pull_secret_fingerprints=[_W31_FP]),
+        _w31_workload("hb-policy-a",
+                      policy_fingerprints=[_W31_POLICY], **prod),
+        _w31_workload("hb-policy-b",
+                      policy_fingerprints=[_W31_POLICY]),
+        _w31_workload("hb-ownerless", owner="", **prod),
+        _w31_workload("hb-terminated", owner_status="departed"),
+        _w31_workload("hb-retired", status="retired",
+                      enabled=True),
+        _w31_workload("hb-dup-a", workload_id="hb-duplicate"),
+        _w31_workload("hb-dup-b", workload_id="hb-duplicate"),
+        _w31_workload("hb-stale", criticality="high",
+                      last_access_review_days_ago=640),
+        _w31_workload("hb-silent", criticality="critical",
+                      silent_days=30),
+    ]
+    for i in range(4):
+        workloads.append(_w31_workload(
+            f"hb-drift-{i}", posture_policy="harbor-container",
+            admission_policy_enforced=(i != 0)))
+    events = [
+        {"workload": "hb-ghost", "status": "recorded",
+         "kind": "deploy"},
+        {"workload": "hb-sig", "status": "success",
+         "action": "pods/exec"},
+    ]
+    return workloads, events
+
+
+_W31_DISCOVERY = (
+    "image_signature_verification_disabled_prod_workload",
+    "admission_policy_enforcement_disabled_prod_workload",
+    "pod_security_enforcement_disabled_prod_workload",
+    "network_policy_default_deny_disabled_prod_workload",
+    "runtime_monitoring_disabled_prod_workload",
+    "registry_scanning_disabled_prod_workload",
+    "audit_logging_disabled_prod_workload",
+    "short_audit_retention_prod_workload",
+    "stale_service_account_token_prod_workload",
+    "namespace_sprawl_prod_workload",
+    "unpinned_image_indicator_prod_workload",
+    "privileged_container_indicator_prod_workload",
+    "root_user_indicator_prod_workload",
+    "host_namespace_indicator_prod_workload",
+    "eol_base_image_indicator_prod_workload",
+    "vulnerable_image_indicator_prod_workload",
+    "image_pull_secret_fingerprint_shared_across_namespaces",
+    "image_pull_secret_fingerprint_shared_prod_nonprod",
+    "admission_policy_fingerprint_shared_across_workloads",
+    "policy_drift_outlier", "ownerless_prod_workload",
+    "terminated_owner_active_workload",
+    "decommissioned_workload_still_running",
+    "duplicate_workload_identity",
+    "stale_review_critical_workload",
+    "silent_critical_workload", "activity_unknown_workload",
+    "activity_privileged_deploy_aggregate",
+)
+
+
+def _w31_variant_corpus():
+    prod = {"environment": "prod"}
+    workloads = [
+        _w31_workload("hv-sig", unsigned_images_allowed=True,
+                      **prod),
+        _w31_workload("hv-admission",
+                      admission_bypass_allowed=True, **prod),
+        _w31_workload("hv-pss", pss_not_enforced=True, **prod),
+        _w31_workload("hv-netpol", default_deny_disabled=True,
+                      **prod),
+        _w31_workload("hv-runtime",
+                      runtime_security_disabled=True, **prod),
+        _w31_workload("hv-scan",
+                      vulnerability_scanning_enabled=False, **prod),
+        _w31_workload("hv-retention", retention_days=10, **prod),
+        _w31_workload("hv-token", token_age_days=180, **prod),
+        _w31_workload("hv-namespaces", namespace_count=75,
+                      **prod),
+        _w31_workload("hv-unpinned", image="nginx:stable",
+                      **prod),
+        _w31_workload("hv-eol", base_image="python:2.7", **prod),
+        _w31_workload("hv-ownerless", owner="", **prod),
+    ]
+    events = [
+        {"workload": "hv-shadow", "status": "success",
+         "kind": "pull"},
+        {"workload": "hv-sig", "status": "success",
+         "kind": "privileged_deploy"},
+    ]
+    return workloads, events
+
+
+_W31_VARIANT = (
+    "image_signature_verification_disabled_prod_workload",
+    "admission_policy_enforcement_disabled_prod_workload",
+    "pod_security_enforcement_disabled_prod_workload",
+    "network_policy_default_deny_disabled_prod_workload",
+    "runtime_monitoring_disabled_prod_workload",
+    "registry_scanning_disabled_prod_workload",
+    "short_audit_retention_prod_workload",
+    "stale_service_account_token_prod_workload",
+    "namespace_sprawl_prod_workload",
+    "unpinned_image_indicator_prod_workload",
+    "eol_base_image_indicator_prod_workload",
+    "ownerless_prod_workload",
+    "activity_unknown_workload",
+    "activity_privileged_deploy_aggregate",
+)
+
+
+def _w31_diff_pair():
+    baseline_workloads = [
+        _w31_workload("hb-controls", environment="production"),
+        _w31_workload("hb-cred-a", namespace="hb-a",
+                      image_pull_secret_fingerprints=[
+                          "fp-a-" + "78" * 8]),
+        _w31_workload("hb-cred-b", namespace="hb-b",
+                      image_pull_secret_fingerprints=[
+                          "fp-b-" + "9a" * 8]),
+        _w31_workload("hb-owner"),
+        _w31_workload("hb-retired", status="archived",
+                      enabled=False),
+        _w31_workload("hb-review", last_review_days_ago=180),
+    ]
+    baseline = {"workloads": baseline_workloads,
+                "activity_aggregates": [{
+                    "workload": "hb-controls",
+                    "status": "success", "kind": "deploy"}]}
+    current = {
+        "workloads": [dict(w) for w in baseline_workloads],
+        "activity_aggregates": list(baseline["activity_aggregates"])}
+    by_name = {w["workload"]: w for w in current["workloads"]}
+    by_name["hb-controls"].update(
+        image_signature_verification_enabled=False,
+        admission_policy_enforced=False,
+        pod_security_enforced=False,
+        network_policy_default_deny_enabled=False,
+        runtime_monitoring_enabled=False,
+        registry_scanning_enabled=False,
+        audit_logging_enabled=False,
+        audit_retention_days=3,
+        service_account_token_age_days=400,
+        namespace_count=99, image="redis:latest",
+        privileged=True, run_as_user=0, host_ipc=True,
+        support_status="deprecated")
+    by_name["hb-cred-a"]["image_pull_secret_fingerprints"] = [
+        _W31_FP]
+    by_name["hb-cred-b"]["image_pull_secret_fingerprints"] = [
+        _W31_FP]
+    by_name["hb-owner"]["owner_status"] = "terminated"
+    by_name["hb-retired"]["enabled"] = True
+    by_name["hb-review"]["last_review_days_ago"] = 800
+    current["activity_aggregates"].append(
+        {"workload": "hb-shadow", "status": "success",
+         "kind": "deploy"})
+    return baseline, current
+
+
+_W31_DIFF = (
+    "image_signature_verification_disabled",
+    "admission_policy_enforcement_disabled",
+    "pod_security_enforcement_disabled",
+    "network_policy_default_deny_disabled",
+    "runtime_monitoring_disabled",
+    "registry_scanning_disabled",
+    "audit_logging_disabled",
+    "retention_crossed_threshold",
+    "service_account_token_age_crossed_threshold",
+    "namespace_count_crossed_threshold",
+    "unpinned_image_indicator_appeared",
+    "privileged_container_indicator_appeared",
+    "root_user_indicator_appeared",
+    "host_namespace_indicator_appeared",
+    "support_ended",
+    "image_pull_secret_fingerprint_newly_shared",
+    "workload_became_ownerless_or_terminated",
+    "decommissioned_workload_newly_running",
+    "review_staleness_crossed_threshold",
+    "new_shadow_activity_source",
+)
+
+
+def _w31_diff_variant():
+    baseline_workloads = [
+        _w31_workload("hv-controls", environment="prod"),
+        _w31_workload("hv-cred-a", namespace="hv-a",
+                      image_pull_secret_fingerprints=[
+                          "fp-a-" + "bc" * 8]),
+        _w31_workload("hv-cred-b", namespace="hv-b",
+                      image_pull_secret_fingerprints=[
+                          "fp-b-" + "de" * 8]),
+        _w31_workload("hv-owner"),
+        _w31_workload("hv-retired", status="decommissioned",
+                      enabled=False),
+        _w31_workload("hv-review", last_review_days_ago=300),
+    ]
+    baseline = {"workloads": baseline_workloads,
+                "activity_aggregates": []}
+    current = {"workloads": [dict(w) for w in baseline_workloads],
+               "activity_aggregates": [
+                   {"workload": "hv-ghost", "status": "recorded",
+                    "kind": "pull"}]}
+    by_name = {w["workload"]: w for w in current["workloads"]}
+    by_name["hv-controls"].update(
+        signature_verification_disabled=True,
+        admission_policy_disabled=True,
+        pod_security_disabled=True,
+        network_policy_not_enforced=True,
+        runtime_monitoring_disabled=True,
+        registry_scanning_disabled=True,
+        audit_logging_disabled=True,
+        log_retention_days=45, sa_token_age_days=120,
+        namespaces_count=60, image="nginx",
+        capabilities=["SYS_ADMIN"], run_as_non_root=False,
+        host_network=True, base_image="ubuntu:16.04")
+    by_name["hv-cred-a"]["image_pull_secret_fingerprints"] = [
+        _W31_FP]
+    by_name["hv-cred-b"]["image_pull_secret_fingerprints"] = [
+        _W31_FP]
+    by_name["hv-owner"]["owner"] = ""
+    by_name["hv-retired"]["enabled"] = True
+    by_name["hv-review"]["last_review_days_ago"] = 500
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("container_k8s", "wave31-discovery-corpus",
+                _w31_discovery(*_w31_bad_corpus()),
+                tuple(_w31_exp("container_k8s.discovery." + name)
+                      for name in _W31_DISCOVERY)),
+    PlantedCase("container_k8s", "wave31-discovery-variant",
+                _w31_discovery(*_w31_variant_corpus()),
+                tuple(_w31_exp("container_k8s.discovery." + name)
+                      for name in _W31_VARIANT)),
+    PlantedCase("container_k8s", "wave31-differential-regressions",
+                _w31_diff(*_w31_diff_pair()),
+                tuple(_w31_exp("container_k8s.diff." + name)
+                      for name in _W31_DIFF)),
+    PlantedCase("container_k8s", "wave31-differential-variant",
+                _w31_diff(*_w31_diff_variant()),
+                tuple(_w31_exp("container_k8s.diff." + name)
+                      for name in _W31_DIFF)),
+])
+
+CLEAN.extend([
+    CleanCase("container_k8s", "wave31-discovery-clean-corpus",
+              _w31_discovery(
+                  [_w31_workload(f"hb-clean-{i}",
+                                 environment="production"
+                                 if i == 0 else "standard",
+                                 criticality="critical"
+                                 if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"workload": "hb-clean-0",
+                           "status": "success",
+                           "kind": "deploy"}])),
+    CleanCase("container_k8s", "wave31-differential-identical",
+              _w31_diff(_w31_diff_pair()[0], _w31_diff_pair()[0])),
+])
+
+TRAPS.extend([
+    TrapCase("container_k8s", "wave31-nonprod-decommissioned-scoped",
+             _w31_discovery([
+                 _w31_workload(
+                     "hb-trap-dev", environment="dev",
+                     image_signature_verification_enabled=False,
+                     admission_policy_enforced=False, owner="",
+                     registry_scanning_enabled=False,
+                     audit_retention_days=1),
+                 _w31_workload("hb-trap-retired",
+                               status="decommissioned",
+                               enabled=False,
+                               owner_status="terminated")]),
+             "non-prod/decommissioned posture is out of prod scope"),
+    TrapCase("container_k8s", "wave31-failed-and-known-workload-activity",
+             _w31_discovery(
+                 [_w31_workload("hb-trap-main",
+                                environment="production")],
+                 events=[
+                     {"workload": "hb-trap-ghost",
+                      "status": "failed",
+                      "action": "deploy_privileged"},
+                     {"workload": "kube-system-dns",
+                      "status": "success", "kind": "deploy"},
+                     {"workload": "hb-trap-main",
+                      "status": "denied",
+                      "action": "create_cluster_role_binding"}]),
+             "failed/denied activity and known workloads are not "
+             "shadow"),
+    TrapCase("container_k8s", "wave31-partial-export-no-absence",
+             _w31_discovery([
+                 {"workload": "hb-trap-partial",
+                  "environment": "production"}]),
+             "omitted fields invent no absence findings"),
+    TrapCase("container_k8s", "wave31-differential-improvement",
+             _w31_diff(_w31_diff_pair()[1], _w31_diff_pair()[0]),
+             "improvements are not regressions"),
+    TrapCase("container_k8s", "wave31-policy-split-not-outlier",
+             _w31_discovery([
+                 _w31_workload(f"hb-split-{i}",
+                               policy_group="harbor-split",
+                               admission_policy_enforced=(i >= 2))
+                 for i in range(4)]),
+             "a 2/2 policy split has no single drift outlier"),
+    TrapCase("container_k8s", "wave31-same-workload-fingerprints",
+             _w31_discovery([
+                 _w31_workload(
+                     "hb-solo", environment="production",
+                     image_pull_secret_fingerprints=[_W31_FP,
+                                                     _W31_FP],
+                     admission_policy_fingerprints=[
+                         _W31_POLICY, _W31_POLICY])]),
+             "one workload holding its own fingerprints is not "
+             "sharing"),
+    TrapCase("container_k8s", "wave31-thresholds-at-boundary",
+             _w31_discovery([
+                 _w31_workload("hb-boundary",
+                               environment="production",
+                               criticality="critical",
+                               audit_retention_days=90,
+                               service_account_token_age_days=90,
+                               namespace_count=50,
+                               last_review_days_ago=365,
+                               last_activity_days_ago=14)]),
+             "values exactly at threshold are not breaches"),
+    TrapCase("container_k8s", "wave31-nonprod-policy-fingerprint",
+             _w31_discovery([
+                 _w31_workload("hb-policy-lab-a",
+                               environment="lab",
+                               admission_policy_fingerprints=[
+                                   _W31_POLICY]),
+                 _w31_workload("hb-policy-lab-b",
+                               environment="dev",
+                               admission_policy_fingerprints=[
+                                   _W31_POLICY])]),
+             "admission-policy fingerprints shared only outside "
+             "prod are not flagged"),
+    TrapCase("container_k8s", "wave31-pinned-public-image",
+             _w31_discovery([
+                 _w31_workload(
+                     "hb-pinned", environment="production",
+                     image="docker.io/library/nginx:1.27@sha256:"
+                           + "d" * 64,
+                     base_image="alpine:3.20",
+                     run_as_user=1000)]),
+             "digest-pinned public image on a supported base is "
+             "not an indicator"),
+    TrapCase("container_k8s", "wave31-eol-noncritical-scoped",
+             _w31_discovery([
+                 _w31_workload("hb-trap-eol",
+                               base_image="ubuntu:18.04"),
+                 _w31_workload("hb-trap-eol-lab",
+                               environment="lab",
+                               support_status="deprecated")]),
+             "EOL base outside prod scope is not flagged"),
+    TrapCase("container_k8s", "wave31-pull-secret-same-namespace",
+             _w31_discovery([
+                 _w31_workload("hb-same-a", namespace="harbor",
+                               environment="production",
+                               image_pull_secret_fingerprints=[
+                                   _W31_FP]),
+                 _w31_workload("hb-same-b", namespace="harbor",
+                               image_pull_secret_fingerprints=[
+                                   _W31_FP])]),
+             "a pull secret shared inside one namespace is not "
+             "cross-namespace sharing"),
+])
+
+
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""

@@ -6,6 +6,32 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 31 (2027-01-01): Twentieth D4 lane: container_k8s GT
+  22 -> 104 (offline corpus discovery over cluster/workload/
+  image/registry snapshots + admission/deploy/pull aggregates
+  in app/container_diff.py -- workload/namespace/credential/
+  policy graph with the real base analyzer run per export:
+  image signature verification, admission policy, Pod Security
+  enforcement, NetworkPolicy default-deny, runtime monitoring,
+  registry scanning and audit logging off, short audit
+  retention, stale service-account tokens and namespace sprawl
+  in prod workloads, unpinned-image/privileged-container/
+  root-user/host-namespace/EOL-base-image/vulnerable-image
+  indicators in prod workloads, silent or stale-reviewed
+  critical workloads, image-pull-secret fingerprints shared
+  across namespaces or prod/non-prod, admission-policy
+  fingerprints shared across workloads, posture-policy drift
+  outliers, ownerless/terminated-owner/decommissioned-but-
+  running workloads, duplicate identities, unknown-workload
+  and privileged-deploy activity aggregates -- floating-tag/
+  public-registry/dangerous-capability/EOL-base-image/
+  privileged-deploy/known-workload intel, snapshot
+  differential; discovery corpus-seeded offline, aggregates
+  are provided data and never VERIFIED, POSSIBLE ceiling
+  holds, no cluster/registry calls or credentials).
+  Catalog 2382 -> 2430 (container_k8s +48), GT 2202 ->
+  2284/2284, 0 clean/trap FP.
+
 - Wave 30 (2027-01-01): Nineteenth D4 lane: supply_chain GT
   17 -> 104 (offline corpus discovery over package/registry/
   build-artifact/SBOM snapshots + download/install/publish

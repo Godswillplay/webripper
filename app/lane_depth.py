@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Nineteen lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -84,7 +84,14 @@ package/registry/build-artifact/SBOM snapshots +
 download/install/publish aggregates, own floating-version/
 public-registry/weak-hash/install-script/privileged-publish
 intel, snapshot differential proof, and 104 planted GT cases
-(no registry calls or credentials in discovery/differential).
+(no registry calls or credentials in discovery/differential);
+and container_k8s (Wave 31) -- own offline corpus discovery
+over cluster/workload/image/registry snapshots +
+admission/deploy/pull aggregates, own floating-tag/public-
+registry/dangerous-capability/EOL-base-image/privileged-deploy
+intel, snapshot differential proof, authorized live anonymous-
+exposure checks, and 104 planted GT cases (no cluster/registry
+calls or credentials in discovery/differential).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -200,9 +207,44 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "ADCS ESC family, DCSync/shadow-credential holders and attack-"
        "path/choke-point analysis on exports; no live directory "
        "collection."),
-    _d("container_k8s", "D3", 22, 1, ("live", "graph"),
-       "Manifest/RBAC/NetworkPolicy audit, image config/SBOM lane and "
-       "live Docker/kubelet/registry/K8s anonymous-exposure checks."),
+    _d("container_k8s", "D4", 104, 12,
+       ("live", "discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery "
+       "(cluster/workload/image/registry snapshots + "
+       "admission/deploy/pull aggregates -> "
+       "workload/namespace/credential/policy graph, real base "
+       "analyzer per export: image signature verification, "
+       "admission policy, Pod Security enforcement, "
+       "NetworkPolicy default-deny, runtime monitoring, "
+       "registry scanning and audit logging off, short audit "
+       "retention, stale service-account tokens and namespace "
+       "sprawl in prod workloads, "
+       "unpinned-image/privileged-container/root-user/host-namespace/EOL-base-image/vulnerable-image "
+       "indicators in prod workloads, silent or stale-reviewed "
+       "critical workloads, image-pull-secret fingerprints "
+       "shared across namespaces or prod/non-prod, "
+       "admission-policy fingerprints shared across workloads, "
+       "posture-policy drift outliers, "
+       "ownerless/terminated-owner/decommissioned-but-running "
+       "workloads, duplicate identities, unknown-workload and "
+       "privileged-deploy activity aggregates) with "
+       "floating-tag/public-registry/dangerous-capability/EOL-base-image/privileged-deploy/known-workload "
+       "intel, snapshot differential proof "
+       "(signature/admission/Pod-Security/default-deny/runtime-monitoring/registry-scanning/audit-logging "
+       "regressions, retention/token-age/namespace-count "
+       "threshold crossings, exposure indicators appearing, "
+       "support ending, pull secret newly shared, "
+       "owner/decommissioned/review regressions, new shadow "
+       "activity sources), manifest/RBAC/NetworkPolicy audit, "
+       "image config/SBOM lane and authorized live "
+       "Docker/kubelet/registry/K8s anonymous-exposure checks; "
+       "discovery is corpus-seeded offline, not a cluster or "
+       "registry crawl, activity aggregates are provided data "
+       "(never VERIFIED), workloads absent from supplied "
+       "snapshots are invisible, and discovery/differential "
+       "make no cluster/registry calls and use no "
+       "credentials."),
     _d("crypto_tls", "D4", 104, 12,
        ("live", "discovery", "differential", "intel", "graph",
         "correlation"),

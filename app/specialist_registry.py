@@ -134,7 +134,12 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.container_k8s", entry_point="ContainerK8sScanner",
         input_kind="Dockerfile/image-config/compose/K8s manifest file or "
                    "directory, or live Docker/kubelet/registry/K8s API URL "
-                   "(authorized, dry-run default)",
+                   "(authorized, dry-run default); "
+                   "Wave 31 D4: offline corpus discovery over cluster/"
+                   "workload/image/registry snapshots + admission/deploy/"
+                   "pull aggregates + snapshot differential "
+                   "(app.container_diff, corpus-seeded, aggregates never "
+                   "VERIFIED, no cluster/registry calls or credentials)",
         cli_flags=("--container-k8s-dir", "--container-dir",
                    "--container-image", "--live-container-target"),
         settings_fields=("container_k8s_dir", "container_image_paths",

@@ -9,6 +9,12 @@ All findings carry ``tier="observed"`` (proof is a feature, not a limiter:
 static configuration evidence is reported as observed, never dressed up as
 dynamically verified).  Secret values are redacted to a SHA-256 fingerprint
 before they can reach evidence, metadata, summaries, or error strings.
+
+Wave 31 D4 adds offline corpus discovery over cluster/workload/image/
+registry snapshots plus admission/deploy/pull activity aggregates and a
+snapshot differential (``app.container_diff``); aggregates are provided
+data, never VERIFIED, and discovery makes no cluster/registry calls and
+uses no credentials.
 """
 
 from __future__ import annotations
@@ -1887,6 +1893,10 @@ class ContainerK8sAnalysis:
     truncated: bool = False
     errors: List[str] = field(default_factory=list)
     summary: Dict[str, Any] = field(default_factory=dict)
+    # Wave 31: corpus discovery / snapshot differential inventories
+    # (provided-data, corpus-seeded offline; empty when no bundle).
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1896,6 +1906,8 @@ class ContainerK8sAnalysis:
             "truncated": self.truncated,
             "errors": list(self.errors),
             "summary": self.summary,
+            "discovery": dict(self.discovery),
+            "differential": dict(self.differential),
             "findings": [f.to_dict() for f in self.findings],
         }
 
@@ -2080,6 +2092,187 @@ class _Collector:
         )
 
 
+# ---------------------------------------------------------------------------
+# Wave 31 D4 bundle routing (app.container_diff)
+# ---------------------------------------------------------------------------
+
+_CORPUS_KEYS = ("container_corpus", "container_k8s_corpus",
+                "workload_snapshots", "cluster_snapshots")
+_AGGREGATE_KEYS = ("container_activity_aggregates",
+                   "activity_aggregates", "admission_aggregates",
+                   "deploy_aggregates", "pull_aggregates")
+_BASELINE_KEYS = ("container_baseline_snapshot",
+                  "baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("container_current_snapshot", "current_snapshot",
+                 "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _AGGREGATE_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_container_corpus(corpus, *, events=()):
+    """Corpus discovery over workload snapshots + activity
+    aggregates (app.container_diff, corpus-seeded offline,
+    provided data only, no cluster/registry API called, no
+    credential used)."""
+    from .container_diff import discover_container_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_container_differential(baseline, current):
+    """Snapshot differential between two workload corpora
+    (app.container_diff)."""
+    from .container_diff import analyze_container_differential as _d
+    return _d(baseline, current)
+
+
+# Lane-name aliases.
+discover_container_k8s_corpus = discover_container_corpus
+analyze_container_k8s_differential = analyze_container_differential
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict.
+
+    Returns (discovery, differential, extra_findings).  The bundle
+    keys are consumed here only; manifest analysis of the
+    surrounding files is untouched.
+    """
+    bundle = dict(data) if isinstance(data, dict) else {}
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    aggregates = []
+    for key in _AGGREGATE_KEYS:
+        if bundle.get(key):
+            aggregates = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or aggregates:
+        found, discovery = discover_container_corpus(
+            corpus if corpus is not None else [],
+            events=aggregates if isinstance(aggregates, list)
+            else [aggregates])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_container_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra
+
+
+def _merge_bundle_findings(findings, extra):
+    """Additive merge: bundle findings appended, deduplicated by
+    (check_id, subject/title) against base findings and each
+    other; base findings are never altered or dropped."""
+    seen = set()
+    for finding in findings:
+        meta = finding.metadata if isinstance(
+            finding.metadata, dict) else {}
+        seen.add((str(meta.get("check_id", "")),
+                  str(meta.get("subject", "") or finding.title)))
+    for finding in extra:
+        meta = finding.metadata if isinstance(
+            finding.metadata, dict) else {}
+        key = (str(meta.get("check_id", "")),
+               str(meta.get("subject", "") or finding.title))
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.append(finding)
+
+
+def _bundles_from_files(files):
+    """Bounded bundle-JSON detection inside a files mapping.
+
+    Only ``.json`` files whose head names a bundle key are parsed
+    (size-capped); anything else is left to the manifest lanes
+    exactly as before.
+    """
+    bundles = []
+    for rel_path, content in sorted(files.items()):
+        if not rel_path.replace("\\", "/").lower().endswith(
+                ".json"):
+            continue
+        if len(content) > _MAX_FILE_BYTES:
+            continue
+        head = content[:8192]
+        if not any(f'"{key}"' in head for key in _BUNDLE_KEYS):
+            continue
+        try:
+            doc = json.loads(content)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(doc, dict) and any(
+                key in doc for key in _BUNDLE_KEYS):
+            bundles.append(doc)
+        if len(bundles) >= 20:
+            break
+    return bundles
+
+
+def _apply_bundles(analysis, bundles):
+    for bundle in bundles:
+        discovery, differential, extra = _split_bundle(bundle)
+        if discovery:
+            analysis.discovery = discovery
+        if differential:
+            analysis.differential = differential
+        _merge_bundle_findings(analysis.findings, extra)
+    if bundles:
+        by_severity: Dict[str, int] = {}
+        by_lane: Dict[str, int] = {}
+        for finding in analysis.findings:
+            sev = finding.severity.value
+            by_severity[sev] = by_severity.get(sev, 0) + 1
+            lane = str(finding.metadata.get(
+                "check_id", "")).split(".")[0]
+            by_lane[lane] = by_lane.get(lane, 0) + 1
+        analysis.summary["total_findings"] = len(analysis.findings)
+        analysis.summary["by_severity"] = by_severity
+        analysis.summary["by_lane"] = by_lane
+        analysis.summary["discovery"] = dict(analysis.discovery)
+        analysis.summary["differential"] = dict(
+            analysis.differential)
+    return analysis
+
+
+def _kw_bundle(container_corpus=None,
+               container_activity_aggregates=None,
+               container_baseline_snapshot=None,
+               container_current_snapshot=None):
+    bundle: Dict[str, Any] = {}
+    if container_corpus is not None:
+        bundle["container_corpus"] = container_corpus
+    if container_activity_aggregates is not None:
+        bundle["container_activity_aggregates"] = \
+            container_activity_aggregates
+    if container_baseline_snapshot is not None:
+        bundle["container_baseline_snapshot"] = \
+            container_baseline_snapshot
+    if container_current_snapshot is not None:
+        bundle["container_current_snapshot"] = \
+            container_current_snapshot
+    return bundle
+
+
+
 def analyze_container_k8s_text(name: str, text: str) -> List[Finding]:
     """Analyze one in-memory file (Dockerfile/compose/K8s/image JSON)."""
     collector = _Collector()
@@ -2087,8 +2280,27 @@ def analyze_container_k8s_text(name: str, text: str) -> List[Finding]:
     return collector.finalize(name).findings
 
 
-def analyze_container_k8s_files(files: Dict[str, str]) -> ContainerK8sAnalysis:
-    """Analyze a {filename: text} map with cross-file RBAC/netpol passes."""
+def analyze_container_k8s_files(
+        files: Dict[str, str], container_corpus: Any = None,
+        container_activity_aggregates: Any = None,
+        container_baseline_snapshot: Any = None,
+        container_current_snapshot: Any = None,
+) -> ContainerK8sAnalysis:
+    """Analyze a {filename: text} map with cross-file RBAC/netpol passes.
+
+    Wave 31 provided-data inputs (all offline, corpus-seeded):
+    ``container_corpus`` (cluster/workload/image/registry snapshot
+    exports), ``container_activity_aggregates`` (admission/deploy/
+    pull aggregates), and ``container_baseline_snapshot``/
+    ``container_current_snapshot`` for the snapshot differential
+    (``app.container_diff``).  The same bundle may instead arrive
+    as a JSON file inside ``files`` (``container_corpus``/
+    ``workload_snapshots``/``container_activity_aggregates``/
+    ``baseline_snapshot``/``current_snapshot`` keys).  Bundle
+    findings merge additively with dedup; base findings are
+    untouched, aggregates are provided data and never VERIFIED,
+    and no cluster/registry call is made and no credential used.
+    """
     collector = _Collector()
     names = sorted(files)
     if len(names) > _MAX_FILES:
@@ -2096,7 +2308,15 @@ def analyze_container_k8s_files(files: Dict[str, str]) -> ContainerK8sAnalysis:
         names = names[:_MAX_FILES]
     for name in names:
         collector.add_text(name, files[name] or "")
-    return collector.finalize("<provided-files>")
+    bundles = _bundles_from_files(files)
+    kw = _kw_bundle(container_corpus,
+                    container_activity_aggregates,
+                    container_baseline_snapshot,
+                    container_current_snapshot)
+    if kw:
+        bundles.append(kw)
+    return _apply_bundles(
+        collector.finalize("<provided-files>"), bundles)
 
 
 def _iter_candidate_files(root: Path) -> Iterable[Path]:
@@ -2119,10 +2339,21 @@ def _iter_candidate_files(root: Path) -> Iterable[Path]:
                 yield path
 
 
-def analyze_container_k8s(path: str) -> ContainerK8sAnalysis:
-    """Analyze a local file or directory tree of container/K8s configs."""
+def analyze_container_k8s(
+        path: str, container_corpus: Any = None,
+        container_activity_aggregates: Any = None,
+        container_baseline_snapshot: Any = None,
+        container_current_snapshot: Any = None,
+) -> ContainerK8sAnalysis:
+    """Analyze a local file or directory tree of container/K8s configs.
+
+    Wave 31 bundle JSON files (``container_corpus`` et al.) inside
+    the tree route to corpus discovery/differential additively;
+    the keyword inputs do the same for in-memory snapshots.
+    """
     root = Path(path)
     collector = _Collector()
+    bundle_files: Dict[str, str] = {}
     skipped = 0
     truncated = False
     if not root.exists():
@@ -2147,12 +2378,22 @@ def analyze_container_k8s(path: str) -> ContainerK8sAnalysis:
         except ValueError:
             rel = candidate.name
         collector.add_text(rel, text)
+        if rel.lower().endswith(".json") and any(
+                f'"{key}"' in text[:8192] for key in _BUNDLE_KEYS):
+            bundle_files[rel] = text
     analysis = collector.finalize(str(path))
     analysis.skipped_files = skipped
     analysis.truncated = truncated or analysis.truncated
     analysis.summary["skipped_files"] = skipped
     analysis.summary["truncated"] = truncated
-    return analysis
+    bundles = _bundles_from_files(bundle_files)
+    kw = _kw_bundle(container_corpus,
+                    container_activity_aggregates,
+                    container_baseline_snapshot,
+                    container_current_snapshot)
+    if kw:
+        bundles.append(kw)
+    return _apply_bundles(analysis, bundles)
 
 
 class ContainerK8sScanner(BaseScanner):
@@ -2166,7 +2407,12 @@ class ContainerK8sScanner(BaseScanner):
     def description(self) -> str:
         return (
             "Audits Dockerfiles, image configs, docker-compose, and "
-            "Kubernetes manifests (pod security, RBAC, NetworkPolicy) offline"
+            "Kubernetes manifests (pod security, RBAC, NetworkPolicy) offline; "
+            "Wave 31 D4 corpus discovery over cluster/workload/image/"
+            "registry snapshots + admission/deploy/pull aggregates and "
+            "snapshot differential in app.container_diff (corpus-seeded "
+            "offline, aggregates provided data never VERIFIED, no "
+            "cluster/registry calls or credentials)"
         )
 
     def scan(self) -> ScanResult:
@@ -2189,6 +2435,8 @@ class ContainerK8sScanner(BaseScanner):
                 "truncated": analysis.truncated,
                 "errors": analysis.errors,
                 "summary": analysis.summary,
+                "discovery": analysis.discovery,
+                "differential": analysis.differential,
             }
         else:
             meta = {"source": "", "files_examined": 0, "skipped_files": 0,

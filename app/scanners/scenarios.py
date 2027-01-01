@@ -1,5 +1,5 @@
 """
-Scenario Intelligence Scanner for WebRipper Recon 6.1.
+Scenario Intelligence Scanner for WebRipper Recon 6.2.
 
 Dynamically matches target technology fingerprints against real-world
 HackerOne bug bounty scenario recipes, executing non-destructive canary probes

@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.1 — Benchmark Harness & Accuracy Scorecards (Phase 9).
+WebRipper Recon 6.2 — Benchmark Harness & Accuracy Scorecards (Phase 9).
 """
 
 from .fixtures import (

@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse
 
+from .. import DEFAULT_USER_AGENT
 from ..ledger import recorded_urlopen
 from ..models import Finding, ProgressEvent, RipReport, RipperSettings, ScanResult, Severity
 from ..scanners.base import BaseScanner
@@ -527,7 +528,7 @@ class TemplateRunner:
                     _set_ci(str(k), str(v))
 
         if not any(k.lower() == "user-agent" for k in req_headers):
-            ua = getattr(self.settings, "user_agent", "") or "WebRipper-Recon/6.1"
+            ua = getattr(self.settings, "user_agent", "") or DEFAULT_USER_AGENT
             req_headers["User-Agent"] = _strip_crlf(ua)
 
         if not any(k.lower() == "accept" for k in req_headers):

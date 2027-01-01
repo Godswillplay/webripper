@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.1 — Validated Attack Chains (Phase 4).
+WebRipper Recon 6.2 — Validated Attack Chains (Phase 4).
 
 Non-destructive read-only step verification for correlated attack chains
 produced by `app/correlator.py`. Governed by the strict weakest-link rule:
@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from urllib.parse import urljoin, urlparse
 
+from app import DEFAULT_USER_AGENT
 from app.ledger import recorded_urlopen
 from app.models import AttackChain, AttackChainStep, Confidence, Finding, Severity
 
@@ -321,7 +322,7 @@ class ChainVerifier:
         default_ua = "WebRipper-ChainVerifier/6.0 (Security Audit Canary)"
         effective_ua = (
             self.user_agent
-            if (self.user_agent and self.user_agent.lower() != "webripper-recon/6.1")
+            if (self.user_agent and self.user_agent.lower() != DEFAULT_USER_AGENT.lower())
             else default_ua
         )
         req_headers: Dict[str, str] = {

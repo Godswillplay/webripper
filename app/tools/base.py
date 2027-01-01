@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 from urllib.request import urlopen, Request
 
+from .. import DEFAULT_USER_AGENT
 from ..models import Finding, Severity
 
 
@@ -53,7 +54,7 @@ def _download_file(
     cb = progress_cb or (lambda s: None)
     try:
         cb(f"Downloading {dest.name}...")
-        req = Request(url, headers={"User-Agent": "WebRipper-Recon/6.1"})
+        req = Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
         dest.parent.mkdir(parents=True, exist_ok=True)
         total_bytes = 0
         with urlopen(req, timeout=90) as resp, open(dest, "wb") as f:

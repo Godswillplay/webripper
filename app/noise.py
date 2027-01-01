@@ -16,6 +16,8 @@ import random
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+from . import DEFAULT_USER_AGENT
+
 # Absolute ceilings, independent of profile or flags.
 HARD_MAX_WORKERS = 20
 HARD_MAX_JITTER = 0.5
@@ -83,10 +85,10 @@ class NoiseProfile:
     def user_agent_for(self, index: int, configured: str = "") -> str:
         """Configured UA always wins; rotation only when opted in."""
         if configured and configured.strip() and \
-                configured.strip().lower() != "webripper-recon/6.1":
+                configured.strip().lower() != DEFAULT_USER_AGENT.lower():
             return configured
         if not self.ua_rotation:
-            return configured or "WebRipper-Recon/6.1"
+            return configured or DEFAULT_USER_AGENT
         return ROTATION_USER_AGENTS[int(index or 0) % len(ROTATION_USER_AGENTS)]
 
     def to_dict(self, *, requested_delay: float = 0.0,

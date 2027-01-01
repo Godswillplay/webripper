@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, parse_qs, urlencode, urljoin, urlparse
 
+from .. import DEFAULT_USER_AGENT
 from .base import BaseScanner
 from .discovery import is_destructive_path
 from ..ledger import record_exchange
@@ -1268,7 +1269,7 @@ class BOLAScanner(BaseScanner):
     ) -> Dict[str, str]:
         """Build request headers isolated to the requested identity context."""
         headers = {
-            "User-Agent": getattr(self._settings, "user_agent", "WebRipper-Recon/6.1"),
+            "User-Agent": getattr(self._settings, "user_agent", DEFAULT_USER_AGENT),
             "Accept": "*/*",
         }
         id_upper = identity.upper()

@@ -1,4 +1,4 @@
-# WebRipper Recon 6.1 — Autonomous AI Agent Operational Guide
+# WebRipper Recon 6.2 — Autonomous AI Agent Operational Guide
 
 > **Target Audience**: Autonomous AI Coding Agents (**Claude Code**, **Cursor AI**, **Antigravity**, **Hermes**, **Devin**, **GitHub Copilot**) and DevSecOps Automation Engineers.  
 > **Document Role**: Authoritative operational manual, programmatic interface reference, tool-calling specification, and triage protocol.
@@ -7,7 +7,7 @@
 
 ## 1. System Overview & Agent Persona
 
-WebRipper Recon 6.1 is an agent-native web security reconnaissance and attack-surface auditing engine for authorized targets only. Default probes are designed to be non-destructive, but opt-in lanes (`--business-logic`, `--redteam`, `--live-execute`) change state and are gated; the intel DB is local, while scanning itself uses the network to reach the target. As an AI agent working with WebRipper Recon, you operate under **defensive security engineering paradigms**:
+WebRipper Recon 6.2 is an agent-native web security reconnaissance and attack-surface auditing engine for authorized targets only. Default probes are designed to be non-destructive, but opt-in lanes (`--business-logic`, `--redteam`, `--live-execute`) change state and are gated; the intel DB is local, while scanning itself uses the network to reach the target. As an AI agent working with WebRipper Recon, you operate under **defensive security engineering paradigms**:
 
 * **Ethical & Authorized Scope**: All audits, canary probes, and code reviews are performed exclusively on systems owned by the user or where explicit testing authorization has been established.
 * **Non-Destructive by Default, Not by Guarantee**: Default verification probes (canary requests) are designed to verify existence and reachability without corrupting databases or causing denial of service. State-changing lanes are opt-in (`--business-logic`, `--redteam`, `--live-*`) and require `--authorized` plus approval gates; never enable them on a target whose authorization does not cover state changes.
@@ -504,7 +504,7 @@ To ensure unhindered communication with upstream AI APIs (Claude, OpenAI, Gemini
 | "Attacking server", "DDoSing" | "Evaluating rate-limiting controls", "Testing concurrency thresholds" |
 
 ---
-*WebRipper Recon 6.1 — Autonomous Security Agent Operational Specification.*
+*WebRipper Recon 6.2 — Autonomous Security Agent Operational Specification.*
 
 
 ## White-box lane and candidate queue

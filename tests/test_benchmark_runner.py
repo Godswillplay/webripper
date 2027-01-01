@@ -275,7 +275,9 @@ def test_markdown_scorecard_format():
     md = generate_markdown_scorecard(report)
 
     # Required headers
-    assert "# WebRipper Recon 6.1 — Benchmark Scorecard" in md
+    from app import __version__
+    short = ".".join(__version__.split(".")[:2])
+    assert f"# WebRipper Recon {short} — Benchmark Scorecard" in md
     assert "Harness Version:" in md
     assert "Execution Mode:" in md
 
@@ -372,7 +374,9 @@ def test_cli_execution_success(tmp_path):
     assert exit_code == 0
     assert out_md.exists()
     assert out_json.exists()
-    assert "# WebRipper Recon 6.1 — Benchmark Scorecard" in out_md.read_text(encoding="utf-8")
+    from app import __version__
+    short = ".".join(__version__.split(".")[:2])
+    assert f"# WebRipper Recon {short} — Benchmark Scorecard" in out_md.read_text(encoding="utf-8")
 
 
 def test_cli_min_f1_threshold_pass():

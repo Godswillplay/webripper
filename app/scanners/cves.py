@@ -1,5 +1,5 @@
 """
-CVE mapper for WebRipper Recon 6.1.
+CVE mapper for WebRipper Recon 6.2.
 
 Maps detected technologies and library versions to known CVEs using
 the NVD (National Vulnerability Database) API and a built-in lookup table
@@ -21,6 +21,7 @@ from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from packaging.version import InvalidVersion, Version
 
+from .. import DEFAULT_USER_AGENT
 from .base import BaseScanner
 from ..ledger import recorded_urlopen
 from ..models import Finding, ScanResult, Severity
@@ -580,7 +581,7 @@ class CVEScanner(BaseScanner):
             query = quote(f"{keyword} {version}")
             url = f"https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch={query}&resultsPerPage=5"
             req = Request(url, headers={
-                "User-Agent": self._settings.user_agent or "WebRipper-Recon/6.1",
+                "User-Agent": self._settings.user_agent or DEFAULT_USER_AGENT,
                 "Accept": "application/json",
             })
             proxy = self._get_proxy()

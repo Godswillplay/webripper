@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.1 — Benchmark Runner & Deterministic Scorecard Engine.
+WebRipper Recon 6.2 — Benchmark Runner & Deterministic Scorecard Engine.
 
 Executes scans against deterministic local fixtures modelled on target vulnerability classes
 (OWASP Juice Shop, WebGoat, crAPI) and generates deterministic
@@ -1173,7 +1173,7 @@ def run_benchmarks(
 def build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m benchmarks.runner",
-        description="WebRipper Recon 6.1 — Benchmark Harness & Deterministic Accuracy Scorecards",
+        description=f"WebRipper Recon {'.'.join(__version__.split('.')[:2])} — Benchmark Harness & Deterministic Accuracy Scorecards",
     )
     parser.add_argument(
         "--fixture-mode",
@@ -1265,7 +1265,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if not args.quiet:
         print("\n" + "=" * 78)
-        print(" WebRipper Recon 6.1 — Accuracy Benchmark Results")
+        print(f" WebRipper Recon {'.'.join(__version__.split('.')[:2])} — Accuracy Benchmark Results")
         print("=" * 78)
         print(f" Testbeds Audited: {', '.join(sc.testbed_name for sc in report.testbeds.values())}")
         print(f" Ground Truth:     {report.total_ground_truth}")

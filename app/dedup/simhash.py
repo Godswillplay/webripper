@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.1 — 64-bit SimHash Locality-Sensitive Hashing.
+WebRipper Recon 6.2 — 64-bit SimHash Locality-Sensitive Hashing.
 
 Computes 64-bit SimHash fingerprints over finding titles, normalized evidence,
 and parameterized endpoint shapes for near-duplicate clustering.

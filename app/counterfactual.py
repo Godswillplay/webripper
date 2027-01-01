@@ -1690,23 +1690,90 @@ class CounterfactualScanner:
 
     Lets the lane run target-less from a spec alone (dry-run plan by
     default) through the same specialist-only CLI path as every other
-    registered lane; the worker path calls :func:`run_counterfactual`
-    directly and is unchanged.
+    registered lane.  Wave 44: the worker also schedules this
+    wrapper inside the scanner tranche (after discovery/auth
+    bootstrap, before stateful active lanes) when the experiment
+    executes, so shared assignment/tracker state cannot be
+    poisoned before calibration; the worker stamps ``_recon`` and
+    ``_planner`` on the instance like every other scanner.
     """
 
     name = "counterfactual"
 
     def __init__(self, rip_report: Any = None, settings: Any = None,
-                 approval_gate: Any = None) -> None:
+                 approval_gate: Any = None,
+                 progress_callback: Any = None) -> None:
         self.rip_report = rip_report
         self.settings = settings
         self.approval_gate = approval_gate or getattr(
             settings, "_approval_gate", None)
+        self.progress_callback = progress_callback
+        self._recon = None
+        self._planner = None
+
+    def _should_defer(self, recon: Any) -> bool:
+        """Wave 44: early in-tranche scheduling exists to beat
+        shared assignment/tracker poisoning, which is modelled
+        by the lesson-profile shape (per-user state nested under
+        assignment prefixes).  Operator specs are surface-
+        independent and run early as scheduled.  Plain auto
+        discovery without a lesson shape defers to the late
+        phase, whose deduped surface is richer and where
+        manufactured-object experiments have no proven tracker
+        poisoning to beat.  Pure/offline peek, zero requests."""
+        settings = self.settings
+        # Only the worker tranche defers (it stamps _recon and
+        # owns the late phase); specialist-lane scans run as-is.
+        if self._recon is None or not getattr(
+                settings, "counterfactual_execute", False):
+            return False
+        if str(getattr(settings, "counterfactual_spec_json", "")
+               or "").strip() or str(
+                   getattr(settings, "counterfactual_spec", "")
+                   or "").strip():
+            return False
+        if not getattr(settings, "counterfactual_auto", True):
+            return False
+        try:
+            from .counterfactual_auto import discover_universe
+            from .counterfactual_lesson import infer_lesson_model
+            lesson = infer_lesson_model(
+                discover_universe(recon, settings))
+        except Exception:
+            return False
+        return lesson is None or not lesson.usable
 
     def scan(self) -> ScanResult:
+        recon = self._recon if self._recon is not None \
+            else self.rip_report
+        if self._should_defer(recon):
+            return ScanResult(
+                scanner_name="counterfactual",
+                description=("Counterfactual experiment deferred "
+                             "to late phase (no lesson/tracker "
+                             "shape modelled on early surface)"),
+                findings=[],
+                metadata={"deferred_to_late_phase": True})
         result = run_counterfactual(
-            self.rip_report, self.settings,
+            recon, self.settings,
             approval_gate=self.approval_gate)
+        if recon is not None and hasattr(
+                recon, "counterfactual_experiments"):
+            recon.counterfactual_experiments = {
+                k: v for k, v in result.items() if k != "findings"}
+        planner = self._planner
+        if planner is not None and getattr(planner, "enabled", False):
+            add_counterfactual_hypotheses(planner, result)
+        if self.progress_callback is not None:
+            from .models import EventType, ProgressEvent
+            self.progress_callback(ProgressEvent(
+                event_type=EventType.LOG,
+                message=(
+                    "Counterfactual experiments: "
+                    f"{result['summary'].get('outcomes', {})} "
+                    f"({result['summary'].get('requests_sent', 0)} "
+                    "requests)"),
+                phase="Counterfactual"))
         scan_result = counterfactual_scan_result(result)
         # Specialist-only reports take the lane section from scan-result
         # metadata, so carry the (secret-free) experiments/audit there;

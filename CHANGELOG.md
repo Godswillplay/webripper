@@ -6,6 +6,26 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 26 (2027-01-01): Fifteenth D4 lane: wireless GT 27 -> 104
+  (offline corpus discovery over wireless system/AP snapshots +
+  client-event aggregates in app/wireless_diff.py -- system/SSID/
+  credential graph with the real base analyzer run per export:
+  open/WEP/legacy-WPA-TKIP networks, WPS, PMF disabled, WPA3-
+  transition downgrade, weak PSK, EAP without CA/server-name
+  validation or with weak methods, default SSIDs, 802.11r PMKID
+  exposure, OWE transition open leg, client isolation off,
+  exposed controller management, rogue-AP detection off and
+  end-of-life firmware in prod/critical systems, credential
+  fingerprints shared across systems or prod/non-prod, policy
+  drift outliers, evil-twin SSID candidates, ownerless/
+  terminated-owner/decommissioned-but-enabled systems, duplicate
+  identities, stale reviews, unknown-system and weak-association
+  client events -- weak-EAP/default-SSID/known-system intel,
+  snapshot differential; discovery corpus-seeded offline, client
+  aggregates are provided data and never VERIFIED, POSSIBLE
+  ceiling holds, passive only, no live capture or probing).
+  Catalog 2142 -> 2190 (wireless +48), GT 1797 -> 1874/1874,
+  0 clean/trap FP.
 - Wave 25 (2027-01-01): Fourteenth D4 lane: crypto_tls GT 26 -> 104
   (offline corpus discovery over TLS endpoint/certificate snapshots +
   handshake-event aggregates in app/crypto_diff.py -- endpoint/key

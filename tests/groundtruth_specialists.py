@@ -12300,6 +12300,367 @@ TRAPS.extend([
 MODULES = [c.module for c in PLANTED]
 
 
+# ------------------------------------------------------- Wave 26 D4 push
+# wireless was the fifteenth lane to D4 (27 planted; survey/config/
+# pcap/BT/mesh checks already present, but no cross-system graph,
+# snapshot differential or own weak-EAP/default-SSID/known-system
+# intel).  This block plants the new offline corpus-discovery organ
+# (wireless system/AP snapshots + client-event aggregates, real
+# base analyzer per export) and the snapshot differential.
+# Fixture values differ from unit tests.
+# wireless 27 -> 104 planted (+77), traps 5 -> 12.
+
+
+def _w26_discovery(corpus, events=()):
+    from app.wireless import discover_wireless_corpus
+    return lambda: discover_wireless_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w26_diff(baseline, current):
+    from app.wireless import analyze_wireless_differential
+    return lambda: analyze_wireless_differential(
+        baseline, current)[0]
+
+
+def _w26_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W26_FP = "fp-harbor-psk-" + "7a" * 16
+
+
+def _w26_system(name, **over):
+    system = {
+        "system": name, "system_id": f"hb-{name}",
+        "ssid": f"Harbor-{name}", "bssid": "02:11:22:33:44:55",
+        "environment": "standard", "criticality": "standard",
+        "status": "active", "owner": "harbor-wlan",
+        "owner_status": "active", "encryption": "WPA3-SAE",
+        "cipher": "GCMP", "pmf": "required", "wps": False,
+        "psk_length": 28, "eap_methods": ["EAP-TLS"],
+        "ca_validation": True, "server_name_validation": True,
+        "client_isolation": True, "management_exposed": False,
+        "rogue_detection": True, "firmware_status": "supported",
+        "last_review_days_ago": 45,
+        "credential_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    system.update(over)
+    return system
+
+
+def _w26_bad_corpus():
+    prod = {"environment": "production"}
+    systems = [
+        _w26_system("hb-open", encryption="OPEN", **prod),
+        # Base-analyzer driven: nested survey export says WEP.
+        _w26_system("hb-wep", export={"access_points": [{
+            "ssid": "Harbor-hb-wep", "bssid": "02:11:22:33:44:56",
+            "encryption": "WEP"}]}, **prod),
+        _w26_system("hb-legacy", encryption="WPA2-PSK",
+                    cipher="TKIP", **prod),
+        _w26_system("hb-wps", wps_enabled=True, **prod),
+        _w26_system("hb-pmf", pmf="disabled", **prod),
+        _w26_system("hb-transition",
+                    encryption="WPA3-TRANSITION", **prod),
+        _w26_system("hb-psk", weak_psk=True, **prod),
+        _w26_system("hb-ca", validate_server_certificate=False,
+                    **prod),
+        _w26_system("hb-eap", eap_methods=["PEAP", "GTC"], **prod),
+        _w26_system("hb-servername",
+                    server_name_validation=False, **prod),
+        _w26_system("hb-default", ssid="TP-Link_5G", **prod),
+        _w26_system("hb-pmkid", pmkid_exposed=True, **prod),
+        _w26_system("hb-owe", owe_transition_open_leg=True, **prod),
+        _w26_system("hb-isolation", ap_isolation=False, **prod),
+        _w26_system("hb-mgmt",
+                    controller_management_exposed=True, **prod),
+        _w26_system("hb-rogue", wids_enabled=False, **prod),
+        _w26_system("hb-eol", criticality="critical",
+                    firmware_support_days_remaining=-90),
+        _w26_system("hb-cred-prod",
+                    credential_fingerprints=[_W26_FP], **prod),
+        _w26_system("hb-cred-lab", environment="staging",
+                    credential_fingerprints=[_W26_FP]),
+        _w26_system("hb-main", ssid="HarborNet", **prod),
+        _w26_system("hb-twin", ssid="HarborNet", encryption="WEP"),
+        _w26_system("hb-ownerless", owner="", **prod),
+        _w26_system("hb-terminated", owner_status="departed"),
+        _w26_system("hb-retired", status="retired", enabled=True),
+        _w26_system("hb-dup-a", system_id="hb-duplicate"),
+        _w26_system("hb-dup-b", system_id="hb-duplicate"),
+        _w26_system("hb-stale", criticality="high",
+                    last_wireless_review_days_ago=640),
+    ]
+    for i in range(4):
+        systems.append(_w26_system(
+            f"hb-drift-{i}", policy_group="harbor-wlan",
+            encryption="OPEN" if i == 0 else "WPA3-SAE"))
+    events = [
+        {"system": "hb-ghost", "status": "connected",
+         "encryption": "WPA2-PSK"},
+        {"system": "hb-legacy", "status": "associated",
+         "encryption": "WPA", "cipher": "TKIP"},
+    ]
+    return systems, events
+
+
+_W26_DISCOVERY = (
+    "open_network_prod_system", "wep_prod_system",
+    "legacy_wpa_tkip_prod_system", "wps_enabled_prod_system",
+    "pmf_disabled_prod_system",
+    "wpa3_transition_downgrade_prod_system", "weak_psk_prod_system",
+    "eap_no_ca_validation_prod_system",
+    "weak_eap_method_prod_system",
+    "eap_no_server_name_prod_system", "default_ssid_prod_system",
+    "ft_pmkid_exposure_prod_system",
+    "owe_transition_open_leg_prod_system",
+    "client_isolation_disabled_prod_system",
+    "management_exposed_prod_system",
+    "rogue_detection_disabled_prod_system",
+    "eol_firmware_critical_system",
+    "credential_fingerprint_shared_across_systems",
+    "credential_fingerprint_shared_prod_nonprod",
+    "policy_drift_outlier", "evil_twin_ssid_candidate",
+    "ownerless_prod_system", "terminated_owner_active_system",
+    "decommissioned_system_still_enabled",
+    "duplicate_system_identity", "stale_review_critical_system",
+    "client_event_unknown_system",
+    "client_event_weak_association",
+)
+
+
+def _w26_variant_corpus():
+    prod = {"environment": "prod"}
+    systems = [
+        _w26_system("hv-open", open_network=True, **prod),
+        _w26_system("hv-wep", wep_enabled=True, **prod),
+        _w26_system("hv-wps", export={"access_points": [{
+            "ssid": "Harbor-hv-wps", "bssid": "02:11:22:33:44:57",
+            "encryption": "WPA2-PSK", "wps": True}]}, **prod),
+        _w26_system("hv-pmf", encryption="WPA2-PSK",
+                    pmf="disabled", **prod),
+        _w26_system("hv-psk", psk_length=9, **prod),
+        _w26_system("hv-ca", eap_no_ca_validation=True, **prod),
+        _w26_system("hv-eap", eap_methods=["LEAP"], **prod),
+        _w26_system("hv-default", ssid="xfinitywifi", **prod),
+        _w26_system("hv-isolation",
+                    client_isolation_disabled=True, **prod),
+        _w26_system("hv-mgmt", mgmt_exposed=True, **prod),
+        _w26_system("hv-rogue", rogue_detection_disabled=True,
+                    **prod),
+        _w26_system("hv-eol", criticality="pci",
+                    firmware_status="unsupported"),
+        _w26_system("hv-ownerless", owner="", **prod),
+        _w26_system("hv-stale", criticality="critical",
+                    review_days_ago=900),
+    ]
+    events = [{"system": "hv-shadow", "status": "authenticated",
+               "encryption": "OPEN"}]
+    return systems, events
+
+
+_W26_VARIANT = (
+    "open_network_prod_system", "wep_prod_system",
+    "wps_enabled_prod_system", "pmf_disabled_prod_system",
+    "weak_psk_prod_system", "eap_no_ca_validation_prod_system",
+    "weak_eap_method_prod_system", "default_ssid_prod_system",
+    "client_isolation_disabled_prod_system",
+    "management_exposed_prod_system",
+    "rogue_detection_disabled_prod_system",
+    "eol_firmware_critical_system", "ownerless_prod_system",
+    "stale_review_critical_system", "client_event_unknown_system",
+)
+
+
+def _w26_diff_pair():
+    baseline_systems = [
+        _w26_system("hb-wan", environment="production",
+                    ssid="HarborWAN"),
+        _w26_system("hb-controls", environment="production"),
+        _w26_system("hb-cred-a",
+                    credential_fingerprints=["fp-a-" + "78" * 8]),
+        _w26_system("hb-cred-b",
+                    credential_fingerprints=["fp-b-" + "9a" * 8]),
+        _w26_system("hb-owner"),
+        _w26_system("hb-retired", status="archived", enabled=False),
+        _w26_system("hb-review", last_review_days_ago=180),
+        _w26_system("hb-main", environment="production",
+                    ssid="HarborMain"),
+    ]
+    baseline = {"systems": baseline_systems,
+                "client_events": [{
+                    "system": "hb-wan", "status": "associated",
+                    "encryption": "WPA3-SAE"}]}
+    current = {
+        "systems": [dict(s) for s in baseline_systems],
+        "client_events": list(baseline["client_events"])}
+    by_name = {s["system"]: s for s in current["systems"]}
+    by_name["hb-wan"]["encryption"] = "OPEN"
+    by_name["hb-controls"].update(
+        encryption="WEP", legacy_wpa_enabled=True, wps=True,
+        pmf="disabled", transition_mode=True, psk_length=8,
+        ca_validation=False, eap_methods=["MD5"], ssid="NETGEAR",
+        client_isolation=False, management_exposed=True,
+        rogue_detection=False, firmware_status="eol")
+    by_name["hb-cred-a"]["credential_fingerprints"] = [_W26_FP]
+    by_name["hb-cred-b"]["credential_fingerprints"] = [_W26_FP]
+    by_name["hb-owner"]["owner_status"] = "terminated"
+    by_name["hb-retired"]["enabled"] = True
+    by_name["hb-review"]["last_review_days_ago"] = 800
+    current["systems"].append(_w26_system(
+        "hb-twin", ssid="HarborMain", encryption="OPEN"))
+    current["client_events"].append(
+        {"system": "hb-shadow", "status": "associated",
+         "encryption": "WPA2-PSK"})
+    return baseline, current
+
+
+_W26_DIFF = (
+    "open_network_introduced_prod", "wep_introduced",
+    "legacy_wpa_tkip_introduced", "wps_enabled", "pmf_lost",
+    "transition_downgrade_introduced", "weak_psk_introduced",
+    "eap_ca_validation_lost", "weak_eap_introduced",
+    "default_ssid_introduced", "client_isolation_lost",
+    "management_exposed_introduced", "rogue_detection_disabled",
+    "firmware_support_ended",
+    "credential_fingerprint_newly_shared",
+    "system_became_ownerless_or_terminated",
+    "decommissioned_system_newly_enabled",
+    "review_staleness_crossed_threshold", "evil_twin_appeared",
+    "new_shadow_client_event",
+)
+
+
+def _w26_diff_variant():
+    baseline_systems = [
+        _w26_system("hv-wan", environment="prod", ssid="HarborV"),
+        _w26_system("hv-ctl", environment="prod"),
+        _w26_system("hv-owner"),
+        _w26_system("hv-review", last_review_days_ago=300),
+    ]
+    baseline = {"systems": baseline_systems, "client_events": []}
+    current = {"systems": [dict(s) for s in baseline_systems],
+               "client_events": [
+                   {"system": "hv-ghost", "status": "connected",
+                    "encryption": "WPA3-SAE"}]}
+    by_name = {s["system"]: s for s in current["systems"]}
+    by_name["hv-wan"]["encryption"] = "OPEN"
+    by_name["hv-ctl"].update(
+        wps_enabled=True, pmf="disabled", weak_psk=True,
+        legacy_wpa_enabled=True,
+        ca_validation=False, client_isolation=False,
+        management_exposed=True, rogue_detection=False,
+        firmware_support_days_remaining=-1, ssid="linksys-5g")
+    by_name["hv-owner"]["owner"] = ""
+    by_name["hv-review"]["last_review_days_ago"] = 500
+    return baseline, current
+
+
+_W26_DIFF_VARIANT = (
+    "open_network_introduced_prod", "wps_enabled", "pmf_lost",
+    "legacy_wpa_tkip_introduced",
+    "weak_psk_introduced", "eap_ca_validation_lost",
+    "default_ssid_introduced", "client_isolation_lost",
+    "management_exposed_introduced", "rogue_detection_disabled",
+    "firmware_support_ended",
+    "system_became_ownerless_or_terminated",
+    "review_staleness_crossed_threshold",
+    "new_shadow_client_event",
+)
+
+
+PLANTED.extend([
+    PlantedCase("wireless", "wave26-discovery-corpus",
+                _w26_discovery(*_w26_bad_corpus()),
+                tuple(_w26_exp("wireless.discovery." + name)
+                      for name in _W26_DISCOVERY)),
+    PlantedCase("wireless", "wave26-discovery-variant",
+                _w26_discovery(*_w26_variant_corpus()),
+                tuple(_w26_exp("wireless.discovery." + name)
+                      for name in _W26_VARIANT)),
+    PlantedCase("wireless", "wave26-differential-regressions",
+                _w26_diff(*_w26_diff_pair()),
+                tuple(_w26_exp("wireless.diff." + name)
+                      for name in _W26_DIFF)),
+    PlantedCase("wireless", "wave26-differential-variant",
+                _w26_diff(*_w26_diff_variant()),
+                tuple(_w26_exp("wireless.diff." + name)
+                      for name in _W26_DIFF_VARIANT)),
+])
+
+CLEAN.extend([
+    CleanCase("wireless", "wave26-discovery-clean-corpus",
+              _w26_discovery(
+                  [_w26_system(f"hb-clean-{i}",
+                               environment="production"
+                               if i == 0 else "standard",
+                               criticality="critical"
+                               if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"system": "hb-clean-0",
+                           "status": "associated",
+                           "encryption": "WPA3-SAE"}])),
+    CleanCase("wireless", "wave26-differential-identical",
+              _w26_diff(_w26_diff_pair()[0], _w26_diff_pair()[0])),
+])
+
+TRAPS.extend([
+    TrapCase("wireless", "wave26-nonprod-decommissioned-scoped",
+             _w26_discovery([
+                 _w26_system("hb-trap-dev", environment="dev",
+                             encryption="OPEN", wps=True, owner="",
+                             client_isolation=False,
+                             ca_validation=False),
+                 _w26_system("hb-trap-retired",
+                             status="decommissioned", enabled=False,
+                             owner_status="terminated")]),
+             "non-prod/decommissioned posture is out of prod scope"),
+    TrapCase("wireless", "wave26-failed-and-sensor-events",
+             _w26_discovery(
+                 [_w26_system("hb-trap-main",
+                              environment="production")],
+                 events=[
+                     {"system": "hb-trap-ghost", "status": "failed",
+                      "encryption": "OPEN"},
+                     {"system": "sensor-harbor", "status": "associated",
+                      "encryption": "WPA3-SAE"},
+                     {"system": "hb-trap-main", "status": "failed",
+                      "encryption": "OPEN"}]),
+             "failed associations and known sensors are not shadow"),
+    TrapCase("wireless", "wave26-partial-export-no-absence",
+             _w26_discovery([
+                 {"system": "hb-trap-partial",
+                  "environment": "production"}]),
+             "omitted fields invent no absence findings"),
+    TrapCase("wireless", "wave26-differential-improvement",
+             _w26_diff(_w26_diff_pair()[1], _w26_diff_pair()[0]),
+             "improvements are not regressions"),
+    TrapCase("wireless", "wave26-roaming-peer-same-strength",
+             _w26_discovery([
+                 _w26_system("hb-roam-main", ssid="HarborRoam",
+                             environment="production"),
+                 _w26_system("hb-roam-peer", ssid="HarborRoam")]),
+             "same-SSID roaming at equal strength is not a twin"),
+    TrapCase("wireless", "wave26-policy-split-not-outlier",
+             _w26_discovery([
+                 _w26_system(f"hb-split-{i}",
+                             policy_group="harbor-split",
+                             encryption="OPEN" if i < 2
+                             else "WPA3-SAE")
+                 for i in range(4)]),
+             "a 2/2 policy split has no single drift outlier"),
+    TrapCase("wireless", "wave26-same-system-fingerprint",
+             _w26_discovery([
+                 _w26_system("hb-solo",
+                             credential_fingerprints=[_W26_FP,
+                                                      _W26_FP])]),
+             "one system holding its own credential is not sharing"),
+])
+
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

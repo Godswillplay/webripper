@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Fourteen lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Fifteen lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -60,7 +60,11 @@ crypto_tls (Wave 25) -- own offline corpus discovery over TLS
 endpoint/certificate snapshots + handshake-event aggregates, own
 EOL-protocol/weak-cipher/weak-CA intel, snapshot differential
 proof, authorized live TLS probing, and 104 planted GT cases (no
-probing beyond the existing authorized live lane).
+probing beyond the existing authorized live lane); and wireless
+(Wave 26) -- own offline corpus discovery over wireless system/AP
+snapshots + client-event aggregates, own weak-EAP/default-SSID/
+known-system intel, snapshot differential proof, and 104 planted
+GT cases (passive only, no live capture or probing).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -179,10 +183,36 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "are provided data (never VERIFIED), devices absent from "
        "supplied snapshots are invisible, and there is no "
        "protocol fuzzing or live OT probing."),
-    _d("wireless", "D2.5", 27, 5, ("correlation",),
-       "Wi-Fi/BLE/Zigbee/Z-Wave survey and config analysis plus "
-       "pcap/pcapng correlation (deauth, evil-twin, PMF, probe "
-       "leakage), passive only by design; no live capture."),
+    _d("wireless", "D4", 104, 12,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (wireless system/AP "
+       "snapshots + client-event aggregates -> system/SSID/"
+       "credential graph, real base analyzer per export: open/"
+       "WEP/legacy-WPA-TKIP networks, WPS, PMF disabled, WPA3-"
+       "transition downgrade, weak PSK, EAP without CA/server-"
+       "name validation or with weak methods, default SSIDs, "
+       "802.11r PMKID exposure, OWE transition open leg, client "
+       "isolation off, exposed controller management, rogue-AP "
+       "detection off and end-of-life firmware in prod/critical "
+       "systems, credential fingerprints shared across systems "
+       "or prod/non-prod, policy drift outliers, evil-twin SSID "
+       "candidates, ownerless/terminated-owner/decommissioned-"
+       "but-enabled systems, duplicate identities, stale "
+       "reviews, unknown-system and weak-association client "
+       "events) with weak-EAP/default-SSID/known-system intel, "
+       "snapshot differential proof (open/WEP/legacy/WPS/PMF/"
+       "transition/weak-PSK/EAP/default-SSID/isolation/"
+       "management/rogue-detection/firmware regressions, "
+       "credential newly shared, owner/decommissioned/review "
+       "regressions, evil twin appearing, new shadow client "
+       "events), Wi-Fi/BLE/Zigbee/Z-Wave survey and config "
+       "analysis plus pcap/pcapng correlation (deauth, evil-"
+       "twin, PMF, probe leakage); discovery is corpus-seeded "
+       "offline, not an RF scan, client aggregates are provided "
+       "data (never VERIFIED), systems absent from supplied "
+       "snapshots are invisible, and it is passive only by "
+       "design: no live capture, transmission or probing."),
     _d("osint_defense", "D4", 104, 10,
        ("live", "discovery", "differential", "intel"),
        "Own offline seed-corpus discovery (CT/zone/sitemap/robots/"

@@ -1131,8 +1131,10 @@ class TemplateRunner:
         # fingerprint alone can no longer verify -- a patched product
         # serves the same surface -- so VERIFIED additionally requires
         # the observed version to sit inside the affected range;
-        # confirmed-but-uncontrolled grades LIKELY, and an unobserved
-        # or conflicting version caps at fingerprint-only POSSIBLE.
+        # confirmed-but-uncontrolled grades LIKELY, and an unobserved,
+        # conflicting, inconclusive (vendor-unevaluated train) or
+        # unobservable (ungradeable scheme) version caps at
+        # fingerprint-only POSSIBLE.
         # Refuted versions never reach here (suppressed in run()).
         if version_verdict is None:
             confidence = "VERIFIED" if nc_passed else "POSSIBLE"
@@ -1143,7 +1145,7 @@ class TemplateRunner:
                 confidence = "POSSIBLE"
             else:
                 confidence = "LIKELY"
-        else:  # unobserved | conflict
+        else:  # unobserved | conflict | inconclusive | unobservable
             confidence = "POSSIBLE"
         if confidence == "VERIFIED" and proof is not None:
             meta["proof"] = proof

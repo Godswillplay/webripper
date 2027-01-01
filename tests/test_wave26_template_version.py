@@ -396,8 +396,12 @@ def test_corpus_loads_192_with_version_checks():
     assert len(templates) == 192
     checked = {t.id for t in templates
                if any(r.version_check for r in t.requests)}
-    assert checked == set(CORPUS_FIXTURES), checked ^ set(CORPUS_FIXTURES)
-    assert len(checked) >= 16
+    # Wave 27 annotated the remaining nine cve templates (range,
+    # disclosure and unobservable modes), so every cve template now
+    # carries a version block; this file pins the original sixteen.
+    assert set(CORPUS_FIXTURES) <= checked
+    cve = {t.id for t in templates if t.id.startswith("wr-cve-")}
+    assert checked == cve and len(cve) == 25
 
 
 def test_corpus_version_confirmation_three_ways():

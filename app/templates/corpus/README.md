@@ -24,7 +24,7 @@ class mix (WordPress, panels, unauthenticated devops/AI surfaces,
 exposure, and KEV product fingerprints): presence/fingerprint checks
 only, own wording and matchers, no third-party template text.
 
-## Version confirmation (wave 26)
+## Version confirmation (waves 26-27)
 
 A fingerprint match alone cannot tell a vulnerable product from a
 patched one -- both serve the same sign-in page.  A template request
@@ -74,13 +74,43 @@ Grading for a version-checked template:
   longer verifies.
 
 Templates without a `version:` block grade exactly as before.
-16 of the 25 `cve/` templates declare version checks (Apache httpd,
-Jenkins, TeamCity, Confluence, GitLab, Drupal, CrushFTP,
-ScreenConnect, PaperCut, OFBiz, GoAnywhere, MOVEit, GLPI, FortiOS,
-F5 BIG-IP); the rest expose no reliable version on the probed surface
-or use vendor build schemes (Citrix/Exchange/vCenter update letters,
-PAN-OS hotfixes) where a range would mislead.  Known limit: fixed
-backports on a parallel release train can still confirm when the
-version number alone cannot distinguish the trains (e.g. Jenkins LTS
-backports inside the weekly-numbered range); the finding metadata
-records the observed version and range so a reviewer can overrule.
+
+Wave 27 accounted for the remaining nine `cve/` templates, so all
+25 now declare a version block -- without inventing ranges where
+none is reliable.  Three modes (`mode:` in the block):
+
+- `range` (default, 21 templates): as above.  The vendor build
+  schemes wave 26 deferred are now expressed as per-train bands:
+  Citrix build numbers (`13.0 build 47.24`, joined from a
+  `(?P<build>...)` capture group), Exchange CU build bands,
+  Ivanti `9.1R18.4`/`22.6R2.2` R-trains, PAN-OS per-maintenance-
+  release hotfix bands (`10.2.8-h3`), and vCenter update trains
+  (`8.0U2d`, also spelled `8.0 Update 2d`).  An optional
+  `inconclusive:` range marks builds the vendor never evaluated
+  (Citrix before 10.5, Exchange before 15.0, vCenter before 7.0,
+  the Ivanti 22.6R1 train whose fixed build is not reliably
+  known): observed there grades POSSIBLE with the reason recorded,
+  never suppressed as patched and never confirmed.
+- `disclosure` (nginx, Tomcat, WordPress readme): the disclosed
+  version is itself the finding, so any observed version confirms
+  and none observed stays POSSIBLE.  There is no patched state.
+- `unobservable` (ServiceNow): named release families
+  (Yokohama/Zurich/Australia/Brazil) with patch, hot-fix and week
+  qualifiers cannot be graded from the sign-in surface, and the
+  fixed-build lists differ per family and week.  The block must
+  carry a documented `reason:`; any build string found is recorded
+  verbatim and the match is always capped at POSSIBLE -- never
+  VERIFIED, never suppressed.
+
+Known limits: most gateway portals (Citrix, Ivanti, PAN-OS,
+vCenter, Exchange autodiscover) usually disclose no version
+unauthenticated, so those templates normally grade fingerprint-only
+POSSIBLE and only confirm/refute when a version is actually present
+in the probe response (anchored to the product name, so a stray
+library version cannot refute).  Fixed backports on a parallel
+release train can still confirm when the version number alone
+cannot distinguish the trains (e.g. Jenkins LTS backports inside
+the weekly-numbered range); the finding metadata records the
+observed version and range so a reviewer can overrule.  vCenter
+dotted build forms (`8.0.2.00400`) are deliberately not extracted:
+they cannot distinguish `8.0U2c` from the fixed `8.0U2d`.

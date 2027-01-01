@@ -15,6 +15,24 @@ path) and which versions are affected.  The runner then grades:
   - no version observable (or sources disagree) -> *unobserved* /
     *conflict*: fingerprint-only, capped at POSSIBLE
 
+Wave 27 accounts for the templates that fit none of that cleanly,
+with three explicit modes instead of a misleading range:
+
+  - ``mode: range`` (default) as above, plus an optional
+    ``inconclusive:`` range for builds the vendor never evaluated
+    (end-of-life trains, a train whose fixed build is not reliably
+    known): observed there -> *inconclusive*, capped at POSSIBLE,
+    never suppressed as patched and never confirmed;
+  - ``mode: disclosure`` for templates whose finding *is* the
+    disclosed version (nginx/Tomcat/WordPress banners): any observed
+    version confirms, none observed stays POSSIBLE;
+  - ``mode: unobservable`` for products whose version scheme cannot
+    be graded from the probed surface (named release families with
+    patch/hotfix/week qualifiers): a documented ``reason:`` is
+    required, any build string found is recorded verbatim, and the
+    match is always capped at POSSIBLE -- never VERIFIED, never
+    suppressed.
+
 Version comparison is semver-ish, not strict semver: dotted numeric
 segments compare numerically (``2.4.9 < 2.4.49``), missing segments are
 zero (``1.2 == 1.2.0``), a leading ``v`` and ``+build`` metadata are
@@ -45,12 +63,19 @@ _POSTRELEASE_MARKERS = frozenset({
     "h", "hotfix", "p", "patch", "u", "update", "r", "sp", "sr",
     "build", "release", "final", "ga",
 })
+# Vendor spellings of the same post-release step must order identically:
+# vCenter "8.0 Update 2d" == "8.0U2d", PAN-OS "11.1.2 hotfix 3" == "-h3".
+_MARKER_ALIASES = {
+    "update": "u", "hotfix": "h", "patch": "p", "release": "r",
+    "final": "ga", "alpha": "a", "beta": "b",
+}
 
 _VERSION_CHARS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-_+ ]*$")
 _TOKEN_RE = re.compile(r"\d+|[A-Za-z]+")
 _VERSION_TOKEN_RE = re.compile(
-    r"[vV]?(\d+(?:\.\d+){1,}(?:[-_][A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?"
-    r"|\d+(?:\.\d+)*[A-Za-z]+\d+(?:\.\d+)*)"
+    r"[vV]?(\d+(?:\.\d+)*[A-Za-z]+\d+(?:\.\d+)*[A-Za-z]?"
+    r"|\d+(?:\.\d+){1,}(?:[A-Za-z](?![0-9A-Za-z]))?"
+    r"(?:[-_][A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?)"
 )
 
 
@@ -151,7 +176,7 @@ def parse_version(value: Any) -> Optional[Version]:
             numeric_seen += 1
             segments.append((2, int(tok), ""))
         else:
-            marker = tok.lower()
+            marker = _MARKER_ALIASES.get(tok.lower(), tok.lower())
             # A trailing patch letter glued to the last number
             # (OpenSSL 1.1.1q, vCenter 8.0U2d) is a post-release
             # increment, not a prerelease.
@@ -196,8 +221,9 @@ class _Clause:
 
 _CLAUSE_RE = re.compile(
     r"(<=|>=|==|!=|<|>|=)?\s*"
-    r"([vV]?\d+(?:\.(?:\d+|[xX*]))*(?:[-_][A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?"
-    r"|[vV]?\d+(?:\.\d+)*[A-Za-z]+\d+(?:\.\d+)*)"
+    r"([vV]?\d+(?:\.\d+)*[A-Za-z]+\d+(?:\.\d+)*[A-Za-z]?"
+    r"|[vV]?\d+(?:\.(?:\d+|[xX*]))*(?:[A-Za-z](?![0-9A-Za-z]))?"
+    r"(?:[-_][A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*)?)"
 )
 _HYPHEN_RANGE_RE = re.compile(
     r"([vV]?\d[^\s,|]*)\s+-\s+([vV]?\d[^\s,|]*)")
@@ -297,6 +323,14 @@ def _capture(match: "re.Match", group: int) -> Optional[str]:
     if "version" in match.re.groupindex:
         value = match.group("version")
         if value:
+            # Vendor build form split across the page, e.g. Citrix
+            # "13.0 build 47.24": a (?P<build>...) group is appended as
+            # further dotted segments (13.0.47.24) so it compares
+            # against the fixed-build range.
+            if "build" in match.re.groupindex:
+                build = match.group("build")
+                if build:
+                    return f"{value}.{build.strip(' .-_')}"
             return value
     try:
         value = match.group(group)
@@ -362,12 +396,15 @@ def _json_path_value(body: str, path: str) -> Optional[str]:
 
 
 def extract_versions(check: Any, headers: Dict[str, str],
-                     body: str) -> List[Dict[str, Any]]:
+                     body: str,
+                     keep_unparseable: bool = False) -> List[Dict[str, Any]]:
     """Extract every observable version from a probe response.
 
     *headers* keys are matched case-insensitively.  Returns one dict per
     source that produced a parseable version: ``version``, ``source``
-    (human-readable provenance) and ``raw`` captured text.
+    (human-readable provenance) and ``raw`` captured text.  With
+    *keep_unparseable* (unobservable mode) a captured vendor build
+    string is kept verbatim even though it cannot be ordered.
     """
     lower_headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
     observed: List[Dict[str, Any]] = []
@@ -401,8 +438,7 @@ def extract_versions(check: Any, headers: Dict[str, str],
                 raw = _version_from_text(value, regex, group)
         if raw is None:
             continue
-        parsed = parse_version(raw)
-        if parsed is None:
+        if parse_version(raw) is None and not keep_unparseable:
             continue
         observed.append({
             "version": str(raw).strip(),
@@ -417,7 +453,10 @@ def extract_versions(check: Any, headers: Dict[str, str],
 @dataclass
 class VersionVerdict:
     """Outcome of confirming a fingerprint match against the version."""
-    status: str  # confirmed | refuted | unobserved | conflict
+    # confirmed | refuted | unobserved | conflict | inconclusive |
+    # unobservable
+    status: str = "unobserved"
+    mode: str = "range"  # range | disclosure | unobservable
     product: str = ""
     affected: str = ""
     fixed_in: str = ""
@@ -431,6 +470,7 @@ class VersionVerdict:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "status": self.status,
+            "mode": self.mode,
             "product": self.product,
             "affected": self.affected,
             "fixed_in": self.fixed_in,
@@ -446,10 +486,34 @@ def evaluate_version_check(check: Any, headers: Dict[str, str],
     product = str(getattr(check, "product", "") or "product")
     affected = str(getattr(check, "affected", "") or "").strip()
     fixed_in = str(getattr(check, "fixed_in", "") or "").strip()
+    inconclusive = str(getattr(check, "inconclusive", "") or "").strip()
+    mode = str(getattr(check, "mode", "") or "range").strip().lower()
+    if mode not in ("range", "disclosure", "unobservable"):
+        mode = "range"
+    note = str(getattr(check, "reason", "") or "").strip()
+
+    if mode == "unobservable":
+        # The version scheme cannot be graded from this surface; record
+        # any build string verbatim and cap at POSSIBLE.  Never
+        # confirm, never suppress -- a range here would mislead.
+        observed = extract_versions(check, headers, body,
+                                    keep_unparseable=True)
+        verdict = VersionVerdict(
+            status="unobservable", mode=mode, product=product,
+            affected=affected, fixed_in=fixed_in, observed=observed)
+        verdict.reason = (
+            note or f"{product} version is not reliably observable or "
+            "orderable from the probed surface")
+        verdict.reason += "; fingerprint-only match, capped at POSSIBLE"
+        if observed:
+            builds = ", ".join(sorted({e["version"] for e in observed}))
+            verdict.reason += f" (build string observed: {builds})"
+        return verdict
+
     observed = extract_versions(check, headers, body)
     verdict = VersionVerdict(
-        status="unobserved", product=product, affected=affected,
-        fixed_in=fixed_in, observed=observed)
+        status="unobserved", mode=mode, product=product,
+        affected=affected, fixed_in=fixed_in, observed=observed)
 
     if not observed:
         verdict.reason = (
@@ -457,11 +521,25 @@ def evaluate_version_check(check: Any, headers: Dict[str, str],
             "fingerprint-only match, capped at POSSIBLE")
         return verdict
 
+    versions = ", ".join(sorted({e["version"] for e in observed}))
+
+    if mode == "disclosure":
+        # The finding is the disclosed version itself; observing one
+        # confirms it, whatever the number is.
+        verdict.status = "confirmed"
+        verdict.reason = f"observed {product} version {versions} disclosed"
+        return verdict
+
     fixed_version = parse_version(fixed_in) if fixed_in else None
-    outcomes: List[bool] = []
+    # True: inside affected.  False: patched/outside.  None: vendor
+    # never evaluated this train -- inconclusive, not patched.
+    outcomes: List[Optional[bool]] = []
     for entry in observed:
         version = parse_version(entry["version"])
         if version is None:
+            continue
+        if inconclusive and version_in_affected(version, inconclusive):
+            outcomes.append(None)
             continue
         if fixed_version is not None \
                 and (compare_versions(version, fixed_version) or 0) >= 0:
@@ -475,13 +553,12 @@ def evaluate_version_check(check: Any, headers: Dict[str, str],
         else:
             outcomes.append(False)
 
-    versions = ", ".join(sorted({e["version"] for e in observed}))
-    if outcomes and all(outcomes):
+    if outcomes and all(o is True for o in outcomes):
         verdict.status = "confirmed"
         rng = affected or f"<{fixed_in}"
         verdict.reason = (
             f"observed {product} {versions} inside affected range {rng}")
-    elif outcomes and not any(outcomes):
+    elif outcomes and all(o is False for o in outcomes):
         verdict.status = "refuted"
         if fixed_in and all(
                 (lambda c: c is not None and c >= 0)(
@@ -495,6 +572,12 @@ def evaluate_version_check(check: Any, headers: Dict[str, str],
                 f"observed {product} {versions} is outside affected "
                 f"range {affected or '<' + fixed_in}; fingerprint match "
                 "suppressed")
+    elif outcomes and all(o is None for o in outcomes):
+        verdict.status = "inconclusive"
+        verdict.reason = (
+            f"observed {product} {versions} is in a range the vendor "
+            f"did not evaluate for this issue ({inconclusive}); neither "
+            "confirmed nor patched, capped at POSSIBLE")
     else:
         verdict.status = "conflict"
         verdict.reason = (

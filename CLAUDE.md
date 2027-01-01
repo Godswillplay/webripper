@@ -14,7 +14,7 @@
 
 ## Architectural Invariants & Code Rules
 1. **Pure CLI / Headless Engine**:
-   - WebRipper Recon 6.2 is an agent-native, pure Python 3.11+ reconnaissance tool.
+   - WebRipper Recon 6.3 is an agent-native, pure Python 3.11+ reconnaissance tool.
    - Desktop GUI frameworks (PySide6 / Qt) have been completely retired. **Do not reintroduce Qt dependencies.**
    - All components must run cleanly in headless Docker containers and CI/CD pipelines.
 2. **Python 3.11+ Compatibility**:

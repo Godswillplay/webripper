@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.2 — Data models.
+WebRipper Recon 6.3 — Data models.
 
 Defines all dataclasses and enums shared across modules:
   - RipperSettings: crawl & scan configuration
@@ -398,6 +398,7 @@ class RipperSettings:
     counterfactual_auto: bool = True  # no spec: auto-discover universe from OpenAPI/captured surface
     counterfactual_max_resources: int = 2  # owned-object resources modelled/manufactured per run
     counterfactual_live_recon: bool = True  # captured surface insufficient: walk live shell/JS/catalog/OpenAPI inside budget+rails
+    counterfactual_corpus_paths: List[str] = field(default_factory=list)  # Wave40 offline experiment-snapshot corpus/bundle JSON files (provided data, never VERIFIED)
     steering_file: str = ""          # MCP/operator steering directives JSON (tighten-only)
     specialist_orchestration_enabled: bool = True  # lane dispatch from hypotheses
     specialist_lane_budgets: str = ""  # e.g. "auth=100,api=50" planned requests
@@ -628,6 +629,7 @@ class RipperSettings:
             "counterfactual_auto": self.counterfactual_auto,
             "counterfactual_max_resources": self.counterfactual_max_resources,
             "counterfactual_live_recon": self.counterfactual_live_recon,
+            "counterfactual_corpus_paths": list(self.counterfactual_corpus_paths),
             "steering_file": self.steering_file,
             "specialist_orchestration_enabled": self.specialist_orchestration_enabled,
             "specialist_lane_budgets": self.specialist_lane_budgets,

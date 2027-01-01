@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.2 — Native Model Context Protocol (MCP) Server.
+WebRipper Recon 6.3 — Native Model Context Protocol (MCP) Server.
 
 Enables Claude Code, Antigravity, Cursor, and other MCP-enabled AI coding agents
 to perform reconnaissance, query security intelligence, execute canary probes,

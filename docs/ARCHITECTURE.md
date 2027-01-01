@@ -1,8 +1,8 @@
-# WebRipper Recon 6.2 — System Architecture Specification
+# WebRipper Recon 6.3 — System Architecture Specification
 
 ## 1. Architectural Philosophy & Design Goals
 
-WebRipper Recon 6.2 is engineered as a **pure-CLI, agent-native security reconnaissance engine**. It rejects heavyweight desktop GUI frameworks in favor of a modular, headless pipeline optimized for:
+WebRipper Recon 6.3 is engineered as a **pure-CLI, agent-native security reconnaissance engine**. It rejects heavyweight desktop GUI frameworks in favor of a modular, headless pipeline optimized for:
 1. **Programmatic Orchestration**: Seamless integration with autonomous AI coding agents (Claude Code, Cursor, Antigravity) via JSON-RPC 2.0 Model Context Protocol (MCP) and NDJSON streaming.
 2. **Stealth & Anti-Fingerprinting**: Intelligent browser automation that mimics human navigation patterns, bypasses automated detection, and dynamically throttles requests.
 3. **Comprehensive Vulnerability Coverage**: A 37-module scanner audit matrix evaluating application logic, infrastructure perimeter, cryptographic standards, and real-world exploit scenarios.

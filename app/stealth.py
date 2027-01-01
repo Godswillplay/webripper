@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.2 — Advanced Stealth, Anti-Fingerprinting, AutoThrottle & Network Recording.
+WebRipper Recon 6.3 — Advanced Stealth, Anti-Fingerprinting, AutoThrottle & Network Recording.
 
 Inspired by cutting-edge scraping engines (such as Scrapling):
   - Hardened stealth browser args (AutomationControlled suppression, realistic metrics)

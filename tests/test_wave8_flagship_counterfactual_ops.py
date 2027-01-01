@@ -412,7 +412,9 @@ def test_dry_run_and_rails_zero_requests():
 
 def test_catalog_and_replay_guard_for_write_proof():
     from app.check_catalog import get, list_checks
-    assert {c.id for c in list_checks("counterfactual")} == set(CHECK_IDS)
+    from app.counterfactual_diff import CHECK_IDS as _DIFF_IDS
+    assert {c.id for c in list_checks("counterfactual")} == \
+        set(CHECK_IDS) | set(_DIFF_IDS)  # Wave40 D4 (+48)
     for cid in CHECK_IDS:
         if "write_persisted" in cid or "delete_effective" in cid:
             assert get(cid).tier_ceiling == "proof-gated"

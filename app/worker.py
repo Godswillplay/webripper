@@ -909,6 +909,8 @@ class RipperWorker(threading.Thread):
             # truth over a disposable identity universe, cheapest
             # decisive adaptive probe tree behind rails.
             if getattr(self.settings, "counterfactual", False) or \
+                    getattr(self.settings,
+                            "counterfactual_corpus_paths", None) or \
                     {"counterfactual", "counterfactual-authz"} & {
                         str(s).strip().lower() for s in
                         (getattr(self.settings, "active_scanners", []) or [])}:

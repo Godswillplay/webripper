@@ -339,7 +339,9 @@ def test_scan_result_and_catalog_and_hypothesis_family():
     assert scan.scanner_name == "counterfactual"
     assert scan.findings[0].category == "bola"
     from app.check_catalog import get, list_checks
-    assert {c.id for c in list_checks("counterfactual")} == set(CHECK_IDS)
+    from app.counterfactual_diff import CHECK_IDS as _DIFF_IDS
+    assert {c.id for c in list_checks("counterfactual")} == \
+        set(CHECK_IDS) | set(_DIFF_IDS)  # Wave40 D4 (+48)
     assert all(get(cid).tier_ceiling == "proof-gated" for cid in CHECK_IDS[:2])
     from app.hypothesis import FAMILIES
     assert FAMILIES["counterfactual-authz"][0] == "counterfactual"
@@ -588,8 +590,9 @@ def test_counterfactual_is_registered_specialist_lane(tmp_path):
     assert lane.report_field == "counterfactual_experiments"
     assert {c.lane for c in list_checks()} == {
         m.id for m in SPECIALIST_MODULES}
-    assert LANE_DEPTH["counterfactual"].gt_planted == 15
-    assert LANE_DEPTH["counterfactual"].gt_traps == 16
+    assert LANE_DEPTH["counterfactual"].rating == "D4"  # Wave40
+    assert LANE_DEPTH["counterfactual"].gt_planted == 104
+    assert LANE_DEPTH["counterfactual"].gt_traps == 28
     assert LANE_FRAMEWORKS["counterfactual"]
     assert "counterfactual" in mapping_summary()["lanes"]
 
@@ -606,5 +609,5 @@ def test_counterfactual_is_registered_specialist_lane(tmp_path):
     cov = {r["id"]: r for r in
            data["specialist_coverage"]["modules"]}
     assert cov["counterfactual"]["status"] == "ran"
-    assert cov["counterfactual"]["checks_total"] == 14  # +Wave15 anon-create write cell
+    assert cov["counterfactual"]["checks_total"] == 62  # 14 proof + Wave40 D4 48
     assert CANARY not in out.read_text()

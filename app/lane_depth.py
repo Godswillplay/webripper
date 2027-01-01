@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty-eight lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-nine lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -135,17 +135,23 @@ delete activity aggregates, own privileged-action/
 known-source intel, snapshot differential proof, and 104
 planted GT cases (no backup, restore, delete or network
 contact in discovery/differential, credential
-fingerprints hashed only); and ai_llm_mcp (Wave 39) --
+fingerprints hashed only); ai_llm_mcp (Wave 39) --
 own offline corpus discovery over agent/model/MCP/RAG/
 guardrail deployment snapshots + activity aggregates, own
 privileged-action/dangerous-tool/known-source intel,
 snapshot differential proof, and 104 planted GT cases
 (no LLM, MCP or network contact in
 discovery/differential, secret/tool-policy fingerprints
-hashed only).
-Every other lane remains
-below 100 planted
-cases and mostly analyses provided data.  All D4 discoveries are
+hashed only); and counterfactual (Wave 40, final lane) --
+own offline corpus discovery over experiment/
+authorization-test snapshots + activity aggregates, own
+privileged-action/dangerous-operation/known-source intel,
+snapshot differential proof, authorized live twin-
+calibrated canary proof, and 104 planted GT cases
+(no target or network contact and no probes in
+discovery/differential, session/secret fingerprints
+hashed only).  All twenty-nine specialist lanes are D4.
+All D4 discoveries are
 corpus-seeded offline, not internet/store/DNS-wide.
 
 ``gt_planted`` / ``gt_traps`` are a snapshot of
@@ -953,23 +959,48 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "aggregates are provided data (never VERIFIED), systems "
        "absent from supplied snapshots are invisible, and it never "
        "registers, calls or probes live SIP."),
-    _d("counterfactual", "D3", 15, 16, ("differential", "live"),
-       "Twin-calibrated counterfactual authorization experiments: "
-       "universe auto-discovered from OpenAPI/captured surface and "
+    _d("counterfactual", "D4", 104, 28,
+       ("live", "discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (experiment/authorization-"
+       "test snapshots + activity aggregates -> experiment/"
+       "identity/session graph, real spec parser + pricer per "
+       "nested export: twin/negative control disabled, canary "
+       "absent, rollback disabled, budget caps off, approval "
+       "off, allowlist off, anonymous/stranger identities "
+       "missing, write/delete without rollback reserve, "
+       "residue cleanup off, pricing/baseline absent, stale "
+       "experiments, identity sprawl, dangerous operation "
+       "kinds, audit/kill-switch off and config indicators in "
+       "prod, session/secret fingerprints shared across "
+       "experiments or prod/non-prod, policy drift outliers, "
+       "ownerless/terminated-owner/decommissioned-but-active "
+       "experiments, duplicate identities, stale/silent "
+       "critical experiments, unknown-experiment and "
+       "privileged-operation activity aggregates) with "
+       "privileged-action/dangerous-operation/known-source "
+       "intel, snapshot differential proof, twin-calibrated "
+       "counterfactual authorization experiments: universe "
+       "auto-discovered from OpenAPI/captured surface and "
        "manufactured canaried (or operator spec), manufactured "
        "expected access matrix per operation kind "
        "(read/write/delete) over a disposable identity universe, "
        "exact decision-tree probe pricing with shared session "
        "calibration and measured request economy vs baselines, "
        "write/delete proofs verified by owner read-back with "
-       "guaranteed rollback, patched-twin negative control gating "
-       "proof tier, container+child+catalog multi-resource graph "
-       "and "
-       "lesson-catalog profile experiments over form-auth "
-       "session identities, and delete-operation auto-discovery "
-       "from empty recon (OpenAPI/REST/catalog shapes plus "
-       "twin-calibrated inferred candidate); GT corpus still "
-       "thin for D4."),
+       "guaranteed rollback, patched-twin negative control "
+       "gating proof tier, container+child+catalog "
+       "multi-resource graph and lesson-catalog profile "
+       "experiments over form-auth session identities, and "
+       "delete-operation auto-discovery from empty recon "
+       "(OpenAPI/REST/catalog shapes plus twin-calibrated "
+       "inferred candidate); discovery is corpus-seeded "
+       "offline, aggregates are provided data (never "
+       "VERIFIED), experiments absent from supplied snapshots "
+       "are invisible, session/secret fingerprints are hashed "
+       "only, and discovery/differential contact no target or "
+       "network and send no probes -- live canary proof stays "
+       "behind the execution rails."),
 ]}
 
 

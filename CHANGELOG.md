@@ -6,6 +6,58 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+## 6.3.0 — 2027-01-01
+
+Waves 28-40 since 6.2.0. Thirteen more D4 lanes
+(detection_soc, cloud, supply_chain, container_k8s,
+network_ad, privacy, web3, database, iac, binary_malware,
+backup_resilience, ai_llm_mcp, counterfactual --
+seventeenth through twenty-ninth), completing the D4
+programme: all 29 specialist lanes are D4, each with own
+offline corpus discovery, own intel, snapshot differential
+proof and 104 planted GT cases. Catalog 2238 -> 2862,
+planted GT 1950 -> 3016/3016, 0 clean/trap FP.
+
+Honest limits: the D4 lanes are corpus-seeded offline
+discovery over provided snapshots/aggregates -- aggregates
+are never VERIFIED and the POSSIBLE ceiling holds; they do
+no live collection, capture, calling or probing beyond
+each lane's pre-existing authorized live checks, and
+entities absent from supplied snapshots are invisible.
+Counterfactual discovery/differential send no probes and
+contact no target; VERIFIED remains reserved for the live
+twin-calibrated canary proof behind its execution rails.
+
+- Wave 40 (2027-01-01): Twenty-ninth and final D4 lane:
+  counterfactual GT 15 -> 104 (offline corpus discovery
+  over experiment/authorization-test snapshots + activity
+  aggregates in app/counterfactual_diff.py -- experiment/
+  identity/session graph with the real spec parser + pricer
+  run per nested export: twin/negative control disabled,
+  canary absent, rollback disabled, budget caps off,
+  approval off, allowlist off, anonymous/stranger
+  identities missing, write/delete without rollback
+  reserve, residue cleanup off, pricing/baseline absent,
+  stale experiments, identity sprawl, dangerous operation
+  kinds, audit/kill-switch off and config indicators in
+  prod, session/secret fingerprints shared across
+  experiments or prod/non-prod, policy drift outliers,
+  ownerless/terminated-owner/decommissioned-but-active
+  experiments, duplicate identities, stale/silent critical
+  experiments, unknown-experiment and privileged-operation
+  activity aggregates -- privileged-action/dangerous-
+  operation/known-source intel, snapshot differential;
+  bundle keys in the spec or --counterfactual-corpus files
+  route additively, corpus-only bundles never trigger
+  auto-discovery/manufacture, live canary proof path
+  untouched; discovery corpus-seeded offline, aggregates
+  are provided data and never VERIFIED, POSSIBLE ceiling
+  holds, session/secret fingerprints hashed only, no
+  target or network contact and no probes). Catalog
+  2814 -> 2862 (counterfactual +48), GT 2927 ->
+  3016/3016, 0 clean/trap FP. All 29 specialist lanes
+  are now D4.
+
 - Wave 39 (2027-01-01): Twenty-eighth D4 lane:
   ai_llm_mcp GT 27 -> 104 (offline corpus discovery
   over agent/model/MCP/RAG/guardrail deployment

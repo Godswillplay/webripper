@@ -1,5 +1,5 @@
 """
-CLI / Headless engine & Interactive Wizard for WebRipper Recon 6.2.
+CLI / Headless engine & Interactive Wizard for WebRipper Recon 6.3.
 
 Provides dual-mode operational flexibility:
   1. Interactive Terminal Wizard for human operators (prompt-driven)
@@ -667,6 +667,10 @@ def _validate_root_opts(opts: Any) -> List[str]:
     _check_input_file(errors, "--universal-input", opts.universal_input_file)
     _check_input_file(errors, "--counterfactual-spec",
                       getattr(opts, "counterfactual_spec", ""))
+    for _cf_path in getattr(opts, "counterfactual_corpus_paths",
+                            []) or []:
+        _check_input_file(errors, "--counterfactual-corpus",
+                          _cf_path)
     _check_input_file(errors, "--live-ssh-key", opts.live_ssh_key)
     for path in opts.import_files or []:
         _check_input_file(errors, "--import", path)
@@ -988,6 +992,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-counterfactual-auto", dest="counterfactual_auto", action="store_false", default=True, help="Disable counterfactual universe auto-discovery (require an explicit --counterfactual-spec)")
     p.add_argument("--counterfactual-max-resources", dest="counterfactual_max_resources", type=_int_range(1, 20, "--counterfactual-max-resources"), default=2, help="Owned-object resources modelled/manufactured per auto-discovery run (default: 2)")
     p.add_argument("--no-counterfactual-live-recon", dest="counterfactual_live_recon", action="store_false", default=True, help="Disable live recon auto-discovery (shell/JS/catalog/content/OpenAPI walk inside the counterfactual budget+rails) when the captured surface cannot build a universe")
+    p.add_argument("--counterfactual-corpus", dest="counterfactual_corpus_paths", action="append", default=[], metavar="PATH", help="Opt-in provided experiment/authorization-test snapshot corpus or bundle JSON file for offline counterfactual analysis (Wave 40 D4 corpus discovery over experiment snapshots + activity aggregates and snapshot differential in app.counterfactual_diff, corpus-seeded offline, aggregates provided data never VERIFIED, session/secret fingerprints hashed only; repeatable; target optional; no target/network contact or probes; live proof stays in --counterfactual-execute)")
     p.add_argument("--chain-execute", dest="chain_execute", action="store_true", help="Execute chain steps; requires --authorized and --live-allowlist/--scope-hosts plus state-changing approval")
     p.add_argument("--steering-file", dest="steering_file", default="", help="Steering directives JSON (MCP steer_scan; tighten-only budgets/approvals/skip/prioritise)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
@@ -2519,7 +2524,9 @@ def _specialist_only_lanes(opts) -> List[str]:
                 or getattr(opts, "live_osint_targets", None)):
             continue
         if module.id == "counterfactual" and not (
-                getattr(opts, "counterfactual_spec", "") or "").strip():
+                (getattr(opts, "counterfactual_spec", "") or "").strip()
+                or getattr(opts, "counterfactual_corpus_paths",
+                           None)):
             # Bare --counterfactual auto-discovers its universe from the
             # target's OpenAPI/captured surface in the worker; the
             # target-less specialist path still needs an explicit spec.
@@ -2616,7 +2623,10 @@ def _specialist_settings(opts) -> RipperSettings:
         counterfactual=bool(getattr(opts, "counterfactual", False)
                             or getattr(opts, "counterfactual_execute",
                                        False)
-                            or getattr(opts, "counterfactual_spec", "")),
+                            or getattr(opts, "counterfactual_spec", "")
+                            or getattr(opts,
+                                       "counterfactual_corpus_paths",
+                                       None)),
         counterfactual_execute=bool(
             getattr(opts, "counterfactual_execute", False)),
         counterfactual_spec=getattr(opts, "counterfactual_spec", "") or "",
@@ -2630,6 +2640,8 @@ def _specialist_settings(opts) -> RipperSettings:
             1, int(getattr(opts, "counterfactual_max_resources", 2) or 2)),
         counterfactual_live_recon=bool(
             getattr(opts, "counterfactual_live_recon", True)),
+        counterfactual_corpus_paths=list(
+            getattr(opts, "counterfactual_corpus_paths", []) or []),
         scope_hosts=getattr(opts, "scope_hosts", "") or "",
         auth_cookie=getattr(opts, "cookie", "") or "",
         auth_token=getattr(opts, "token", "") or "",
@@ -3840,7 +3852,10 @@ def _scan_target(
         chain_execute=bool(getattr(opts, "chain_execute", False)),
         counterfactual=bool(getattr(opts, "counterfactual", False)
                             or getattr(opts, "counterfactual_execute", False)
-                            or getattr(opts, "counterfactual_spec", "")),
+                            or getattr(opts, "counterfactual_spec", "")
+                            or getattr(opts,
+                                       "counterfactual_corpus_paths",
+                                       None)),
         counterfactual_execute=bool(
             getattr(opts, "counterfactual_execute", False)),
         counterfactual_spec=getattr(opts, "counterfactual_spec", "") or "",
@@ -3854,6 +3869,8 @@ def _scan_target(
             1, int(getattr(opts, "counterfactual_max_resources", 2) or 2)),
         counterfactual_live_recon=bool(
             getattr(opts, "counterfactual_live_recon", True)),
+        counterfactual_corpus_paths=list(
+            getattr(opts, "counterfactual_corpus_paths", []) or []),
         steering_file=getattr(opts, "steering_file", "") or "",
         ai_model=getattr(opts, "ai_model", "dolphin3-cyber:8b") or "dolphin3-cyber:8b",
         ai_endpoint=getattr(opts, "ai_endpoint", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",

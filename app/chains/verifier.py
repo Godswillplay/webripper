@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.2 — Validated Attack Chains (Phase 4).
+WebRipper Recon 6.3 — Validated Attack Chains (Phase 4).
 
 Non-destructive read-only step verification for correlated attack chains
 produced by `app/correlator.py`. Governed by the strict weakest-link rule:

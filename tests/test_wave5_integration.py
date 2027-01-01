@@ -60,7 +60,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_DIFF_CHECKS) <= ids
     assert len(list_checks("ai_llm_mcp")) == \
         len(AI_CHECKS) + len(AI_DIFF_CHECKS)  # Wave39 D4
-    assert len(list_checks()) == 2814  # Wave39 ai_llm_mcp D4 (+48)
+    assert len(list_checks()) == 2862  # Wave40 counterfactual D4 (+48)
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

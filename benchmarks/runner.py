@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.2 — Benchmark Runner & Deterministic Scorecard Engine.
+WebRipper Recon 6.3 — Benchmark Runner & Deterministic Scorecard Engine.
 
 Executes scans against deterministic local fixtures modelled on target vulnerability classes
 (OWASP Juice Shop, WebGoat, crAPI) and generates deterministic

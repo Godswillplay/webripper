@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.2 — Deduplication & Submission-Quality Guard Package.
+WebRipper Recon 6.3 — Deduplication & Submission-Quality Guard Package.
 
 Provides 64-bit SimHash locality-sensitive clustering, endpoint shape normalization,
 and duplicate risk scoring against HackerOne disclosures in intel.db.

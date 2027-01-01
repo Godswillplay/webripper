@@ -565,19 +565,28 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                    "write/delete only on disposable objects with "
                    "verified rollback; one hard budget covers spec "
                    "fetch, manufacture, probes and cleanup; kill "
-                   "switch, audit)",
+                   "switch, audit); Wave 40 D4: offline corpus "
+                   "discovery over experiment/authorization-test "
+                   "snapshots + activity aggregates + snapshot "
+                   "differential (app.counterfactual_diff, "
+                   "corpus-seeded, aggregates never VERIFIED, "
+                   "session/secret fingerprints hashed only, no "
+                   "target/network contact or probes; bundle keys "
+                   "in the spec or --counterfactual-corpus files)",
         cli_flags=("--counterfactual", "--counterfactual-execute",
                    "--counterfactual-spec", "--counterfactual-budget",
                    "--no-counterfactual-severity-probe",
                    "--no-counterfactual-auto",
                    "--counterfactual-max-resources",
-                   "--no-counterfactual-live-recon"),
+                   "--no-counterfactual-live-recon",
+                   "--counterfactual-corpus"),
         settings_fields=("counterfactual", "counterfactual_execute",
                          "counterfactual_spec",
                          "counterfactual_spec_json",
                          "counterfactual_auto",
                          "counterfactual_max_resources",
-                         "counterfactual_live_recon"),
+                         "counterfactual_live_recon",
+                         "counterfactual_corpus_paths"),
         report_field="counterfactual_experiments",
         scanner_names=("counterfactual",),
         aliases=("counterfactual-authz",),

@@ -1,6 +1,6 @@
-# WebRipper Recon 6.2 — Benchmark Scorecard
+# WebRipper Recon 6.3 — Benchmark Scorecard
 
-- **Harness Version:** `6.2.0`
+- **Harness Version:** `6.3.0`
 - **Execution Timestamp:** `2027-01-01 02:12:41 UTC`
 - **Execution Mode:** Deterministic Local Fixture Suite (Offline / CI)
 - **Audited Testbeds:** Fixtures modelled on OWASP Juice Shop, WebGoat, crAPI vulnerability classes

@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.2 — Submission-Quality Guard & Duplicate Risk Scorer.
+WebRipper Recon 6.3 — Submission-Quality Guard & Duplicate Risk Scorer.
 
 Evaluates findings against HackerOne disclosed reports and scenarios in intel.db
 to predict duplicate risk, and flags findings that lack non-destructive proof

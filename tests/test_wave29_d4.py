@@ -300,7 +300,7 @@ def test_catalog_and_depth_parity():
     catalog = {c.id for c in list_checks("cloud")}
     assert set(DIFF_IDS) <= catalog
     assert len(catalog) == 180
-    assert len(list_checks()) == 2814  # Wave39 ai_llm_mcp D4 (+48)
+    assert len(list_checks()) == 2862  # Wave40 counterfactual D4 (+48)
     entry = LANE_DEPTH["cloud"]
     assert entry.rating == "D4"
     assert entry.gt_planted == 104

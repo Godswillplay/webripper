@@ -37,6 +37,20 @@ the owner response that the deleted twin does not share is only
 LIKELY/observed.  Broken controls, soft-404s, rate limits, budget or
 kill-switch stops are inconclusive -- never findings, never "clean".
 
+Wave 40 D4: ``counterfactual_corpus`` /
+``counterfactual_activity_aggregates`` /
+``counterfactual_baseline_snapshot`` /
+``counterfactual_current_snapshot`` bundle keys in a spec (or
+matching kwargs / ``--counterfactual-corpus`` files) route
+additively to offline corpus discovery and snapshot
+differential in ``app.counterfactual_diff`` (experiment /
+authorization-test snapshots + activity aggregates,
+corpus-seeded offline, POSSIBLE ceiling, session/secret
+fingerprints hashed only, no target/network contact, no
+probes); bundle keys are consumed, never parsed as experiment
+specs, and the live proof path is untouched.  A corpus-only
+bundle never triggers auto-discovery/manufacture.
+
 Specs never carry credentials: identities reference the configured
 sessions by source name (``identity_a`` / ``identity_b`` / ``auth`` /
 ``anonymous``) and any credential-shaped key in a spec is rejected.
@@ -1288,38 +1302,302 @@ def _raw_spec_list(settings: Any) -> Optional[List[Any]]:
     return [data]
 
 
+# ---------------------------------------------------------------------------
+# Wave 40 D4: offline corpus discovery + snapshot differential routing
+# ---------------------------------------------------------------------------
+
+_CORPUS_KEYS = ("counterfactual_corpus", "experiment_snapshots")
+_AGGREGATE_KEYS = ("counterfactual_activity_aggregates",
+                   "activity_aggregates")
+_BASELINE_KEYS = ("counterfactual_baseline_snapshot",
+                  "baseline_snapshot")
+_CURRENT_KEYS = ("counterfactual_current_snapshot",
+                 "current_snapshot")
+_BUNDLE_KEYS = (_CORPUS_KEYS + _AGGREGATE_KEYS
+                + _BASELINE_KEYS + _CURRENT_KEYS)
+
+
+def discover_counterfactual_corpus(corpus, *, events=()):
+    """Corpus discovery over experiment/authorization-test
+    snapshots + activity aggregates (app.counterfactual_diff,
+    corpus-seeded offline, provided data only, no target or
+    network contact, never VERIFIED)."""
+    from .counterfactual_diff import \
+        discover_counterfactual_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_counterfactual_differential(baseline, current):
+    """Snapshot differential between two experiment corpora
+    (app.counterfactual_diff); regressions only."""
+    from .counterfactual_diff import \
+        analyze_counterfactual_differential as _d
+    return _d(baseline, current)
+
+
+def _extract_bundle(data):
+    """Split bundle keys out of a spec/bundle dict.
+
+    Returns (cleaned_data, bundle) where bundle maps
+    corpus/aggregates/baseline/current to provided values
+    (None when absent).  Non-dict data passes through.
+    """
+    bundle = {"corpus": None, "aggregates": None,
+              "baseline": None, "current": None}
+    if not isinstance(data, dict):
+        return data, bundle
+    cleaned = dict(data)
+    for slot, keys in (("corpus", _CORPUS_KEYS),
+                       ("aggregates", _AGGREGATE_KEYS),
+                       ("baseline", _BASELINE_KEYS),
+                       ("current", _CURRENT_KEYS)):
+        for key in keys:
+            if key in cleaned:
+                if bundle[slot] is None:
+                    bundle[slot] = cleaned.pop(key)
+                else:
+                    cleaned.pop(key, None)
+    return cleaned, bundle
+
+
+def _bundle_present(bundle) -> bool:
+    return any(bundle.get(slot) is not None
+               for slot in ("corpus", "aggregates",
+                            "baseline", "current"))
+
+
+def _merge_bundle_findings(result, bundle):
+    """Run offline discovery/differential additively into result."""
+    extra = []
+    discovery = differential = None
+    if bundle.get("corpus"):
+        findings, discovery = discover_counterfactual_corpus(
+            bundle["corpus"],
+            events=bundle.get("aggregates") or ())
+        extra.extend(findings)
+    if bundle.get("baseline") is not None and \
+            bundle.get("current") is not None:
+        findings, differential = \
+            analyze_counterfactual_differential(
+                bundle["baseline"], bundle["current"])
+        extra.extend(findings)
+    if extra:
+        seen = {(str(f.metadata.get("check_id")),
+                 str(f.metadata.get("subject")
+                     or f.file_path or f.title))
+                for f in result.get("findings") or []}
+        for finding in extra:
+            key = (str(finding.metadata.get("check_id")),
+                   str(finding.metadata.get("subject")
+                       or finding.file_path or finding.title))
+            if key not in seen:
+                seen.add(key)
+                result.setdefault("findings", []).append(finding)
+    summary = result.setdefault("summary", {})
+    if discovery is not None:
+        summary["discovery"] = discovery
+    if differential is not None:
+        summary["differential"] = differential
+    summary["findings"] = len(result.get("findings") or [])
+    return result
+
+
+def analyze_counterfactual(data=None, *, source="",
+                           counterfactual_corpus=None,
+                           counterfactual_activity_aggregates=None,
+                           counterfactual_baseline_snapshot=None,
+                           counterfactual_current_snapshot=None):
+    """Offline provided-data analysis (Wave 40 D4).
+
+    ``data`` may be a bundle dict carrying the corpus keys, a
+    list of experiment snapshots, or None with matching kwargs.
+    Findings are POSSIBLE/observed, never VERIFIED; no target
+    or network is contacted.  Live proof stays in
+    :func:`run_counterfactual` execution.
+    """
+    cleaned, bundle = _extract_bundle(data)
+    if isinstance(data, (list, tuple)) and \
+            counterfactual_corpus is None:
+        bundle["corpus"] = list(data)
+    elif isinstance(cleaned, dict) and cleaned and \
+            bundle["corpus"] is None and \
+            counterfactual_corpus is None and \
+            _first_present(cleaned):
+        bundle["corpus"] = cleaned
+    for slot, value in (
+            ("corpus", counterfactual_corpus),
+            ("aggregates", counterfactual_activity_aggregates),
+            ("baseline", counterfactual_baseline_snapshot),
+            ("current", counterfactual_current_snapshot)):
+        if value is not None:
+            bundle[slot] = value
+    result = {"summary": {"experiments": 0, "outcomes": {},
+                          "requests_sent": 0, "findings": 0,
+                          "error": ""},
+              "experiments": [], "audit": {}, "findings": []}
+    _merge_bundle_findings(result, bundle)
+    from .counterfactual_diff import CHECK_IDS as _DIFF_IDS
+    result["summary"]["checks_total"] = \
+        len(CHECK_IDS) + len(_DIFF_IDS)
+    scan_result = counterfactual_scan_result(result)
+    scan_result.metadata = {
+        **scan_result.metadata,
+        "experiments": [],
+        "audit": {},
+        "source": source,
+    }
+    return scan_result
+
+
+def _first_present(data) -> bool:
+    return any(k in data for k in (
+        "experiments", "experiment_snapshots", "experiment",
+        "experiment_id", "authorization_tests"))
+
+
+def _load_bundle(settings, kwargs_bundle):
+    """Bundle from kwargs, corpus files and/or the spec source.
+
+    Returns (bundle, cleaned_spec_data_or_None).  The cleaned
+    spec data is set only when bundle keys were stripped from
+    the spec source, so the caller can re-point settings at it.
+    """
+    bundle = {"corpus": None, "aggregates": None,
+              "baseline": None, "current": None}
+    for slot, value in kwargs_bundle.items():
+        if value is not None:
+            bundle[slot] = value
+    corpus_items = []
+    if bundle["corpus"]:
+        corpus_items.extend(
+            bundle["corpus"] if isinstance(bundle["corpus"], list)
+            else [bundle["corpus"]])
+    for path in getattr(settings, "counterfactual_corpus_paths",
+                        None) or []:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.loads(fh.read())
+        except Exception:
+            continue  # CLI preflight reports missing files
+        cleaned, file_bundle = _extract_bundle(data)
+        if _bundle_present(file_bundle):
+            if file_bundle["corpus"]:
+                corpus_items.extend(
+                    file_bundle["corpus"]
+                    if isinstance(file_bundle["corpus"], list)
+                    else [file_bundle["corpus"]])
+            for slot in ("aggregates", "baseline", "current"):
+                if bundle[slot] is None:
+                    bundle[slot] = file_bundle[slot]
+        elif isinstance(data, list):
+            corpus_items.extend(data)
+        elif isinstance(data, dict) and data:
+            corpus_items.append(data)
+    cleaned_spec = None
+    raw_json = str(getattr(settings, "counterfactual_spec_json",
+                           "") or "")
+    path = str(getattr(settings, "counterfactual_spec", "") or "")
+    data = None
+    try:
+        if raw_json.strip():
+            data = json.loads(raw_json)
+        elif path.strip():
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.loads(fh.read())
+    except Exception:
+        data = None  # single-op path reports the load error
+    if isinstance(data, dict):
+        cleaned, spec_bundle = _extract_bundle(data)
+        if _bundle_present(spec_bundle):
+            cleaned_spec = cleaned
+            if spec_bundle["corpus"]:
+                corpus_items.extend(
+                    spec_bundle["corpus"]
+                    if isinstance(spec_bundle["corpus"], list)
+                    else [spec_bundle["corpus"]])
+            for slot in ("aggregates", "baseline", "current"):
+                if bundle[slot] is None:
+                    bundle[slot] = spec_bundle[slot]
+    if corpus_items:
+        bundle["corpus"] = corpus_items
+    return bundle, cleaned_spec
+
+
+
 def run_counterfactual(recon: Any, settings: Any, approval_gate: Any = None,
                        transport: Optional[Callable] = None,
                        specs: Optional[Sequence[ExperimentSpec]] = None,
                        provision: Optional[Callable] = None,
-                       cleanup: Optional[Callable] = None) -> Dict[str, Any]:
+                       cleanup: Optional[Callable] = None,
+                       counterfactual_corpus: Any = None,
+                       counterfactual_activity_aggregates: Any = None,
+                       counterfactual_baseline_snapshot: Any = None,
+                       counterfactual_current_snapshot: Any = None,
+                       ) -> Dict[str, Any]:
     """Plan or execute counterfactual experiments.
 
     Specs carrying ``operations`` (Wave 8 multi-operation read/write/
     delete experiments, app.counterfactual_ops) and classic
     single-operation specs may be mixed; both share one hard probe
     budget, multi-operation first.
+
+    Wave 40 bundle keys (spec JSON / corpus files / kwargs) add
+    offline corpus discovery + snapshot differential findings
+    additively; a corpus-only bundle never triggers
+    auto-discovery/manufacture and sends zero requests.
     """
+    bundle, cleaned_spec = _load_bundle(settings, {
+        "corpus": counterfactual_corpus,
+        "aggregates": counterfactual_activity_aggregates,
+        "baseline": counterfactual_baseline_snapshot,
+        "current": counterfactual_current_snapshot})
+    if cleaned_spec is not None:
+        import copy as _copy
+        try:
+            import dataclasses as _dc
+            settings = _dc.replace(
+                settings,
+                counterfactual_spec_json=json.dumps(cleaned_spec),
+                counterfactual_spec="")
+        except Exception:
+            settings = _copy.copy(settings)
+            settings.counterfactual_spec_json = \
+                json.dumps(cleaned_spec)
+            settings.counterfactual_spec = ""
     if specs is not None:
-        return _run_counterfactual_single(
+        result = _run_counterfactual_single(
             recon, settings, approval_gate=approval_gate,
             transport=transport, specs=specs, provision=provision,
             cleanup=cleanup)
-    raw_list = _raw_spec_list(settings)
+        return _merge_bundle_findings(result, bundle)
+    raw_list = [] if cleaned_spec == {} else \
+        _raw_spec_list(settings)
+    if not raw_list and _bundle_present(bundle):
+        # Corpus-only: offline provided-data analysis only.
+        result = {"summary": {"experiments": 0, "outcomes": {},
+                              "requests_sent": 0,
+                              "budget": int(getattr(
+                                  settings,
+                                  "counterfactual_budget", 24) or 0),
+                              "execute": False, "findings": 0,
+                              "error": "", "allocation": []},
+                  "experiments": [], "audit": {}, "findings": []}
+        return _merge_bundle_findings(result, bundle)
     if not raw_list and getattr(settings, "counterfactual_auto", True):
         # No operator spec: manufacture the universe from the discovered
         # OpenAPI spec and/or captured session (Wave 9 auto-discovery).
         # Dry-run plan by default; execution behind the same rails plus
         # state-changing approval for manufacture.
         from .counterfactual_auto import run_counterfactual_auto
-        return run_counterfactual_auto(
+        return _merge_bundle_findings(run_counterfactual_auto(
             recon, settings, approval_gate=approval_gate,
-            transport=transport)
+            transport=transport), bundle)
     if not raw_list or not any(
             isinstance(r, dict) and r.get("operations") for r in raw_list):
-        return _run_counterfactual_single(
+        return _merge_bundle_findings(_run_counterfactual_single(
             recon, settings, approval_gate=approval_gate,
-            transport=transport, provision=provision, cleanup=cleanup)
+            transport=transport, provision=provision,
+            cleanup=cleanup), bundle)
     from .counterfactual_ops import run_multiop
     multi = [r for r in raw_list
              if isinstance(r, dict) and r.get("operations")]
@@ -1349,7 +1627,13 @@ def run_counterfactual(recon: Any, settings: Any, approval_gate: Any = None,
             outcomes[exp["outcome"]] = outcomes.get(exp["outcome"], 0) + 1
         summary["outcomes"] = outcomes
         summary["allocation"] = sub["summary"].get("allocation") or []
-    return result
+    return _merge_bundle_findings(result, bundle)
+
+
+
+def _all_check_ids():
+    from .counterfactual_diff import CHECK_IDS as _DIFF_IDS
+    return list(CHECK_IDS) + list(_DIFF_IDS)
 
 
 def counterfactual_scan_result(result: Dict[str, Any]) -> ScanResult:
@@ -1359,7 +1643,7 @@ def counterfactual_scan_result(result: Dict[str, Any]) -> ScanResult:
                      "experiments over a disposable identity universe"),
         findings=list(result.get("findings") or []),
         metadata={"summary": result.get("summary") or {},
-                  "check_ids": list(CHECK_IDS)})
+                  "check_ids": _all_check_ids()})
 
 
 def add_counterfactual_hypotheses(planner: Any, result: Dict[str, Any]) -> int:

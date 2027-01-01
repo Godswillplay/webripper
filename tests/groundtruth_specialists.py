@@ -17011,6 +17011,198 @@ def _w39_traps():
 TRAPS.extend(_w39_traps())
 
 
+# ------------------------------------------------------- Wave 40 D4 push
+# counterfactual was the twenty-ninth and final lane to D4
+# (15 planted; live twin-calibrated proof already present,
+# but no cross-experiment graph or snapshot differential).
+# Plants offline corpus discovery (experiment/authorization-
+# test snapshots + activity aggregates, real spec parser +
+# pricer per nested export) and the snapshot differential.
+# Fixture values differ from unit tests (renamed experiments).
+# counterfactual 15 -> 104 planted (+89), traps 16 -> 28.
+
+
+def _w40_rename(systems, prefix):
+    import copy as _copy
+    out = _copy.deepcopy(systems)
+    for e in out:
+        e["experiment"] = prefix + e["experiment"]
+        if e.get("experiment_id") != "id-duplicate":
+            e["experiment_id"] = prefix + e["experiment_id"]
+    return out
+
+
+def _w40_cases():
+    from tests.test_wave40_d4 import (
+        _BAD_EXPORT, _DISCOVERY_EXPECTED, _DIFF_EXPECTED,
+        _bad_corpus, _diff_pair, _experiment)
+    from app.counterfactual import (
+        analyze_counterfactual_differential,
+        discover_counterfactual_corpus)
+    systems, events = _bad_corpus()
+    systems = _w40_rename(systems, "cf-")
+    events = [dict(e, experiment="cf-" + e["experiment"])
+              if e["experiment"] == "no-twin" else e
+              for e in events]
+    systems2, events2 = _bad_corpus()
+    systems2 = _w40_rename(systems2, "zz-")
+    events2 = [dict(e, experiment="zz-" + e["experiment"])
+               if e["experiment"] == "no-twin" else e
+               for e in events2]
+    base, cur = _diff_pair()
+    base2 = [_experiment("cf-diff2", environment="production",
+                         criticality="critical"),
+             _experiment("cf-diff2-peer"),
+             _experiment("cf-diff2-owner"),
+             _experiment("cf-diff2-retired")]
+    cur2 = [dict(base2[0], twin_control_enabled=False,
+                 canary_present=False, rollback_enabled=False,
+                 budget_enabled=False, approval_required=False,
+                 allowlist_enabled=False,
+                 identities=[{"label": "owner", "role": "owner"}],
+                 rollback_reserve=False,
+                 residue_cleanup_enabled=False,
+                 pricing_present=False,
+                 export=dict(_BAD_EXPORT),
+                 session_fingerprints=["fp-w40-" + "44" * 8]),
+            dict(base2[1],
+                 session_fingerprints=["fp-w40-" + "44" * 8]),
+            dict(base2[2], owner=""),
+            dict(base2[3], status="decommissioned",
+                 enabled=True)]
+    exp = lambda cid: ExpectedIssue(
+        cid, check_ids=(cid,), tier_ceiling="observed")
+    return [
+        PlantedCase(
+            "counterfactual", "wave40-discovery",
+            lambda: discover_counterfactual_corpus(
+                systems, events=events)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "counterfactual", "wave40-differential",
+            lambda: analyze_counterfactual_differential(
+                base, cur)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED))),
+        PlantedCase(
+            "counterfactual", "wave40-discovery-variant",
+            lambda: discover_counterfactual_corpus(
+                systems2, events=events2)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "counterfactual", "wave40-differential-variant",
+            lambda: analyze_counterfactual_differential(
+                base2, cur2)[0],
+            tuple(exp(c) for c in (
+                "counterfactual.diff.twin_control_disabled_appeared",
+                "counterfactual.diff.canary_removed",
+                "counterfactual.diff.rollback_disabled_appeared",
+                "counterfactual.diff.budget_cap_removed",
+                "counterfactual.diff.approval_removed",
+                "counterfactual.diff.allowlist_removed",
+                "counterfactual.diff.anonymous_identity_removed",
+                "counterfactual.diff.stranger_identity_removed",
+                "counterfactual.diff.write_or_delete_without_rollback_reserve_appeared",
+                "counterfactual.diff.residue_cleanup_disabled_appeared",
+                "counterfactual.diff.pricing_or_baseline_removed",
+                "counterfactual.diff.config_indicator_appeared",
+                "counterfactual.diff.fingerprint_newly_shared"))),
+    ]
+
+
+PLANTED.extend(_w40_cases())
+
+
+def _w40_traps():
+    from tests.test_wave40_d4 import (
+        _GOOD_EXPORT, _diff_pair, _experiment)
+    from app.counterfactual import (
+        analyze_counterfactual_differential,
+        discover_counterfactual_corpus)
+    import copy as _copy
+    base, cur = _diff_pair()
+    disc = lambda systems, events=(): (
+        lambda: discover_counterfactual_corpus(
+            systems, events=list(events))[0])
+    diff = lambda a, b: (
+        lambda: analyze_counterfactual_differential(a, b)[0])
+    return [
+        TrapCase("counterfactual", "wave40-clean-prod",
+                 disc([_experiment(
+                     f"cf-clean-{i}", environment="production",
+                     policy_group="cf-authz",
+                     export=_copy.deepcopy(_GOOD_EXPORT))
+                       for i in range(4)]),
+                 "clean prod corpus is silent"),
+        TrapCase("counterfactual", "wave40-nonprod-weak",
+                 disc([_experiment(
+                     "cf-lab", environment="lab",
+                     twin_control_enabled=False,
+                     canary_present=False)]),
+                 "non-prod weakness is not a prod finding"),
+        TrapCase("counterfactual", "wave40-partial",
+                 disc([{"experiment": "cf-partial",
+                        "environment": "production"}]),
+                 "omitted fields invent no absence findings"),
+        TrapCase("counterfactual", "wave40-identical-diff",
+                 diff(base, base), "identical snapshots silent"),
+        TrapCase("counterfactual", "wave40-improvement-diff",
+                 diff(cur, base), "improvements not regressions"),
+        TrapCase("counterfactual", "wave40-policy-split",
+                 disc([_experiment(
+                     f"cf-split-{i}", policy_group="cf-split",
+                     twin_control_required=(i >= 2))
+                       for i in range(4)]),
+                 "2/2 policy split has no drift outlier"),
+        TrapCase("counterfactual",
+                 "wave40-same-experiment-fingerprints",
+                 disc([_experiment(
+                     "cf-solo", environment="production",
+                     session_fingerprints=[
+                         "fp-solo-" + "44" * 8,
+                         "fp-solo-" + "44" * 8])]),
+                 "own fingerprint twice is not sharing"),
+        TrapCase("counterfactual", "wave40-boundary-values",
+                 disc([_experiment(
+                     "cf-boundary", environment="production",
+                     criticality="critical",
+                     experiment_age_days=365, identity_count=10,
+                     last_review_days_ago=365,
+                     last_activity_days_ago=90)]),
+                 "values at threshold are not breaches"),
+        TrapCase("counterfactual", "wave40-failed-events",
+                 disc([_experiment("cf-ev",
+                                   environment="production")],
+                      events=[{"experiment": "cf-ghost",
+                               "status": "failed",
+                               "action": "delete_probe"}]),
+                 "failed aggregates are not activity"),
+        TrapCase("counterfactual", "wave40-known-source-event",
+                 disc([_experiment("cf-known",
+                                   environment="production")],
+                      events=[{"experiment": "counterfactual-1",
+                               "status": "success",
+                               "action": "read_probe"}]),
+                 "known automation source is not unknown"),
+        TrapCase("counterfactual",
+                 "wave40-reviewed-dangerous-ops",
+                 disc([_experiment(
+                     "cf-reviewed", environment="production",
+                     dangerous_operations=["bulk_delete"],
+                     dangerous_operations_reviewed=True)]),
+                 "reviewed dangerous ops are not a finding"),
+        TrapCase("counterfactual",
+                 "wave40-decommissioned-disabled",
+                 disc([_experiment(
+                     "cf-retired", environment="production",
+                     status="decommissioned", enabled=False,
+                     twin_control_enabled=False)]),
+                 "disabled decommissioned experiment is silent"),
+    ]
+
+
+TRAPS.extend(_w40_traps())
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

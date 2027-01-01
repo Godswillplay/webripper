@@ -1,5 +1,5 @@
 """
-CVE mapper for WebRipper Recon 6.2.
+CVE mapper for WebRipper Recon 6.3.
 
 Maps detected technologies and library versions to known CVEs using
 the NVD (National Vulnerability Database) API and a built-in lookup table

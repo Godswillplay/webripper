@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.2 — Attack Chain Verification Package (Phase 4).
+WebRipper Recon 6.3 — Attack Chain Verification Package (Phase 4).
 
 Exports:
   - ChainVerifier

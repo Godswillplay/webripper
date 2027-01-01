@@ -6,6 +6,20 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 27 templates (2027-01-01): remaining nine CVE templates
+  version-accounted (25/25 cve templates now declare a `version:`
+  block; corpus still 192, 0 skips).  Range mode with vendor build
+  bands for Citrix (build-number join), Exchange (CU build bands),
+  Ivanti (R-trains), PAN-OS (per-release hotfix bands) and vCenter
+  (U-trains, `8.0 Update 2d` == `8.0U2d`); new `inconclusive:` range
+  for vendor-unevaluated trains (capped POSSIBLE, never suppressed
+  as patched); new `disclosure` mode for nginx/Tomcat/WordPress
+  version banners (any observed version confirms); new
+  `unobservable` mode with a required documented reason for
+  ServiceNow's named release families (always POSSIBLE, build
+  string recorded verbatim).  Patched fixtures suppressed, no
+  version stays POSSIBLE.  No range was invented where the vendor
+  scheme could not support one.
 - Wave 26 (2027-01-01): Fifteenth D4 lane: wireless GT 27 -> 104
   (offline corpus discovery over wireless system/AP snapshots +
   client-event aggregates in app/wireless_diff.py -- system/SSID/

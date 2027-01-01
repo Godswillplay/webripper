@@ -81,11 +81,21 @@ class TemplateVersionCheck:
     ``fixed_in`` the first patched release.  A fingerprint match whose
     observed version is refuted is suppressed; one with no observable
     version stays fingerprint-only POSSIBLE.
+
+    ``mode`` is ``range`` (default), ``disclosure`` (the disclosed
+    version is itself the finding) or ``unobservable`` (the scheme
+    cannot be graded from the probed surface; ``reason`` documents
+    why and the match is always capped at POSSIBLE).
+    ``inconclusive`` is an optional range for builds the vendor never
+    evaluated: observed there caps at POSSIBLE, never suppressed.
     """
     product: str = ""
     affected: str = ""
     fixed_in: str = ""
     sources: List[TemplateVersionSource] = field(default_factory=list)
+    mode: str = "range"
+    reason: str = ""
+    inconclusive: str = ""
 
 
 @dataclass

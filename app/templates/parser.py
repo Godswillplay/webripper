@@ -213,16 +213,35 @@ def _parse_version_check(
     affected = str(raw_vc.get("affected") or "").strip()
     fixed_in = str(
         raw_vc.get("fixed-in", raw_vc.get("fixed_in", "")) or "").strip()
-    if not affected and not fixed_in:
+    mode = str(raw_vc.get("mode") or "range").strip().lower()
+    reason = str(raw_vc.get("reason") or "").strip()
+    inconclusive = str(raw_vc.get("inconclusive") or "").strip()
+    if mode not in ("range", "disclosure", "unobservable"):
+        reasons.append(f"version block skipped: unknown mode {mode!r}")
+        return None, reasons
+    if mode == "range" and not affected and not fixed_in:
         reasons.append(
             "version block declares neither 'affected' nor 'fixed-in' skipped")
         return None, reasons
-    if affected:
-        try:
-            parse_affected_spec(affected)
-        except ValueError as exc:
-            reasons.append(f"version block skipped: {exc}")
-            return None, reasons
+    if mode == "unobservable" and not reason:
+        # An undocumented cap is indistinguishable from a forgotten
+        # range; require the author to say why no range is reliable.
+        reasons.append(
+            "unobservable version block without a 'reason' skipped")
+        return None, reasons
+    if mode != "range" and (affected or fixed_in or inconclusive):
+        reasons.append(
+            f"{mode} version block must not declare "
+            "'affected'/'fixed-in'/'inconclusive' skipped")
+        return None, reasons
+    for label, spec in (("affected", affected),
+                        ("inconclusive", inconclusive)):
+        if spec:
+            try:
+                parse_affected_spec(spec)
+            except ValueError as exc:
+                reasons.append(f"version block skipped: {label}: {exc}")
+                return None, reasons
     if fixed_in and parse_version(fixed_in) is None:
         reasons.append(
             f"version block skipped: unparseable fixed-in {fixed_in!r}")
@@ -276,13 +295,14 @@ def _parse_version_check(
             sources.append(TemplateVersionSource(
                 type=stype, header=header, name=name, path=path,
                 regex=regex, group=max(0, group)))
-    if not sources:
+    if not sources and mode != "unobservable":
         reasons.append(
             "version block has no usable extract sources skipped")
         return None, reasons
     return TemplateVersionCheck(
         product=product, affected=affected, fixed_in=fixed_in,
-        sources=sources), reasons
+        sources=sources, mode=mode, reason=reason,
+        inconclusive=inconclusive), reasons
 
 
 def _parse_matcher(raw_m: Any) -> Tuple[Optional[TemplateMatcher], Optional[str]]:

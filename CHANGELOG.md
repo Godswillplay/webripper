@@ -6,6 +6,9 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 49: PyGoat password-param SQLi restored (below). Altoro
+authenticated lane stopped by safety classifier, not completed.
+
 Wave 49 lane B (PyGoat password param): auth-form SQLi bypass
 differential is now owned by the identity field's target (sibling
 registry in `_run_tests`, same rule as the assignment probe); a lone

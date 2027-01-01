@@ -261,7 +261,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="web3", title="Blockchain / Web3",
         module="app.web3", entry_point="Web3Scanner",
         input_kind="smart-contract source, wallet/key or node RPC config file or directory; "
-                   "Wave 3 depth: Solidity AST checks + local fork-simulation tier",
+                   "Wave 3 depth: Solidity AST checks + local fork-simulation tier; "
+                   "Wave 34 D4: offline corpus discovery over "
+                   "contract/deployment snapshots + contract-"
+                   "activity aggregates + snapshot differential "
+                   "(app.web3_diff, corpus-seeded, aggregates "
+                   "never VERIFIED, key material redacted/hashed "
+                   "only, no chain contact)",
         cli_flags=("--web3", "--blockchain"),
         settings_fields=("web3_paths",),
         report_field="web3", scanner_names=("web3",),

@@ -6,6 +6,32 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 34 (2027-01-01): Twenty-third D4 lane: web3 GT
+  21 -> 104 (offline corpus discovery over contract/
+  deployment snapshots + contract-activity aggregates in
+  app/web3_diff.py -- contract/admin/key graph with the real
+  base analyzer run per export: unprotected upgrade and
+  pause/mint/privileged functions, single-EOA admin, weak
+  multisig threshold, absent/short timelock, stale/spot
+  oracle, proxy-admin/logic-owner overlap, unverified/
+  unaudited implementation, exposed/test key material, open
+  or privileged-API RPC, weak key custody, weak governance
+  quorum, unprotected initializer, absent pause mechanism,
+  contract-vulnerability, signature-auth and DeFi-economic
+  indicators in prod contracts, silent or stale-reviewed
+  critical contracts, admin-key fingerprints shared across
+  contracts or prod/non-prod, posture-policy drift outliers,
+  ownerless/terminated-owner/decommissioned-but-active
+  contracts, duplicate identities, unknown-contract and
+  privileged-action activity aggregates -- privileged-
+  action/weak-custody/spot-oracle/known-source intel,
+  snapshot differential; discovery corpus-seeded offline,
+  aggregates are provided data and never VERIFIED, POSSIBLE
+  ceiling holds, key material redacted/hashed only and never
+  shown, no chain/node/RPC/wallet contact).
+  Catalog 2526 -> 2574 (web3 +48), GT 2446 ->
+  2529/2529, 0 clean/trap FP.
+
 - Wave 33 (2027-01-01): Twenty-second D4 lane: privacy GT
   22 -> 104 (offline corpus discovery over processing-system
   snapshots + data-activity aggregates in

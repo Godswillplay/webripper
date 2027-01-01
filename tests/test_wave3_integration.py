@@ -77,7 +77,9 @@ def test_catalog_covers_wave3():
     from app.sast_whitebox_diff import CHECK_IDS as SAST_DIFF
     SAST = SAST_ENGINE + SAST_DIFF  # Wave19 D4 discovery/diff
     from app.supply_chain import CHECK_IDS as SUPPLY
-    from app.web3 import CHECK_IDS as WEB3
+    from app.web3 import CHECK_IDS as WEB3_BASE
+    from app.web3_diff import CHECK_IDS as WEB3_DIFF
+    WEB3 = WEB3_BASE + WEB3_DIFF  # Wave34 D4 discovery/diff
 
     ids = {c.id for c in list_checks()}
     for group in (SAST, MOBILE, WEB3, DB, SUPPLY):
@@ -85,7 +87,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 2526  # Wave33 privacy D4 (+48)
+    assert len(list_checks()) == 2574  # Wave34 web3 D4 (+48)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):
@@ -217,7 +219,7 @@ def test_groundtruth_wave3_ratchet():
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
     total_trap_fp = sum(s.trap_findings for s in scores.values())
-    assert total_p == 2446  # Wave33 privacy D4 (+82)
+    assert total_p == 2529  # Wave34 web3 D4 (+83)
     assert total_f == total_p, {
         m: s.missed for m, s in scores.items() if s.missed}
     assert total_fp == 0

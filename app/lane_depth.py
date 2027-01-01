@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty-two lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-three lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -98,13 +98,19 @@ aggregates, own weak-Kerberos/delegation/roastable/DCSync/
 ADCS-ESC/legacy-auth/privileged-action intel, snapshot
 differential proof, and 104 planted GT cases (no live
 directory collection, binds or credentials in
-discovery/differential); and privacy (Wave 33) -- own
+discovery/differential); privacy (Wave 33) -- own
 offline corpus discovery over processing-system snapshots +
 data-activity aggregates, own sensitive-category/children's/
 sensitive-export/known-source intel, snapshot differential
 proof, and 104 planted GT cases (no live consent-flow
 crawling or third-party contact in discovery/differential,
-raw personal data never shown).
+raw personal data never shown); and web3 (Wave 34) -- own
+offline corpus discovery over contract/deployment snapshots
++ contract-activity aggregates, own privileged-action/
+weak-custody/spot-oracle/known-source intel, snapshot
+differential proof, and 104 planted GT cases (no chain,
+node, RPC or wallet contact in discovery/differential, key
+material redacted/hashed only).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -489,9 +495,43 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "supplied snapshots are invisible, raw personal data is "
        "masked only and never shown, and discovery/differential "
        "contact no third party."),
-    _d("web3", "D2.5", 21, 7, ("taint", "sim"),
-       "Solidity AST checks plus local fork-simulation tier and key/"
-       "RPC exposure; no DeFi protocol depth."),
+    _d("web3", "D4", 104, 16,
+       ("discovery", "differential", "intel", "graph",
+        "correlation", "taint", "sim"),
+       "Own offline corpus discovery (contract/deployment "
+       "snapshots + contract-activity aggregates -> contract/"
+       "admin/key graph, real base analyzer per export: "
+       "unprotected upgrade and pause/mint/privileged "
+       "functions, single-EOA admin, weak multisig threshold, "
+       "absent/short timelock, stale/spot oracle, proxy-admin/"
+       "logic-owner overlap, unverified/unaudited "
+       "implementation, exposed/test key material, open or "
+       "privileged-API RPC, weak key custody, weak governance "
+       "quorum, unprotected initializer, absent pause "
+       "mechanism, contract-vulnerability, signature-auth and "
+       "DeFi-economic indicators in prod contracts, silent or "
+       "stale-reviewed critical contracts, admin-key "
+       "fingerprints shared across contracts or prod/non-prod, "
+       "posture-policy drift outliers, ownerless/terminated-"
+       "owner/decommissioned-but-active contracts, duplicate "
+       "identities, unknown-contract and privileged-action "
+       "activity aggregates) with privileged-action/weak-"
+       "custody/spot-oracle/known-source intel, snapshot "
+       "differential proof (admin became single EOA, threshold "
+       "lowered, timelock removed/shortened, pause protection "
+       "lost, oracle became spot/stale, upgrade authority "
+       "gained, implementation became unverified, exposure "
+       "indicators appearing, admin-key fingerprint newly "
+       "shared, owner/decommissioned/review regressions, new "
+       "shadow activity sources), Solidity AST checks plus "
+       "local fork-simulation tier and key/RPC exposure; "
+       "discovery is corpus-seeded offline, not live chain "
+       "collection, activity aggregates are provided data "
+       "(never VERIFIED), contracts absent from supplied "
+       "snapshots are invisible, key material is redacted/"
+       "hashed only and never shown, and discovery/"
+       "differential contact no chain, node, RPC endpoint or "
+       "wallet."),
     _d("database", "D2.5", 22, 4, ("graph",),
        "Multi-engine posture plus privilege-graph paths/choke points, "
        "RLS/masking/audit/TDE gaps; never connects to a database."),

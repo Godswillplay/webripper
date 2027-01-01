@@ -26,6 +26,13 @@ provided source, but does not resolve imports or inherited bodies
 beyond conventional guard names, does not validate BIP-39 checksums,
 and cannot tell a testnet fixture from production config -- hence
 the static POSSIBLE ceiling.
+
+Wave 34 D4 adds offline corpus discovery over contract/
+deployment snapshots plus contract-activity aggregates and a
+snapshot differential (``app.web3_diff``); aggregates are
+provided data, never VERIFIED, discovery contacts no chain,
+node or wallet, and admin keys match only as fingerprints
+that are never echoed.
 """
 
 from __future__ import annotations
@@ -2288,11 +2295,21 @@ class Web3Result:
                         "smart-contract source, wallet/key handling "
                         "and node RPC config (observed tier; local "
                         "simulation models tier simulated; offline, "
-                        "no chain interaction)",
+                        "no chain interaction); Wave 34 D4 corpus "
+                        "discovery over contract/deployment "
+                        "snapshots + contract-activity aggregates "
+                        "and snapshot differential in "
+                        "app.web3_diff (corpus-seeded offline, "
+                        "aggregates provided data never VERIFIED, "
+                        "no chain contact)",
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
-                      "errors": list(self.errors)})
+                      "errors": list(self.errors),
+                      "discovery": self.summary.get(
+                          "discovery", {}),
+                      "differential": self.summary.get(
+                          "differential", {})})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
@@ -2645,7 +2662,144 @@ def _analyze_docs(docs: List[_Doc], errors: List[str],
                       errors=errors, sources=sources)
 
 
-def analyze_web3(data: Any) -> Web3Result:
+
+# ---------------------------------------------------------------------------
+# Wave 34 D4 bundle routing (app.web3_diff)
+# ---------------------------------------------------------------------------
+
+_CORPUS_KEYS = ("web3_corpus", "contract_corpus",
+                "deployment_snapshots", "contract_snapshots",
+                "web3_snapshots", "corpus")
+_AGGREGATE_KEYS = ("web3_activity_aggregates",
+                   "contract_activity_aggregates",
+                   "activity_aggregates", "events")
+_BASELINE_KEYS = ("web3_baseline_snapshot",
+                  "baseline_snapshot", "snapshot_baseline",
+                  "baseline")
+_CURRENT_KEYS = ("web3_current_snapshot",
+                 "current_snapshot", "snapshot_current",
+                 "current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _AGGREGATE_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+_CONTRACT_HINT_KEYS = {"contract", "contract_id",
+                       "contract_name", "chain", "environment",
+                       "owner", "admin_type", "policy_group",
+                       "admin_key_fingerprints"}
+
+
+def discover_web3_corpus(corpus, *, events=()):
+    """Corpus discovery over contract/deployment snapshots +
+    contract-activity aggregates (app.web3_diff, corpus-seeded
+    offline, provided data only, key material redacted, no
+    chain contact)."""
+    from .web3_diff import discover_web3_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_web3_differential(baseline, current):
+    """Snapshot differential between two contract corpora
+    (app.web3_diff)."""
+    from .web3_diff import analyze_web3_differential as _d
+    return _d(baseline, current)
+
+
+# Lane-name aliases.
+discover_contract_corpus = discover_web3_corpus
+analyze_contract_differential = analyze_web3_differential
+
+
+def _looks_like_contracts(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(value.get(k) for k in (
+            "contracts", "deployments", "web3_corpus",
+            "corpus", "contract_snapshots"))
+    if isinstance(value, (list, tuple)):
+        dicts = [v for v in value if isinstance(v, dict)]
+        return bool(dicts) and any(
+            _CONTRACT_HINT_KEYS & set(d) for d in dicts)
+    return False
+
+
+def _has_bundle(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if any(k in data for k in _CORPUS_KEYS[:5]
+           + _AGGREGATE_KEYS[:3] + _BASELINE_KEYS[:3]
+           + _CURRENT_KEYS[:3]):
+        return True
+    # Generic keys only route when the shape is recognisably a
+    # contract corpus / snapshot pair, so an ordinary bundle
+    # carrying its own "contracts"/"events"/"current" keys
+    # (name -> source maps, file records) is left to the base
+    # analyzers untouched.
+    return (_looks_like_contracts(data.get("corpus"))
+            or _looks_like_contracts(data.get("contracts"))
+            or _looks_like_contracts(data.get("deployments"))
+            or _looks_like_contracts(data.get("baseline"))
+            or _looks_like_contracts(data.get("current")))
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict.
+
+    Returns (discovery, differential, extra_findings,
+    remaining).  Bundle keys are consumed here only; base
+    analysis of the surrounding payload is untouched, and the
+    corpus itself is never flattened into base documents
+    (which would re-report snapshot fields as surface
+    findings).
+    """
+    bundle = dict(data) if isinstance(data, dict) else {}
+    if not _has_bundle(bundle):
+        return {}, {}, [], data
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    if corpus is None:
+        for key in ("contracts", "deployments"):
+            if _looks_like_contracts(bundle.get(key)):
+                corpus = bundle.pop(key)
+                break
+    aggregates = []
+    for key in _AGGREGATE_KEYS:
+        if bundle.get(key):
+            aggregates = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus:
+        findings, discovery = discover_web3_corpus(
+            corpus, events=aggregates or ())
+        extra.extend(findings)
+    if baseline is not None and current is not None:
+        findings, differential = \
+            analyze_web3_differential(baseline, current)
+        extra.extend(findings)
+    return discovery, differential, extra, bundle
+
+
+def analyze_web3(data: Any, *,
+                 web3_corpus: Any = None,
+                 web3_activity_aggregates: Any = None,
+                 web3_baseline_snapshot: Any = None,
+                 web3_current_snapshot: Any = None
+                 ) -> Web3Result:
     """Analyse a provided Web3 bundle.
 
     Accepted shapes: raw contract/config text, a JSON string, or a
@@ -2662,14 +2816,48 @@ def analyze_web3(data: Any) -> Web3Result:
     ``simulation`` / ``contract_model`` fixture for the local
     EVM-lite simulator (tier ``simulated``; fork/RPC fields are
     refused, nothing is contacted).  Plain source analysis never
-    produces simulated findings.
+    produces simulated findings.  Wave 34 bundle keys
+    (``web3_corpus``/``corpus``,
+    ``web3_activity_aggregates``/``events``,
+    ``web3_baseline_snapshot``/``baseline``,
+    ``web3_current_snapshot``/``current``, or the matching
+    keyword arguments) route to corpus discovery/differential
+    additively.
     """
-    extra, sim_errors, sim_summaries = _structured_findings(data)
-    docs, errors = _to_docs(data, "provided")
+    discovery, differential, bundle_findings, remaining = \
+        _split_bundle(data)
+    kw_bundle: Dict[str, Any] = {}
+    if web3_corpus is not None:
+        kw_bundle["web3_corpus"] = web3_corpus
+    if web3_activity_aggregates is not None:
+        kw_bundle["web3_activity_aggregates"] = \
+            web3_activity_aggregates
+    if web3_baseline_snapshot is not None:
+        kw_bundle["web3_baseline_snapshot"] = \
+            web3_baseline_snapshot
+    if web3_current_snapshot is not None:
+        kw_bundle["web3_current_snapshot"] = \
+            web3_current_snapshot
+    if kw_bundle:
+        d2, diff2, extra2, _ = _split_bundle(kw_bundle)
+        discovery = d2 or discovery
+        differential = diff2 or differential
+        bundle_findings = bundle_findings + extra2
+    extra, sim_errors, sim_summaries = \
+        _structured_findings(remaining)
+    docs, errors = _to_docs(remaining, "provided")
     errors = errors + sim_errors
-    if not docs and not errors and not extra:
+    if not docs and not errors and not extra \
+            and not bundle_findings:
         errors.append("no web3 documents in provided data")
-    return _analyze_docs(docs, errors, extra, sim_summaries)
+    result = _analyze_docs(
+        docs, errors, list(extra) + bundle_findings,
+        sim_summaries)
+    if discovery:
+        result.summary["discovery"] = discovery
+    if differential:
+        result.summary["differential"] = differential
+    return result
 
 
 _SKIP_DIRS = {".git", "node_modules", "dist", "build", ".next",
@@ -2707,6 +2895,9 @@ def analyze_web3_paths(paths: Sequence[str]) -> Web3Result:
         else:
             errors.append(f"{path}: not found")
     docs: List[_Doc] = []
+    bundle_findings: List[Finding] = []
+    discovery_inv: Dict[str, Any] = {}
+    differential_inv: Dict[str, Any] = []
     for path, display in files[:MAX_FILES]:
         try:
             if os.path.getsize(path) > MAX_FILE_BYTES:
@@ -2719,11 +2910,39 @@ def analyze_web3_paths(paths: Sequence[str]) -> Web3Result:
             continue
         if "\x00" in text[:4096]:
             continue  # binary artifact, not source/config text
+        # Wave 34 bundle files: corpus/baseline/current keys
+        # route to discovery/differential and are stripped
+        # before base document analysis, exactly as in
+        # analyze_web3.
+        bundle_doc = None
+        if text.lstrip()[:1] == "{":
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict) and _has_bundle(parsed):
+                bundle_doc = parsed
+        if bundle_doc is not None:
+            d_inv, diff_inv, extra, remaining = _split_bundle(
+                bundle_doc)
+            bundle_findings.extend(extra)
+            if d_inv:
+                discovery_inv = d_inv
+            if diff_inv:
+                differential_inv = diff_inv
+            if remaining:
+                rem_docs, _ = _to_docs(remaining, display)
+                docs.extend(rem_docs)
+            continue
         hint = ""
         if display.lower().endswith(".sol"):
             hint = "contract"
         docs.append(_Doc(display, text, hint))
-    result = _analyze_docs(docs, errors)
+    result = _analyze_docs(docs, errors, bundle_findings)
+    if discovery_inv:
+        result.summary["discovery"] = discovery_inv
+    if differential_inv:
+        result.summary["differential"] = differential_inv
     result.summary["files"] = len(files[:MAX_FILES])
     return result
 
@@ -2746,7 +2965,12 @@ class Web3Scanner:
     def description(self) -> str:
         return ("Blockchain/Web3 analysis of provided smart-contract "
                 "source, wallet/key handling and node RPC config "
-                "(observed tier, offline)")
+                "(observed tier, offline); Wave 34 D4 corpus "
+                "discovery over contract/deployment snapshots + "
+                "contract-activity aggregates and snapshot "
+                "differential in app.web3_diff (corpus-seeded "
+                "offline, aggregates provided data never "
+                "VERIFIED, no chain contact)")
 
     def scan(self) -> ScanResult:
         start = time.time()

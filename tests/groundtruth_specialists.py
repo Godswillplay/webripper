@@ -15720,6 +15720,479 @@ TRAPS.extend([
 
 
 
+# ------------------------------------------------------- Wave 34 D4 push
+# web3 was the twenty-third lane to D4 (21 planted; Solidity
+# AST checks, local fork-simulation tier and key/RPC exposure
+# already present, but no cross-contract graph, snapshot
+# differential or own privileged-action/weak-custody/
+# spot-oracle/known-source intel).  This block plants the new
+# offline corpus-discovery organ (contract/deployment
+# snapshots + contract-activity aggregates, real base
+# analyzer per export) and the snapshot differential.
+# Fixture values differ from unit tests.
+# web3 21 -> 104 planted (+83), traps 7 -> 16.
+
+
+def _w34_discovery(corpus, events=()):
+    from app.web3 import discover_web3_corpus
+    return lambda: discover_web3_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w34_diff(baseline, current):
+    from app.web3 import analyze_web3_differential
+    return lambda: analyze_web3_differential(
+        baseline, current)[0]
+
+
+def _w34_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W34_FP = "fp-meridian-admin-" + "7c" * 16
+
+
+def _w34_contract(name, **over):
+    contract = {
+        "contract": name, "contract_id": f"md-{name}",
+        "environment": "standard", "chain": "sepolia",
+        "criticality": "standard", "status": "active",
+        "owner": "meridian-protocol", "owner_status": "active",
+        "enabled": True, "admin_type": "multisig",
+        "multisig_threshold": 3,
+        "multisig_owners": [f"0x{name}-signer-{i}"
+                            for i in range(3)],
+        "timelock_enabled": True,
+        "timelock_delay_seconds": 604800,
+        "oracle_type": "chainlink",
+        "oracle_staleness_check": True,
+        "proxy_admin": f"0x{name}-proxyadmin",
+        "logic_owner": f"0x{name}-logicowner",
+        "implementation_verified": True, "audited": True,
+        "pause_available": True,
+        "upgrade_access_control": True,
+        "mint_access_control": True,
+        "pause_access_control": True,
+        "quorum_percent": 10, "key_custody": "hsm",
+        "rpc_modules": ["eth", "net", "web3"],
+        "rpc_bind": "localhost",
+        "last_audit_days_ago": 60, "last_activity_days_ago": 0,
+        "admin_key_fingerprints": [f"fp-md-{name}-" + "41" * 8],
+    }
+    contract.update(over)
+    return contract
+
+
+def _w34_bad_corpus():
+    prod = {"environment": "production",
+            "chain": "ethereum-mainnet"}
+    systems = [
+        _w34_contract("md-upgrade", unprotected_upgrade=True,
+                      **prod),
+        _w34_contract("md-mint", mint_unprotected=True, **prod),
+        _w34_contract("md-eoa", admin_type="eoa", **prod),
+        _w34_contract("md-multisig", multisig_threshold=1,
+                      **prod),
+        _w34_contract("md-timelock",
+                      timelock_delay_seconds=3600, **prod),
+        _w34_contract("md-oracle", oracle_type="spot", **prod),
+        _w34_contract("md-proxy",
+                      proxy_admin="0xmd-shared-admin",
+                      logic_owner="0xmd-shared-admin", **prod),
+        _w34_contract("md-impl",
+                      implementation_verified=False, **prod),
+        _w34_contract("md-testkey", known_test_key=True, **prod),
+        _w34_contract("md-rpc",
+                      rpc_modules=["eth", "personal", "debug"],
+                      **prod),
+        _w34_contract("md-custody", key_custody="plaintext",
+                      **prod),
+        _w34_contract("md-quorum", quorum_percent=0, **prod),
+        _w34_contract("md-initializer",
+                      unprotected_initialize=True, **prod),
+        _w34_contract("md-nopause", pause_available=False,
+                      **prod),
+        # Base-analyzer driven: nested export carries a
+        # reentrancy-shaped withdraw.
+        _w34_contract("md-reentrant", export=(
+            "contract MdVault { mapping(address=>uint) public "
+            "balances; function withdraw() external { "
+            "(bool ok,) = msg.sender.call{value: "
+            "balances[msg.sender]}(\"\"); "
+            "balances[msg.sender] = 0; } }"), **prod),
+        _w34_contract("md-signature", tx_origin_auth=True,
+                      **prod),
+        _w34_contract("md-defi", slippage_unprotected=True,
+                      **prod),
+        _w34_contract("md-key-prod",
+                      admin_key_fingerprints=[_W34_FP], **prod),
+        _w34_contract("md-key-lab", environment="staging",
+                      admin_key_fingerprints=[_W34_FP]),
+        _w34_contract("md-ownerless", owner="", **prod),
+        _w34_contract("md-terminated", owner_status="departed"),
+        _w34_contract("md-retired", status="retired",
+                      enabled=True),
+        _w34_contract("md-dup-a", contract_id="md-duplicate"),
+        _w34_contract("md-dup-b", contract_id="md-duplicate"),
+        _w34_contract("md-stale-review", criticality="high",
+                      last_audit_days_ago=640),
+        _w34_contract("md-silent", criticality="critical",
+                      silent_days=30),
+    ]
+    for i in range(4):
+        systems.append(_w34_contract(
+            f"md-drift-{i}", posture_policy="meridian-web3",
+            oracle_type="spot" if i == 0 else "chainlink"))
+    events = [
+        {"contract": "md-ghost-deployment", "status": "recorded",
+         "kind": "transfer"},
+        {"contract": "md-defi", "status": "success",
+         "action": "upgrade"},
+    ]
+    return systems, events
+
+
+_W34_DISCOVERY = (
+    "unprotected_upgrade_prod_contract",
+    "unprotected_pause_mint_prod_contract",
+    "single_eoa_admin_prod_contract",
+    "multisig_threshold_weak_prod_contract",
+    "timelock_absent_or_short_prod_contract",
+    "oracle_stale_or_spot_prod_contract",
+    "proxy_admin_logic_owner_overlap_prod_contract",
+    "implementation_unverified_or_unaudited_prod_contract",
+    "key_material_exposed_prod_contract",
+    "rpc_open_or_privileged_api_prod_contract",
+    "key_custody_weak_prod_contract",
+    "governance_quorum_weak_prod_contract",
+    "initializer_unprotected_prod_contract",
+    "pause_mechanism_absent_prod_contract",
+    "contract_vulnerability_indicator_prod_contract",
+    "signature_auth_weak_prod_contract",
+    "defi_economic_indicator_prod_contract",
+    "admin_key_fingerprint_shared_across_contracts",
+    "admin_key_fingerprint_shared_prod_nonprod",
+    "policy_drift_outlier", "ownerless_prod_contract",
+    "terminated_owner_active_contract",
+    "decommissioned_contract_still_active",
+    "duplicate_contract_identity",
+    "stale_review_critical_contract", "silent_critical_contract",
+    "activity_unknown_contract",
+    "activity_privileged_aggregate",
+)
+
+
+def _w34_variant_corpus():
+    prod = {"environment": "prod", "chain": "mainnet"}
+    systems = [
+        _w34_contract("mv-upgrade",
+                      upgrade_access_control=False, **prod),
+        _w34_contract("mv-pause", pause_access_control=False,
+                      **prod),
+        _w34_contract("mv-eoa", admin_type="single-key",
+                      **prod),
+        _w34_contract("mv-multisig", multisig_threshold=2,
+                      multisig_owners=["0xmv-a", "0xmv-a",
+                                       "0xmv-b"], **prod),
+        _w34_contract("mv-timelock", timelock_enabled=False,
+                      **prod),
+        _w34_contract("mv-oracle",
+                      oracle_staleness_check=False, **prod),
+        _w34_contract("mv-proxy", proxy_admin_overlap=True,
+                      **prod),
+        _w34_contract("mv-impl", audited=False, **prod),
+        _w34_contract("mv-mnemonic",
+                      test_mnemonic_in_prod=True, **prod),
+        _w34_contract("mv-rpc", rpc_bind="0.0.0.0", **prod),
+        _w34_contract("mv-custody",
+                      insecure_key_storage=True, **prod),
+        _w34_contract("mv-quorum", quorum_percent=10,
+                      quorum_bps=0, **prod),
+        _w34_contract("mv-initializer",
+                      initializer_not_disabled=True, **prod),
+        _w34_contract("mv-nopause", pause_available=True,
+                      circuit_breaker=False, **prod),
+        _w34_contract("mv-signature", signature_replay=True,
+                      **prod),
+    ]
+    return systems, []
+
+
+_W34_VARIANT = (
+    "unprotected_upgrade_prod_contract",
+    "unprotected_pause_mint_prod_contract",
+    "single_eoa_admin_prod_contract",
+    "multisig_threshold_weak_prod_contract",
+    "timelock_absent_or_short_prod_contract",
+    "oracle_stale_or_spot_prod_contract",
+    "proxy_admin_logic_owner_overlap_prod_contract",
+    "implementation_unverified_or_unaudited_prod_contract",
+    "key_material_exposed_prod_contract",
+    "rpc_open_or_privileged_api_prod_contract",
+    "key_custody_weak_prod_contract",
+    "governance_quorum_weak_prod_contract",
+    "initializer_unprotected_prod_contract",
+    "pause_mechanism_absent_prod_contract",
+    "signature_auth_weak_prod_contract",
+)
+
+
+def _w34_diff_pair():
+    baseline_systems = [
+        _w34_contract("md-controls", environment="production",
+                      chain="ethereum-mainnet"),
+        _w34_contract("md-key-a",
+                      admin_key_fingerprints=["fp-a-" + "12" * 8]),
+        _w34_contract("md-key-b",
+                      admin_key_fingerprints=["fp-b-" + "34" * 8]),
+        _w34_contract("md-owner"),
+        _w34_contract("md-retired", status="archived",
+                      enabled=False),
+        _w34_contract("md-review", last_audit_days_ago=180),
+    ]
+    baseline = {"contracts": baseline_systems,
+                "activity_aggregates": [{
+                    "contract": "md-controls",
+                    "status": "success", "kind": "transfer"}]}
+    current = {"contracts": [dict(s) for s in baseline_systems],
+               "activity_aggregates": list(
+                   baseline["activity_aggregates"])}
+    by_name = {s["contract"]: s for s in current["contracts"]}
+    by_name["md-controls"].update(
+        unprotected_upgrade=True,
+        mint_unprotected=True,
+        admin_type="eoa",
+        multisig_threshold=1,
+        timelock_enabled=False,
+        oracle_type="spot",
+        proxy_admin="0xmd-controls-shared",
+        logic_owner="0xmd-controls-shared",
+        implementation_verified=False,
+        known_test_key=True,
+        rpc_modules=["eth", "personal"],
+        quorum_percent=0,
+        unprotected_initialize=True,
+        reentrancy_indicator=True,
+        tx_origin_auth=True,
+        slippage_unprotected=True)
+    by_name["md-key-a"]["admin_key_fingerprints"] = [_W34_FP]
+    by_name["md-key-b"]["admin_key_fingerprints"] = [_W34_FP]
+    by_name["md-owner"]["owner_status"] = "terminated"
+    by_name["md-retired"]["enabled"] = True
+    by_name["md-review"]["last_audit_days_ago"] = 800
+    current["activity_aggregates"].append(
+        {"contract": "md-shadow-deployment",
+         "status": "success", "kind": "transfer"})
+    return baseline, current
+
+
+_W34_DIFF = (
+    "unprotected_upgrade_appeared",
+    "unprotected_pause_mint_appeared",
+    "admin_became_single_eoa",
+    "multisig_threshold_lowered_or_weakened",
+    "timelock_removed_or_shortened",
+    "oracle_became_stale_or_spot",
+    "proxy_admin_overlap_appeared",
+    "implementation_became_unverified_or_unaudited",
+    "key_exposure_or_custody_weak_appeared",
+    "rpc_privileged_api_appeared",
+    "governance_quorum_weakened",
+    "initializer_or_pause_protection_lost",
+    "contract_vulnerability_appeared",
+    "signature_auth_weak_appeared",
+    "defi_economic_indicator_appeared",
+    "admin_key_fingerprint_newly_shared",
+    "contract_became_ownerless_or_terminated",
+    "decommissioned_contract_newly_active",
+    "review_staleness_crossed_threshold",
+    "new_shadow_activity_source",
+)
+
+
+def _w34_diff_variant():
+    baseline_systems = [
+        _w34_contract("mv-controls", environment="prod",
+                      chain="mainnet"),
+        _w34_contract("mv-key-a",
+                      admin_key_fingerprints=["fp-a-" + "78" * 8]),
+        _w34_contract("mv-key-b",
+                      admin_key_fingerprints=["fp-b-" + "9a" * 8]),
+        _w34_contract("mv-owner"),
+        _w34_contract("mv-retired", status="decommissioned",
+                      enabled=False),
+        _w34_contract("mv-review", last_audit_days_ago=300),
+    ]
+    baseline = {"contracts": baseline_systems,
+                "activity_aggregates": []}
+    current = {"contracts": [dict(s) for s in baseline_systems],
+               "activity_aggregates": [
+                   {"contract": "mv-ghost-deployment",
+                    "status": "recorded", "kind": "transfer"}]}
+    by_name = {s["contract"]: s for s in current["contracts"]}
+    by_name["mv-controls"].update(
+        upgrade_authority="anyone",
+        pause_unprotected=True,
+        admin_type="hot-wallet",
+        multisig_threshold=2,
+        timelock_delay_seconds=86400,
+        oracle_age_seconds=200000,
+        proxy_admin_overlap=True,
+        audit_status="unaudited",
+        key_custody="plaintext",
+        rpc_open=True,
+        quorum_percent=5,
+        pause_available=False,
+        delegatecall_user_input=True,
+        signature_replay=True,
+        unbounded_mint=True)
+    by_name["mv-key-a"]["admin_key_fingerprints"] = [_W34_FP]
+    by_name["mv-key-b"]["admin_key_fingerprints"] = [_W34_FP]
+    by_name["mv-owner"]["owner"] = ""
+    by_name["mv-retired"]["enabled"] = True
+    by_name["mv-review"]["last_audit_days_ago"] = 500
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("web3", "wave34-discovery-corpus",
+                _w34_discovery(*_w34_bad_corpus()),
+                tuple(_w34_exp("web3.discovery." + name)
+                      for name in _W34_DISCOVERY)),
+    PlantedCase("web3", "wave34-discovery-variant",
+                _w34_discovery(*_w34_variant_corpus()),
+                tuple(_w34_exp("web3.discovery." + name)
+                      for name in _W34_VARIANT)),
+    PlantedCase("web3", "wave34-differential-regressions",
+                _w34_diff(*_w34_diff_pair()),
+                tuple(_w34_exp("web3.diff." + name)
+                      for name in _W34_DIFF)),
+    PlantedCase("web3", "wave34-differential-variant",
+                _w34_diff(*_w34_diff_variant()),
+                tuple(_w34_exp("web3.diff." + name)
+                      for name in _W34_DIFF)),
+])
+
+CLEAN.extend([
+    CleanCase("web3", "wave34-discovery-clean-corpus",
+              _w34_discovery(
+                  [_w34_contract(
+                      f"md-clean-{i}",
+                      environment="production"
+                      if i == 0 else "standard",
+                      chain="ethereum-mainnet"
+                      if i == 0 else "sepolia",
+                      criticality="critical"
+                      if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"contract": "md-clean-0",
+                           "status": "success",
+                           "kind": "transfer"}])),
+    CleanCase("web3", "wave34-differential-identical",
+              _w34_diff(_w34_diff_pair()[0], _w34_diff_pair()[0])),
+])
+
+TRAPS.extend([
+    TrapCase("web3", "wave34-nonprod-decommissioned-scoped",
+             _w34_discovery([
+                 _w34_contract(
+                     "md-trap-dev", environment="dev",
+                     chain="sepolia", admin_type="eoa",
+                     unprotected_upgrade=True, owner="",
+                     timelock_enabled=False,
+                     known_test_key=True,
+                     rpc_modules=["personal"]),
+                 _w34_contract("md-trap-retired",
+                               status="decommissioned",
+                               enabled=False,
+                               owner_status="terminated")]),
+             "non-prod/decommissioned posture is out of prod "
+             "scope"),
+    TrapCase("web3", "wave34-failed-and-known-contract-activity",
+             _w34_discovery(
+                 [_w34_contract("md-trap-main",
+                                environment="production",
+                                chain="ethereum-mainnet")],
+                 events=[
+                     {"contract": "md-trap-ghost",
+                      "status": "failed", "action": "upgrade"},
+                     {"contract": "keeper-meridian",
+                      "status": "success", "kind": "transfer"},
+                     {"contract": "md-trap-main",
+                      "status": "denied", "action": "mint"}]),
+             "failed/denied activity and known sources are "
+             "not shadow"),
+    TrapCase("web3", "wave34-partial-export-no-absence",
+             _w34_discovery([
+                 {"contract": "md-trap-partial",
+                  "environment": "production"}]),
+             "omitted fields invent no absence findings"),
+    TrapCase("web3", "wave34-differential-improvement",
+             _w34_diff(_w34_diff_pair()[1], _w34_diff_pair()[0]),
+             "improvements are not regressions"),
+    TrapCase("web3", "wave34-policy-split-not-outlier",
+             _w34_discovery([
+                 _w34_contract(
+                     f"md-split-{i}",
+                     policy_group="meridian-split",
+                     oracle_type="spot" if i >= 2
+                     else "chainlink")
+                 for i in range(4)]),
+             "a 2/2 policy split has no single drift outlier"),
+    TrapCase("web3", "wave34-same-contract-fingerprints",
+             _w34_discovery([
+                 _w34_contract(
+                     "md-solo", environment="production",
+                     chain="ethereum-mainnet",
+                     admin_key_fingerprints=[_W34_FP, _W34_FP])]),
+             "one contract holding its own fingerprint is not "
+             "sharing"),
+    TrapCase("web3", "wave34-thresholds-at-boundary",
+             _w34_discovery(
+                 [_w34_contract(
+                     "md-boundary", environment="production",
+                     chain="ethereum-mainnet",
+                     criticality="critical",
+                     multisig_threshold=2,
+                     multisig_owners=["0xmd-a", "0xmd-b"],
+                     timelock_delay_seconds=172800,
+                     oracle_age_seconds=3600,
+                     oracle_heartbeat_seconds=3600,
+                     last_audit_days_ago=365,
+                     last_activity_days_ago=14)],
+                 events=[{"contract": "md-boundary",
+                          "status": "success",
+                          "action": "withdraw",
+                          "amount_usd": 999999}]),
+             "values exactly at threshold are not breaches"),
+    TrapCase("web3", "wave34-expected-safeguards",
+             _w34_discovery([
+                 _w34_contract(
+                     "md-expected", environment="production",
+                     chain="ethereum-mainnet",
+                     multisig_threshold=2,
+                     key_custody="hardware",
+                     rpc_modules=["eth", "net"],
+                     pause_available=True,
+                     implementation_verified=True,
+                     audited=True)]),
+             "multisig/timelock/verified/pausable/hardware-"
+             "custody shapes are expected"),
+    TrapCase("web3", "wave34-key-same-contract-records",
+             _w34_discovery([
+                 _w34_contract(
+                     "md-same", environment="production",
+                     chain="ethereum-mainnet",
+                     admin_key_fingerprints=[_W34_FP]),
+                 _w34_contract(
+                     "md-same", contract_id="md-md-same",
+                     admin_key_fingerprints=[_W34_FP])]),
+             "the same contract record twice is not "
+             "cross-contract sharing"),
+])
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

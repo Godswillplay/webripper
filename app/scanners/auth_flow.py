@@ -729,6 +729,11 @@ class AuthFlowScanner(BaseScanner):
                               self._check_captcha_feedback(
                                   session, endpoints, ident_a, ident_b))
             if ident_a:
+                await guarded("profile_csrf", self._check_profile_csrf(
+                    session, endpoints, ident_a))
+                await guarded("review_like_repeat",
+                              self._check_review_like_repeat(
+                                  session, endpoints, ident_a))
                 await guarded("catalog_tamper", self._check_catalog_tamper(
                     session, endpoints, ident_a))
                 await guarded("catalog_create_xss",
@@ -1569,49 +1574,361 @@ class AuthFlowScanner(BaseScanner):
             session, update_template.method, item_url, headers=auth_b,
             json_body={"quantity": 1})
         cleanup_status = await delete_item(planted_id)
+        if persisted:
+            self._proof_finding(
+                title=f"Basket manipulation (cross-owner item update): "
+                      f"{update_template.path}",
+                description=(
+                    f"Identity A updated the quantity of a disposable "
+                    f"item in identity B's basket via "
+                    f"{update_template.method} {update_template.path}; "
+                    "the change persisted in B's basket read-back. "
+                    "Item update does not authorize basket ownership "
+                    "(create-side parent validation does not cover it). "
+                    f"Quantity was restored (HTTP {restore_status}) and "
+                    f"the item deleted (HTTP {cleanup_status}). No "
+                    "checkout was performed."),
+                evidence=(
+                    f"POST {add_ep.path} as B (own basket) -> HTTP "
+                    f"{own_status}\n"
+                    f"{update_template.method} nonexistent item as A -> "
+                    f"HTTP {fake_put_status}\n"
+                    f"{update_template.method} B's item quantity=3 as A "
+                    f"-> HTTP {put_status}\n"
+                    f"GET B's basket as B -> HTTP {get_status} "
+                    "(quantity 3 present)\n"
+                    f"restore quantity=1 -> HTTP {restore_status}; "
+                    f"DELETE item -> HTTP {cleanup_status}"),
+                url=item_url,
+                remediation="Authorize basket-item ownership server-side "
+                            "on every update/delete; derive the basket "
+                            "from the session, not a client-supplied id.",
+                cwe="CWE-639", check_id="basket_manipulate_cross_owner",
+                validator="basket_cross_owner_update_readback",
+                request={"method": update_template.method,
+                         "url": update_template.url,
+                         "identity": "Identity A (non-owner)"},
+                response={"own_create_status": own_status,
+                          "fake_item_status": fake_put_status,
+                          "cross_update_status": put_status,
+                          "readback_status": get_status,
+                          "restore_status": restore_status,
+                          "cleanup_status": cleanup_status},
+                delta="non-owner quantity update persisted in other "
+                      "identity's basket; restored and deleted")
+
+        # Phase 3: parent reassignment (mass assignment). A plants a
+        # disposable item in its OWN basket, then updates the item's
+        # parent-basket field to B's basket id. Create-side parent
+        # validation and quantity-update authorization do not cover
+        # a client-supplied parent field on update. A nonexistent
+        # parent control runs first; the finding is only claimed
+        # when the item persists in B's basket read-back.
+        own_status, _, own_body = await self._req(
+            session, "POST", add_ep.url, headers=auth_a,
+            json_body={variants[0][0]: cart_a,
+                       variants[0][1]: product_id, "quantity": 1})
+        if own_status not in (200, 201):
+            return
+        own_item_id = item_id_of(own_body)
+        if own_item_id is None:
+            return
+        own_item_url = re.sub(r"\{[^}]+\}",
+                              quote(str(own_item_id), safe=""),
+                              update_template.url, count=1)
+        fake_status, _, _ = await self._req(
+            session, update_template.method, own_item_url,
+            headers=auth_a,
+            json_body={variants[0][0]: fake_id, "quantity": 1})
+        move_status, _, move_body = await self._req(
+            session, update_template.method, own_item_url,
+            headers=auth_a,
+            json_body={variants[0][0]: cart_b, "quantity": 1})
+        get_status, _, get_body = await self._req(
+            session, "GET", basket_url(cart_b), headers=auth_b)
+        moved = False
+        if get_status == 200:
+            try:
+                parsed = json.loads(get_body or "{}")
+            except ValueError:
+                parsed = {}
+            stack = [parsed]
+            while stack and not moved:
+                cur = stack.pop()
+                if isinstance(cur, dict):
+                    vals = {k.lower(): v for k, v in cur.items()}
+                    if str(vals.get("id")) == str(own_item_id) and \
+                            str(vals.get("basketid",
+                                         vals.get("cartid"))) == \
+                            str(cart_b):
+                        moved = True
+                    stack.extend(v for v in cur.values()
+                                 if isinstance(v, (dict, list)))
+                elif isinstance(cur, list):
+                    stack.extend(cur)
+        cleanup_status = await delete_item(own_item_id)
+        if not moved:
+            return
+        self._proof_finding(
+            title=f"Basket item reassignment to another user's "
+                  f"basket: {update_template.path}",
+            description=(
+                f"Identity A moved a disposable item from its own "
+                f"basket into identity B's basket by supplying B's "
+                f"basket id in the {variants[0][0]} field of "
+                f"{update_template.method} {update_template.path}; "
+                "the item was present in B's basket read-back and "
+                f"was deleted afterwards (cleanup HTTP "
+                f"{cleanup_status}). The item-update path does not "
+                "authorize the client-supplied parent basket. No "
+                "checkout was performed."),
+            evidence=(
+                f"POST {add_ep.path} as A (own basket) -> HTTP "
+                f"{own_status}\n"
+                f"{update_template.method} item {variants[0][0]}="
+                f"nonexistent as A -> HTTP {fake_status}\n"
+                f"{update_template.method} item {variants[0][0]}="
+                f"B's basket as A -> HTTP {move_status}\n"
+                f"GET B's basket as B -> HTTP {get_status} "
+                "(moved item present)\n"
+                f"DELETE moved item -> HTTP {cleanup_status}"),
+            url=own_item_url,
+            remediation="Ignore or authorize client-supplied parent "
+                        "ids on item update; derive the basket from "
+                        "the authenticated session server-side.",
+            cwe="CWE-639", check_id="basket_item_reassignment",
+            validator="basket_reassignment_readback",
+            request={"method": update_template.method,
+                     "url": update_template.url,
+                     "identity": "Identity A (non-owner of target "
+                                 "basket)",
+                     "parent_field": variants[0][0]},
+            response={"own_create_status": own_status,
+                      "fake_parent_status": fake_status,
+                      "move_status": move_status,
+                      "readback_status": get_status,
+                      "cleanup_status": cleanup_status},
+            delta="own item persisted in other identity's basket "
+                  "after parent-field reassignment; deleted")
+
+    # -- proof: profile form CSRF -------------------------------------
+    async def _check_profile_csrf(self, session, endpoints,
+                                  ident_a) -> None:
+        """Cookie-authenticated profile form accepted cross-origin.
+
+        A disposable identity's username is changed via a form POST
+        carrying only the session cookie, a cross-origin Referer/
+        Origin and no CSRF token; read-back must show the canary,
+        then the original username is restored same-origin.
+        """
+        profile_url = None
+        for ep in endpoints:
+            if ep.path.rstrip("/").lower().endswith("/profile"):
+                profile_url = ep.url
+                break
+        if profile_url is None:
+            target = self._get_target_url() or ""
+            parsed = urlparse(target)
+            if not parsed.netloc:
+                return
+            profile_url = f"{parsed.scheme}://{parsed.netloc}/profile"
+        token = ident_a.get("token") or ""
+        if token.lower().startswith("cookie:"):
+            cookie = token.split(":", 1)[1].strip()
+        elif token:
+            cookie = f"token={token}"
+        else:
+            return
+        base_headers = {**self._anon_headers(), "Cookie": cookie}
+        claims = ident_a.get("claims") or {}
+        original = ""
+        if isinstance(claims.get("data"), dict):
+            original = str(claims["data"].get("username") or "")
+        canary = "wr-csrf-" + _secrets.token_hex(6)
+        pre_status, _, pre_body = await self._req(
+            session, "GET", profile_url, headers=base_headers)
+        if canary in (pre_body or ""):
+            return
+        cross = {**base_headers,
+                 "Referer": "https://example.invalid/",
+                 "Origin": "https://example.invalid"}
+        post_status, _, _ = await self._req(
+            session, "POST", profile_url, headers=cross,
+            form_body={"username": canary})
+        get_status, _, get_body = await self._req(
+            session, "GET", profile_url, headers=base_headers)
+        persisted = get_status == 200 and canary in (get_body or "")
+        restore_status = 0
+        if persisted:
+            restore_status, _, _ = await self._req(
+                session, "POST", profile_url, headers=base_headers,
+                form_body={"username": original})
         if not persisted:
             return
         self._proof_finding(
-            title=f"Basket manipulation (cross-owner item update): "
-                  f"{update_template.path}",
+            title=f"CSRF: profile form accepts cross-origin POST "
+                  f"without token: {urlparse(profile_url).path}",
             description=(
-                f"Identity A updated the quantity of a disposable "
-                f"item in identity B's basket via "
-                f"{update_template.method} {update_template.path}; "
-                "the change persisted in B's basket read-back. "
-                "Item update does not authorize basket ownership "
-                "(create-side parent validation does not cover it). "
-                f"Quantity was restored (HTTP {restore_status}) and "
-                f"the item deleted (HTTP {cleanup_status}). No "
-                "checkout was performed."),
+                "A form POST to the profile endpoint carrying only "
+                "the disposable identity's session cookie, a "
+                "cross-origin Referer/Origin and no CSRF token "
+                "changed the account username; the canary username "
+                "was present in the profile read-back and the "
+                f"original username was restored (HTTP "
+                f"{restore_status})."),
             evidence=(
-                f"POST {add_ep.path} as B (own basket) -> HTTP "
-                f"{own_status}\n"
-                f"{update_template.method} nonexistent item as A -> "
-                f"HTTP {fake_put_status}\n"
-                f"{update_template.method} B's item quantity=3 as A "
-                f"-> HTTP {put_status}\n"
-                f"GET B's basket as B -> HTTP {get_status} "
-                "(quantity 3 present)\n"
-                f"restore quantity=1 -> HTTP {restore_status}; "
-                f"DELETE item -> HTTP {cleanup_status}"),
-            url=item_url,
-            remediation="Authorize basket-item ownership server-side "
-                        "on every update/delete; derive the basket "
-                        "from the session, not a client-supplied id.",
-            cwe="CWE-639", check_id="basket_manipulate_cross_owner",
-            validator="basket_cross_owner_update_readback",
-            request={"method": update_template.method,
-                     "url": update_template.url,
-                     "identity": "Identity A (non-owner)"},
-            response={"own_create_status": own_status,
-                      "fake_item_status": fake_put_status,
-                      "cross_update_status": put_status,
+                f"GET profile (canary absent) -> HTTP {pre_status}\n"
+                f"POST profile username=canary, cross-origin "
+                f"Referer, cookie only -> HTTP {post_status}\n"
+                f"GET profile -> HTTP {get_status} (canary "
+                "present)\n"
+                f"restore username -> HTTP {restore_status}"),
+            url=profile_url,
+            remediation="Require an unpredictable CSRF token (or "
+                        "SameSite=Lax/Strict session cookies plus "
+                        "Origin/Referer validation) on state-"
+                        "changing form endpoints.",
+            cwe="CWE-352", check_id="profile_form_csrf",
+            validator="profile_csrf_canary_readback",
+            request={"method": "POST", "url": profile_url,
+                     "identity": "disposable identity A (cookie)",
+                     "referer": "https://example.invalid/"},
+            response={"pre_status": pre_status,
+                      "post_status": post_status,
                       "readback_status": get_status,
-                      "restore_status": restore_status,
-                      "cleanup_status": cleanup_status},
-            delta="non-owner quantity update persisted in other "
-                  "identity's basket; restored and deleted")
+                      "restore_status": restore_status},
+            delta="cross-origin form POST changed username; "
+                  "restored")
+
+    # -- proof: review like repeat (no deduplication) -----------------
+    async def _check_review_like_repeat(self, session, endpoints,
+                                        ident_a) -> None:
+        """Same identity likes its own disposable review repeatedly.
+
+        Repeat-action integrity: a like/vote endpoint must count
+        each identity once. A concurrent burst of likes from one
+        identity must not raise the count by more than one
+        (check-then-increment race). The canary review is
+        deleted afterwards when a delete sibling answers; residue
+        is reported in the finding when it does not.
+        """
+        reviews_template = like_ep = catalog_ep = None
+        for ep in endpoints:
+            segs = [x.lower() for x in ep.path.split("/") if x]
+            if not segs:
+                continue
+            if ep.method == "GET" and ep.path.count("{") == 1 and \
+                    segs[-1] in ("reviews", "comments"):
+                reviews_template = reviews_template or ep
+            if ep.method == "POST" and "{" not in ep.path and \
+                    segs[-1] in ("reviews", "comments"):
+                like_ep = like_ep or ep
+            if ep.method == "GET" and "{" not in ep.path and \
+                    any(x in _CATALOG_SEGMENTS for x in segs):
+                catalog_ep = catalog_ep or ep
+        if reviews_template is None or like_ep is None:
+            return
+        auth = self._auth_headers(ident_a)
+        product_id = 1
+        if catalog_ep is not None:
+            status, _, body = await self._req(
+                session, "GET", catalog_ep.url, headers=auth)
+            items = _record_list(body) if status == 200 else None
+            observed = next((i.get("id") for i in (items or [])
+                             if isinstance(i, dict)
+                             and i.get("id") is not None), None)
+            if observed is not None:
+                product_id = observed
+        reviews_url = re.sub(r"\{[^}]+\}",
+                             quote(str(product_id), safe=""),
+                             reviews_template.url, count=1)
+        canary = "wr-like-" + _secrets.token_hex(6)
+        email = ident_a.get("email") or ident_a.get("username") or ""
+        create_status, _, _ = await self._req(
+            session, "PUT", reviews_url, headers=auth,
+            json_body={"message": canary, "author": email})
+        if create_status not in (200, 201, 204):
+            return
+
+        async def read_review():
+            status, _, body = await self._req(
+                session, "GET", reviews_url, headers=auth)
+            if status != 200:
+                return None
+            for rec in _record_list(body) or []:
+                if isinstance(rec, dict) and \
+                        canary in str(rec.get("message") or ""):
+                    return rec
+            return None
+
+        review = await read_review()
+        if not review or review.get("_id") is None and \
+                review.get("id") is None:
+            return
+        review_id = review.get("_id", review.get("id"))
+        baseline = review.get("likesCount", review.get("likes", 0))
+        baseline = baseline if isinstance(baseline, (int, float)) else 0
+        # Concurrent burst: sequential repeats may be deduplicated
+        # while the check-then-increment race is not (classic
+        # timing/race integrity flaw). One bounded burst.
+        async def _like():
+            status, _, _ = await self._req(
+                session, "POST", like_ep.url, headers=auth,
+                json_body={"id": review_id})
+            return status
+        like_statuses = list(await asyncio.gather(
+            *[_like() for _ in range(8)]))
+        after = await read_review() or {}
+        final = after.get("likesCount", after.get("likes", 0))
+        final = final if isinstance(final, (int, float)) else 0
+        liked_by = after.get("likedBy") or []
+        own_likes = sum(1 for x in liked_by if str(x) == str(email))
+        delta = final - baseline
+        delete_status, _, _ = await self._req(
+            session, "DELETE",
+            like_ep.url.rstrip("/") + "/" +
+            quote(str(review_id), safe=""), headers=auth)
+        residue = ("canary review deleted" if delete_status in
+                   (200, 201, 204) else
+                   "canary review remains (delete denied, HTTP "
+                   f"{delete_status})")
+        if delta < 3 and own_likes < 3:
+            return
+        self._proof_finding(
+            title=f"Review like repeat not deduplicated: "
+                  f"{like_ep.path}",
+            description=(
+                f"One disposable identity liked its own canary "
+                f"review 8 times concurrently via POST {like_ep.path}; the "
+                f"like count rose by {int(delta)} (own identity "
+                f"recorded {own_likes} times), proving likes are "
+                f"not deduplicated per identity. Cleanup: "
+                f"{residue}."),
+            evidence=(
+                f"PUT reviews (canary) -> HTTP {create_status}\n"
+                f"baseline likes -> {int(baseline)}\n"
+                f"POST like x8 concurrent same identity -> HTTP "
+                f"{like_statuses}\n"
+                f"read-back likes -> {int(final)}, own entries "
+                f"{own_likes}\n"
+                f"DELETE canary review -> HTTP {delete_status}"),
+            url=like_ep.url,
+            remediation="Deduplicate likes/votes per authenticated "
+                        "identity server-side (unique constraint "
+                        "on review+user).",
+            cwe="CWE-841", check_id="review_like_repeat",
+            validator="review_like_repeat_readback",
+            request={"method": "POST", "url": like_ep.url,
+                     "identity": "disposable identity A",
+                     "repeats": 8},
+            response={"create_status": create_status,
+                      "like_statuses": like_statuses,
+                      "baseline_likes": int(baseline),
+                      "final_likes": int(final),
+                      "own_likes": own_likes,
+                      "cleanup_status": delete_status},
+            delta=f"like count +{int(delta)} from one identity; "
+                  f"{residue}")
 
     # -- proof 5a: registration validation (empty / XSS identity) ------------
     async def _check_registration_validation(self, session, register,

@@ -62,7 +62,7 @@ from .discovery import (
 from .paths import detect_directory_listing
 
 _MAX_REQUESTS = 90
-_MAX_FILE_DIRS = 6
+_MAX_FILE_DIRS = 9
 _MAX_LISTED_FILES = 8
 _MAX_EXPOSURE_URLS = 12
 _MAX_ROBOTS_PATHS = 8
@@ -87,7 +87,8 @@ _COLUMN_COUNT_RE = re.compile(
 
 _SENSITIVE_FILE_RE = re.compile(
     r"(confidential|acquisition|backup|vault|secret|private|credential|"
-    r"coupon|password|key|token|\.kdbx$|\.bak$|\.sql$|\.zip$|\.tar|"
+    r"coupon|password|key|token|access\.log|error\.log|audit|\.log|"
+    r"\.tf$|\.tfstate|\.kdbx$|\.bak$|\.sql$|\.zip$|\.tar|"
     r"\.ya?ml$|\.json$|\.md$|\.pdf$|\.pyc$|\.env)",
     re.IGNORECASE)
 
@@ -303,6 +304,7 @@ class ColdProofScanner(BaseScanner):
                 headers=headers) as session:
             robots_paths = await self._robots_chain(session, origin)
             await self._security_chain(session, origin)
+            await self._csaf_chain(session, origin)
             await self._file_dirs(session, origin, urls, robots_paths)
             await self._metrics(session, origin, urls)
             if not getattr(self._settings, "scan_api_security", False):
@@ -349,6 +351,119 @@ class ColdProofScanner(BaseScanner):
             if urlparse(ref).netloc == urlparse(origin).netloc:
                 await self._get(session, ref)
 
+    async def _csaf_chain(self, session, origin: str) -> None:
+        """CSAF advisory follow-through from provider metadata.
+
+        /.well-known/csaf/provider-metadata.json names distribution
+        directories; follow directory_url (path rebased onto the
+        target origin -- metadata often carries a stale canonical
+        host), read index.txt, and fetch the advisory documents it
+        lists (bounded). The finding inventories the observed
+        advisory ids / CVEs the target publishes about itself.
+        """
+        status, body, _ct = await self._get(
+            session, origin + "/.well-known/csaf/provider-metadata.json")
+        if status != 200:
+            return
+        try:
+            meta = json.loads(body)
+        except ValueError:
+            return
+        if not isinstance(meta, dict):
+            return
+        dir_paths = []
+        for dist in meta.get("distributions") or []:
+            if isinstance(dist, dict) and dist.get("directory_url"):
+                path = urlparse(str(dist["directory_url"])).path
+                if path and path not in dir_paths:
+                    dir_paths.append(path if path.endswith("/")
+                                     else path + "/")
+        if not dir_paths:
+            dir_paths = ["/.well-known/csaf/"]
+        advisories = []
+        for dir_path in dir_paths[:2]:
+            idx_status, idx_body, _ = await self._get(
+                session, origin + dir_path + "index.txt")
+            entries = []
+            if idx_status == 200:
+                entries = [ln.strip() for ln in idx_body.splitlines()
+                           if ln.strip().endswith(".json")]
+            if not entries:
+                list_status, list_body, _ = await self._get(
+                    session, origin + dir_path)
+                if list_status == 200:
+                    entries = [h for h in re.findall(
+                        r'href=["\']([^"\']+\.json)["\']', list_body)
+                        if "provider-metadata" not in h]
+            for entry in entries[:5]:
+                adv_url = urljoin(origin + dir_path, entry)
+                if urlparse(adv_url).netloc != urlparse(origin).netloc:
+                    continue
+                adv_status, adv_body, _ = await self._get(
+                    session, adv_url)
+                if adv_status != 200 or not adv_body.strip():
+                    continue
+                title = ident = ""
+                try:
+                    doc = json.loads(adv_body)
+                    document = doc.get("document") or {}
+                    title = str(document.get("title") or "")
+                    ident = str((document.get("tracking") or {})
+                                .get("id") or "")
+                except ValueError:
+                    m = re.search(r'"title"\s*:\s*"([^"]+)"', adv_body)
+                    title = m.group(1) if m else ""
+                cves = sorted(set(re.findall(
+                    r"CVE-\d{4}-\d{4,}", adv_body)))
+                advisories.append({
+                    "url": adv_url, "title": title, "id": ident,
+                    "cves": cves, "bytes": len(adv_body),
+                    "quote": (title or ident or
+                              (cves[0] if cves else entry))[:120],
+                    "body": adv_body,
+                })
+        if not advisories:
+            return
+        listing = "; ".join(
+            (a["id"] or a["title"] or a["url"].rsplit("/", 1)[-1])
+            + (f" ({', '.join(a['cves'])})" if a["cves"] else "")
+            for a in advisories)
+        first = advisories[0]
+        self._add_finding(Finding(
+            severity=Severity.LOW, category="cold_proof",
+            title="Security advisories exposed via CSAF provider "
+                  "metadata: /.well-known/csaf/",
+            description=(
+                "CSAF provider metadata publishes advisory "
+                "documents for this target; following the "
+                "distribution directory and its index retrieved "
+                f"{len(advisories)} advisor"
+                f"{'y' if len(advisories) == 1 else 'ies'}: "
+                f"{listing}. Cross-check the named components/"
+                "CVEs against the deployed versions."),
+            evidence=(
+                f"GET /.well-known/csaf/provider-metadata.json -> "
+                f"200\nGET {first['url']} -> 200 "
+                f"({first['bytes']} bytes): {first['quote']}"),
+            url=first["url"], confidence="VERIFIED",
+            remediation="Keep CSAF advisories accurate and ensure "
+                        "named vulnerabilities are patched; remove "
+                        "the metadata if advisories are not meant "
+                        "to be public.",
+            metadata={
+                "cwe": "CWE-200", "chain_source": "csaf",
+                "advisories": [
+                    {k: a[k] for k in ("url", "title", "id", "cves")}
+                    for a in advisories],
+                "proof": self._proof(
+                    first["url"], 200, first["body"], first["quote"],
+                    "Provider metadata -> distribution index -> "
+                    "advisory document retrieved unauthenticated.",
+                    {"chain_source": "csaf",
+                     "advisory_count": len(advisories)}),
+                "proof_attached": True,
+            }))
+
     async def _file_dirs(self, session, origin, urls, robots_paths):
         candidates: List[Tuple[str, str]] = []  # (url, source)
         seen_shapes = set()
@@ -362,6 +477,11 @@ class ColdProofScanner(BaseScanner):
 
         for path in robots_paths:
             _add(urljoin(origin + "/", path.lstrip("/")), "robots.txt")
+        # Well-known file/log directories: probed even when no
+        # crawl/robots reference disclosed them (bounded, GET-only,
+        # listing-gated before any file is fetched).
+        for path in ("/support/logs/", "/logs/", "/ftp/", "/files/"):
+            _add(origin + path, "well-known")
         for url in prioritize_urls(urls):
             segs = [s.lower() for s in urlparse(url).path.split("/") if s]
             if any(s in _FILE_DIR_SEGMENTS for s in segs):

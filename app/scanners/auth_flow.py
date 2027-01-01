@@ -1823,6 +1823,81 @@ class AuthFlowScanner(BaseScanner):
             delta="cross-origin form POST changed username; "
                   "restored")
 
+    # -- residue ledger helpers (Wave44 discipline, Wave46 audit) -----
+    def _ledger_residue(self, kind, object_id, outcome,
+                        attempts=None, verified=False):
+        """Append one residue-ledger entry (uniform schema)."""
+        entry = {"kind": kind, "object_id": object_id,
+                 "outcome": outcome,
+                 "attempts": list(attempts or []),
+                 "verified": bool(verified)}
+        self._residue_ledger.append(entry)
+        return entry
+
+    async def _cleanup_canary_review(
+            self, session, *, collection_url, reviews_url, review_id,
+            markers, owner_headers, read_headers=None):
+        """Delete a scanner-created canary review, verified.
+
+        A 2xx DELETE is only believed when the read-back no longer
+        shows a canary marker (fake/soft deletes keep the row);
+        when delete is denied or unverified-but-present, the
+        message is inerted via an owner PATCH on the collection
+        shape. Every outcome is ledgered -- including when the
+        calling proof produced no finding. Returns
+        (ledger_entry, delete_status, residue_sentence).
+        """
+        attempts = []
+        delete_url = (collection_url.rstrip("/") + "/"
+                      + quote(str(review_id), safe=""))
+        delete_status, _, _ = await self._req(
+            session, "DELETE", delete_url, headers=owner_headers)
+        attempts.append({
+            "method": "DELETE", "path": urlparse(delete_url).path,
+            "actor": "owner", "status": delete_status,
+            "action": "delete"})
+
+        async def marker_present():
+            status, _, body = await self._req(
+                session, "GET", reviews_url,
+                headers=read_headers or owner_headers)
+            if status != 200:
+                return False, False
+            return any(m in (body or "") for m in markers), True
+
+        present, readable = await marker_present()
+        outcome = verified = None
+        if delete_status in (200, 201, 204) and not present:
+            outcome, verified = "deleted", readable
+        if outcome is None:
+            inert = "wr-residue-" + _secrets.token_hex(5)
+            patch_status, _, _ = await self._req(
+                session, "PATCH", collection_url,
+                headers=owner_headers,
+                json_body={"id": review_id, "message": inert})
+            attempts.append({
+                "method": "PATCH",
+                "path": urlparse(collection_url).path,
+                "actor": "owner", "status": patch_status,
+                "action": "update_inert"})
+            present, readable = await marker_present()
+            if patch_status in (200, 201, 204) and not present:
+                outcome, verified = "inerted", readable
+            else:
+                outcome, verified = "residue_remains", False
+        entry = self._ledger_residue(
+            "canary_review", review_id, outcome, attempts, verified)
+        sentence = {
+            "deleted": "canary review deleted",
+            "inerted": ("canary review could not be deleted "
+                        f"(HTTP {delete_status}); its message was "
+                        "inerted instead (row may remain)"),
+            "residue_remains": (
+                "canary review remains (delete denied, HTTP "
+                f"{delete_status}; inert update also failed)"),
+        }[outcome]
+        return entry, delete_status, sentence
+
     # -- proof: review like repeat (no deduplication) -----------------
     async def _check_review_like_repeat(self, session, endpoints,
                                         ident_a) -> None:
@@ -1887,6 +1962,11 @@ class AuthFlowScanner(BaseScanner):
         review = await read_review()
         if not review or review.get("_id") is None and \
                 review.get("id") is None:
+            # Created (2xx) but id unreadable: ledger the residue
+            # instead of abandoning it silently; never guess an id
+            # (an observed review must never be touched).
+            self._ledger_residue("canary_review", None,
+                                 "created_id_unknown")
             return
         review_id = review.get("_id", review.get("id"))
         baseline = review.get("likesCount", review.get("likes", 0))
@@ -1907,14 +1987,13 @@ class AuthFlowScanner(BaseScanner):
         liked_by = after.get("likedBy") or []
         own_likes = sum(1 for x in liked_by if str(x) == str(email))
         delta = final - baseline
-        delete_status, _, _ = await self._req(
-            session, "DELETE",
-            like_ep.url.rstrip("/") + "/" +
-            quote(str(review_id), safe=""), headers=auth)
-        residue = ("canary review deleted" if delete_status in
-                   (200, 201, 204) else
-                   "canary review remains (delete denied, HTTP "
-                   f"{delete_status})")
+        # Cleanup + ledger even when the proof is silent: no
+        # finding must not mean unreported residue.
+        residue_entry, delete_status, residue = \
+            await self._cleanup_canary_review(
+                session, collection_url=like_ep.url,
+                reviews_url=reviews_url, review_id=review_id,
+                markers=(canary,), owner_headers=auth)
         if delta < 3 and own_likes < 3:
             return
         self._proof_finding(
@@ -1934,7 +2013,8 @@ class AuthFlowScanner(BaseScanner):
                 f"{like_statuses}\n"
                 f"read-back likes -> {int(final)}, own entries "
                 f"{own_likes}\n"
-                f"DELETE canary review -> HTTP {delete_status}"),
+                f"DELETE canary review -> HTTP {delete_status}\n"
+                + self._residue_evidence(residue_entry)),
             url=like_ep.url,
             remediation="Deduplicate likes/votes per authenticated "
                         "identity server-side (unique constraint "
@@ -1949,7 +2029,8 @@ class AuthFlowScanner(BaseScanner):
                       "baseline_likes": int(baseline),
                       "final_likes": int(final),
                       "own_likes": own_likes,
-                      "cleanup_status": delete_status},
+                      "cleanup_status": delete_status,
+                      "residue": residue_entry},
             delta=f"like count +{int(delta)} from one identity; "
                   f"{residue}")
 
@@ -1963,9 +2044,13 @@ class AuthFlowScanner(BaseScanner):
         created by B: A attempts a PUT update with a mutated canary
         field and a DELETE, each verified by read-back (collection
         list as A and B). Controls: B's list shows the canary after
-        creation; A's pre-probe list is recorded. Cleanup deletes
-        the object as B when A's delete was correctly denied;
-        residue is ledgered when every delete fails.
+        creation; A's pre-probe list is recorded. Cleanup when A's
+        delete was correctly denied (or fake-succeeded) goes
+        through the Wave44 bounded alternatives -- delete as
+        owner/manufactured-admin, update-to-inert, soft-delete --
+        verified against B's list read-back, and every outcome
+        (including a created object whose id cannot be read back)
+        is ledgered, never silent.
         """
         shapes = (
             (("addresss", "addresses", "address"),
@@ -2074,6 +2159,10 @@ class AuthFlowScanner(BaseScanner):
                         obj_id = rec.get("id", rec.get("_id"))
                         break
             if obj_id is None:
+                # Created (2xx) but id unreadable: ledger it;
+                # never guess an id and touch an observed object.
+                self._ledger_residue(f"owned_object_{names[0]}",
+                                     None, "created_id_unknown")
                 continue
             item_url = ep.url.rstrip("/") + "/" + quote(
                 str(obj_id), safe="")
@@ -2161,25 +2250,32 @@ class AuthFlowScanner(BaseScanner):
                     response={"create_status": create_status,
                               "delete_status": delete_status},
                     delta="non-owner delete removed canary object")
+                self._ledger_residue(
+                    f"owned_object_{names[0]}", obj_id, "deleted",
+                    attempts=[{"method": "DELETE",
+                               "path": urlparse(item_url).path,
+                               "actor": "non-owner",
+                               "status": delete_status,
+                               "action": "delete_probe"}],
+                    verified=True)
                 continue
-            # Cleanup as the owner; ledger residue honestly.
-            cleanup_status, _, _ = await self._req(
-                session, "DELETE", item_url, headers=auth_b)
-            if cleanup_status not in (200, 201, 204):
-                _st, final_b = await list_body(auth_b)
-                if canary in final_b or canary2 in final_b:
-                    self._residue_ledger.append({
-                        "kind": f"owned_object_{names[0]}",
-                        "object_id": obj_id,
-                        "outcome": "delete_denied",
-                        "attempts": [
-                            {"method": "DELETE",
-                             "identity": "non-owner",
-                             "status": delete_status},
-                            {"method": "DELETE",
-                             "identity": "owner",
-                             "status": cleanup_status}],
-                        "verified": False})
+            # Cleanup as the owner via the bounded alternatives
+            # (delete owner/manufactured-admin, update-to-inert,
+            # soft-delete), verified against the owner's list: a
+            # 2xx delete that keeps the canary row is not cleanup.
+            marker = canary2 if updated else canary
+            entry = await self._cleanup_disposable(
+                session, kind=f"owned_object_{names[0]}",
+                object_id=obj_id, canary=marker,
+                collection_url=ep.url, owner_headers=auth_b,
+                inert_payload=make(
+                    "wr-residue-" + _secrets.token_hex(5)),
+                verify_url=ep.url, harmful_marker=marker)
+            entry["attempts"].insert(0, {
+                "method": "DELETE",
+                "path": urlparse(item_url).path,
+                "actor": "non-owner", "status": delete_status,
+                "action": "delete_probe"})
 
     # -- proof: review edit ownership ----------------------------------
     async def _check_review_edit_ownership(self, session, endpoints,
@@ -2190,8 +2286,9 @@ class AuthFlowScanner(BaseScanner):
         collection with the review id and a mutated message. The
         mutated canary in read-back proves missing ownership
         checks. The original message is restored; the canary
-        review itself is deleted when a delete sibling answers,
-        otherwise ledgered as residue.
+        review itself is deleted (verified by read-back) when a
+        delete sibling answers, inerted via owner PATCH when it
+        does not, and ledgered either way.
         """
         reviews_template = collection_ep = catalog_ep = None
         for ep in endpoints:
@@ -2248,6 +2345,8 @@ class AuthFlowScanner(BaseScanner):
 
         review_id, _msg = await read_message()
         if review_id is None:
+            self._ledger_residue("canary_review", None,
+                                 "created_id_unknown")
             return
         patch_status, _, _ = await self._req(
             session, "PATCH", collection_ep.url, headers=auth_a,
@@ -2260,22 +2359,12 @@ class AuthFlowScanner(BaseScanner):
             restore_status, _, _ = await self._req(
                 session, "PATCH", collection_ep.url, headers=auth_a,
                 json_body={"id": review_id, "message": canary})
-        delete_status, _, _ = await self._req(
-            session, "DELETE",
-            collection_ep.url.rstrip("/") + "/" +
-            quote(str(review_id), safe=""), headers=auth_b)
-        residue = "canary review deleted" if delete_status in (
-            200, 201, 204) else (
-            "canary review remains (delete denied, HTTP "
-            f"{delete_status}); message restored")
-        if delete_status not in (200, 201, 204):
-            self._residue_ledger.append({
-                "kind": "canary_review", "object_id": review_id,
-                "outcome": "delete_denied",
-                "attempts": [{"method": "DELETE",
-                              "identity": "owner",
-                              "status": delete_status}],
-                "verified": False})
+        residue_entry, delete_status, residue = \
+            await self._cleanup_canary_review(
+                session, collection_url=collection_ep.url,
+                reviews_url=reviews_url, review_id=review_id,
+                markers=(canary, canary2), owner_headers=auth_b,
+                read_headers=auth_a)
         if not edited:
             return
         self._proof_finding(
@@ -2285,9 +2374,9 @@ class AuthFlowScanner(BaseScanner):
                 "identity A edited its message via PATCH "
                 f"{collection_ep.path} with the review id, and "
                 "the mutated canary persisted in read-back. "
-                "Review ownership is not checked on edit. The "
-                f"original message was restored (HTTP "
-                f"{restore_status}); cleanup: {residue}."),
+                "Review ownership is not checked on edit. "
+                f"Restore PATCH -> HTTP {restore_status}; "
+                f"cleanup: {residue}."),
             evidence=(
                 f"PUT reviews as B -> HTTP {create_status} "
                 "(canary review)\n"
@@ -2296,7 +2385,8 @@ class AuthFlowScanner(BaseScanner):
                 "read-back -> mutated canary present\n"
                 f"restore PATCH -> HTTP {restore_status}\n"
                 f"DELETE canary review as B -> HTTP "
-                f"{delete_status}"),
+                f"{delete_status}\n"
+                + self._residue_evidence(residue_entry)),
             url=collection_ep.url,
             remediation="Authorize review authorship server-side "
                         "on every edit; return 403/404 for "
@@ -2308,7 +2398,8 @@ class AuthFlowScanner(BaseScanner):
             response={"create_status": create_status,
                       "patch_status": patch_status,
                       "restore_status": restore_status,
-                      "cleanup_status": delete_status},
+                      "cleanup_status": delete_status,
+                      "residue": residue_entry},
             delta=f"non-author edit persisted; {residue}")
 
     # -- residue reduction for disposable objects -------------------------
@@ -2638,6 +2729,16 @@ class AuthFlowScanner(BaseScanner):
                 delta="empty-identity account created and usable/"
                       "listed; residue cleanup ledgered",
                 severity=Severity.MEDIUM)
+        elif uid is not None:
+            # Created (id returned, not pre-existing) but neither
+            # login nor listing proved it: no finding, yet the
+            # probe account exists -- clean it up and ledger it
+            # instead of abandoning it silently.
+            await cleanup_user(
+                uid, f"empty-identity-probe-{uid}", empty_token)
+        elif st in (200, 201, 204):
+            self._ledger_residue("probe_user", None,
+                                 "created_id_unknown")
 
         # (b) Stored-XSS payload in the email identity field.
         canary = _secrets.token_hex(5)

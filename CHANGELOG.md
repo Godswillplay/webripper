@@ -27,6 +27,18 @@ run, zero unstable identities; wall spread (VulnerableApp
 66-335s) tracked shared-host load, not scanner work.
 Tests: tests/test_benchmark_variance.py.
 
+Wave 46 (residue audit): Wave 45's owned-object and
+review-edit cleanups now use the Wave 44 bounded alternatives
+(delete owner/manufactured-admin, update-to-inert, soft-delete)
+with read-back verification, so a denied or fake delete no
+longer leaves canary content behind unattempted; canary-review
+cleanup (edit + like-repeat) inerts via owner PATCH when delete
+fails and ledgers even when the proof is silent; created
+objects/probe accounts whose id or proof cannot be read back
+are ledgered (`created_id_unknown`) or cleaned instead of
+silently abandoned. No live rerun in this lane. Tests:
+tests/test_wave46_residue_audit.py.
+
 Wave 45 (Juice challenge conversion): cross-owner object
 mutation (address/feedback update+delete, card correctly
 denied) and review-edit ownership proofs on disposable

@@ -105,7 +105,12 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         input_kind="manifest/lockfile directory (or mirrored crawl files); "
                    "Wave 3 depth: vulnerability reachability triage, "
                    "provenance/attestation, SBOM/VEX ingest, registry-live "
-                   "rails (offline/dry-run default)",
+                   "rails (offline/dry-run default); "
+                   "Wave 30 D4: offline corpus discovery over package/"
+                   "registry/build-artifact/SBOM snapshots + download/"
+                   "install/publish aggregates + snapshot differential "
+                   "(app.supply_diff, corpus-seeded, aggregates never "
+                   "VERIFIED, no registry calls or credentials)",
         cli_flags=("--supply-chain", "--supply-chain-dir",
                    "--supply-source-dir", "--supply-metadata"),
         settings_fields=("scan_supply_chain", "supply_chain_dir",

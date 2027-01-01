@@ -6,6 +6,31 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 30 (2027-01-01): Nineteenth D4 lane: supply_chain GT
+  17 -> 104 (offline corpus discovery over package/registry/
+  build-artifact/SBOM snapshots + download/install/publish
+  aggregates in app/supply_diff.py -- package/signing/policy
+  graph with the real base analyzer run per export: attestation,
+  signature, hash integrity, namespace isolation, trusted
+  publishing, install-script policy and SBOM generation off,
+  short provenance retention, stale signing credentials and
+  publisher sprawl in prod packages, unpinned-version/
+  dependency-confusion/weak-integrity/install-script/
+  vulnerable-component indicators in prod packages,
+  end-of-support and silent or stale-reviewed critical
+  packages, signing fingerprints shared across packages or
+  prod/non-prod, build-policy fingerprints shared across
+  packages, posture-policy drift outliers, ownerless/
+  terminated-owner/decommissioned-but-enabled packages,
+  duplicate identities, unknown-package and privileged-publish
+  activity aggregates -- floating-version/public-registry/
+  weak-hash/install-script/privileged-publish/known-package
+  intel, snapshot differential; discovery corpus-seeded
+  offline, aggregates are provided data and never VERIFIED,
+  POSSIBLE ceiling holds, no registry calls or credentials).
+  Catalog 2334 -> 2382 (supply_chain +48), GT 2115 ->
+  2202/2202, 0 clean/trap FP.
+
 - Wave 29 (2027-01-01): Eighteenth D4 lane: cloud GT
   15 -> 104 (offline corpus discovery over cloud account/tenant
   snapshots + activity/audit aggregates in app/cloud_diff.py --

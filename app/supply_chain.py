@@ -17,6 +17,12 @@ Covers four core lanes without making any network requests:
 
 All secrets/tokens (e.g., `.npmrc` `_authToken`, URL query tokens, URL
 userinfo) are redacted before appearing in issues, evidence, or SBOMs.
+
+Wave 30 D4 adds offline corpus discovery over package/registry/
+build-artifact/SBOM snapshots plus download/install/publish activity
+aggregates and a snapshot differential (``app.supply_diff``);
+aggregates are provided data, never VERIFIED, and discovery makes no
+registry calls and uses no credentials.
 """
 
 from __future__ import annotations
@@ -467,6 +473,10 @@ class SupplyChainResult:
     # Dogfood: planted fixture manifests excluded from headline.
     include_test_fixtures: bool = False
     excluded_test_fixture_files: List[str] = field(default_factory=list)
+    # Wave 30: corpus discovery / snapshot differential inventories
+    # (provided-data, corpus-seeded offline; empty when no bundle).
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> Dict[str, Any]:
         by_sev: Dict[str, int] = {}
@@ -528,6 +538,8 @@ class SupplyChainResult:
             "reachability": [dict(r) for r in self.reachability],
             "registry_live": dict(self.registry_live),
             "sbom_ingest": dict(self.sbom_ingest),
+            "discovery": dict(self.discovery),
+            "differential": dict(self.differential),
             "summary": self.summary(),
         }
 
@@ -3806,6 +3818,140 @@ def _is_sbom_file(rel_path: str, content: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Wave 30 D4 bundle routing (app.supply_diff)
+# ---------------------------------------------------------------------------
+
+_CORPUS_KEYS = ("supply_corpus", "supply_chain_corpus",
+                "package_snapshots", "artifact_snapshots")
+_AGGREGATE_KEYS = ("supply_activity_aggregates",
+                   "activity_aggregates", "download_aggregates",
+                   "install_aggregates", "publish_aggregates")
+_BASELINE_KEYS = ("supply_baseline_snapshot", "baseline_snapshot",
+                  "snapshot_baseline")
+_CURRENT_KEYS = ("supply_current_snapshot", "current_snapshot",
+                 "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _AGGREGATE_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_supply_corpus(corpus, *, events=()):
+    """Corpus discovery over package snapshots + activity
+    aggregates (app.supply_diff, corpus-seeded offline, provided
+    data only, no registry API called, no credential used)."""
+    from .supply_diff import discover_supply_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_supply_differential(baseline, current):
+    """Snapshot differential between two package corpora
+    (app.supply_diff)."""
+    from .supply_diff import analyze_supply_differential as _diff
+    return _diff(baseline, current)
+
+
+# Lane-name aliases.
+discover_supply_chain_corpus = discover_supply_corpus
+analyze_supply_chain_differential = analyze_supply_differential
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict.
+
+    Returns (discovery, differential, extra_issues).  The bundle
+    keys are consumed here only; manifest/lockfile analysis of the
+    surrounding files is untouched.
+    """
+    bundle = dict(data) if isinstance(data, dict) else {}
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    aggregates = []
+    for key in _AGGREGATE_KEYS:
+        if bundle.get(key):
+            aggregates = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[SupplyChainIssue] = []
+    if corpus is not None or aggregates:
+        found, discovery = discover_supply_corpus(
+            corpus if corpus is not None else [],
+            events=aggregates if isinstance(aggregates, list)
+            else [aggregates])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_supply_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra
+
+
+def _merge_bundle_findings(issues, extra):
+    """Additive merge: bundle issues appended, deduplicated by
+    (check_id/kind, subject/title) against base issues and each
+    other; base issues are never altered or dropped."""
+    seen = set()
+    for issue in issues:
+        meta = issue.metadata if isinstance(
+            issue.metadata, dict) else {}
+        seen.add((str(meta.get("check_id", "") or issue.kind),
+                  str(meta.get("subject", "") or issue.title)))
+    for issue in extra:
+        meta = issue.metadata if isinstance(
+            issue.metadata, dict) else {}
+        key = (str(meta.get("check_id", "") or issue.kind),
+               str(meta.get("subject", "") or issue.title))
+        if key in seen:
+            continue
+        seen.add(key)
+        issues.append(issue)
+
+
+def _bundles_from_files(files):
+    """Bounded bundle-JSON detection inside a files mapping.
+
+    Only ``.json`` files whose head names a bundle key are parsed
+    (size-capped); anything else is left to the manifest/SBOM
+    lanes exactly as before.
+    """
+    bundles = []
+    for rel_path, content in sorted(files.items()):
+        if not rel_path.replace("\\", "/").lower().endswith(
+                ".json"):
+            continue
+        if len(content) > _MAX_FILE_BYTES:
+            continue
+        head = content[:8192]
+        if not any(f'"{key}"' in head for key in _BUNDLE_KEYS):
+            continue
+        try:
+            doc = json.loads(content)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(doc, dict) and any(
+                key in doc for key in _BUNDLE_KEYS):
+            bundles.append(doc)
+        if len(bundles) >= 20:
+            break
+    return bundles
+
+
+# ---------------------------------------------------------------------------
 # High-level orchestration
 # ---------------------------------------------------------------------------
 
@@ -3824,6 +3970,10 @@ def analyse_supply_chain_files(
     sbom_documents: Optional[Sequence[Any]] = None,
     registry_live: Any = None,
     include_test_fixtures: bool = False,
+    supply_corpus: Any = None,
+    supply_activity_aggregates: Any = None,
+    supply_baseline_snapshot: Any = None,
+    supply_current_snapshot: Any = None,
 ) -> SupplyChainResult:
     """Analyze an in-memory mapping of `{relative_path: text_content}`.
 
@@ -3836,6 +3986,20 @@ def analyse_supply_chain_files(
     dicts or JSON text; auto-detected in ``files``), and
     ``registry_live`` (``RegistryLiveConfig``/dict; disabled and
     dry-run by default, fail-closed without allowlist+authorized).
+
+    Wave 30 provided-data inputs (all offline, corpus-seeded):
+    ``supply_corpus`` (package/registry/build-artifact/SBOM
+    snapshot exports), ``supply_activity_aggregates``
+    (download/install/publish aggregates), and
+    ``supply_baseline_snapshot``/``supply_current_snapshot`` for
+    the snapshot differential (``app.supply_diff``).  The same
+    bundle may instead arrive as a JSON file inside ``files``
+    (``supply_corpus``/``package_snapshots``/
+    ``supply_activity_aggregates``/``baseline_snapshot``/
+    ``current_snapshot`` keys).  Bundle findings merge additively
+    with dedup; base findings are untouched, aggregates are
+    provided data and never VERIFIED, and no registry call is
+    made and no credential used.
     """
     if len(files) > _MAX_FILES:
         files = dict(sorted(files.items())[:_MAX_FILES])
@@ -4212,6 +4376,32 @@ def analyse_supply_chain_files(
             continue
         seen_wave3.add(sig)
         result.issues.append(_wave3_issue(finding))
+    # --- Wave 30: corpus discovery + snapshot differential bundle ---
+    _bundles = _bundles_from_files(files)
+    if supply_corpus is not None or \
+            supply_activity_aggregates is not None or \
+            supply_baseline_snapshot is not None or \
+            supply_current_snapshot is not None:
+        _kw_bundle: Dict[str, Any] = {}
+        if supply_corpus is not None:
+            _kw_bundle["supply_corpus"] = supply_corpus
+        if supply_activity_aggregates is not None:
+            _kw_bundle["supply_activity_aggregates"] = \
+                supply_activity_aggregates
+        if supply_baseline_snapshot is not None:
+            _kw_bundle["supply_baseline_snapshot"] = \
+                supply_baseline_snapshot
+        if supply_current_snapshot is not None:
+            _kw_bundle["supply_current_snapshot"] = \
+                supply_current_snapshot
+        _bundles.append(_kw_bundle)
+    for _bundle in _bundles:
+        _disc, _diff, _extra = _split_bundle(_bundle)
+        if _disc:
+            result.discovery = _disc
+        if _diff:
+            result.differential = _diff
+        _merge_bundle_findings(result.issues, _extra)
     result.registries = sorted(registries)
     # The same unpinned spec declared in several manifests
     # (requirements.txt + pyproject.toml + setup.py) is one issue,
@@ -4308,6 +4498,10 @@ def analyse_supply_chain(
     sbom_documents: Optional[Sequence[Any]] = None,
     registry_live: Any = None,
     include_test_fixtures: bool = False,
+    supply_corpus: Any = None,
+    supply_activity_aggregates: Any = None,
+    supply_baseline_snapshot: Any = None,
+    supply_current_snapshot: Any = None,
 ) -> SupplyChainResult:
     """Scan a local directory offline (manifests/lockfiles plus, for
     Wave 3 reachability/SBOM ingest, bounded source and SBOM files)."""
@@ -4338,7 +4532,11 @@ def analyse_supply_chain(
                         candidates.append(Path(dirpath) / fn)
                 elif lower.endswith(_SOURCE_EXTS_W3) or lower == "go.mod" \
                         or any(tok in lower for tok in
-                               ("sbom", "vex", ".cdx.", ".spdx.")):
+                               ("sbom", "vex", ".cdx.", ".spdx.")) \
+                        or (lower.endswith(".json") and any(
+                            tok in lower for tok in
+                            ("supply", "corpus", "snapshot",
+                             "bundle"))):
                     if source_count < _MAX_FILES:
                         candidates.append(Path(dirpath) / fn)
                         source_count += 1
@@ -4375,4 +4573,8 @@ def analyse_supply_chain(
         intel_db_path=intel_db_path,
         use_intel_db=use_intel_db,
         include_test_fixtures=include_test_fixtures,
+        supply_corpus=supply_corpus,
+        supply_activity_aggregates=supply_activity_aggregates,
+        supply_baseline_snapshot=supply_baseline_snapshot,
+        supply_current_snapshot=supply_current_snapshot,
     )

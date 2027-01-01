@@ -6,6 +6,9 @@ Inspects mirrored dependency manifests, lockfiles, and package manager configs
 - Lockfile integrity weaknesses and manifest/lockfile drift
 - Vulnerable dependencies matched against offline intelligence
 - CycloneDX 1.5 and SPDX 2.3 SBOM generation
+- Wave 30 corpus discovery over package snapshots + activity
+  aggregates and snapshot differential (app.supply_diff,
+  corpus-seeded offline, aggregates never VERIFIED)
 
 All findings carry ``tier="observed"`` and never claim ``VERIFIED`` without
 dynamic proof. Secrets/tokens in configs and lockfile URLs are redacted.
@@ -233,6 +236,8 @@ class SupplyChainScanner(BaseScanner):
             reachability=payload.get("reachability", []),
             registry_live=payload.get("registry_live", {}),
             sbom_ingest=payload.get("sbom_ingest", {}),
+            discovery=payload.get("discovery", {}),
+            differential=payload.get("differential", {}),
             include_test_fixtures=payload.get(
                 "include_test_fixtures", False),
             excluded_test_fixture_files=payload.get(

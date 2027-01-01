@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Eighteen lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Nineteen lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -78,7 +78,13 @@ account/tenant snapshots + activity/audit aggregates, own
 public-exposure/privileged-action/external-access/EOL-runtime/
 weak-encryption intel, snapshot differential proof, authorized
 live anonymous-exposure checks, and 104 planted GT cases (no
-live cloud calls or credentials in discovery/differential).
+live cloud calls or credentials in discovery/differential); and
+supply_chain (Wave 30) -- own offline corpus discovery over
+package/registry/build-artifact/SBOM snapshots +
+download/install/publish aggregates, own floating-version/
+public-registry/weak-hash/install-script/privileged-publish
+intel, snapshot differential proof, and 104 planted GT cases
+(no registry calls or credentials in discovery/differential).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -154,9 +160,42 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("mobile", "D4", 104, 13,
        ("live", "discovery", "differential", "intel"),
        "Own offline corpus discovery (app snapshots/artifact paths -> package/signer/scheme/domain/endpoint/SDK graph: lookalike packages, multi-signer packages and App-Link domains, scheme/authority/component collisions, foreign credential and cleartext endpoints, signer-family permission outliers, SDK version skew) with SDK-vulnerability and dangerous-permission intel, version differential proof (exported-component, permission, SDK-level, signer/scheme, endpoint, tracker-SDK, network-config and posture regressions), APK/IPA + DEX/bundle/SDK inventory and authorized live app-link checks; discovery is corpus-seeded offline, not a store crawl, and there is still no bytecode taint or dynamic lane."),
-    _d("supply_chain", "D3", 17, 2, ("graph", "intel"),
-       "SBOM (CycloneDX/SPDX), offline CVE/KEV matching, reachability "
-       "triage and provenance checks; no registry-live discovery."),
+    _d("supply_chain", "D4", 104, 12,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery "
+       "(package/registry/build-artifact/SBOM snapshots + "
+       "download/install/publish aggregates -> "
+       "package/signing/policy graph, real base analyzer per "
+       "export: attestation, signature, hash integrity, "
+       "namespace isolation, trusted publishing, install-script "
+       "policy and SBOM generation off, short provenance "
+       "retention, stale signing credentials and publisher "
+       "sprawl in prod packages, "
+       "unpinned-version/dependency-confusion/weak-integrity/install-script/vulnerable-component "
+       "indicators in prod packages, end-of-support and silent "
+       "or stale-reviewed critical packages, signing "
+       "fingerprints shared across packages or prod/non-prod, "
+       "build-policy fingerprints shared across packages, "
+       "posture-policy drift outliers, "
+       "ownerless/terminated-owner/decommissioned-but-enabled "
+       "packages, duplicate identities, unknown-package and "
+       "privileged-publish activity aggregates) with "
+       "floating-version/public-registry/weak-hash/install-script/privileged-publish/known-package "
+       "intel, snapshot differential proof "
+       "(attestation/signature/hash/namespace/trusted-publishing/install-script-policy/SBOM "
+       "regressions, retention/signing-age/publisher-count "
+       "threshold crossings, exposure indicators appearing, "
+       "support ending, signing credential newly shared, "
+       "owner/decommissioned/review regressions, new shadow "
+       "activity sources), SBOM (CycloneDX/SPDX) generation and "
+       "ingest, offline CVE/KEV matching, reachability triage "
+       "and provenance checks; discovery is corpus-seeded "
+       "offline, not a registry crawl, activity aggregates are "
+       "provided data (never VERIFIED), packages absent from "
+       "supplied snapshots are invisible, and "
+       "discovery/differential make no registry calls and use no "
+       "credentials."),
     _d("network_ad", "D2.5", 24, 3, ("graph",),
        "ADCS ESC family, DCSync/shadow-credential holders and attack-"
        "path/choke-point analysis on exports; no live directory "

@@ -1,5 +1,5 @@
 """
-Model Context Protocol (MCP) Server for WebRipper Recon 6.3.
+Model Context Protocol (MCP) Server for WebRipper Recon 6.4.
 
 Provides a native JSON-RPC 2.0 interface over stdio, allowing autonomous AI agents
 (Claude Code, Antigravity, Cursor, Codex) to invoke WebRipper tools directly.

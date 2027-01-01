@@ -728,6 +728,12 @@ class AuthFlowScanner(BaseScanner):
                 await guarded("captcha_feedback",
                               self._check_captcha_feedback(
                                   session, endpoints, ident_a, ident_b))
+                await guarded("owned_object_mutation",
+                              self._check_owned_object_mutation(
+                                  session, endpoints, ident_a, ident_b))
+                await guarded("review_edit_ownership",
+                              self._check_review_edit_ownership(
+                                  session, endpoints, ident_a, ident_b))
             if ident_a:
                 await guarded("profile_csrf", self._check_profile_csrf(
                     session, endpoints, ident_a))
@@ -1943,6 +1949,364 @@ class AuthFlowScanner(BaseScanner):
                       "cleanup_status": delete_status},
             delta=f"like count +{int(delta)} from one identity; "
                   f"{residue}")
+
+    # -- proof: cross-owner update/delete of owned objects ------------
+    async def _check_owned_object_mutation(self, session, endpoints,
+                                           ident_a, ident_b) -> None:
+        """Identity A must not update/delete identity B's objects.
+
+        Owned-resource collections (address/card/feedback/complaint/
+        recycle shapes) are probed with a disposable canary object
+        created by B: A attempts a PUT update with a mutated canary
+        field and a DELETE, each verified by read-back (collection
+        list as A and B). Controls: B's list shows the canary after
+        creation; A's pre-probe list is recorded. Cleanup deletes
+        the object as B when A's delete was correctly denied;
+        residue is ledgered when every delete fails.
+        """
+        shapes = (
+            (("addresss", "addresses", "address"),
+             lambda c: {"fullName": c, "mobileNum": 1234567890,
+                        "zipCode": "12345",
+                        "streetAddress": "1 Canary St", "city": c,
+                        "state": "CT", "country": "Canaryland"},
+             "city"),
+            (("cards", "card"),
+             lambda c: {"fullName": c,
+                        "cardNum": 4111111111111111,
+                        "expMonth": 12, "expYear": 2099},
+             "fullName"),
+            (("feedbacks", "feedback"),
+             lambda c: {"comment": c, "rating": 5},
+             "comment"),
+            (("complaints", "complaint"),
+             lambda c: {"message": c},
+             "message"),
+            (("recycles", "recycle"),
+             lambda c: {"quantity": 1, "address": c,
+                        "isPickup": True, "date": "2099-01-01"},
+             "address"),
+        )
+        captcha_ep = None
+        collections = []
+        seen_paths = set()
+        for ep in endpoints:
+            segs = [x.lower() for x in ep.path.split("/") if x]
+            if ep.method == "GET" and "captcha" in segs:
+                captcha_ep = captcha_ep or ep
+            if "{" in ep.path or not segs:
+                continue
+            for names, make, field in shapes:
+                if segs[-1] in names and ep.method in ("POST", "GET"):
+                    key = ep.path.rstrip("/")
+                    if key not in seen_paths:
+                        seen_paths.add(key)
+                        collections.append((ep, names, make, field))
+                    break
+        order = {names[0]: i for i, (names, _m, _f)
+                 in enumerate(shapes)}
+        collections.sort(key=lambda t: order.get(t[1][0], 99))
+        auth_a = self._auth_headers(ident_a)
+        auth_b = self._auth_headers(ident_b)
+
+        async def captcha_fields():
+            if captcha_ep is None:
+                return {}
+            status, _, body = await self._req(
+                session, "GET", captcha_ep.url, headers=auth_b)
+            if status != 200:
+                return {}
+            try:
+                data = json.loads(body)
+            except ValueError:
+                return {}
+            if isinstance(data, dict) and \
+                    isinstance(data.get("data"), dict):
+                data = data["data"]
+            if not isinstance(data, dict):
+                return {}
+            by_lower = {k.lower(): data[k] for k in data}
+            cid = next((by_lower[k] for k in
+                        ("captchaid", "captcha_id", "id")
+                        if k in by_lower), None)
+            answer = next((str(by_lower[k]) for k in
+                           ("answer", "solution", "captcha")
+                           if isinstance(by_lower.get(k), (str, int))),
+                          None)
+            if cid is None or answer is None:
+                return {}
+            return {"captchaId": cid, "captcha": answer}
+
+        for ep, names, make, field in collections[:4]:
+            canary = "wr-owned-" + _secrets.token_hex(6)
+            canary2 = "wr-owned-edited-" + _secrets.token_hex(6)
+            payload = make(canary)
+            if names[0] == "feedbacks":
+                payload.update(await captcha_fields())
+            create_status, _, create_body = await self._req(
+                session, "POST", ep.url, headers=auth_b,
+                json_body=payload)
+            if create_status not in (200, 201, 204):
+                continue
+            obj_id = None
+            try:
+                created = json.loads(create_body)
+                rec = created.get("data") if isinstance(
+                    created, dict) else None
+                if isinstance(rec, dict):
+                    obj_id = rec.get("id", rec.get("_id"))
+            except ValueError:
+                pass
+
+            async def list_body(headers):
+                status, _, body = await self._req(
+                    session, "GET", ep.url, headers=headers)
+                return status, body
+
+            if obj_id is None:
+                _st, body_b = await list_body(auth_b)
+                for rec in _record_list(body_b) or []:
+                    if isinstance(rec, dict) and canary in \
+                            json.dumps(rec):
+                        obj_id = rec.get("id", rec.get("_id"))
+                        break
+            if obj_id is None:
+                continue
+            item_url = ep.url.rstrip("/") + "/" + quote(
+                str(obj_id), safe="")
+            _pre_status, pre_a = await list_body(auth_a)
+            a_saw_before = canary in pre_a
+            mutated = make(canary)
+            mutated[field] = canary2
+            put_status, _, put_body = await self._req(
+                session, "PUT", item_url, headers=auth_a,
+                json_body=mutated)
+            _st, after_a = await list_body(auth_a)
+            _st, after_b = await list_body(auth_b)
+            updated = put_status in (200, 201, 204) and (
+                canary2 in put_body or canary2 in after_a
+                or canary2 in after_b)
+            if updated:
+                self._proof_finding(
+                    title=f"Cross-owner update of owned object: "
+                          f"{ep.path}",
+                    description=(
+                        f"Identity B created a disposable canary "
+                        f"object in {ep.path}; identity A (a "
+                        f"different disposable account) updated it "
+                        f"via PUT {ep.path}{{id}} and the mutated "
+                        "canary field persisted in read-back"
+                        + (" although A's pre-probe list did not "
+                           "contain the object." if not a_saw_before
+                           else ".")
+                        + " Object-level authorization on update "
+                          "is missing."),
+                    evidence=(
+                        f"POST {ep.path} as B -> HTTP "
+                        f"{create_status} (canary object)\n"
+                        f"GET {ep.path} as A before -> canary "
+                        f"{'present' if a_saw_before else 'absent'}\n"
+                        f"PUT {ep.path}{{id}} as A -> HTTP "
+                        f"{put_status}\n"
+                        "read-back -> mutated canary present"),
+                    url=item_url,
+                    remediation="Authorize object ownership "
+                                "server-side on every update; "
+                                "return 403/404 for non-owners.",
+                    cwe="CWE-639", check_id="owned_object_update",
+                    validator="owned_object_mutation_readback",
+                    request={"method": "PUT", "url": item_url,
+                             "identity": "Identity A (non-owner)"},
+                    response={"create_status": create_status,
+                              "put_status": put_status,
+                              "a_saw_before": a_saw_before},
+                    delta="non-owner update persisted canary "
+                          "mutation")
+            delete_status, _, _ = await self._req(
+                session, "DELETE", item_url, headers=auth_a)
+            _st, final_a = await list_body(auth_a)
+            _st, final_b = await list_body(auth_b)
+            gone = canary not in final_a and canary not in final_b \
+                and canary2 not in final_a \
+                and canary2 not in final_b
+            if delete_status in (200, 201, 204) and gone:
+                self._proof_finding(
+                    title=f"Cross-owner delete of owned object: "
+                          f"{ep.path}",
+                    description=(
+                        f"Identity B created a disposable canary "
+                        f"object in {ep.path}; identity A deleted "
+                        f"it via DELETE {ep.path}{{id}} and the "
+                        "canary was absent from both identities' "
+                        "read-backs. Object-level authorization "
+                        "on delete is missing; any authenticated "
+                        "user can destroy other users' objects."),
+                    evidence=(
+                        f"POST {ep.path} as B -> HTTP "
+                        f"{create_status} (canary object)\n"
+                        f"DELETE {ep.path}{{id}} as A -> HTTP "
+                        f"{delete_status}\n"
+                        "read-back as A and B -> canary absent"),
+                    url=item_url,
+                    remediation="Authorize object ownership "
+                                "server-side on every delete; "
+                                "return 403/404 for non-owners.",
+                    cwe="CWE-639", check_id="owned_object_delete",
+                    validator="owned_object_mutation_readback",
+                    request={"method": "DELETE", "url": item_url,
+                             "identity": "Identity A (non-owner)"},
+                    response={"create_status": create_status,
+                              "delete_status": delete_status},
+                    delta="non-owner delete removed canary object")
+                continue
+            # Cleanup as the owner; ledger residue honestly.
+            cleanup_status, _, _ = await self._req(
+                session, "DELETE", item_url, headers=auth_b)
+            if cleanup_status not in (200, 201, 204):
+                _st, final_b = await list_body(auth_b)
+                if canary in final_b or canary2 in final_b:
+                    self._residue_ledger.append({
+                        "kind": f"owned_object_{names[0]}",
+                        "object_id": obj_id,
+                        "outcome": "delete_denied",
+                        "attempts": [
+                            {"method": "DELETE",
+                             "identity": "non-owner",
+                             "status": delete_status},
+                            {"method": "DELETE",
+                             "identity": "owner",
+                             "status": cleanup_status}],
+                        "verified": False})
+
+    # -- proof: review edit ownership ----------------------------------
+    async def _check_review_edit_ownership(self, session, endpoints,
+                                           ident_a, ident_b) -> None:
+        """Identity A must not edit identity B's review.
+
+        B posts a disposable canary review; A PATCHes the review
+        collection with the review id and a mutated message. The
+        mutated canary in read-back proves missing ownership
+        checks. The original message is restored; the canary
+        review itself is deleted when a delete sibling answers,
+        otherwise ledgered as residue.
+        """
+        reviews_template = collection_ep = catalog_ep = None
+        for ep in endpoints:
+            segs = [x.lower() for x in ep.path.split("/") if x]
+            if not segs:
+                continue
+            if ep.method == "GET" and ep.path.count("{") == 1 and \
+                    segs[-1] in ("reviews", "comments"):
+                reviews_template = reviews_template or ep
+            if ep.method in ("POST", "PATCH") and "{" not in ep.path \
+                    and segs[-1] in ("reviews", "comments"):
+                collection_ep = collection_ep or ep
+            if ep.method == "GET" and "{" not in ep.path and \
+                    any(x in _CATALOG_SEGMENTS for x in segs):
+                catalog_ep = catalog_ep or ep
+        if reviews_template is None or collection_ep is None:
+            return
+        auth_a = self._auth_headers(ident_a)
+        auth_b = self._auth_headers(ident_b)
+        product_id = 1
+        if catalog_ep is not None:
+            status, _, body = await self._req(
+                session, "GET", catalog_ep.url, headers=auth_b)
+            items = _record_list(body) if status == 200 else None
+            observed = next((i.get("id") for i in (items or [])
+                             if isinstance(i, dict)
+                             and i.get("id") is not None), None)
+            if observed is not None:
+                product_id = observed
+        reviews_url = re.sub(r"\{[^}]+\}",
+                             quote(str(product_id), safe=""),
+                             reviews_template.url, count=1)
+        canary = "wr-review-" + _secrets.token_hex(6)
+        canary2 = "wr-review-edited-" + _secrets.token_hex(6)
+        email_b = ident_b.get("email") or ident_b.get("username") or ""
+        create_status, _, _ = await self._req(
+            session, "PUT", reviews_url, headers=auth_b,
+            json_body={"message": canary, "author": email_b})
+        if create_status not in (200, 201, 204):
+            return
+
+        async def read_message():
+            status, _, body = await self._req(
+                session, "GET", reviews_url, headers=auth_a)
+            if status != 200:
+                return None, None
+            for rec in _record_list(body) or []:
+                if isinstance(rec, dict) and (
+                        canary in str(rec.get("message") or "")
+                        or canary2 in str(rec.get("message") or "")):
+                    return rec.get("_id", rec.get("id")), \
+                        str(rec.get("message") or "")
+            return None, None
+
+        review_id, _msg = await read_message()
+        if review_id is None:
+            return
+        patch_status, _, _ = await self._req(
+            session, "PATCH", collection_ep.url, headers=auth_a,
+            json_body={"id": review_id, "message": canary2})
+        _rid, after = await read_message()
+        edited = patch_status in (200, 201, 204) and \
+            after is not None and canary2 in after
+        restore_status = 0
+        if edited:
+            restore_status, _, _ = await self._req(
+                session, "PATCH", collection_ep.url, headers=auth_a,
+                json_body={"id": review_id, "message": canary})
+        delete_status, _, _ = await self._req(
+            session, "DELETE",
+            collection_ep.url.rstrip("/") + "/" +
+            quote(str(review_id), safe=""), headers=auth_b)
+        residue = "canary review deleted" if delete_status in (
+            200, 201, 204) else (
+            "canary review remains (delete denied, HTTP "
+            f"{delete_status}); message restored")
+        if delete_status not in (200, 201, 204):
+            self._residue_ledger.append({
+                "kind": "canary_review", "object_id": review_id,
+                "outcome": "delete_denied",
+                "attempts": [{"method": "DELETE",
+                              "identity": "owner",
+                              "status": delete_status}],
+                "verified": False})
+        if not edited:
+            return
+        self._proof_finding(
+            title=f"Review edit by non-author: {collection_ep.path}",
+            description=(
+                "Identity B posted a disposable canary review; "
+                "identity A edited its message via PATCH "
+                f"{collection_ep.path} with the review id, and "
+                "the mutated canary persisted in read-back. "
+                "Review ownership is not checked on edit. The "
+                f"original message was restored (HTTP "
+                f"{restore_status}); cleanup: {residue}."),
+            evidence=(
+                f"PUT reviews as B -> HTTP {create_status} "
+                "(canary review)\n"
+                f"PATCH {collection_ep.path} as A -> HTTP "
+                f"{patch_status}\n"
+                "read-back -> mutated canary present\n"
+                f"restore PATCH -> HTTP {restore_status}\n"
+                f"DELETE canary review as B -> HTTP "
+                f"{delete_status}"),
+            url=collection_ep.url,
+            remediation="Authorize review authorship server-side "
+                        "on every edit; return 403/404 for "
+                        "non-authors.",
+            cwe="CWE-639", check_id="review_edit_ownership",
+            validator="review_edit_readback",
+            request={"method": "PATCH", "url": collection_ep.url,
+                     "identity": "Identity A (non-author)"},
+            response={"create_status": create_status,
+                      "patch_status": patch_status,
+                      "restore_status": restore_status,
+                      "cleanup_status": delete_status},
+            delta=f"non-author edit persisted; {residue}")
 
     # -- residue reduction for disposable objects -------------------------
     @property

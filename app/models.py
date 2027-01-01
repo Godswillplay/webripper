@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.3 — Data models.
+WebRipper Recon 6.4 — Data models.
 
 Defines all dataclasses and enums shared across modules:
   - RipperSettings: crawl & scan configuration

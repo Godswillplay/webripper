@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.3 — Continuous Monitoring & Watch Mode (Phase 8).
+WebRipper Recon 6.4 — Continuous Monitoring & Watch Mode (Phase 8).
 
 Provides:
   - Historical diffing engine & fingerprinting:

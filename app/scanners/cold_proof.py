@@ -63,7 +63,7 @@ from .paths import detect_directory_listing
 
 _MAX_REQUESTS = 90
 _MAX_FILE_DIRS = 9
-_MAX_LISTED_FILES = 8
+_MAX_LISTED_FILES = 12
 _MAX_EXPOSURE_URLS = 12
 _MAX_ROBOTS_PATHS = 8
 _MAX_BODY = 262_144
@@ -87,7 +87,8 @@ _COLUMN_COUNT_RE = re.compile(
 
 _SENSITIVE_FILE_RE = re.compile(
     r"(confidential|acquisition|backup|vault|secret|private|credential|"
-    r"coupon|password|key|token|access\.log|error\.log|audit|\.log|"
+    r"coupon|password|key|token|signature|sigma|terraform|docker|"
+    r"blueprint|access\.log|error\.log|audit|\.log|"
     r"\.tf$|\.tfstate|\.kdbx$|\.bak$|\.sql$|\.zip$|\.tar|"
     r"\.ya?ml$|\.json$|\.md$|\.pdf$|\.pyc$|\.env)",
     re.IGNORECASE)
@@ -307,6 +308,7 @@ class ColdProofScanner(BaseScanner):
             await self._csaf_chain(session, origin)
             await self._file_dirs(session, origin, urls, robots_paths)
             await self._metrics(session, origin, urls)
+            await self._encoded_media_paths(session, origin, urls)
             if not getattr(self._settings, "scan_api_security", False):
                 await self._excessive_data(session, urls, meta_by_url)
             await self._login_sqli(session, discovered, parsed.netloc)
@@ -546,9 +548,11 @@ class ColdProofScanner(BaseScanner):
                         "proof_attached": True,
                     }))
 
-    async def _listed_files(self, session, dir_url, listing_body, source):
+    async def _listed_files(self, session, dir_url, listing_body, source,
+                            depth: int = 0):
         hrefs = re.findall(r'href=["\']([^"\']+)["\']', listing_body)
         files: List[str] = []
+        subdirs: List[str] = []
         dir_path = urlparse(dir_url).path.rstrip("/") + "/"
         for href in hrefs:
             # serve-index emits origin-relative hrefs without the
@@ -569,7 +573,16 @@ class ColdProofScanner(BaseScanner):
             if not p.path.startswith(dir_path):
                 continue
             name = p.path[len(dir_path):]
-            if not name or "/" in name or name in ("..", "."):
+            if not name or "/" in name.rstrip("/") or \
+                    name in ("..", "."):
+                continue
+            # Extensionless entries are subdirectory candidates:
+            # follow one level (quarantine/archive style folders
+            # hide the interesting files from the top listing).
+            if "." not in name.rstrip("/"):
+                sub = full.rstrip("/") + "/"
+                if sub not in subdirs:
+                    subdirs.append(sub)
                 continue
             if full not in files:
                 files.append(full)
@@ -656,6 +669,175 @@ class ColdProofScanner(BaseScanner):
                                 "content.", {"chain_source": source}),
                             "proof_attached": True,
                         }))
+        if depth < 1:
+            for sub in subdirs[:2]:
+                s_status, s_body, _sct = await self._get(session, sub)
+                if s_status == 200 and detect_directory_listing(s_body):
+                    await self._listed_files(
+                        session, sub, s_body, source, depth=depth + 1)
+
+    async def _encoded_media_paths(self, session, origin, urls):
+        """Media-collection follow-through, unauthenticated.
+
+        Collections that return user media (memories/photos/gallery/
+        attachments shapes) often embed two things scanners miss:
+        file paths whose names contain fragment/query-reserved
+        characters (``#``, ``?``, spaces, non-ASCII) -- only
+        retrievable percent-encoded, a naive fetch truncates at the
+        fragment -- and nested user objects carrying unmasked
+        password hashes. Both are verified with bounded GETs; hash
+        values are counted, never quoted.
+        """
+        media_segs = {"memories", "photos", "photo", "media",
+                      "gallery", "images", "image", "attachments",
+                      "uploads", "files"}
+        candidates = []
+        seen = set()
+        for url in urls:
+            path = urlparse(url).path
+            if path in seen or "{" in path:
+                continue
+            segs = [s.lower() for s in path.split("/") if s]
+            if not any(s in media_segs for s in segs):
+                continue
+            seen.add(path)
+            candidates.append(url)
+        hash_re = re.compile(
+            r"^(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|"
+            r"[0-9a-f]{128}|\$2[aby]\$\d{2}\$.{53}|"
+            r"\$argon2\w+\$.+)$", re.IGNORECASE)
+        media_key_re = re.compile(
+            r"image|photo|file|path|src|url|attachment|avatar",
+            re.IGNORECASE)
+        fetched = 0
+        for url in candidates[:4]:
+            status, body, _ct = await self._get(session, url)
+            if status != 200 or not body.strip().startswith(("{", "[")):
+                continue
+            try:
+                data = json.loads(body)
+            except (ValueError, TypeError):
+                continue
+            hash_fields: List[str] = []
+            media_paths: List[str] = []
+
+            def walk(node, trail=""):
+                if isinstance(node, dict):
+                    for key, value in node.items():
+                        low = str(key).lower()
+                        if isinstance(value, str) and low in (
+                                "password", "passwd", "pwd",
+                                "passwordhash", "password_hash",
+                                "hash") and hash_re.match(value):
+                            hash_fields.append(f"{trail}.{key}")
+                        elif isinstance(value, str) and \
+                                media_key_re.search(low) and \
+                                re.search(r"\.\w{2,5}$",
+                                          value.split("?")[0]) and \
+                                (any(c in value for c in "#? ")
+                                 or any(ord(c) > 127
+                                        for c in value)):
+                            if value not in media_paths:
+                                media_paths.append(value)
+                        walk(value, f"{trail}.{key}")
+                elif isinstance(node, list):
+                    for item in node[:50]:
+                        walk(item, trail + "[]")
+
+            walk(data)
+            path = urlparse(url).path
+            if hash_fields:
+                raw_field = hash_fields[0].split(".")[-1]
+                self._add_finding(Finding(
+                    severity=Severity.HIGH, category="cold_proof",
+                    title=f"Password hashes exposed in "
+                          f"unauthenticated API response: {path}",
+                    description=(
+                        f"GET {path} without authentication returns "
+                        f"{len(hash_fields)} unmasked password hash "
+                        f"value(s) in nested user objects "
+                        f"({', '.join(hash_fields[:5])}). Values are "
+                        "redacted in this report and were not used. "
+                        "Exposed hashes enable offline cracking."),
+                    evidence=f"GET {url} -> 200 JSON with "
+                             f"{len(hash_fields)} hash-shaped "
+                             f"{raw_field} value(s) (redacted)",
+                    url=url, confidence="VERIFIED",
+                    remediation="Never serialize credential material; "
+                                "use response DTO allowlists that "
+                                "exclude password/hash fields.",
+                    metadata={
+                        "cwe": "CWE-359",
+                        "hash_field_count": len(hash_fields),
+                        "proof": self._proof(
+                            url, status, body, f'"{raw_field}"',
+                            "Hash-shaped password values present "
+                            "unmasked in unauthenticated JSON "
+                            "(values redacted).",
+                            {"hash_field_count": len(hash_fields)},
+                            snippet=f'"{raw_field}": "<redacted>"'),
+                        "proof_attached": True,
+                    }))
+            for media in media_paths:
+                if fetched >= 4:
+                    break
+                if media.startswith(("http://", "https://")):
+                    mp = urlparse(media)
+                    if f"{mp.scheme}://{mp.netloc}" != origin:
+                        continue
+                    rel = mp.path.lstrip("/")
+                else:
+                    rel = media.lstrip("/")
+                if ".." in rel.split("/"):
+                    continue
+                encoded = origin + "/" + quote(rel, safe="/")
+                fetched += 1
+                m_status, m_body, m_ct = await self._get(
+                    session, encoded)
+                name = unquote(rel.rsplit("/", 1)[-1])
+                if m_status != 200 or len(m_body) < 20 or \
+                        "<html" in m_body[:200].lower():
+                    continue
+                if not (m_ct.startswith(("image/", "application/pdf",
+                                         "application/octet-stream",
+                                         "video/", "audio/"))):
+                    continue
+                self._add_finding(Finding(
+                    severity=Severity.LOW, category="cold_proof",
+                    title=f"User media with reserved characters "
+                          f"retrievable via percent-encoding: {name}",
+                    description=(
+                        f"The unauthenticated collection {path} "
+                        f"discloses a user-media path whose filename "
+                        f"contains fragment/query-reserved or "
+                        f"non-ASCII characters ({name}); a naive "
+                        "fetch truncates at the fragment, but the "
+                        "percent-encoded URL downloads the file "
+                        f"without authentication ({m_ct}, "
+                        f"{len(m_body)} bytes). User-uploaded media "
+                        "is publicly retrievable."),
+                    evidence=f"GET {path} -> 200 (media path with "
+                             f"reserved chars)\nGET encoded media "
+                             f"path -> 200 {m_ct} ({len(m_body)} "
+                             "bytes)",
+                    url=encoded, confidence="VERIFIED",
+                    remediation="Require authentication/authorization "
+                                "for user-uploaded media, or serve "
+                                "it via unguessable signed URLs.",
+                    metadata={
+                        "cwe": "CWE-200",
+                        "proof": self._proof(
+                            encoded, m_status, m_body,
+                            m_ct.split(";")[0],
+                            "Percent-encoded media path downloaded "
+                            "unauthenticated.",
+                            {"collection_path": path,
+                             "content_type": m_ct},
+                            snippet=f"Content-Type: {m_ct}; "
+                                    f"{len(m_body)} bytes; "
+                                    f"filename {name}"),
+                        "proof_attached": True,
+                    }))
 
     async def _metrics(self, session, origin, urls):
         # Paths scanner + exposed-files validator own /metrics when a

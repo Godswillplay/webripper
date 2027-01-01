@@ -1,8 +1,8 @@
 """
-WebRipper Recon 6.3 — Autonomous Security Reconnaissance, Scraping & Pentest Platform.
+WebRipper Recon 6.4 — Autonomous Security Reconnaissance, Scraping & Pentest Platform.
 """
 
-__version__ = "6.3.0"
+__version__ = "6.4.0"
 # Default product User-Agent, derived from __version__ (major.minor) so
 # it can never drift from the release version. Import this instead of
 # hardcoding a "WebRipper-Recon/X.Y" literal.

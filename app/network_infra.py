@@ -23,6 +23,11 @@ tier ``simulated``.  No finding produced from provided data is ever
 ruleset) cap at ``POSSIBLE``.  Secret-looking values (SNMP communities,
 VPN PSKs, passwords, tokens, API keys) are redacted before reaching
 evidence or metadata.
+
+Wave 24 adds offline corpus discovery + snapshot differential over
+network snapshots and flow-event aggregates (``app.network_diff``);
+flow aggregates are provided data, never VERIFIED, and discovery is
+corpus-seeded offline.
 """
 
 from __future__ import annotations
@@ -661,6 +666,8 @@ class NetworkInfraAnalysis:
     exposed_services: List[Dict[str, Any]] = field(default_factory=list)
     summary: Dict[str, Any] = field(default_factory=dict)
     truncated: bool = False
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_scan_result(self) -> ScanResult:
         meta: Dict[str, Any] = {
@@ -677,6 +684,8 @@ class NetworkInfraAnalysis:
             }),
             "errors": list(self.errors[:100]),
             "truncated": self.truncated,
+            "discovery": self.discovery,
+            "differential": self.differential,
         }
         return ScanResult(
             scanner_name=LANE_ID,
@@ -1801,20 +1810,99 @@ def _check_nat_devices_vpn_peering(model: _Model, em: _Emitter) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _catalog_total() -> int:
+    from .check_catalog import list_checks
+    return len(list_checks(CATEGORY))
+
+
+_CORPUS_KEYS = ("network_corpus", "network_snapshots",
+                "site_snapshots", "vpc_snapshots")
+_EVENT_KEYS = ("flow_events", "event_aggregates", "network_events",
+               "flow_aggregates")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _EVENT_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_network_corpus(corpus, *, events=()):
+    """Corpus discovery over network snapshots + flow-event
+    aggregates (app.network_diff, corpus-seeded offline, nothing
+    contacted, scanned or probed)."""
+    from .network_diff import discover_network_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_network_differential(baseline, current):
+    """Snapshot differential between two network corpora
+    (app.network_diff)."""
+    from .network_diff import analyze_network_differential as _diff
+    return _diff(baseline, current)
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from export data.
+
+    Returns (discovery, differential, extra_findings, rest).
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    events = []
+    for key in _EVENT_KEYS:
+        if bundle.get(key):
+            events = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or events:
+        found, discovery = discover_network_corpus(
+            corpus if corpus is not None else [],
+            events=events if isinstance(events, list) else [events])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_network_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
+
+
 def _finalize(em: _Emitter, model: _Model, sources: List[str],
               reachability: Dict[str, Any], segmentation: Dict[str, Any],
               exposed_services: List[Dict[str, Any]],
-              files: int = 1) -> NetworkInfraAnalysis:
-    by_sev = Counter(f.severity.name for f in em.findings)
+              files: int = 1,
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None,
+              extra_findings: Optional[List[Finding]] = None
+              ) -> NetworkInfraAnalysis:
+    all_findings = list(em.findings) + list(extra_findings or [])
+    by_sev = Counter(f.severity.name for f in all_findings)
     by_check = Counter(
         f.metadata.get("check_id", "")
-        for f in em.findings
+        for f in all_findings
         if isinstance(f.metadata, dict) and f.metadata.get("check_id")
     )
     # Deterministic ordering: severity desc, check_id, title
     sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
     ordered_findings = sorted(
-        em.findings,
+        all_findings,
         key=lambda f: (sev_order.get(f.severity.name, 9),
                        str(f.metadata.get("check_id", "")),
                        f.title),
@@ -1832,6 +1920,7 @@ def _finalize(em: _Emitter, model: _Model, sources: List[str],
         "choke_points": len(reachability.get("choke_points", [])),
         "errors": len(model.errors),
         "truncated": em.truncated or model.truncated,
+        "checks_total": _catalog_total(),
     }
     return NetworkInfraAnalysis(
         findings=ordered_findings,
@@ -1842,11 +1931,36 @@ def _finalize(em: _Emitter, model: _Model, sources: List[str],
         exposed_services=exposed_services,
         summary=summary,
         truncated=em.truncated or model.truncated,
+        discovery=discovery or {},
+        differential=differential or {},
     )
 
 
 def analyze_network_infra(data: Any, *, source: str = "<inline>") -> NetworkInfraAnalysis:
-    """Analyse provided network infrastructure scan/config data (offline)."""
+    """Analyse provided network infrastructure scan/config data (offline).
+
+    A dict (or JSON string) may also carry ``network_corpus`` /
+    ``network_snapshots`` (network snapshots) plus ``flow_events``
+    aggregates for Wave 24 corpus discovery, and
+    ``baseline_snapshot`` + ``current_snapshot`` for the snapshot
+    differential; those keys are analysed by app.network_diff and
+    excluded from the export analysis.
+    """
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra_findings: List[Finding] = []
+    if isinstance(data, bytes) and \
+            data[:MAX_FILE_BYTES].lstrip().startswith(b"{"):
+        data = data[:MAX_FILE_BYTES].decode("utf-8", errors="ignore")
+    if isinstance(data, str) and data.lstrip().startswith("{"):
+        res = parse_json_bounded(data, max_bytes=MAX_FILE_BYTES)
+        if isinstance(res.value, dict) and any(
+                k in res.value
+                for k in _CORPUS_KEYS + _BASELINE_KEYS):
+            data = res.value
+    if isinstance(data, dict) and any(k in data for k in _BUNDLE_KEYS):
+        discovery, differential, extra_findings, data = \
+            _split_bundle(data)
     model = _parse_input(data, source)
     em = _Emitter(source)
     exposed_services: List[Dict[str, Any]] = []
@@ -1854,7 +1968,10 @@ def analyze_network_infra(data: Any, *, source: str = "<inline>") -> NetworkInfr
     _check_rules(model, em)
     reachability, segmentation = _check_segmentation_and_reachability(model, em)
     _check_nat_devices_vpn_peering(model, em)
-    return _finalize(em, model, [source], reachability, segmentation, exposed_services)
+    return _finalize(em, model, [source], reachability, segmentation,
+                     exposed_services, discovery=discovery,
+                     differential=differential,
+                     extra_findings=extra_findings)
 
 
 _RECOGNISED_EXTS = (".json", ".yaml", ".yml", ".xml", ".txt", ".conf", ".cfg", ".acl", ".rules", ".v4", ".v6")
@@ -1904,6 +2021,8 @@ def analyze_network_infra_paths(paths: Sequence[str]) -> NetworkInfraAnalysis:
     merged_viols: List[Dict[str, Any]] = []
     total_zones = total_hosts = total_rules = 0
     truncated = False
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
     for path in files[:MAX_FILES]:
         res = read_file_bounded(path, max_bytes=MAX_FILE_BYTES)
         if res.errors or res.value is None:
@@ -1913,6 +2032,8 @@ def analyze_network_infra_paths(paths: Sequence[str]) -> NetworkInfraAnalysis:
         sources.append(path)
         sub = analyze_network_infra(res.value, source=path)
         all_findings.extend(sub.findings)
+        discovery = sub.discovery or discovery
+        differential = sub.differential or differential
         errors.extend(sub.errors)
         all_exposed.extend(sub.exposed_services)
         merged_paths.extend(sub.reachability.get("paths", []))
@@ -1944,6 +2065,7 @@ def analyze_network_infra_paths(paths: Sequence[str]) -> NetworkInfraAnalysis:
         "choke_points": len(merged_chokes),
         "errors": len(errors),
         "truncated": truncated,
+        "checks_total": _catalog_total(),
     }
     return NetworkInfraAnalysis(
         findings=all_findings[:MAX_FINDINGS],
@@ -1962,6 +2084,8 @@ def analyze_network_infra_paths(paths: Sequence[str]) -> NetworkInfraAnalysis:
         exposed_services=all_exposed[:200],
         summary=summary,
         truncated=truncated,
+        discovery=discovery,
+        differential=differential,
     )
 
 

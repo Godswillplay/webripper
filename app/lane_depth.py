@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twelve lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Thirteen lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -51,7 +51,11 @@ and 104 planted GT cases (never registers, calls or probes live
 SIP); and iot_ot (Wave 23) -- own offline corpus discovery over
 device snapshots + device-event aggregates, own EOL/default-
 community/known-device intel, snapshot differential proof, and
-104 planted GT cases (no protocol fuzzing or live OT probing).
+104 planted GT cases (no protocol fuzzing or live OT probing);
+and network_infra (Wave 24) -- own offline corpus discovery over
+network snapshots + flow-event aggregates, own EOL/default-
+community/known-network intel, snapshot differential proof, and
+104 planted GT cases (no scanning or live network probing).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -370,9 +374,36 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "crawl, scan-event aggregates are provided data (never "
        "VERIFIED), repos absent from supplied snapshots are "
        "invisible, and the POSSIBLE ceiling holds."),
-    _d("network_infra", "D3", 32, 4, ("sim", "graph"),
-       "Reachability simulation (ordered ACL evaluation), multi-hop "
-       "pivot/choke-point graph and segmentation checks on exports."),
+    _d("network_infra", "D4", 104, 11,
+       ("discovery", "differential", "intel", "graph",
+        "correlation", "sim"),
+       "Own offline corpus discovery (network snapshots + "
+       "flow-event aggregates -> network/credential graph, real "
+       "base analyzer per export: internet-exposed admin/data, "
+       "any-any allow, unrestricted egress, cleartext-protocol, "
+       "unauthenticated-service, segmentation-breach, prod/"
+       "non-prod bridge, flat, management-plane-exposed, weak-"
+       "SNMP, weak-VPN, broad-peering, sensitive-NAT-forward, "
+       "firewall-disabled and default-deny-missing prod "
+       "networks, end-of-life/stale firmware on critical "
+       "networks, credential fingerprints shared across networks "
+       "or prod/non-prod, egress-policy drift outliers, "
+       "ownerless/terminated-owner/decommissioned-but-enabled "
+       "networks, duplicate identities, stale access reviews, "
+       "unknown-network and anonymous-admin flow events) with "
+       "EOL/default-community/known-network intel, snapshot "
+       "differential proof (admin/data exposure, any-any, "
+       "egress, cleartext, segmentation, management, SNMP, VPN, "
+       "NAT, firewall, default-deny and firmware-support "
+       "regressions, peering broadening, credential newly "
+       "shared, owner/archived/review regressions, new shadow "
+       "flow events), reachability simulation (ordered ACL "
+       "evaluation), multi-hop pivot/choke-point graph and "
+       "segmentation checks on exports; discovery is "
+       "corpus-seeded offline, not a network scan/crawl, "
+       "flow-event aggregates are provided data (never "
+       "VERIFIED), networks absent from supplied snapshots are "
+       "invisible, and there is no live network probing."),
     _d("detection_soc", "D2.5", 28, 4, ("correlation",),
        "ATT&CK coverage mapping, rule-quality and alert-tuning "
        "analysis; no live SIEM collection."),

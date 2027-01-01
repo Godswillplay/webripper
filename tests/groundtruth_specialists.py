@@ -11375,6 +11375,460 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 24 D4 push
+# network_infra was the thirteenth lane to D4 (32 planted; single-
+# export checks already present, but no cross-network graph, snapshot
+# differential or own EOL/default-community/known-network intel).
+# This block plants the new offline corpus-discovery organ (network
+# snapshots + flow-event aggregates, real base analyzer per export)
+# and the snapshot differential.  Fixture values differ from the
+# unit-test fixtures.
+# network_infra 32 -> 104 planted (+72), traps 4 -> 11.
+
+
+def _w24_discovery(corpus, events=()):
+    from app.network_infra import discover_network_corpus
+    return lambda: discover_network_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w24_diff(baseline, current):
+    from app.network_infra import analyze_network_differential
+    return lambda: analyze_network_differential(baseline, current)[0]
+
+
+def _w24_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W24_FP = "fp-harbor-network-" + "9c" * 16
+
+
+def _w24_network(name, **over):
+    network = {
+        "network": name, "network_id": f"hb-{name}",
+        "network_type": "vpc", "environment": "standard",
+        "criticality": "standard", "status": "active",
+        "owner": "harbor-net", "owner_status": "active",
+        "internet_admin_exposed": False,
+        "internet_data_exposed": False,
+        "any_any_allow": False,
+        "egress_policy": "restricted",
+        "cleartext_protocols_enabled": False,
+        "unauthenticated_service": False,
+        "segmentation_breach": False,
+        "prod_nonprod_bridge": False,
+        "flat_network": False,
+        "mgmt_plane_exposed": False,
+        "snmp_weak": False,
+        "vpn_weak": False,
+        "peering_trust": "restricted",
+        "nat_sensitive_forward": False,
+        "firewall_enabled": True,
+        "default_deny": True,
+        "support_status": "supported",
+        "days_since_firmware_update": 45,
+        "last_access_review_days_ago": 45,
+        "credential_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    network.update(over)
+    return network
+
+
+def _w24_bad_corpus():
+    networks = [
+        _w24_network("hb-admin", environment="prod",
+                     wan_admin_exposed=True),
+        _w24_network("hb-data", environment="production",
+                     export={"hosts": [{
+                         "id": "db-edge", "ip": "198.51.100.9",
+                         "internet_facing": True,
+                         "ports": [{"port": 5432, "state": "open",
+                                    "service": "postgresql"}]}]}),
+        _w24_network("hb-any", environment="production",
+                     allow_any_any=True),
+        _w24_network("hb-egress", environment="production",
+                     allow_all_egress=True),
+        _w24_network("hb-clear", environment="production",
+                     telnet_enabled=True),
+        _w24_network("hb-unauth", environment="production",
+                     anonymous_service_enabled=True),
+        _w24_network("hb-seg", environment="production",
+                     untrusted_to_data_allowed=True),
+        _w24_network("hb-bridge", environment="production",
+                     nonprod_to_prod_allowed=True),
+        _w24_network("hb-flat", environment="production",
+                     no_east_west_filtering=True),
+        _w24_network("hb-mgmt", environment="production",
+                     device_management_exposed=True),
+        _w24_network("hb-snmp", environment="production",
+                     snmp_version="v2c"),
+        _w24_network("hb-vpn", environment="production",
+                     vpn_encryption="3des"),
+        _w24_network("hb-peer", environment="production",
+                     peering_unfiltered=True),
+        _w24_network("hb-nat", environment="production",
+                     sensitive_port_forward=True),
+        _w24_network("hb-fw", environment="production",
+                     firewall_disabled=True),
+        _w24_network("hb-deny", environment="production",
+                     default_action="allow"),
+        _w24_network("hb-cred-prod", environment="production",
+                     credentials=[{"fingerprint": _W24_FP}]),
+        _w24_network("hb-cred-lab", environment="lab",
+                     credential_fingerprints=[_W24_FP]),
+        _w24_network("hb-eol", criticality="critical",
+                     vendor_support_ended=True),
+        _w24_network("hb-stalefw", criticality="critical",
+                     firmware_age_days=900),
+        _w24_network("hb-ownerless", environment="production",
+                     owner=""),
+        _w24_network("hb-legacy", owner_status="departed"),
+        _w24_network("hb-retired", status="archived", enabled=True),
+        _w24_network("hb-twin-a", network_id="hb-duplicate"),
+        _w24_network("hb-twin-b", network_id="hb-duplicate"),
+        _w24_network("hb-stale", criticality="critical",
+                     last_access_review_days_ago=800),
+    ]
+    for i in range(4):
+        networks.append(_w24_network(
+            f"hb-drift-{i}", policy_group="hb-egress-policy",
+            egress_policy="unrestricted" if i == 0 else "restricted"))
+    events = [
+        {"network": "hb-ghost", "action": "https_flow",
+         "status": "permitted"},
+        {"network": "hb-clear", "action": "rdp_login",
+         "actor_type": "guest", "status": "allowed"},
+    ]
+    return networks, events
+
+
+def _w24_variant():
+    networks = [
+        _w24_network("ew-admin", environment="production",
+                     internet_facing_admin=True),
+        _w24_network("ew-data", environment="production",
+                     wan_data_exposed=True),
+        _w24_network("ew-any", environment="production",
+                     any_to_any_allow=True),
+        _w24_network("ew-egress", environment="production",
+                     egress="unrestricted"),
+        _w24_network("ew-clear", environment="production",
+                     management_protocol="telnet"),
+        _w24_network("ew-seg", environment="production",
+                     guest_to_corp_allowed=True),
+        _w24_network("ew-mgmt", environment="production",
+                     mgmt_exposed=True),
+        _w24_network("ew-snmp", environment="production",
+                     snmp_community="private"),
+        _w24_network("ew-cred-prod", environment="production",
+                     credential_fingerprints=[_W24_FP]),
+        _w24_network("ew-cred-dev", environment="dev",
+                     credentials=[{"fingerprint": _W24_FP}]),
+        _w24_network("ew-ownerless", environment="production",
+                     owner=""),
+    ]
+    events = [{"network": "east-shadow-vpc",
+               "action": "https_flow", "status": "allowed"}]
+    return networks, events
+
+
+def _w24_by_name(networks, name):
+    return next(n for n in networks if n["network"] == name)
+
+
+def _copy_w24(value):
+    import copy as _copy
+    return _copy.deepcopy(value)
+
+
+def _w24_diff_pair():
+    baseline_networks = [
+        _w24_network("hb-wan", environment="production"),
+        _w24_network("hb-controls", environment="production"),
+        _w24_network("hb-cred-a",
+                     credential_fingerprints=["fp-hb-a-" + "55" * 8]),
+        _w24_network("hb-cred-b",
+                     credential_fingerprints=["fp-hb-b-" + "66" * 8]),
+        _w24_network("hb-owner"),
+        _w24_network("hb-retired", status="decommissioned",
+                     enabled=False),
+        _w24_network("hb-review", last_access_review_days_ago=200),
+    ]
+    baseline = {"networks": baseline_networks,
+                "flow_events": [{"network": "hb-wan",
+                                 "action": "https_flow",
+                                 "status": "allowed"}]}
+    current = _copy_w24(baseline)
+    networks = current["networks"]
+    _w24_by_name(networks, "hb-wan")["internet_admin_exposed"] = True
+    _w24_by_name(networks, "hb-controls").update(
+        internet_data_exposed=True, any_any_allow=True,
+        egress_policy="unrestricted",
+        cleartext_protocols_enabled=True, segmentation_breach=True,
+        mgmt_plane_exposed=True, snmp_weak=True, vpn_weak=True,
+        peering_trust="unrestricted", nat_sensitive_forward=True,
+        firewall_enabled=False, default_deny=False,
+        support_status="eol")
+    _w24_by_name(networks, "hb-cred-a")[
+        "credential_fingerprints"] = [_W24_FP]
+    _w24_by_name(networks, "hb-cred-b")[
+        "credential_fingerprints"] = [_W24_FP]
+    _w24_by_name(networks, "hb-owner")["owner"] = ""
+    _w24_by_name(networks, "hb-retired")["enabled"] = True
+    _w24_by_name(networks, "hb-review")[
+        "last_access_review_days_ago"] = 700
+    current["flow_events"].append(
+        {"network": "hb-shadow", "action": "https_flow",
+         "status": "allowed"})
+    return baseline, current
+
+
+_W24_DIFF_BASE, _W24_DIFF_CURRENT = _w24_diff_pair()
+
+
+def _w24_diff_variant():
+    baseline_networks = [
+        _w24_network("ew-wan", environment="production"),
+        _w24_network("ew-controls"),
+        _w24_network("ew-cred-a",
+                     credential_fingerprints=["fp-ew-a-" + "77" * 8]),
+        _w24_network("ew-cred-b",
+                     credential_fingerprints=["fp-ew-b-" + "88" * 8]),
+        _w24_network("ew-owner"),
+    ]
+    baseline = {"networks": baseline_networks, "flow_events": []}
+    current = _copy_w24(baseline)
+    networks = current["networks"]
+    _w24_by_name(networks, "ew-wan")["wan_admin_exposed"] = True
+    controls = _w24_by_name(networks, "ew-controls")
+    controls.update(
+        allow_any_any=True, egress="unrestricted",
+        management_protocol="telnet", mgmt_exposed=True,
+        snmp_community="private", vpn_encryption="des",
+        peering_trust="unfiltered", default_deny=False,
+        segmented=False)
+    del controls["segmentation_breach"]
+    _w24_by_name(networks, "ew-cred-a")[
+        "credential_fingerprints"] = [_W24_FP]
+    _w24_by_name(networks, "ew-cred-b")[
+        "credential_fingerprints"] = [_W24_FP]
+    _w24_by_name(networks, "ew-owner")["owner_status"] = "terminated"
+    current["flow_events"].append(
+        {"network": "ew-shadow", "action": "https_flow",
+         "status": "success"})
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("network_infra", "wave24-discovery-corpus",
+                _w24_discovery(*_w24_bad_corpus()),
+                tuple(_w24_exp("network.discovery." + name)
+                      for name in (
+                          "internet_admin_exposed_prod_network",
+                          "internet_data_exposed_prod_network",
+                          "any_any_allow_prod_network",
+                          "unrestricted_egress_prod_network",
+                          "cleartext_protocol_prod_network",
+                          "unauthenticated_service_prod_network",
+                          "segmentation_breach_prod_network",
+                          "prod_nonprod_bridge_prod_network",
+                          "flat_network_prod_network",
+                          "mgmt_plane_exposed_prod_network",
+                          "snmp_weak_prod_network",
+                          "vpn_weak_prod_network",
+                          "peering_broad_trust_prod_network",
+                          "nat_sensitive_forward_prod_network",
+                          "firewall_disabled_prod_network",
+                          "default_deny_missing_prod_network",
+                          "firmware_eol_critical_network",
+                          "stale_firmware_critical_network",
+                          "credential_fingerprint_shared_"
+                          "across_networks",
+                          "credential_fingerprint_shared_prod_"
+                          "nonprod",
+                          "egress_policy_drift_outlier",
+                          "ownerless_prod_network",
+                          "terminated_owner_active_network",
+                          "decommissioned_network_still_enabled",
+                          "duplicate_network_identity",
+                          "stale_access_review_critical_network",
+                          "flow_event_unknown_network",
+                          "flow_event_anonymous_admin_access",
+                      ))),
+    PlantedCase("network_infra", "wave24-discovery-variant",
+                _w24_discovery(*_w24_variant()),
+                tuple(_w24_exp("network.discovery." + name)
+                      for name in (
+                          "internet_admin_exposed_prod_network",
+                          "internet_data_exposed_prod_network",
+                          "any_any_allow_prod_network",
+                          "unrestricted_egress_prod_network",
+                          "cleartext_protocol_prod_network",
+                          "segmentation_breach_prod_network",
+                          "mgmt_plane_exposed_prod_network",
+                          "snmp_weak_prod_network",
+                          "credential_fingerprint_shared_"
+                          "across_networks",
+                          "credential_fingerprint_shared_prod_"
+                          "nonprod",
+                          "ownerless_prod_network",
+                          "flow_event_unknown_network",
+                      ))),
+    PlantedCase("network_infra", "wave24-differential-regressions",
+                _w24_diff(_W24_DIFF_BASE, _W24_DIFF_CURRENT),
+                tuple(_w24_exp("network.diff." + name)
+                      for name in (
+                          "internet_admin_exposure_introduced_prod",
+                          "internet_data_exposure_introduced",
+                          "any_any_allow_introduced",
+                          "unrestricted_egress_introduced",
+                          "cleartext_protocol_introduced",
+                          "segmentation_breach_introduced",
+                          "mgmt_plane_exposed_since_baseline",
+                          "snmp_weak_introduced",
+                          "vpn_weak_introduced",
+                          "peering_trust_broadened",
+                          "nat_sensitive_forward_introduced",
+                          "firewall_disabled_since_baseline",
+                          "default_deny_removed",
+                          "firmware_support_ended_since_baseline",
+                          "credential_fingerprint_newly_shared",
+                          "network_became_ownerless_or_terminated",
+                          "decommissioned_network_newly_enabled",
+                          "access_review_staleness_crossed_"
+                          "threshold",
+                          "new_shadow_flow_event",
+                      ))),
+    PlantedCase("network_infra", "wave24-differential-variant",
+                _w24_diff(*_w24_diff_variant()),
+                tuple(_w24_exp("network.diff." + name)
+                      for name in (
+                          "internet_admin_exposure_introduced_prod",
+                          "any_any_allow_introduced",
+                          "unrestricted_egress_introduced",
+                          "cleartext_protocol_introduced",
+                          "segmentation_breach_introduced",
+                          "mgmt_plane_exposed_since_baseline",
+                          "snmp_weak_introduced",
+                          "vpn_weak_introduced",
+                          "peering_trust_broadened",
+                          "default_deny_removed",
+                          "credential_fingerprint_newly_shared",
+                          "network_became_ownerless_or_terminated",
+                          "new_shadow_flow_event",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("network_infra", "wave24-discovery-clean-corpus",
+              _w24_discovery(
+                  [_w24_network(
+                      f"hb-clean-{i}",
+                      environment="production" if i == 0
+                      else "standard",
+                      criticality="critical" if i == 1
+                      else "standard")
+                   for i in range(4)],
+                  events=[{"network": "hb-clean-0",
+                           "action": "https_flow",
+                           "actor_type": "operator",
+                           "status": "allowed"}])),
+    CleanCase("network_infra", "wave24-differential-identical",
+              _w24_diff(_W24_DIFF_BASE, _W24_DIFF_BASE)),
+])
+
+
+def _w24_trap_networks():
+    return [
+        _w24_network("hb-trap-dev", environment="dev",
+                     internet_admin_exposed=True,
+                     any_any_allow=True,
+                     egress_policy="unrestricted", owner="",
+                     firewall_enabled=False, default_deny=False,
+                     segmentation_breach=True),
+        _w24_network("hb-trap-retired", status="decommissioned",
+                     enabled=False, owner_status="terminated"),
+        _w24_network("hb-trap-ownerless", owner=""),
+    ]
+
+
+TRAPS.extend([
+    TrapCase("network_infra", "wave24-nonprod-decommissioned-scoped",
+             _w24_discovery(_w24_trap_networks()),
+             note="bad shapes on a dev network, decommissioned "
+                  "disabled terminated-owner and ownerless standard "
+                  "network are not prod findings"),
+    TrapCase("network_infra", "wave24-failed-and-system-events",
+             _w24_discovery(
+                 [_w24_network("hb-trap-clean",
+                               environment="production")],
+                 events=[
+                     {"network": "hb-ghost",
+                      "action": "ssh_login",
+                      "status": "denied"},
+                     {"network": "netflow-collector-1",
+                      "action": "flow_export",
+                      "status": "allowed"},
+                     {"network": "hb-trap-clean",
+                      "action": "https_flow",
+                      "actor_type": "anonymous",
+                      "status": "allowed"},
+                     {"network": "hb-trap-clean",
+                      "action": "ssh_login",
+                      "actor_type": "operator",
+                      "status": "allowed"},
+                 ]),
+             note="denied unknown network, flow collector, "
+                  "anonymous https flow and operator ssh are "
+                  "benign aggregates"),
+    TrapCase("network_infra", "wave24-partial-export-no-absence",
+             _w24_discovery([{
+                 "network": "hb-partial-prod",
+                 "environment": "production"}]),
+             note="missing exposure/firewall/egress/owner fields "
+                  "in a partial export invent no absence findings"),
+    TrapCase("network_infra", "wave24-differential-improvement",
+             _w24_diff(_W24_DIFF_CURRENT, _W24_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("network_infra", "wave24-differential-benign-growth",
+             _w24_diff(
+                 {"networks": [_w24_network(
+                     "hb-base-prod", environment="production")]},
+                 {"networks": [
+                     _w24_network("hb-base-prod",
+                                  environment="production"),
+                     _w24_network("hb-new-prod",
+                                  environment="production")]}),
+             note="new clean prod network is benign growth"),
+    TrapCase("network_infra", "wave24-policy-split-not-outlier",
+             _w24_discovery([
+                 _w24_network(
+                     f"hb-split-{i}", policy_group="split-policy",
+                     egress_policy="unrestricted" if i < 2
+                     else "restricted")
+                 for i in range(4)]),
+             note="two of four policy peers unrestricted egress is "
+                  "policy, not a single-network drift outlier"),
+    TrapCase("network_infra", "wave24-same-network-fingerprint",
+             _w24_discovery([
+                 _w24_network("hb-same-a",
+                              credential_fingerprints=[_W24_FP,
+                                                       _W24_FP]),
+                 _w24_network("hb-same-b"),
+             ], events=[{"network": "hb-same-a",
+                         "action": "https_flow",
+                         "actor_type": "operator",
+                         "status": "allowed"}]),
+             note="fingerprint repeated inside one network and an "
+                  "operator https flow are not shared-credential "
+                  "or anonymous-admin findings"),
+])
+
+
 MODULES = [c.module for c in PLANTED]
 
 

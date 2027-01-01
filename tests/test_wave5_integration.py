@@ -54,7 +54,7 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 2047  # Wave23 iot_ot D4 (+46)
+    assert len(list_checks()) == 2094  # Wave24 network_infra D4 (+47)
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

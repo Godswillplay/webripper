@@ -593,7 +593,8 @@ def test_network_infra_parity_registry_cli_catalog_mcp_universal(tmp_path):
 
     ids = {c.id for c in list_checks()}
     assert set(CHECK_IDS) <= ids
-    assert len(list_checks("network_infra")) == len(CHECK_IDS)
+    # Wave24 D4: catalog = 32 base checks + 47 discovery/diff checks
+    assert len(list_checks("network_infra")) == len(CHECK_IDS) + 47
 
     mcp_text = _handle_list_specialist_lanes({})
     assert "network_infra" in mcp_text

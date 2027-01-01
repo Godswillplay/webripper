@@ -46,6 +46,7 @@ from .clustering import (
 )
 from .parser import load_templates_from_dir
 from .selection import filter_templates
+from .version import VersionVerdict, evaluate_version_check
 
 _VAR_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 _MAX_REDIRECT_HOPS = 5
@@ -904,6 +905,25 @@ class TemplateRunner:
                             })
                             continue
 
+                    # Version confirmation: a fingerprint match on a
+                    # patched release is refuted before any negative
+                    # control is spent; confirmed/unobserved verdicts
+                    # grade the finding in _build_finding.
+                    version_verdict = None
+                    if req.version_check is not None:
+                        version_verdict = evaluate_version_check(
+                            req.version_check, resp.raw_headers, resp.body)
+                        if version_verdict.status == "refuted":
+                            report.suppressed_matches.append({
+                                "template_id": tmpl.id,
+                                "url": resolved_url,
+                                "method": req.method,
+                                "severity": tmpl.info.severity,
+                                "reason": version_verdict.reason,
+                                "version": version_verdict.to_dict(),
+                            })
+                            continue
+
                     extracted, var_updates = _run_extractors(req.extractors, resp)
                     tmpl_vars.update(var_updates)
 
@@ -922,6 +942,7 @@ class TemplateRunner:
                         target=target,
                         report=report,
                         calibration=calibration,
+                        version_verdict=version_verdict,
                     )
                     report.findings.append(finding)
                     req_matched = True
@@ -976,6 +997,7 @@ class TemplateRunner:
         target: str,
         report: TemplateRunReport,
         calibration: Optional[HostCalibration] = None,
+        version_verdict: Optional[VersionVerdict] = None,
     ) -> Finding:
         sev = _SEVERITY_MAP.get((tmpl.info.severity or "info").lower(), Severity.INFO)
         confidence = "POSSIBLE"
@@ -1007,8 +1029,13 @@ class TemplateRunner:
                 "baseline_distinct" if calibration.ok else "unavailable")
         if evidence_quote:
             meta["evidence_quote"] = evidence_quote
+        if version_verdict is not None:
+            meta["version"] = version_verdict.to_dict()
+            meta["version_status"] = version_verdict.status
 
         proof: Optional[Dict[str, Any]] = None
+        nc_passed = False
+        nc_matched = False
         nc = req.negative_control
         if nc is not None:
             nc_url = _resolve_request_url(nc.path, target, tmpl_vars)
@@ -1045,7 +1072,7 @@ class TemplateRunner:
                 meta["negative_control_url"] = nc_url
                 meta["negative_control_status_code"] = nc_resp.status
                 if not nc_matched:
-                    confidence = "VERIFIED"
+                    nc_passed = True
                     body_snippet = resp.body[:2000]
                     if (
                         evidence_quote
@@ -1092,16 +1119,42 @@ class TemplateRunner:
                     }
                     if evidence_quote:
                         proof["evidence_quote"] = evidence_quote
-                    meta["proof"] = proof
-                    meta["proof_attached"] = True
+                    if version_verdict is not None:
+                        proof["version"] = version_verdict.to_dict()
                 else:
                     meta["negative_control_status"] = "matched_same_as_probe"
         else:
             meta["negative_control_status"] = "not_configured"
 
+        # Grading.  Without a version check this is exactly the historic
+        # rule (VERIFIED iff the negative control passed).  With one, a
+        # fingerprint alone can no longer verify -- a patched product
+        # serves the same surface -- so VERIFIED additionally requires
+        # the observed version to sit inside the affected range;
+        # confirmed-but-uncontrolled grades LIKELY, and an unobserved
+        # or conflicting version caps at fingerprint-only POSSIBLE.
+        # Refuted versions never reach here (suppressed in run()).
+        if version_verdict is None:
+            confidence = "VERIFIED" if nc_passed else "POSSIBLE"
+        elif version_verdict.status == "confirmed":
+            if nc_passed:
+                confidence = "VERIFIED"
+            elif nc_matched:
+                confidence = "POSSIBLE"
+            else:
+                confidence = "LIKELY"
+        else:  # unobserved | conflict
+            confidence = "POSSIBLE"
+        if confidence == "VERIFIED" and proof is not None:
+            meta["proof"] = proof
+            meta["proof_attached"] = True
+
         evidence_parts = [f"Template: {tmpl.id}", f"URL: {url}", f"Status: {resp.status}"]
         if evidence_quote:
             evidence_parts.append(f"Match: {evidence_quote}")
+        if version_verdict is not None:
+            evidence_parts.append(
+                f"Version: {version_verdict.status} -- {version_verdict.reason}")
         if extracted:
             evidence_parts.append(f"Extracted: {extracted}")
 

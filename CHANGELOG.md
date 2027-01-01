@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 26 templates (2027-01-01): version confirmation for CVE
+  template fingerprints (app/templates/version.py, clean-room).
+  Templates may declare a `version:` block -- extraction from a
+  header, body regex capture, `<meta>` tag or JSON path, plus an
+  affected range (`<`/`<=`/`>`/`>=`/`==`/`!=`, wildcards, `a - b`,
+  AND clauses, `||` multi-branch OR groups) and `fixed-in`.
+  Semver-ish compare (numeric segments, prerelease vs vendor
+  hotfix/update markers, patch letters).  Runner grading: version in
+  range confirms (VERIFIED with a passing negative control, LIKELY
+  without one), version at/after fixed-in or outside the range is
+  suppressed as patched with the reason recorded in
+  `suppressed_matches` (never VERIFIED, no negative-control request
+  spent), and no observable version caps at fingerprint-only
+  POSSIBLE.  Templates without a version block grade exactly as
+  before.  16 of 25 corpus `cve/` templates annotated; all 192
+  templates still load with no skips.  Each annotated template is
+  executed in tests against vulnerable-version, patched-version and
+  no-version local fixtures.
+
 - Wave 25 (2027-01-01): Fourteenth D4 lane: crypto_tls GT 26 -> 104
   (offline corpus discovery over TLS endpoint/certificate snapshots +
   handshake-event aggregates in app/crypto_diff.py -- endpoint/key

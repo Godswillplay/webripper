@@ -6,6 +6,62 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+## 6.4.0 — 2027-01-01
+
+Waves 41-44 since 6.3.0: the live-proof era. Counterfactual
+auto-discovery now models fieldless JS-derived surfaces and
+funds its decisive cells inside the default budget (priced
+reservation before identity manufacture, recipe reuse, write
+cells ahead of collection/lifecycle, adaptive cap to the
+`--counterfactual-budget-ceiling`), executes ahead of the
+stateful assignment lanes with identity-affinity assignment,
+and cleans disposable objects through bounded alternatives
+with a residue ledger. Authorized live reruns on local
+targets: Juice Shop 27/118 -> 37/118 challenges (Waves 43-44
+challenge classes), VAmPI counterfactual confirmed, WebGoat
+lesson cell funded at the default budget. Catalog unchanged
+at 2862; all 29 specialist lanes remain D4.
+
+Honest limits: the live numbers are local, authorized,
+fresh-DB runs against known-vulnerable targets -- they show
+conversion on those targets, not coverage of arbitrary
+apps. Counterfactual cells still abstain where the target
+gives no decisive answer (WebGoat neighbour probes HTTP 500,
+Juice Feedbacks captcha-shaped create), an abstention is
+inconclusive, never a clean verdict, and cleanup alternatives
+are bounded: what cannot be removed stays in the residue
+ledger rather than being claimed cleaned. Public-by-design
+resources are guarded against false private-leak claims, and
+VERIFIED still requires the twin-calibrated canary proof
+behind its execution rails.
+
+Wave 44 (Juice challenges + residue + counterfactual order):
+basket reassignment probe, profile CSRF, review-like race,
+and CSAF + log-dir follow-through (live Juice Shop authorized
+34/118 -> 37/118 challenges); bounded cleanup alternatives
+for disposable objects (delete as owner or manufactured
+admin, update-to-inert, soft-delete) with a residue ledger
+recording whatever could not be removed; the executing
+counterfactual lane now runs before the stateful assignment
+lanes, and assignment lanes keep identity affinity so
+manufactured identities are not crossed between lanes.
+Tests: tests/test_wave44_juice_challenges.py,
+tests/test_wave44_residue.py, tests/test_wave44_cf_order.py.
+
+Wave 43 (Juice challenges + counterfactual funding):
+targeted SQLi login, basket manipulation, captcha burst +
+rating boundary, registration validation, and catalog-create
+stored XSS (live Juice Shop authorized 27/118 -> 34/118
+challenges); the Cards lifecycle cell is funded at the same
+cap (truthful write price 7, guard-probe reuse, funded-cell
+reserves -- live Juice fresh DB: budget 58, sent 58, 8/8
+cells refuted incl. Cards lifecycle, 589 findings /
+34 VERIFIED); a WebGoat own-id item diagnostic proves
+tracker-conflict 500s and abstains without burning the
+neighbour-probe cap. Tests:
+tests/test_wave43_juice_challenges.py,
+tests/test_wave43_webgoat_cf.py.
+
 Wave 42 fix lane (integration regressions): synthesized
 fieldless-create payloads now carry the descriptive item-param
 field as the client-chosen id plus a secret canary candidate

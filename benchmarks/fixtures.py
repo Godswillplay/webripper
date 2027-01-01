@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.3 — Benchmark Testbed Ground Truth & Simulated Fixtures.
+WebRipper Recon 6.4 — Benchmark Testbed Ground Truth & Simulated Fixtures.
 
 Defines canonical ground-truth vulnerabilities and deterministic fixture suites
 for standard security testbeds:
@@ -598,7 +598,7 @@ def get_ground_truth(testbed_key: str) -> List[GroundTruthItem]:
 
 def get_simulated_findings_for_testbed(testbed_key: str) -> List[Finding]:
     """
-    Generate deterministic findings simulating WebRipper Recon 6.3 scanning
+    Generate deterministic findings simulating WebRipper Recon 6.4 scanning
     against the specified testbed in offline/CI fixture mode.
 
     Produces a known, repeatable distribution of True Positives (verified and likely),

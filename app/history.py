@@ -1,5 +1,5 @@
 """
-Scan history, SQLite persistence, and diff for WebRipper Recon 6.3.
+Scan history, SQLite persistence, and diff for WebRipper Recon 6.4.
 
 Saves scan results to %APPDATA%/WebRipper/history/ via both SQLite (history.db)
 and JSON archives, providing fast indexing, historical search, and scan diffing.

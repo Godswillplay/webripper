@@ -397,6 +397,12 @@ class StoredXSSValidator(_ReplayMixin, BaseValidator):
     def can_validate(self, finding: Finding) -> bool:
         meta = finding.metadata if isinstance(
             getattr(finding, "metadata", None), dict) else {}
+        # Completed differential proofs are authoritative (see
+        # SQLi/XSS validators); generic replay must not downgrade.
+        _proof = meta.get("proof") if isinstance(
+            meta.get("proof"), dict) else {}
+        if meta.get("differential_proof") and _proof.get("validator"):
+            return False
         vuln_type = str(meta.get("vuln_type", "") or "").lower()
         title = (finding.title or "").lower()
         return bool(meta.get("stored_xss")) \

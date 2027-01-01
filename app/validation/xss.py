@@ -175,6 +175,11 @@ class XSSValidator(BaseValidator):
         if meta.get("assignment_proof") and \
                 _proof.get("validator") == "assignment_proof":
             return False
+        # Completed differential proofs (identity/captcha-primed,
+        # controls included) are authoritative; unprimed generic
+        # replay cannot reproduce them and must not downgrade.
+        if meta.get("differential_proof") and _proof.get("validator"):
+            return False
         cat = (finding.category or "").lower()
         if cat in (
             "javascript", "headers", "paths", "exposed_files", "secrets",

@@ -642,7 +642,7 @@ class AuthSessionScanner(BaseScanner):
     async def _run_active_checks(self) -> None:
         timeout = aiohttp.ClientTimeout(total=min(float(getattr(self._settings, "timeout", 15) or 15), 20.0))
         connector = lab_connector()
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=connector,

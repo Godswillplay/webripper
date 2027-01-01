@@ -552,7 +552,7 @@ class BusinessLogicScanner(BaseScanner):
         await self._check_stateful_cart(timeout, candidates or checkout)
 
     def _session(self, timeout: aiohttp.ClientTimeout) -> aiohttp.ClientSession:
-        return aiohttp.ClientSession(
+        return aiohttp.ClientSession(trust_env=True, 
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
             connector=lab_connector(),

@@ -152,7 +152,7 @@ class SpaCatalogScanner(BaseScanner):
         }
         if not target:
             return meta
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
                 trace_configs=aiohttp_trace_configs(), timeout=timeout,
                 connector=lab_connector(), headers=headers) as session:

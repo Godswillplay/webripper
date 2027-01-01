@@ -303,10 +303,41 @@ class PortScanner(BaseScanner):
         for result in results:
             if result:
                 open_ports.append(result)
-                port, service, banner = result
-                self._report_open_port(hostname, port, service, banner)
+
+        if self._looks_like_tarpit(open_ports):
+            # Proxy/fake-DNS/tarpit accepts nearly every port; per-port
+            # findings are artifacts, collapse to one honest note.
+            self._add_finding(Finding(
+                severity=Severity.INFO,
+                category="portscan",
+                title=f"Port scan inconclusive: {len(open_ports)} ports accept TCP (proxy/tarpit artifact)",
+                description=(
+                    "Nearly every probed port accepted a TCP connection "
+                    "with little banner proof; this indicates a proxy, "
+                    "fake-DNS resolver, CDN edge, or tarpit, not real "
+                    "exposed services. Per-port results suppressed."
+                ),
+                evidence=f"{len(open_ports)} open of {len(target_ports)} probed",
+                url=hostname,
+                metadata={"open_ports": [p for p, _, _ in open_ports],
+                          "tarpit_suspected": True},
+            ))
+            return open_ports
+
+        for port, service, banner in open_ports:
+            self._report_open_port(hostname, port, service, banner)
 
         return open_ports
+
+    @classmethod
+    def _looks_like_tarpit(cls, open_ports) -> bool:
+        if len(open_ports) < 40:
+            return False
+        proven = sum(
+            1 for port, service, banner in open_ports
+            if cls._banner_proves_service(port, service, banner)
+        )
+        return proven / len(open_ports) < 0.2
 
     def _identify_service(self, port: int, banner: str) -> str:
         """Identify service from banner or port number."""

@@ -879,7 +879,7 @@ class PathScanner(BaseScanner):
         proxy = self._get_proxy()
         headers = self._build_headers()
 
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
@@ -1016,6 +1016,11 @@ class PathScanner(BaseScanner):
                             return None
                         # Filter: redirect to homepage / root = not a real finding
                         if self._is_homepage_redirect(location, base_url):
+                            return None
+                        # Filter: canonical host/scheme redirect preserving
+                        # path (www->apex, http->https) fires for every
+                        # path, existent or not; no existence proof.
+                        if self._is_canonical_redirect(location, url):
                             return None
                         # Keep: redirect to a relevant path (e.g. /admin -> /admin/login)
                         return {
@@ -1209,6 +1214,22 @@ class PathScanner(BaseScanner):
                 pass
 
             return None
+
+    @staticmethod
+    def _is_canonical_redirect(location: str, url: str) -> bool:
+        """True for www<->apex or http->https redirect preserving path."""
+        if not location:
+            return False
+        try:
+            src = urlparse(url)
+            dst = urlparse(urljoin(url, location))
+        except ValueError:
+            return False
+        if src.path.rstrip("/") != dst.path.rstrip("/"):
+            return False
+        src_host = (src.hostname or "").lower().removeprefix("www.")
+        dst_host = (dst.hostname or "").lower().removeprefix("www.")
+        return src_host == dst_host and bool(src_host)
 
     @staticmethod
     def _is_homepage_redirect(location: str, base_url: str) -> bool:

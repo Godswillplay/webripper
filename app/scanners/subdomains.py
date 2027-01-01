@@ -297,7 +297,7 @@ class SubdomainScanner(BaseScanner):
 
         try:
             clean_headers = {"User-Agent": self._settings.user_agent or "WebRipper", "Accept": "application/json"}
-            async with aiohttp.ClientSession(
+            async with aiohttp.ClientSession(trust_env=True, 
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,
@@ -420,7 +420,7 @@ class SubdomainScanner(BaseScanner):
         proxy = self._get_proxy()
         headers = {"User-Agent": self._settings.user_agent or DEFAULT_USER_AGENT}
 
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers, cookie_jar=aiohttp.CookieJar(unsafe=True), trace_configs=aiohttp_trace_configs()) as session:
+        async with aiohttp.ClientSession(trust_env=True, timeout=timeout, headers=headers, cookie_jar=aiohttp.CookieJar(unsafe=True), trace_configs=aiohttp_trace_configs()) as session:
             async def _check_one(sub: str) -> Tuple[str, Dict[str, Any]]:
                 async with sem:
                     cname_host = await asyncio.to_thread(self._resolve_cname, sub)

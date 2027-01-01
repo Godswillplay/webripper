@@ -934,7 +934,7 @@ class VulnScanner(BaseScanner):
         # DummyCookieJar: auth rides in headers. A real jar adopts the
         # fresh anonymous session cookie that login/register probes
         # set, silently logging every later authenticated probe out.
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.DummyCookieJar(),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
@@ -1302,7 +1302,7 @@ class VulnScanner(BaseScanner):
         def _lane_session(cookie):
             headers = self._build_headers()
             headers["Cookie"] = cookie
-            sess = aiohttp.ClientSession(
+            sess = aiohttp.ClientSession(trust_env=True, 
                 cookie_jar=aiohttp.DummyCookieJar(),
                 trace_configs=aiohttp_trace_configs(),
                 timeout=aiohttp.ClientTimeout(
@@ -1329,7 +1329,7 @@ class VulnScanner(BaseScanner):
             from ..assignment_proof import identity_fields
             headers = self._build_headers()
             headers["Cookie"] = cookie_b
-            async with aiohttp.ClientSession(
+            async with aiohttp.ClientSession(trust_env=True, 
                     cookie_jar=aiohttp.DummyCookieJar(),
                     trace_configs=aiohttp_trace_configs(),
                     timeout=aiohttp.ClientTimeout(
@@ -3673,7 +3673,7 @@ class VulnScanner(BaseScanner):
                     # stray authenticated (or logged-out) session
                     # would poison the denied baseline. Credential
                     # differentials get their own cookie jar.
-                    auth_session = aiohttp.ClientSession(
+                    auth_session = aiohttp.ClientSession(trust_env=True, 
                         cookie_jar=aiohttp.CookieJar(unsafe=True),
                         trace_configs=aiohttp_trace_configs(),
                         timeout=aiohttp.ClientTimeout(

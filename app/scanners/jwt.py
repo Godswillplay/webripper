@@ -897,7 +897,7 @@ class JWTScanner(BaseScanner):
         parsed = urlparse(self._settings.url or "")
         origin = f"{parsed.scheme}://{parsed.netloc}"
         proven: set = set()
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
             connector=lab_connector(),
             cookie_jar=aiohttp.DummyCookieJar(),

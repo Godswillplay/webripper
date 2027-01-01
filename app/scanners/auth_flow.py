@@ -597,7 +597,7 @@ class AuthFlowScanner(BaseScanner):
         timeout = aiohttp.ClientTimeout(
             total=min(float(getattr(self._settings, "timeout", 15) or 15),
                       15.0))
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
                 trace_configs=aiohttp_trace_configs(), timeout=timeout,
                 connector=lab_connector(),
@@ -610,7 +610,7 @@ class AuthFlowScanner(BaseScanner):
         endpoints = self._endpoints()
         timeout = aiohttp.ClientTimeout(
             total=min(float(getattr(s, "timeout", 15) or 15), 15.0))
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
             connector=lab_connector(),
@@ -4709,7 +4709,7 @@ class AuthFlowScanner(BaseScanner):
         timeout = aiohttp.ClientTimeout(
             total=min(float(getattr(self._settings, "timeout", 15) or 15),
                       15.0))
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
                 trace_configs=aiohttp_trace_configs(), timeout=timeout,
                 connector=lab_connector(),
@@ -5242,7 +5242,7 @@ async def _refresh(settings) -> bool:
     scanner._ua_index = 0
 
     def _session():
-        return aiohttp.ClientSession(
+        return aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
             connector=lab_connector(),

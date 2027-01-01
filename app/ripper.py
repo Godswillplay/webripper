@@ -492,7 +492,7 @@ class WebRipper:
             # so IP-hosted targets redirect-loop on their session cookie
             # (e.g. ;jsessionid= login) and look unreachable. Same at every
             # scanner session site; DummyCookieJar sites stay isolated.
-            async with aiohttp.ClientSession(
+            async with aiohttp.ClientSession(trust_env=True, 
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,
@@ -854,7 +854,7 @@ class WebRipper:
 
             timeout = aiohttp.ClientTimeout(total=self._settings.timeout)
             connector = lab_connector()
-            async with aiohttp.ClientSession(
+            async with aiohttp.ClientSession(trust_env=True, 
                 cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
                 timeout=timeout,

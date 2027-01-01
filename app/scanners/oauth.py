@@ -240,7 +240,7 @@ class OAuthScanner(BaseScanner):
     async def _async_checks(self, authorize_urls: List[str]) -> None:
         delay = float(getattr(self._settings, "delay", 0) or 0)
         timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             trace_configs=aiohttp_trace_configs(), timeout=timeout,
             connector=lab_connector(),
             cookie_jar=aiohttp.DummyCookieJar(),

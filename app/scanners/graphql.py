@@ -188,7 +188,7 @@ class GraphQLScanner(BaseScanner):
             return
         self._log(f"Probing {len(candidate_urls)} candidate GraphQL endpoints")
 
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
@@ -2168,7 +2168,7 @@ class GraphQLScanner(BaseScanner):
         # Use an isolated ClientSession + DummyCookieJar so parent session._default_headers/cookies NEVER leak!
         iso_timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
         iso_connector = lab_connector()
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             trace_configs=aiohttp_trace_configs(),
             timeout=iso_timeout,
             connector=iso_connector,
@@ -2258,14 +2258,14 @@ class GraphQLScanner(BaseScanner):
         """Replay GraphQL object queries across Identity A and Identity B isolated sessions."""
         iso_timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 15))
         async with (
-            aiohttp.ClientSession(
+            aiohttp.ClientSession(trust_env=True, 
                 trace_configs=aiohttp_trace_configs(),
                 timeout=iso_timeout,
                 connector=lab_connector(),
                 headers=hdrs_a,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as sess_a,
-            aiohttp.ClientSession(
+            aiohttp.ClientSession(trust_env=True, 
                 trace_configs=aiohttp_trace_configs(),
                 timeout=iso_timeout,
                 connector=lab_connector(),

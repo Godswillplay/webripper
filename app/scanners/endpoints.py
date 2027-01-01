@@ -2968,7 +2968,7 @@ class EndpointScanner(BaseScanner):
         proxy = self._get_proxy()
         delay = self._effective_delay()
 
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
@@ -3205,7 +3205,7 @@ class EndpointScanner(BaseScanner):
         proxy = self._get_proxy()
         delay = self._effective_delay()
 
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
@@ -3371,7 +3371,7 @@ class EndpointScanner(BaseScanner):
         headers = self._build_headers()
         proxy = self._get_proxy()
         delay = self._effective_delay()
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
@@ -3476,7 +3476,7 @@ class EndpointScanner(BaseScanner):
                 return None
 
         verified: List[str] = []
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,
@@ -4070,7 +4070,7 @@ class EndpointScanner(BaseScanner):
         proxy = self._get_proxy()
         delay = self._effective_delay()
 
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
                 trace_configs=aiohttp_trace_configs(),
                 timeout=timeout, connector=connector,

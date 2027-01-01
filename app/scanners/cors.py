@@ -301,7 +301,7 @@ class CORSScanner(BaseScanner):
             self, urls_to_test, key=lambda u: u.rstrip("/"),
             cap=_MAX_CORS_URLS)
 
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,

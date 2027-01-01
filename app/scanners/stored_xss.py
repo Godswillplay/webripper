@@ -263,7 +263,7 @@ class StoredXSSRescanner(BaseScanner):
 
         reported_keys: Set[tuple] = set()
 
-        async with aiohttp.ClientSession(
+        async with aiohttp.ClientSession(trust_env=True, 
             cookie_jar=aiohttp.CookieJar(unsafe=True),
             trace_configs=aiohttp_trace_configs(),
             timeout=timeout,

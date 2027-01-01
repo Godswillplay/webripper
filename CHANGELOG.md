@@ -6,6 +6,16 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 46 lane A2 (Juice generic-safe): forwarding-header stored
+reflection proof (disposable own login carrying script markup in
+client-IP headers, control/read-back on identity endpoints, clean
+re-login cleanup) and SVG script-upload proof (script canary,
+VERIFIED only when served back as active content). Remaining
+Juice challenges surveyed to the constraint ceiling
+(specific-user/mass/destructive/exact-value/checkout shapes not
+chased). Live rerun pending explicit approval; conversion
+unmeasured. Tests: tests/test_wave46_juice_generic.py.
+
 Wave 45 (Juice challenge conversion): cross-owner object
 mutation (address/feedback update+delete, card correctly
 denied) and review-edit ownership proofs on disposable

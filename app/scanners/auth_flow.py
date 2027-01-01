@@ -746,6 +746,9 @@ class AuthFlowScanner(BaseScanner):
                               self._check_catalog_create_xss(
                                   session, endpoints, ident_a))
             if ident_a:
+                await guarded("header_reflection",
+                              self._check_header_reflection(
+                                  session, endpoints, login, ident_a))
                 await guarded("two_factor", self._check_two_factor(
                     session, endpoints, login, ident_a))
                 await guarded("coupon", self._check_coupon(
@@ -3580,6 +3583,125 @@ class AuthFlowScanner(BaseScanner):
                          if proof["external_attempted"] else ""))
             return
 
+    # -- Forwarding-header stored reflection -------------------------------
+    async def _check_header_reflection(self, session, endpoints, login,
+                                       ident_a) -> None:
+        """Client-IP forwarding headers carrying script markup, sent
+        on the disposable account's own login, must not be stored
+        and reflected unescaped by identity endpoints (the classic
+        last-login-IP stored-XSS shape). Control reads first (canary
+        absent), one poisoned login, read-back, then a clean login
+        overwrites the stored value. Own account only; no other
+        user's record is read or written."""
+        if not ident_a.get("password"):
+            return
+        auth = self._auth_headers(ident_a)
+        origin = "{0.scheme}://{0.netloc}".format(
+            urlparse(self._get_target_url() or login.url))
+        candidates: List[str] = []
+        seen = set()
+
+        def add(url: str) -> None:
+            if url and url not in seen and "{" not in url:
+                seen.add(url)
+                candidates.append(url)
+
+        for ep in endpoints:
+            if ep.method in ("GET", None) and re.search(
+                    r"whoami|profile|/me\b|account|last-?login|login-?ip",
+                    ep.path, re.I):
+                add(ep.url)
+        parent = login.path.rsplit("/", 1)[0]
+        for name in ("whoami", "profile", "me"):
+            add(origin + parent + "/" + name)
+        candidates = candidates[:6]
+        if not candidates:
+            return
+        canary = "wrhdr" + _secrets.token_hex(5)
+        payload = f"<svg/onload=alert({canary})>"
+        for url in candidates:
+            _, _, body = await self._req(
+                session, "GET", url, headers=auth)
+            if payload in body:
+                return  # pre-existing; not our differential
+        creds = _auth_payload(login.params, ident_a.get("username", ""),
+                              ident_a["password"],
+                              ident_a.get("email", ""))
+        poison = {**self._anon_headers(),
+                  "True-Client-IP": payload,
+                  "X-Forwarded-For": payload,
+                  "X-Real-IP": payload,
+                  "Client-IP": payload}
+        status, _, login_body = await self._req(
+            session, "POST", login.url, headers=poison, json_body=creds)
+        hit_url, hit_ctype, hit_status = "", "", 0
+        try:
+            if status in (200, 201, 302, 303):
+                for url in candidates:
+                    r_status, r_headers, body = await self._req(
+                        session, "GET", url, headers=auth)
+                    if payload in body:
+                        hit_url, hit_status = url, r_status
+                        hit_ctype = r_headers.get("content-type", "")
+                        break
+                if not hit_url and payload in login_body:
+                    hit_url, hit_status = login.url, status
+        finally:
+            # Overwrite any stored value with a clean login.
+            clean_status, _, _ = await self._req(
+                session, "POST", login.url,
+                headers=self._anon_headers(), json_body=creds)
+            if status in (200, 201, 302, 303) and clean_status not in (
+                    200, 201, 302, 303):
+                self._residue_ledger.append({
+                    "kind": "header_reflection_stored_value",
+                    "object_id": ident_a.get("user_id"),
+                    "outcome": "clean_relogin_failed_value_may_persist",
+                    "attempts": [{"status": clean_status}],
+                    "verified": False})
+        if not hit_url:
+            return
+        html = "html" in hit_ctype
+        self._proof_finding(
+            title=("Forwarding-header markup stored and reflected "
+                   f"unescaped: {urlparse(hit_url).path}"),
+            description=(
+                "A login for the scanner's disposable account "
+                "carried script markup in client-IP forwarding "
+                "headers (True-Client-IP / X-Forwarded-For / "
+                "X-Real-IP / Client-IP); the value was then "
+                "reflected unescaped by an identity endpoint "
+                f"(HTTP {hit_status}, Content-Type: "
+                f"{hit_ctype or 'n/a'}), absent in the pre-login "
+                "control read. Forwarding headers are "
+                "attacker-controlled unless a trusted proxy strips "
+                "them; storing/rendering them unescaped is stored "
+                "XSS in any view that displays login metadata. A "
+                "clean re-login overwrote the stored value."),
+            evidence=(
+                f"control GET identity endpoints -> canary absent\n"
+                f"POST {login.path} with forwarding-header markup "
+                f"-> HTTP {status}\n"
+                f"GET {urlparse(hit_url).path} -> HTTP {hit_status}, "
+                "markup reflected unescaped\n"
+                "clean re-login issued to overwrite stored value"),
+            url=hit_url,
+            remediation="Validate forwarding-header values as IP "
+                        "addresses before storing, only trust them "
+                        "from known proxies, and escape login "
+                        "metadata on render.",
+            cwe="CWE-79", check_id="header_reflection_stored_xss",
+            validator="header_reflection_differential",
+            request={"method": "POST", "url": login.url,
+                     "headers": ["True-Client-IP", "X-Forwarded-For",
+                                 "X-Real-IP", "Client-IP"],
+                     "payload_shape": "<svg/onload=alert(<canary>)>"},
+            response={"login_status": status,
+                      "reflect_status": hit_status,
+                      "reflect_content_type": hit_ctype},
+            delta="forwarding-header canary stored/reflected unescaped",
+            confidence="VERIFIED" if html else "LIKELY")
+
     # -- File upload + XXE via upload ---------------------------------------
     async def _check_upload(self, session, endpoints, ident_a) -> None:
         auth = self._auth_headers(ident_a)
@@ -3724,6 +3846,106 @@ class AuthFlowScanner(BaseScanner):
                     response={"html_status": html_status,
                               "retrieved": False},
                     delta="HTML accepted, retrieval unconfirmed",
+                    confidence="LIKELY", severity=Severity.MEDIUM)
+        # SVG script upload: image types are often allowlisted
+        # while SVG is active XML -- an embedded script served back
+        # intact as image/svg+xml is stored XSS even when .html is
+        # rejected. Retrieval + content-type decide the tier.
+        svg_name = f"{canary}.svg"
+        svg_status, _, svg_body = await upload(
+            upload_url, svg_name,
+            (f'<?xml version="1.0" encoding="UTF-8"?>'
+             f'<svg xmlns="http://www.w3.org/2000/svg" width="1" '
+             f'height="1"><script>alert("{canary}")</script>'
+             f"</svg>").encode())
+        if svg_status in (200, 201, 204):
+            locations = []
+            try:
+                data = json.loads(svg_body or "{}")
+                stack = [data]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, dict):
+                        for v in cur.values():
+                            if isinstance(v, str) and (
+                                    v.startswith("/") or "://" in v):
+                                locations.append(v)
+                            elif isinstance(v, (dict, list)):
+                                stack.append(v)
+                    elif isinstance(cur, list):
+                        stack.extend(cur)
+            except ValueError:
+                pass
+            locations += [f"/uploads/{svg_name}", f"/upload/{svg_name}",
+                          f"/files/{svg_name}",
+                          f"/uploads/complaints/{svg_name}"]
+            svg_url, svg_rstatus, svg_ctype, svg_disp = "", 0, "", ""
+            for loc in locations[:7]:
+                url = urljoin(origin + "/", loc)
+                if urlparse(url).netloc != urlparse(origin).netloc:
+                    continue
+                r_status, r_headers, r_body = await self._req(
+                    session, "GET", url, headers=self._anon_headers())
+                if (r_status == 200 and canary in r_body
+                        and "<script" in r_body.lower()):
+                    svg_url, svg_rstatus = url, r_status
+                    svg_ctype = r_headers.get("content-type", "")
+                    svg_disp = r_headers.get("content-disposition", "")
+                    break
+            active = (svg_url and "attachment" not in svg_disp.lower()
+                      and any(t in svg_ctype for t in
+                              ("svg", "xml", "html")))
+            if active:
+                self._proof_finding(
+                    title=f"SVG script upload served as active content: {path}",
+                    description=(
+                        f"POST {path} accepted an SVG canary with an "
+                        "embedded script and serves it back intact "
+                        f"(Content-Type: {svg_ctype}). SVG is active "
+                        "XML: opening the uploaded image executes "
+                        "script in the application's origin (stored "
+                        "XSS), even where .html uploads are rejected."),
+                    evidence=(
+                        f"POST {path} .svg script canary -> "
+                        f"HTTP {svg_status}\n"
+                        f"GET uploaded SVG -> HTTP {svg_rstatus}, "
+                        "script canary intact"),
+                    url=upload_url,
+                    remediation="Sanitize SVG uploads (strip script/"
+                                "event handlers) or serve them as "
+                                "attachments from a separate origin "
+                                "with a restrictive CSP.",
+                    cwe="CWE-79", check_id="upload_svg_script",
+                    validator="upload_canary_retrieval",
+                    request={"method": "POST", "url": upload_url,
+                             "filename": "<canary>.svg"},
+                    response={"svg_status": svg_status,
+                              "retrieved_status": svg_rstatus,
+                              "retrieved_content_type": svg_ctype},
+                    delta="SVG script canary accepted and retrievable "
+                          "as active content")
+            else:
+                self._proof_finding(
+                    title=f"File upload accepts SVG with embedded script: {path}",
+                    description=(
+                        f"POST {path} accepted an SVG canary with an "
+                        f"embedded script (HTTP {svg_status}) but "
+                        "active-content retrieval could not be "
+                        "confirmed, so impact is unproven."),
+                    evidence=f"POST {path} .svg script canary -> "
+                             f"HTTP {svg_status}",
+                    url=upload_url,
+                    remediation="Sanitize SVG uploads server-side; "
+                                "strip script and event handlers.",
+                    cwe="CWE-79", check_id="upload_svg_script",
+                    validator="upload_canary_retrieval",
+                    request={"method": "POST", "url": upload_url,
+                             "filename": "<canary>.svg"},
+                    response={"svg_status": svg_status,
+                              "retrieved": bool(svg_url),
+                              "retrieved_content_type": svg_ctype},
+                    delta="SVG script accepted, active retrieval "
+                          "unconfirmed",
                     confidence="LIKELY", severity=Severity.MEDIUM)
         # XXE via XML upload.
         async def send_xml(body_text: str):

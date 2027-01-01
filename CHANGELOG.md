@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 55 lane B (Juice header/SVG): forwarding-header stored
+reflection now sweeps six generic canary markup families
+(svg/img/iframe-javascript/details/math/input) instead of one
+shape, matches reflections inside decoded JSON string values
+(quoted shapes are transport-escaped in raw JSON), attributes
+which forwarding header is actually trusted, prunes dead
+writer/identity routes, and verifies cleanup by re-reading
+after the clean overwrite (residue ledger when unverified).
+SVG upload: script+onload canary, image/svg+xml part-type
+retry, response-declared plus generic retrieval locations,
+anonymous-then-authenticated retrieval. Live Juice authorized
+fresh DB x2: 40/118 both (solved set identical to Wave 54),
+613/63 VERIFIED and 615/64 (Wave 54: 616/64; deltas are known
+run variance), header finding LIKELY with all six families
+surviving, trusted header True-Client-IP only, cleanup
+verified and canary absent from DB; SVG still LIKELY live
+(accepted, no retrieval location serves it). Tests:
+tests/test_wave55_juice_header_svg.py.
+
 Wave 54: gated live runs executed (Juice rerun, first DVGA run,
 installed-wheel smoke). Juice authorized held 40/118 challenges,
 64 VERIFIED; Wave 46 SVG-upload proof fired live (LIKELY), and

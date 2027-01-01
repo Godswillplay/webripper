@@ -330,10 +330,12 @@ class JavaScriptScanner(BaseScanner):
         return line[ctx_start:ctx_end].strip()[:200]
 
 
-    # Cap identical sink findings per (title, file): minified vendored
-    # bundles otherwise emit dozens of duplicate HIGH findings that bury
-    # real results. Occurrence total is kept on the first finding.
-    _MAX_SINK_FINDINGS_PER_FILE = 3
+    # One finding per (title, file): minified vendored bundles
+    # otherwise emit repeated identical HIGH findings (same sink
+    # class, same bundle, different minified offsets) that bury real
+    # results and inflate counts. Occurrence total and the first
+    # location are kept on the representative finding.
+    _MAX_SINK_FINDINGS_PER_FILE = 1
 
     def _add_capped_sink_finding(self, finding: Finding) -> None:
         counts = getattr(self, "_sink_counts", None)

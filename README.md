@@ -524,6 +524,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--mcp-target` | — | Enable MCP target auditor |
 | `--no-client-discovery` | `on` | Disable client-side JS/source-map discovery |
 | `--no-dedup` | — | Disable SimHash clustering deduplication |
+| `--no-scope-path` | — | Disable base-path scope containment (a directory-like target path such as `http://host/app/` normally scopes probing/crawling to that subtree instead of the origin root) |
 | `--enable-ai` | — | Enable local AI executive summary generation (included in CLI `--json` as `ai_summary`) |
 | `--ai-proposer` | — | Ollama-backed hypothesis proposer behind the sanitiser (propose-only; uses `--ai-endpoint`/`--ai-model`) |
 | `--ai-model` | `dolphin3-cyber:8b` | Local AI model name |

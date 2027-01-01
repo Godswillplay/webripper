@@ -1079,6 +1079,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-client-discovery", dest="scan_client_discovery", action="store_false", default=True, help="Disable client-side JS/source-map discovery")
     p.add_argument("--no-spa-catalog", dest="scan_spa_catalog", action="store_false", default=True, help="Disable authenticated SPA catalog/menu enumeration")
     p.add_argument("--no-dedup", action="store_true", help="Disable SimHash clustering deduplication")
+    p.add_argument("--no-scope-path", dest="no_scope_path", action="store_true", help="Disable base-path scope containment: a directory-like target path (http://host/app/) normally scopes probing/crawling to that subtree instead of the origin root")
     p.add_argument("--feedback-profile", dest="feedback_profile", default="", help="Local false-positive feedback profile name")
     p.add_argument("--watch", action="store_true", help="Start continuous monitoring watch mode")
     p.add_argument("--watch-config", default="", help="Path to watch mode targets config file")
@@ -4043,6 +4044,7 @@ def _scan_target(
         scan_client_discovery=bool(getattr(opts, "scan_client_discovery", True)),
         scan_spa_catalog=bool(getattr(opts, "scan_spa_catalog", True)),
         enable_dedup=not getattr(opts, "no_dedup", False),
+        scope_path_containment=not getattr(opts, "no_scope_path", False),
         feedback_profile=getattr(opts, "feedback_profile", "") or "",
         custom_headers=_parse_headers(opts.header),
     )

@@ -183,8 +183,16 @@ _LFI_PAYLOADS = [
     ("../../application.properties", "server.port="),
     ("../../../application.properties", "server.port="),
     ("../../../../application.properties", "server.port="),
+    # Shallow webapp-relative traversal: an include rooted one
+    # directory inside the webapp (e.g. /static/<value>) reaches
+    # WEB-INF with a single ../ and is confined there -- deeper
+    # payloads escape the webapp and fail, so depth-only lists
+    # miss exactly this shape.
+    ("../WEB-INF/web.xml", "<web-app"),
+    ("WEB-INF/web.xml", "<web-app"),
     ("../../WEB-INF/web.xml", "<web-app"),
     ("../../../WEB-INF/web.xml", "<web-app"),
+    ("../WEB-INF/classes/application.properties", "server.port="),
     ("../.env", "SECRET_KEY"),
     ("../../.env", "SECRET_KEY"),
 ]
@@ -396,6 +404,13 @@ class VulnScanner(BaseScanner):
                     continue
                 if same_origin:
                     if req_netloc == bp.netloc.lower():
+                        # Base-path containment: never fuzz sibling
+                        # mounts at the origin root.
+                        from ..scope_path import (
+                            path_in_scope, scope_prefixes)
+                        prefixes = scope_prefixes(self._settings)
+                        if prefixes:
+                            return path_in_scope(p.path or "/", prefixes)
                         return True
                 else:
                     bh = (bp.hostname or "").lower()
@@ -4171,6 +4186,46 @@ class VulnScanner(BaseScanner):
     # Open Redirect Testing
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _dom_redirect_evidence(body: str, param: str) -> str:
+        """DOM open-redirect taint evidence in a page body, or ''.
+
+        Client-side redirectors (disclaimer/interstitial pages) never
+        emit a Location header: script reads the destination from
+        the URL and assigns it to location.  Require all three legs
+        in the same body -- a navigation sink, a URL source, and a
+        tie to *this* parameter name (indexOf("url="),
+        URLSearchParams.get('url'), params["url"]) -- so generic
+        location assignments and unrelated params stay silent.
+        """
+        if not body or not param:
+            return ""
+        sink = re.search(
+            r"(?:window\s*\.\s*)?(?:opener\s*\.\s*)?location"
+            r"(?:\s*\.\s*href)?\s*=(?!=)"
+            r"|location\s*\.\s*(?:replace|assign)\s*\("
+            r"|window\s*\.\s*open\s*\(",
+            body)
+        if not sink:
+            return ""
+        source = re.search(
+            r"document\s*\.\s*(?:URL|location|referrer)"
+            r"|location\s*\.\s*(?:search|hash|href)"
+            r"|URLSearchParams",
+            body)
+        if not source:
+            return ""
+        p = re.escape(param)
+        tie = re.search(
+            r"""indexOf\s*\(\s*['"]""" + p + r"""=['"]"""
+            r"""|\.get\s*\(\s*['"]""" + p + r"""['"]"""
+            r"""|\[\s*['"]""" + p + r"""['"]\s*\]""",
+            body)
+        if not tie:
+            return ""
+        snippet = body[max(0, sink.start() - 80):sink.end() + 80]
+        return " ".join(snippet.split())[:240]
+
     async def _test_redirect(self, session, sem, target, proxy) -> None:
         """Test for open redirect vulnerabilities."""
         param_lower = target["param"].lower()
@@ -4181,11 +4236,47 @@ class VulnScanner(BaseScanner):
             return
 
         async def _body() -> None:
+            dom_checked = False
             for payload in _REDIRECT_PAYLOADS:
                 try:
-                    status, resp_headers, _, url = await self._dispatch_target_probe(
+                    status, resp_headers, resp_body, url = await self._dispatch_target_probe(
                         session, target, payload, proxy, allow_redirects=False,
                     )
+                    # DOM redirector: 200 page whose script navigates
+                    # to the URL-supplied destination.  Check once --
+                    # the taint pattern is in the static body.
+                    if status == 200 and not dom_checked:
+                        dom_checked = True
+                        evidence = self._dom_redirect_evidence(
+                            resp_body or "", target["param"])
+                        if evidence:
+                            self._add_finding(Finding(
+                                severity=Severity.MEDIUM,
+                                category="vulns",
+                                title=f"DOM Open Redirect: {target['param']} @ {urlparse(target['base_url']).path}",
+                                description=(
+                                    f"Client-side open redirect. Page script reads "
+                                    f"parameter '{target['param']}' from the URL and "
+                                    f"assigns it to a navigation sink without "
+                                    f"validation, so a crafted link sends victims "
+                                    f"to an attacker-chosen site (including "
+                                    f"javascript: URIs in some browsers)."),
+                                evidence=f"Sink/source pattern: {evidence}\nURL: {url[:200]}",
+                                url=url[:2000],
+                                confidence="LIKELY",
+                                remediation="Validate the destination against an allowlist of relative paths/domains before navigating; never assign raw URL parameters to location.",
+                                metadata={
+                                    "vuln_type": "DOM Open Redirect",
+                                    "parameter": target["param"],
+                                    "method": target.get("method", "GET"),
+                                    "content_type": target.get("content_type", "query"),
+                                    "original": target.get("original", ""),
+                                    "all_params": dict(target.get("all_params") or {}),
+                                    "cwe": "CWE-601",
+                                    "owasp": "A01:2021 Broken Access Control",
+                                },
+                            ))
+                            return
                     if status in (301, 302, 303, 307, 308):
                         location = resp_headers.get("location", "")
                         from ..validation.redirect import (

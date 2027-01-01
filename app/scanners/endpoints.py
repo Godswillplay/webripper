@@ -2285,6 +2285,14 @@ class EndpointScanner(BaseScanner):
             return "/" + val
         return ""
 
+    def _scope_prefixes(self) -> list:
+        cached = getattr(self, "_scope_prefixes_cache", None)
+        if cached is None:
+            from ..scope_path import scope_prefixes
+            cached = scope_prefixes(self._settings)
+            self._scope_prefixes_cache = cached
+        return cached
+
     def _is_in_scope_url(self, url: str) -> bool:
         """Check whether an absolute HTTP(S) URL is in scope under current settings."""
         parsed_u = urlparse(url or "")
@@ -2293,6 +2301,13 @@ class EndpointScanner(BaseScanner):
         # must pass the scope check below -- a case-sensitive prefix test
         # would wave "HTTP://evil/" and "//evil/" through as "relative".
         if not parsed_u.scheme and not parsed_u.netloc:
+            # Root-relative paths still leave a base-path mount:
+            # /api/x extracted from a bundle under /app/ is outside
+            # the declared /app scope.
+            prefixes = self._scope_prefixes()
+            if prefixes and (parsed_u.path or "").startswith("/"):
+                from ..scope_path import path_in_scope
+                return path_in_scope(parsed_u.path, prefixes)
             return True
         if parsed_u.scheme.lower() not in ("http", "https", ""):
             return False
@@ -2317,6 +2332,12 @@ class EndpointScanner(BaseScanner):
                 continue
             if same_origin:
                 if netloc == bp.netloc.lower():
+                    # Same origin is not enough under base-path
+                    # containment: the path must stay in the mount.
+                    prefixes = self._scope_prefixes()
+                    if prefixes:
+                        from ..scope_path import path_in_scope
+                        return path_in_scope(parsed_u.path or "/", prefixes)
                     return True
             else:
                 bh = (bp.hostname or "").lower()
@@ -4273,6 +4294,26 @@ class EndpointScanner(BaseScanner):
                 return
             if full_url and "${" in full_url:
                 full_url = _sanitize_endpoint_path(full_url) or None
+            # Base-path containment at the single recording choke
+            # point: JS/OpenAPI/route strings that resolve to the
+            # origin root outside the declared mount are not target
+            # surface (vendored-bundle noise like /pet/addPet under
+            # an /app/ mount) and must not be probed or reported.
+            # Lab-start origins are exempt: they were returned by an
+            # in-scope flow.
+            _prefixes = self._scope_prefixes()
+            if _prefixes and not via_lab_start:
+                _cand = full_url or self._resolve_full_url(key)
+                _parsed_cand = urlparse(_cand or "")
+                _target_netloc = urlparse(
+                    getattr(self._settings, "url", "") or ""
+                ).netloc.lower()
+                if (_parsed_cand.scheme.lower() in ("http", "https")
+                        and _parsed_cand.netloc.lower() == _target_netloc):
+                    from ..scope_path import path_in_scope
+                    if not path_in_scope(
+                            _parsed_cand.path or "/", _prefixes):
+                        return
             if key not in endpoints:
                 endpoints[key] = {
                     "methods": set(),

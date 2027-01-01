@@ -194,6 +194,12 @@ def is_url_in_scope(url: str, target_url: str, settings: RipperSettings) -> bool
             continue
         if same_origin:
             if req_origin and req_origin == _origin_of(base):
+                # Base-path containment: template requests/redirects
+                # must stay inside the declared mount.
+                from ..scope_path import path_in_scope, scope_prefixes
+                prefixes = scope_prefixes(settings)
+                if prefixes:
+                    return path_in_scope(parsed.path or "/", prefixes)
                 return True
         else:
             bh = (bp.hostname or "").lower()

@@ -182,6 +182,10 @@ class RipperSettings:
     # Crawl behavior
     same_origin_only: bool = True
     include_external: bool = False
+    # Base-path scope containment: a directory-like target path
+    # (http://host/app/) scopes probing/crawling to that subtree
+    # instead of the origin root (see app.scope_path).
+    scope_path_containment: bool = True
     max_files: int = 1000
     timeout: int = 30
     delay: float = 0.0
@@ -468,6 +472,7 @@ class RipperSettings:
             "output_dir": self.output_dir,
             "same_origin_only": self.same_origin_only,
             "include_external": self.include_external,
+            "scope_path_containment": self.scope_path_containment,
             "max_files": self.max_files,
             "timeout": self.timeout,
             "delay": self.delay,

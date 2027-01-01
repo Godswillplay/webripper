@@ -1565,12 +1565,24 @@ class WebRipper:
         proxy = self._settings.proxy or None
         delay = float(self._settings.delay or 0.0)
         pending = []
+        # Base-path containment: well-known guesses belong to the
+        # declared mount, not the origin root (robots.txt is the
+        # exception -- it governs the mount and is fetched at the
+        # origin in phase 0, so it is already in _probed_well_known).
+        from .scope_path import contained_probe_url, primary_prefix
+        _prefix = primary_prefix(self._settings)
         for path in WELL_KNOWN_PATHS:
-            probe_url = urljoin(self._origin + "/", path.lstrip("/"))
+            if _prefix and path != "/robots.txt":
+                probe_url = contained_probe_url(
+                    self._settings, self._origin, path)
+                probe_path = _prefix + path
+            else:
+                probe_url = urljoin(self._origin + "/", path.lstrip("/"))
+                probe_path = path
             if probe_url in self._probed_well_known or probe_url in self._downloaded_urls:
                 continue
             self._probed_well_known.add(probe_url)
-            pending.append((path, probe_url))
+            pending.append((probe_path, probe_url))
         if not pending:
             return
 
@@ -2471,6 +2483,17 @@ class WebRipper:
             except Exception as exc:
                 self._emit_log(f"Cookie note: {exc}")
 
+    def _path_contained(self, url: str) -> bool:
+        """Base-path containment for same-origin URLs (robots exempt)."""
+        from .scope_path import path_in_scope, scope_prefixes
+        prefixes = scope_prefixes(self._settings)
+        if not prefixes:
+            return True
+        path = urlparse(url).path or "/"
+        if path == "/robots.txt":
+            return True
+        return path_in_scope(path, prefixes)
+
     def _is_page_in_scope(self, url: str) -> bool:
         """Check whether a crawled page URL matches same_origin_only or subdomain scope."""
         origin_parsed = urlparse(self._origin)
@@ -2478,7 +2501,9 @@ class WebRipper:
         if page_parsed.scheme not in ("http", "https"):
             return False
         if self._settings.same_origin_only:
-            return page_parsed.netloc.lower() == origin_parsed.netloc.lower()
+            if page_parsed.netloc.lower() != origin_parsed.netloc.lower():
+                return False
+            return self._path_contained(url)
         origin_host = (origin_parsed.hostname or "").lower()
         page_host = (page_parsed.hostname or "").lower()
         return page_host == origin_host or page_host.endswith("." + origin_host)
@@ -2487,7 +2512,9 @@ class WebRipper:
         """Check whether a scannable asset URL is permitted under same_origin_only / include_external."""
         if self._settings.include_external or not self._settings.same_origin_only:
             return True
-        return urlparse(url).netloc.lower() == urlparse(self._origin).netloc.lower()
+        if urlparse(url).netloc.lower() != urlparse(self._origin).netloc.lower():
+            return False
+        return self._path_contained(url)
 
     def _safe_write_text(self, local_path: str, text: str) -> str:
         return self._safe_write_bytes(local_path, text.encode("utf-8", errors="replace"))

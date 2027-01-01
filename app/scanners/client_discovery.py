@@ -87,7 +87,26 @@ class ClientDiscoveryScanner(BaseScanner):
             from ..catalog_discovery import resolve_relative
             return resolve_relative(base, path)
 
+        # Base-path containment: bundle/source-map route strings
+        # that resolve to the origin root outside the declared
+        # mount are vendored-library noise, not target surface.
+        from ..scope_path import path_in_scope, scope_prefixes
+        _prefixes = scope_prefixes(self._settings)
+        _target_netloc = urlparse(base).netloc.lower()
+
+        def _contained(url: str) -> bool:
+            if not _prefixes:
+                return True
+            parsed = urlparse(url or "")
+            if parsed.scheme.lower() not in ("http", "https"):
+                return True
+            if parsed.netloc.lower() != _target_netloc:
+                return True
+            return path_in_scope(parsed.path or "/", _prefixes)
+
         for route in surface.routes:
+            if not _contained(_full(route)):
+                continue
             self._add_finding(Finding(
                 severity=Severity.INFO, category="endpoints", title=route,
                 description="Client-side route discovered in JS bundle/source map",
@@ -103,6 +122,8 @@ class ClientDiscoveryScanner(BaseScanner):
             ))
         for call in surface.api_calls:
             url = _full(call["url"])
+            if not _contained(url):
+                continue
             params = list(call.get("params") or [])
             self._add_finding(Finding(
                 severity=Severity.INFO, category="endpoints",

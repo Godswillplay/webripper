@@ -241,6 +241,14 @@ class GraphQLScanner(BaseScanner):
             p = urlparse(clean)
             if p.scheme not in ("http", "https") or not p.netloc:
                 return
+            # Base-path containment: root guesses (/graphql) leave
+            # a declared mount; prefix guesses already added pass.
+            from ..scope_path import path_in_scope, scope_prefixes
+            prefixes = scope_prefixes(self._settings)
+            if prefixes and p.netloc.lower() == urlparse(
+                    self._settings.url or "").netloc.lower():
+                if not path_in_scope(p.path or "/", prefixes):
+                    return
             if clean not in seen:
                 seen.add(clean)
                 candidates.append(clean)

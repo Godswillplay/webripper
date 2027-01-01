@@ -441,9 +441,12 @@ class LLMAppScanner(BaseScanner):
                             if _is_valid_http(cand_u) and _has_ai_keyword(cand_u):
                                 add_candidate(cand_u)
 
-        # 3. Known well-formed AI/RAG/model path candidates on base origin
+        # 3. Known well-formed AI/RAG/model path candidates, rebased
+        # under a declared base-path mount when containment is on.
+        from ..scope_path import contained_probe_url
         for path in KNOWN_AI_PATHS:
-            add_candidate(urljoin(base_origin.rstrip("/") + "/", path.lstrip("/")))
+            add_candidate(contained_probe_url(
+                self._settings, base_origin, path))
 
         return endpoints
 

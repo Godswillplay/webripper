@@ -98,9 +98,21 @@ class ScenarioScanner(BaseScanner):
         delay = getattr(self._settings, "delay", 0.0) or 0.0
 
         proxy = self._get_proxy()
+        # Base-path containment: scenario recipes carry origin-root
+        # probe paths (/manager/html, /examples/...).  When the
+        # target declares a mount (/altoromutual/), the same recipe
+        # must probe inside that mount, not sibling webapps at the
+        # origin root.
+        from ..scope_path import contained_probe_url, primary_prefix
+        scope_prefix = primary_prefix(self._settings)
+        if scope_prefix:
+            self._log(
+                f"Scope-path containment: scenario probes rebased "
+                f"under {scope_prefix}/")
         for sc in scenarios:
             tested_count += 1
-            probe_url = urljoin(base_origin + "/", (sc.probe_path or "/").lstrip("/"))
+            probe_url = contained_probe_url(
+                self._settings, base_origin, sc.probe_path or "/")
             try:
                 headers = self._build_headers()
                 headers.setdefault("Accept", "*/*")

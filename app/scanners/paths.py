@@ -659,6 +659,10 @@ class PathScanner(BaseScanner):
                 continue
             if same_origin:
                 if req_netloc == bp.netloc.lower():
+                    from ..scope_path import path_in_scope, scope_prefixes
+                    prefixes = scope_prefixes(self._settings)
+                    if prefixes:
+                        return path_in_scope(parsed.path or "/", prefixes)
                     return True
             else:
                 base_host = (bp.hostname or "").lower()

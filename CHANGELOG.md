@@ -6,6 +6,20 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 48 (Altoro depth): base-path scope containment
+(`app/scope_path.py`, `--no-scope-path` opt-out) -- a
+single-segment directory target (`http://host/app/`) scopes
+synthesized probes (scenarios, well-known, GraphQL/LLM guesses,
+templates) to rebased in-mount URLs and drops discovered
+crawl/endpoint/route surface outside the mount; entry-point and
+deep seed paths keep origin scope. Shallow webapp-relative LFI
+payload (`../WEB-INF/web.xml`), DOM open-redirect taint check
+(sink + URL source + parameter tie), JS sink findings deduped to
+one per (title, file) with occurrence counts. Live AltoroJ
+authorized: 201/7V -> 133/7V (Tomcat examples/manager noise gone,
+new CRITICAL LFI VERIFIED + DOM redirect, wall 229s -> 89s).
+Tests: tests/test_wave48_scope_path.py.
+
 Wave 47: scan output defaults to `webripper_output/` (never cwd;
 write-site guards, gitignore, tracked residue removed) and
 auth-form SQLi authorized-gate skip now logs instead of reading

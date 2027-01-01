@@ -122,7 +122,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="network_ad", title="Network / Active Directory posture",
         module="app.network_ad", entry_point="NetworkAdScanner",
-        input_kind="SMB/LDAP/Kerberos/AD-graph/DNS JSON or YAML export",
+        input_kind="SMB/LDAP/Kerberos/AD-graph/DNS JSON or YAML export; "
+                   "Wave 32 D4: offline corpus discovery over "
+                   "directory/domain/DC snapshots + auth/directory-"
+                   "event aggregates + snapshot differential "
+                   "(app.network_ad_diff, corpus-seeded, aggregates "
+                   "never VERIFIED, no directory calls, binds or "
+                   "credentials)",
         cli_flags=("--network-ad", "--ad"),
         settings_fields=("network_ad_paths",),
         report_field="network_ad", scanner_names=("network_ad",),

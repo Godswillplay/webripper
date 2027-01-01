@@ -14789,6 +14789,488 @@ TRAPS.extend([
 ])
 
 
+# ------------------------------------------------------- Wave 32 D4 push
+# network_ad was the twenty-first lane to D4 (24 planted;
+# SMB/LDAP/Kerberos posture, ADCS ESC, DCSync/shadow-credential
+# and attack-path graph analysis already present, but no
+# cross-domain graph, snapshot differential or own weak-
+# Kerberos/delegation/roastable/DCSync/ADCS-ESC/legacy-auth/
+# privileged-action intel).  This block plants the new offline
+# corpus-discovery organ (directory/domain/DC snapshots +
+# auth/directory-event aggregates, real base analyzer per
+# export) and the snapshot differential.
+# Fixture values differ from unit tests.
+# network_ad 24 -> 104 planted (+80), traps 3 -> 12.
+
+
+def _w32_discovery(corpus, events=()):
+    from app.network_ad import discover_network_ad_corpus
+    return lambda: discover_network_ad_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w32_diff(baseline, current):
+    from app.network_ad import analyze_network_ad_differential
+    return lambda: analyze_network_ad_differential(
+        baseline, current)[0]
+
+
+def _w32_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W32_FP = "fp-harbor-cred-" + "7a" * 16
+
+
+def _w32_domain(name, **over):
+    domain = {
+        "domain": name, "domain_id": f"hb-{name}",
+        "forest": f"hb-forest-{name}",
+        "environment": "standard", "criticality": "standard",
+        "status": "active", "owner": "harbor-identity",
+        "owner_status": "active", "enabled": True,
+        "smb_signing_required": True,
+        "smb_encryption_required": True,
+        "ldap_signing_required": True,
+        "ldap_channel_binding": "always",
+        "anonymous_ldap_bind": False,
+        "audit_logging_enabled": True,
+        "audit_retention_days": 730,
+        "password_policy": {
+            "min_length": 15, "complexity_enabled": True,
+            "lockout_threshold": 10,
+            "max_password_age_days": 60,
+            "password_history": 24},
+        "privileged_group_member_count": 5,
+        "kerberos_encryption_types": ["AES256"],
+        "last_review_days_ago": 45, "last_activity_days_ago": 0,
+        "credential_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    domain.update(over)
+    return domain
+
+
+def _w32_bad_corpus():
+    prod = {"environment": "production"}
+    tiering_export = {"ad_graph": {
+        "nodes": [
+            {"id": "hb-user", "type": "user", "tier": 2},
+            {"id": "hb-da", "type": "group", "tier": 0,
+             "high_value": True}],
+        "edges": [{"source": "hb-user", "target": "hb-da",
+                   "type": "member_of"}]}}
+    domains = [
+        _w32_domain("hb-smb.example",
+                    smb_encryption_required=False, **prod),
+        _w32_domain("hb-ldap.example",
+                    ldap_signing_required=False, **prod),
+        _w32_domain("hb-anon.example",
+                    ldap={"anonymous_bind": True}, **prod),
+        _w32_domain("hb-audit.example",
+                    audit_log_enabled=False, **prod),
+        _w32_domain("hb-retention.example",
+                    log_retention_days=30, **prod),
+        _w32_domain("hb-weak.example", min_password_length=8,
+                    **prod),
+        _w32_domain("hb-sprawl.example",
+                    domain_admins_count=60, **prod),
+        _w32_domain("hb-des.example", des_enabled=True, **prod),
+        _w32_domain("hb-delegation.example", accounts=[{
+            "name": "hb-svc-web",
+            "unconstrained_delegation": True}], **prod),
+        _w32_domain("hb-asrep.example",
+                    dont_require_preauth_accounts=["hb-legacy"],
+                    **prod),
+        _w32_domain("hb-roast.example",
+                    risky_spn_accounts=["hb-svc-db"], **prod),
+        _w32_domain(
+            "hb-stale.example",
+            password_never_expires_privileged_accounts=[
+                "hb-old-admin"], **prod),
+        _w32_domain("hb-shadow.example",
+                    shadow_credential_writers=["hb-helpdesk"],
+                    **prod),
+        _w32_domain("hb-adcs.example",
+                    esc_findings=["ESC8"], **prod),
+        # Base-analyzer driven: nested graph export carries an
+        # attack path to a tier-0 group.
+        _w32_domain("hb-tiering.example",
+                    export=tiering_export, **prod),
+        _w32_domain("hb-dns.example", dnssec_enabled=False,
+                    **prod),
+        _w32_domain("hb-legacy.example",
+                    legacy_auth_protocols=["NTLMv1", "LLMNR"],
+                    **prod),
+        _w32_domain("hb-cred-prod.example",
+                    credential_fingerprints=[_W32_FP], **prod),
+        _w32_domain("hb-cred-lab.example",
+                    environment="staging",
+                    credential_fingerprints=[_W32_FP]),
+        _w32_domain("hb-ownerless.example", owner="", **prod),
+        _w32_domain("hb-terminated.example",
+                    owner_status="departed"),
+        _w32_domain("hb-retired.example", status="retired",
+                    enabled=True),
+        _w32_domain("hb-dup-a.example",
+                    domain_id="hb-duplicate"),
+        _w32_domain("hb-dup-b.example",
+                    domain_id="hb-duplicate"),
+        _w32_domain("hb-stale-review.example",
+                    criticality="high",
+                    last_access_review_days_ago=640),
+        _w32_domain("hb-silent.example",
+                    criticality="critical", silent_days=30),
+    ]
+    for i in range(4):
+        domains.append(_w32_domain(
+            f"hb-drift-{i}.example",
+            posture_policy="harbor-directory",
+            audit_logging_enabled=(i != 0)))
+    events = [
+        {"domain": "hb-ghost.example", "status": "recorded",
+         "kind": "auth"},
+        {"domain": "hb-smb.example", "status": "success",
+         "action": "add_to_domain_admins"},
+    ]
+    return domains, events
+
+
+_W32_DISCOVERY = (
+    "smb_signing_or_encryption_disabled_prod_domain",
+    "ldap_signing_or_channel_binding_disabled_prod_domain",
+    "anonymous_ldap_bind_prod_domain",
+    "audit_logging_disabled_prod_domain",
+    "short_audit_retention_prod_domain",
+    "weak_password_policy_prod_domain",
+    "privileged_group_sprawl_prod_domain",
+    "kerberos_weak_encryption_indicator_prod_domain",
+    "unconstrained_delegation_indicator_prod_domain",
+    "asrep_roastable_indicator_prod_domain",
+    "kerberoastable_spn_indicator_prod_domain",
+    "stale_privileged_account_indicator_prod_domain",
+    "dcsync_shadow_credential_indicator_prod_domain",
+    "adcs_esc_indicator_prod_domain",
+    "tiering_attack_path_indicator_prod_domain",
+    "dns_zone_transfer_unsigned_indicator_prod_domain",
+    "legacy_auth_name_resolution_indicator_prod_domain",
+    "credential_fingerprint_shared_across_domains",
+    "credential_fingerprint_shared_prod_nonprod",
+    "policy_drift_outlier", "ownerless_prod_domain",
+    "terminated_owner_active_domain",
+    "decommissioned_domain_still_active",
+    "duplicate_domain_identity",
+    "stale_review_critical_domain", "silent_critical_domain",
+    "activity_unknown_domain",
+    "activity_privileged_auth_aggregate",
+)
+
+
+def _w32_variant_corpus():
+    prod = {"environment": "prod"}
+    domains = [
+        _w32_domain("hv-smb.example",
+                    smb_signing_disabled=True, **prod),
+        _w32_domain("hv-ldap.example",
+                    ldap_channel_binding_disabled=True, **prod),
+        _w32_domain("hv-anon.example",
+                    anonymous_bind_allowed=True, **prod),
+        _w32_domain("hv-retention.example", retention_days=10,
+                    **prod),
+        _w32_domain("hv-weak.example",
+                    password_policy={"min_length": 6}, **prod),
+        _w32_domain("hv-sprawl.example",
+                    privileged_account_count=99, **prod),
+        _w32_domain("hv-rc4.example", rc4_enabled=True, **prod),
+        _w32_domain("hv-delegation.example",
+                    unconstrained_delegation_count=2, **prod),
+        _w32_domain("hv-asrep.example",
+                    asrep_roastable_count=3, **prod),
+        _w32_domain("hv-roast.example",
+                    kerberoastable_count=1, **prod),
+        _w32_domain("hv-ownerless.example", owner="", **prod),
+    ]
+    events = [
+        {"domain": "hv-shadow.example", "status": "success",
+         "kind": "auth"},
+    ]
+    return domains, events
+
+
+_W32_VARIANT = (
+    "smb_signing_or_encryption_disabled_prod_domain",
+    "ldap_signing_or_channel_binding_disabled_prod_domain",
+    "anonymous_ldap_bind_prod_domain",
+    "short_audit_retention_prod_domain",
+    "weak_password_policy_prod_domain",
+    "privileged_group_sprawl_prod_domain",
+    "kerberos_weak_encryption_indicator_prod_domain",
+    "unconstrained_delegation_indicator_prod_domain",
+    "asrep_roastable_indicator_prod_domain",
+    "kerberoastable_spn_indicator_prod_domain",
+    "ownerless_prod_domain", "activity_unknown_domain",
+)
+
+
+def _w32_diff_pair():
+    baseline_domains = [
+        _w32_domain("hb-controls.example",
+                    environment="production"),
+        _w32_domain("hb-cred-a.example",
+                    credential_fingerprints=[
+                        "fp-a-" + "78" * 8]),
+        _w32_domain("hb-cred-b.example",
+                    credential_fingerprints=[
+                        "fp-b-" + "9a" * 8]),
+        _w32_domain("hb-owner.example"),
+        _w32_domain("hb-retired.example", status="archived",
+                    enabled=False),
+        _w32_domain("hb-review.example",
+                    last_review_days_ago=180),
+    ]
+    baseline = {"domains": baseline_domains,
+                "activity_aggregates": [{
+                    "domain": "hb-controls.example",
+                    "status": "success", "kind": "auth"}]}
+    current = {
+        "domains": [dict(d) for d in baseline_domains],
+        "activity_aggregates": list(
+            baseline["activity_aggregates"])}
+    by_name = {d["domain"]: d for d in current["domains"]}
+    by_name["hb-controls.example"].update(
+        smb_signing_required=False,
+        ldap_channel_binding="never",
+        anonymous_ldap_bind=True,
+        audit_logging_enabled=False,
+        audit_retention_days=3,
+        password_policy={"min_length": 7,
+                         "complexity_enabled": False,
+                         "lockout_threshold": 0},
+        privileged_group_member_count=99,
+        kerberos_encryption_types=["RC4"],
+        unconstrained_delegation_accounts=["hb-svc"],
+        kerberoastable_accounts=["hb-svc-db"],
+        stale_privileged_accounts=["hb-old-admin"],
+        dcsync_holders=["hb-helpdesk"],
+        adcs_esc_indicators=["ESC1"],
+        tiering_violations=[{"account": "hb-da"}],
+        llmnr_enabled=True)
+    by_name["hb-cred-a.example"]["credential_fingerprints"] = [
+        _W32_FP]
+    by_name["hb-cred-b.example"]["credential_fingerprints"] = [
+        _W32_FP]
+    by_name["hb-owner.example"]["owner_status"] = "terminated"
+    by_name["hb-retired.example"]["enabled"] = True
+    by_name["hb-review.example"]["last_review_days_ago"] = 800
+    current["activity_aggregates"].append(
+        {"domain": "hb-shadow.example", "status": "success",
+         "kind": "auth"})
+    return baseline, current
+
+
+_W32_DIFF = (
+    "smb_signing_or_encryption_disabled",
+    "ldap_signing_or_channel_binding_disabled",
+    "anonymous_ldap_bind_enabled", "audit_logging_disabled",
+    "retention_crossed_threshold", "password_policy_weakened",
+    "privileged_group_count_crossed_threshold",
+    "kerberos_weak_encryption_indicator_appeared",
+    "unconstrained_delegation_indicator_appeared",
+    "roastable_account_indicator_appeared",
+    "stale_privileged_account_indicator_appeared",
+    "dcsync_shadow_credential_indicator_appeared",
+    "adcs_esc_indicator_appeared",
+    "tiering_attack_path_indicator_appeared",
+    "legacy_dns_auth_indicator_appeared",
+    "credential_fingerprint_newly_shared",
+    "domain_became_ownerless_or_terminated",
+    "decommissioned_domain_newly_active",
+    "review_staleness_crossed_threshold",
+    "new_shadow_activity_source",
+)
+
+
+def _w32_diff_variant():
+    baseline_domains = [
+        _w32_domain("hv-controls.example", environment="prod"),
+        _w32_domain("hv-cred-a.example",
+                    credential_fingerprints=[
+                        "fp-a-" + "bc" * 8]),
+        _w32_domain("hv-cred-b.example",
+                    credential_fingerprints=[
+                        "fp-b-" + "de" * 8]),
+        _w32_domain("hv-owner.example"),
+        _w32_domain("hv-retired.example",
+                    status="decommissioned", enabled=False),
+        _w32_domain("hv-review.example",
+                    last_review_days_ago=300),
+    ]
+    baseline = {"domains": baseline_domains,
+                "activity_aggregates": []}
+    current = {"domains": [dict(d) for d in baseline_domains],
+               "activity_aggregates": [
+                   {"domain": "hv-ghost.example",
+                    "status": "recorded", "kind": "auth"}]}
+    by_name = {d["domain"]: d for d in current["domains"]}
+    by_name["hv-controls.example"].update(
+        smb_encryption_required=False,
+        ldap_signing_disabled=True,
+        anonymous_bind_allowed=True,
+        audit_log_enabled=False,
+        log_retention_days=45, min_password_length=7,
+        domain_admins_count=60, des_enabled=True,
+        accounts=[{"name": "hv-svc",
+                   "unconstrained_delegation": True}],
+        asrep_roastable_accounts=["hv-legacy"],
+        password_never_expires_privileged_accounts=[
+            "hv-old-admin"],
+        shadow_credential_writers=["hv-helpdesk"],
+        esc_findings=["ESC4"],
+        attack_paths=[{"source": "hv-user",
+                       "target": "hv-da"}],
+        dnssec_enabled=False)
+    by_name["hv-cred-a.example"]["credential_fingerprints"] = [
+        _W32_FP]
+    by_name["hv-cred-b.example"]["credential_fingerprints"] = [
+        _W32_FP]
+    by_name["hv-owner.example"]["owner"] = ""
+    by_name["hv-retired.example"]["enabled"] = True
+    by_name["hv-review.example"]["last_review_days_ago"] = 500
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("network_ad", "wave32-discovery-corpus",
+                _w32_discovery(*_w32_bad_corpus()),
+                tuple(_w32_exp("network_ad.discovery." + name)
+                      for name in _W32_DISCOVERY)),
+    PlantedCase("network_ad", "wave32-discovery-variant",
+                _w32_discovery(*_w32_variant_corpus()),
+                tuple(_w32_exp("network_ad.discovery." + name)
+                      for name in _W32_VARIANT)),
+    PlantedCase("network_ad", "wave32-differential-regressions",
+                _w32_diff(*_w32_diff_pair()),
+                tuple(_w32_exp("network_ad.diff." + name)
+                      for name in _W32_DIFF)),
+    PlantedCase("network_ad", "wave32-differential-variant",
+                _w32_diff(*_w32_diff_variant()),
+                tuple(_w32_exp("network_ad.diff." + name)
+                      for name in _W32_DIFF)),
+])
+
+CLEAN.extend([
+    CleanCase("network_ad", "wave32-discovery-clean-corpus",
+              _w32_discovery(
+                  [_w32_domain(f"hb-clean-{i}.example",
+                               environment="production"
+                               if i == 0 else "standard",
+                               criticality="critical"
+                               if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"domain": "hb-clean-0.example",
+                           "status": "success",
+                           "kind": "auth"}])),
+    CleanCase("network_ad", "wave32-differential-identical",
+              _w32_diff(_w32_diff_pair()[0], _w32_diff_pair()[0])),
+])
+
+TRAPS.extend([
+    TrapCase("network_ad", "wave32-nonprod-decommissioned-scoped",
+             _w32_discovery([
+                 _w32_domain(
+                     "hb-trap-dev.example", environment="dev",
+                     smb_signing_required=False,
+                     ldap_signing_required=False, owner="",
+                     audit_logging_enabled=False,
+                     audit_retention_days=1,
+                     kerberos_encryption_types=["RC4"]),
+                 _w32_domain("hb-trap-retired.example",
+                             status="decommissioned",
+                             enabled=False,
+                             owner_status="terminated")]),
+             "non-prod/decommissioned posture is out of prod scope"),
+    TrapCase("network_ad", "wave32-failed-and-known-domain-activity",
+             _w32_discovery(
+                 [_w32_domain("hb-trap-main.example",
+                              environment="production")],
+                 events=[
+                     {"domain": "hb-trap-ghost.example",
+                      "status": "failed", "action": "dcsync"},
+                     {"domain": "krbtgt", "status": "success",
+                      "kind": "auth"},
+                     {"domain": "hb-trap-main.example",
+                      "status": "denied",
+                      "action": "add_to_domain_admins"}]),
+             "failed/denied activity and known sources are not "
+             "shadow"),
+    TrapCase("network_ad", "wave32-partial-export-no-absence",
+             _w32_discovery([
+                 {"domain": "hb-trap-partial.example",
+                  "environment": "production"}]),
+             "omitted fields invent no absence findings"),
+    TrapCase("network_ad", "wave32-differential-improvement",
+             _w32_diff(_w32_diff_pair()[1], _w32_diff_pair()[0]),
+             "improvements are not regressions"),
+    TrapCase("network_ad", "wave32-policy-split-not-outlier",
+             _w32_discovery([
+                 _w32_domain(f"hb-split-{i}.example",
+                             policy_group="harbor-split",
+                             ldap_signing_required=(i >= 2))
+                 for i in range(4)]),
+             "a 2/2 policy split has no single drift outlier"),
+    TrapCase("network_ad", "wave32-same-domain-fingerprints",
+             _w32_discovery([
+                 _w32_domain(
+                     "hb-solo.example", environment="production",
+                     credential_fingerprints=[_W32_FP, _W32_FP])]),
+             "one domain holding its own fingerprint is not "
+             "sharing"),
+    TrapCase("network_ad", "wave32-thresholds-at-boundary",
+             _w32_discovery([
+                 _w32_domain("hb-boundary.example",
+                             environment="production",
+                             criticality="critical",
+                             audit_retention_days=90,
+                             privileged_group_member_count=20,
+                             password_policy={
+                                 "min_length": 12,
+                                 "complexity_enabled": True,
+                                 "lockout_threshold": 5,
+                                 "max_password_age_days": 90,
+                                 "password_history": 24},
+                             last_review_days_ago=365,
+                             last_activity_days_ago=14)]),
+             "values exactly at threshold are not breaches"),
+    TrapCase("network_ad", "wave32-expected-holders-gmsa",
+             _w32_discovery([
+                 _w32_domain(
+                     "hb-expected.example",
+                     environment="production",
+                     unconstrained_delegation_accounts=["dc02"],
+                     dcsync_holders=[
+                         "krbtgt",
+                         "Enterprise Domain Controllers"],
+                     accounts=[{
+                         "name": "gmsa-web$", "gmsa": True,
+                         "spn": ["HTTP/web.example"],
+                         "encryption_types": ["AES256"],
+                         "password_age_days": 20}])]),
+             "DC delegation/DCSync holders and gMSA SPN are "
+             "expected shapes"),
+    TrapCase("network_ad", "wave32-credential-same-domain-records",
+             _w32_discovery([
+                 _w32_domain("hb-same.example",
+                             environment="production",
+                             credential_fingerprints=[_W32_FP]),
+                 _w32_domain("hb-same.example",
+                             domain_id="hb-hb-same.example",
+                             credential_fingerprints=[_W32_FP])]),
+             "the same domain record twice is not cross-domain "
+             "sharing"),
+])
+
+
+
 
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""

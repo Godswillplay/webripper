@@ -6,6 +6,31 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 32 (2027-01-01): Twenty-first D4 lane: network_ad GT
+  24 -> 104 (offline corpus discovery over directory/domain/DC
+  snapshots + auth/directory-event aggregates in
+  app/network_ad_diff.py -- domain/forest/credential/policy
+  graph with the real base analyzer run per export: SMB
+  signing/encryption, LDAP signing/channel binding and audit
+  logging off, anonymous LDAP bind, short audit retention,
+  weak password policy and privileged-group sprawl in prod
+  domains, Kerberos-RC4/DES/unconstrained-delegation/AS-REP-
+  roastable/Kerberoastable-SPN/stale-privileged/DCSync-shadow-
+  credential/ADCS-ESC/tiering-attack-path/DNS-zone-transfer-
+  unsigned/NTLMv1-LLMNR-NBT-NS indicators in prod domains,
+  silent or stale-reviewed critical domains, credential
+  fingerprints shared across domains or prod/non-prod,
+  posture-policy drift outliers, ownerless/terminated-owner/
+  decommissioned-but-active domains, duplicate identities,
+  unknown-domain and privileged-auth activity aggregates --
+  weak-Kerberos/delegation/roastable/DCSync/ADCS-ESC/legacy-
+  auth/privileged-action/known-source intel, snapshot
+  differential; discovery corpus-seeded offline, aggregates
+  are provided data and never VERIFIED, POSSIBLE ceiling
+  holds, no directory calls, binds or credentials).
+  Catalog 2430 -> 2478 (network_ad +48), GT 2284 ->
+  2364/2364, 0 clean/trap FP.
+
 - Wave 31 (2027-01-01): Twentieth D4 lane: container_k8s GT
   22 -> 104 (offline corpus discovery over cluster/workload/
   image/registry snapshots + admission/deploy/pull aggregates

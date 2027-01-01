@@ -310,7 +310,7 @@ def test_catalog_and_depth_parity():
     from app.voip_uc import CHECK_IDS as BASE_IDS
     catalog = {c.id for c in list_checks("voip_uc")}
     assert catalog == set(BASE_IDS) | set(DIFF_IDS)
-    assert len(list_checks()) == 2430  # Wave31 container_k8s D4 (+48)
+    assert len(list_checks()) == 2478  # Wave32 network_ad D4 (+48)
     entry = LANE_DEPTH["voip_uc"]
     assert entry.rating == "D4"
     assert entry.gt_planted == 104

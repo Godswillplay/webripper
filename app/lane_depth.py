@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-one lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -91,7 +91,14 @@ admission/deploy/pull aggregates, own floating-tag/public-
 registry/dangerous-capability/EOL-base-image/privileged-deploy
 intel, snapshot differential proof, authorized live anonymous-
 exposure checks, and 104 planted GT cases (no cluster/registry
-calls or credentials in discovery/differential).
+calls or credentials in discovery/differential); and
+network_ad (Wave 32) -- own offline corpus discovery over
+directory/domain/DC snapshots + auth/directory-event
+aggregates, own weak-Kerberos/delegation/roastable/DCSync/
+ADCS-ESC/legacy-auth/privileged-action intel, snapshot
+differential proof, and 104 planted GT cases (no live
+directory collection, binds or credentials in
+discovery/differential).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -203,10 +210,44 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "supplied snapshots are invisible, and "
        "discovery/differential make no registry calls and use no "
        "credentials."),
-    _d("network_ad", "D2.5", 24, 3, ("graph",),
-       "ADCS ESC family, DCSync/shadow-credential holders and attack-"
-       "path/choke-point analysis on exports; no live directory "
-       "collection."),
+    _d("network_ad", "D4", 104, 12,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery "
+       "(directory/domain/DC snapshots + auth/directory-event "
+       "aggregates -> domain/forest/credential/policy graph, "
+       "real base analyzer per export: SMB signing/encryption, "
+       "LDAP signing/channel binding and audit logging off, "
+       "anonymous LDAP bind, short audit retention, weak "
+       "password policy and privileged-group sprawl in prod "
+       "domains, "
+       "Kerberos-RC4/DES/unconstrained-delegation/AS-REP-"
+       "roastable/Kerberoastable-SPN/stale-privileged/DCSync-"
+       "shadow-credential/ADCS-ESC/tiering-attack-path/DNS-"
+       "zone-transfer-unsigned/NTLMv1-LLMNR-NBT-NS indicators "
+       "in prod domains, silent or stale-reviewed critical "
+       "domains, credential fingerprints shared across domains "
+       "or prod/non-prod, posture-policy drift outliers, "
+       "ownerless/terminated-owner/decommissioned-but-active "
+       "domains, duplicate identities, unknown-domain and "
+       "privileged-auth activity aggregates) with "
+       "weak-Kerberos/delegation/roastable/DCSync/ADCS-ESC/"
+       "legacy-auth/privileged-action/known-source intel, "
+       "snapshot differential proof "
+       "(SMB/LDAP/audit-logging regressions, anonymous bind "
+       "enabled, retention/privileged-count threshold "
+       "crossings, password policy weakened, exposure "
+       "indicators appearing, credential newly shared, "
+       "owner/decommissioned/review regressions, new shadow "
+       "activity sources), SMB/LDAP/Kerberos posture, ADCS ESC "
+       "family, DCSync/shadow-credential holders and attack-"
+       "path/choke-point analysis on exports; discovery is "
+       "corpus-seeded offline, not live directory collection, "
+       "activity aggregates are provided data (never "
+       "VERIFIED), domains absent from supplied snapshots are "
+       "invisible, and discovery/differential contact no "
+       "directory/DC/DNS service, attempt no bind or "
+       "authentication and use no credentials."),
     _d("container_k8s", "D4", 104, 12,
        ("live", "discovery", "differential", "intel", "graph",
         "correlation"),

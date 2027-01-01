@@ -10,6 +10,12 @@ Posture findings are tier ``observed`` (seen in provided data); graph
 attack paths and choke points are tier ``simulated`` (modelled over the
 provided graph, never presented as live proof).  Secret-looking values in
 the input are redacted before they can reach evidence or metadata.
+
+Wave 32 D4 adds offline corpus discovery over directory/domain/DC
+snapshots plus auth/directory-event aggregates and a snapshot
+differential (``app.network_ad_diff``); aggregates are provided
+data, never VERIFIED, and discovery makes no directory calls,
+binds or authentication attempts and uses no credentials.
 """
 
 from __future__ import annotations
@@ -2102,11 +2108,129 @@ def analyze_dns(dns: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Wave 32 D4 bundle routing (app.network_ad_diff)
+# ---------------------------------------------------------------------------
+
+_CORPUS_KEYS = ("network_ad_corpus", "directory_corpus",
+                "domain_snapshots", "directory_snapshots",
+                "dc_snapshots", "corpus")
+_AGGREGATE_KEYS = ("network_ad_activity_aggregates",
+                   "auth_aggregates",
+                   "directory_event_aggregates",
+                   "activity_aggregates", "auth_event_aggregates",
+                   "events")
+_BASELINE_KEYS = ("network_ad_baseline_snapshot",
+                  "baseline_snapshot", "snapshot_baseline",
+                  "baseline")
+_CURRENT_KEYS = ("network_ad_current_snapshot",
+                 "current_snapshot", "snapshot_current",
+                 "current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _AGGREGATE_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def discover_network_ad_corpus(corpus, *, events=()):
+    """Corpus discovery over domain snapshots + auth/directory
+    aggregates (app.network_ad_diff, corpus-seeded offline,
+    provided data only, no directory contacted, no bind or
+    authentication attempted, no credential used)."""
+    from .network_ad_diff import discover_network_ad_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_network_ad_differential(baseline, current):
+    """Snapshot differential between two domain corpora
+    (app.network_ad_diff)."""
+    from .network_ad_diff import \
+        analyze_network_ad_differential as _d
+    return _d(baseline, current)
+
+
+# Lane-name aliases.
+discover_directory_corpus = discover_network_ad_corpus
+analyze_directory_differential = analyze_network_ad_differential
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict.
+
+    Returns (discovery, differential, extra_findings).  The bundle
+    keys are consumed here only; base analysis of the surrounding
+    payload is untouched.
+    """
+    bundle = dict(data) if isinstance(data, dict) else {}
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    aggregates = []
+    for key in _AGGREGATE_KEYS:
+        if bundle.get(key):
+            aggregates = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or aggregates:
+        found, discovery = discover_network_ad_corpus(
+            corpus if corpus is not None else [],
+            events=aggregates if isinstance(aggregates, list)
+            else [aggregates])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_network_ad_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra
+
+
+def _merge_bundle_findings(findings, extra):
+    """Additive merge: bundle findings appended, deduplicated by
+    (check_id, subject/title) against base findings and each
+    other; base findings are never altered or dropped."""
+    seen = set()
+    for finding in findings:
+        meta = finding.metadata if isinstance(
+            finding.metadata, dict) else {}
+        seen.add((str(meta.get("check_id", "")),
+                  str(meta.get("subject", "") or finding.title)))
+    for finding in extra:
+        meta = finding.metadata if isinstance(
+            finding.metadata, dict) else {}
+        key = (str(meta.get("check_id", "")),
+               str(meta.get("subject", "") or finding.title))
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.append(finding)
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Combined entry point
 # ---------------------------------------------------------------------------
 
 def analyze_network_ad_data(ctx: Any,
-                            data: Dict[str, Any]) -> ScanResult:
+                            data: Dict[str, Any],
+                            network_ad_corpus: Any = None,
+                            network_ad_activity_aggregates: Any = None,
+                            network_ad_baseline_snapshot: Any = None,
+                            network_ad_current_snapshot: Any = None,
+                            ) -> ScanResult:
     """Run every network/AD lane over one provided-data payload.
 
     Accepted shapes (all optional): ``hosts[]`` with per-host
@@ -2114,6 +2238,18 @@ def analyze_network_ad_data(ctx: Any,
     ``accounts`` / ``password_policy``, ``ad_graph`` (aliases
     ``directory_graph``/``graph``), ``adcs`` (template/CA exports,
     ESC family), and ``dns``.
+
+    Wave 32 provided-data inputs (all offline, corpus-seeded):
+    ``network_ad_corpus``/``corpus`` (directory/domain/DC
+    snapshot exports), ``network_ad_activity_aggregates``/
+    ``events`` (auth/directory-event aggregates), and
+    ``network_ad_baseline_snapshot``/``baseline`` +
+    ``network_ad_current_snapshot``/``current`` for the snapshot
+    differential (``app.network_ad_diff``), as payload keys or
+    keyword inputs.  Bundle findings merge additively with
+    dedup; base findings are untouched, aggregates are provided
+    data and never VERIFIED, and no directory call, bind or
+    authentication is made and no credential used.
     """
     started = time.time()
     if ctx is not None and getattr(ctx, "kill_switch", None) is not None:
@@ -2173,6 +2309,25 @@ def analyze_network_ad_data(ctx: Any,
         data.get("dns"), dict) else {})
     findings.extend(dns_result["findings"])
 
+    # Wave 32 bundle routing: corpus/baseline/current/events keys
+    # (payload or keyword) route to discovery/differential;
+    # findings merge additively after base dedup below.
+    bundle = {key: data[key] for key in _BUNDLE_KEYS
+              if key in data}
+    if network_ad_corpus is not None:
+        bundle["network_ad_corpus"] = network_ad_corpus
+    if network_ad_activity_aggregates is not None:
+        bundle["network_ad_activity_aggregates"] = \
+            network_ad_activity_aggregates
+    if network_ad_baseline_snapshot is not None:
+        bundle["network_ad_baseline_snapshot"] = \
+            network_ad_baseline_snapshot
+    if network_ad_current_snapshot is not None:
+        bundle["network_ad_current_snapshot"] = \
+            network_ad_current_snapshot
+    discovery, differential, bundle_findings = _split_bundle(
+        bundle)
+
     # Deterministic de-duplication on (category, title).
     deduped: List[Finding] = []
     seen = set()
@@ -2182,6 +2337,7 @@ def analyze_network_ad_data(ctx: Any,
             continue
         seen.add(key)
         deduped.append(finding)
+    _merge_bundle_findings(deduped, bundle_findings)
 
     if ctx is not None and getattr(ctx, "audit", None) is not None:
         ctx.audit.record("network_ad", mode=getattr(ctx, "mode", ""),
@@ -2218,6 +2374,8 @@ def analyze_network_ad_data(ctx: Any,
                      "enrollable_templates":
                          adcs_result["enrollable_templates"][:50]},
             "dns": {"inventory": dns_result["inventory"]},
+            "discovery": discovery,
+            "differential": differential,
         })
 
 
@@ -2226,7 +2384,12 @@ class NetworkAdScanner:
 
     Reads ``network_ad_paths`` from settings; each path is a JSON/YAML file
     (a top-level ``network_ad`` key is unwrapped, matching
-    --universal-input) or a directory of such files.
+    --universal-input) or a directory of such files.  Wave 32
+    bundle keys (``network_ad_corpus``/``corpus``,
+    ``network_ad_activity_aggregates``/``events``,
+    ``network_ad_baseline_snapshot``/``baseline``,
+    ``network_ad_current_snapshot``/``current``) inside those
+    files route to corpus discovery/differential additively.
     """
 
     def __init__(self, rip_report: Any = None, settings: Any = None,
@@ -2243,7 +2406,13 @@ class NetworkAdScanner:
     @property
     def description(self) -> str:
         return ("SMB/LDAP/Kerberos posture, AD attack paths and DNS "
-                "posture over provided data (offline)")
+                "posture over provided data (offline); "
+                "Wave 32 D4 corpus discovery over directory/domain/"
+                "DC snapshots + auth/directory-event aggregates and "
+                "snapshot differential in app.network_ad_diff "
+                "(corpus-seeded offline, aggregates provided data "
+                "never VERIFIED, no directory calls, binds or "
+                "credentials)")
 
     def scan(self) -> ScanResult:
         from pathlib import Path
@@ -2272,6 +2441,8 @@ class NetworkAdScanner:
         findings: List[Finding] = []
         sources: List[str] = []
         hosts = 0
+        discovery: Dict[str, Any] = {}
+        differential: Dict[str, Any] = {}
         for f in files[:200]:
             try:
                 text = f.read_text(encoding="utf-8", errors="ignore")
@@ -2292,6 +2463,10 @@ class NetworkAdScanner:
                 continue
             findings.extend(result.findings)
             hosts += int(result.metadata.get("hosts", 0) or 0)
+            if result.metadata.get("discovery"):
+                discovery = result.metadata["discovery"]
+            if result.metadata.get("differential"):
+                differential = result.metadata["differential"]
             sources.append(str(f))
         return ScanResult(
             scanner_name="network_ad",
@@ -2303,4 +2478,6 @@ class NetworkAdScanner:
                 "summary": {"files": len(sources), "hosts": hosts,
                             "findings": len(findings)},
                 "hosts": hosts, "sources": sources, "errors": errors,
+                "discovery": discovery,
+                "differential": differential,
             })

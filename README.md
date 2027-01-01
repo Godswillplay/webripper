@@ -11,7 +11,7 @@
  [>] AGENT-NATIVE AUTOMATED RECONNAISSANCE ENGINE // PURE-CLI CYBER DEFENSE PLATFORM // PYTHON 3.11+
 ========================================================================================================
  ┌────────────────────────────────────────────────────────────────────────────────────────────────────┐
- │  CORE: Pure Python 3.11+       AUDIT: 37 Scanner Modules       INTELLIGENCE: 30,389 FTS5 Recs   │
+ │  CORE: Pure Python 3.11+       AUDIT: 37 Scanner Modules       INTELLIGENCE: 34,825 FTS5 Recs   │
  │  RUNTIME: Headless / Zero-GUI  CHAINS: 23 Correlated Attack Chains PROTOCOL: MCP JSON-RPC 2.0 Stdio│
  └────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -20,7 +20,7 @@
 [![Tests: pytest](https://img.shields.io/badge/tests-pytest-brightgreen.svg)](tests/)
 [![Local Intel DB](https://img.shields.io/badge/Intel-Local%20SQLite%20FTS5-success.svg)](app/intelligence/)
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-purple.svg)](app/mcp/)
-[![Intelligence: 30K+ Records](https://img.shields.io/badge/Intel%20DB-30%2C388%20Records-orange.svg)](app/intelligence/)
+[![Intelligence: 34K+ Records](https://img.shields.io/badge/Intel%20DB-34%2C825%20Records-orange.svg)](app/intelligence/)
 
 > **WebRipper Recon 6.1** is an authorized-use, pure-CLI, proof-based briefing engine and web security reconnaissance platform. Its intelligence database is local (SQLite FTS5, no lookup service needed at scan time), but scanning itself talks to the target over the network, and opt-in features (`intel update`, external tools, the local-AI endpoint) may make their own network calls. Default scanner probes are designed to be non-destructive; explicitly opt-in state-changing lanes (`--business-logic`, `--redteam`, `--live-execute`) are not — see §7 and §21. It combines proof-verified vulnerability validation (zero `VERIFIED` without cryptographic or differential proof), SimHash cluster deduplication, dual-identity differential authorization auditing (BOLA/BFLA), attack chain verification, continuous diff briefings ("watch" mode), AI/MCP target auditing, and an embedded JSON-RPC 2.0 Model Context Protocol (MCP) server for autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**) and CI/CD pipelines.
 
@@ -35,7 +35,7 @@ Designed for DevSecOps engineers, security researchers, and autonomous AI coding
 ### Key Capabilities
 * **Pure CLI & Agent-Native Architecture**: Completely headless with zero desktop GUI dependencies. Run interactively with the terminal wizard (`--wizard`) or non-interactively in CI/CD pipelines and AI agent tool loops.
 * **Semantic Exit Codes**: Deterministic status codes (`0` Clean, `1` Error, `2` High/Critical Finding, `3` Target Unreachable, `4` Rate Limited, `5` WAF Blocked, `6` Candidate Queue Incomplete) for automated build gating (§8).
-* **Local Scenario Intelligence (the `scenarios` scanner)**: Embedded SQLite FTS5 database (`intel.db`) containing **30,389 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
+* **Local Scenario Intelligence (the `scenarios` scanner)**: Embedded SQLite FTS5 database (`intel.db`) containing **34,825 indexed intelligence records** (Nuclei templates, HackerOne bug bounty reports, CISA KEV entries, PortSwigger research techniques, and cloud takeover fingerprints). Issues 15–20 focused canary verification probes matching detected tech stacks.
 * **Native Model Context Protocol (MCP) Server**: Embedded stdio JSON-RPC 2.0 server (`python -m app.mcp`) providing 17 agent tools (`webripper_scan`, `list_specialist_lanes`, `get_counterfactual_experiments`, `lookup_vulnerability_intelligence`, `run_canary_probe`, `get_attack_chains`, `list_scans`, `webripper_watch_poll`, `webripper_diff_scans`, `dismiss_finding`, `get_feedback_stats`, `get_planner_state`, `get_task_leases`, `steer_task_lease`, `retest_findings`, `get_approval_gates`, `steer_scan`).
 * **Real-Time NDJSON Streaming & Diffing**: Stream live structured audit events via `--json-stream` and automatically calculate security regressions against baselines using `--diff`.
 * **23 Correlated Attack Chains**: Correlates isolated findings into composite attack paths (e.g., Next.js Server Actions + Source Maps, Spring Boot Actuators + Cloud IMDS SSRF, Subdomain Takeover + OAuth Callback Whitelist).
@@ -90,7 +90,7 @@ flowchart TD
         Mirror --> InfraAudit[Perimeter: Headers, Tech, CORS, TLS, DNS, Ports, WAF, Subdomains, Paths]
         Mirror --> ActiveAudit[Active: Injections, BOLA, GraphQL, LLM, MCP Target, GitHub Dorks, Screenshots]
         Mirror --> IntelAudit[scenarios scanner: Scenario Intelligence & Canary Probing]
-        IntelAudit <--> IntelDB[(Local SQLite FTS5: 30,389 Records)]
+        IntelAudit <--> IntelDB[(Local SQLite FTS5: 34,825 Records)]
     end
 
     subgraph BRAIN [04. Correlation & AI Engine]
@@ -190,16 +190,16 @@ flowchart TD
 
 ## 4. Local Vulnerability Scenario Intelligence Engine
 
-WebRipper Recon 6.1 embeds a local SQLite FTS5 database ([`app/intelligence/intel.db`](app/intelligence/intel.db)) containing **30,389 indexed intelligence records**:
+WebRipper Recon 6.1 embeds a local SQLite FTS5 database ([`app/intelligence/intel.db`](app/intelligence/intel.db)) containing **34,825 indexed intelligence records**:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
 │                   WEBRIPPER RECON INTELLIGENCE CATALOG                 │
 ├────────────────────────────────────────────────────────────────────────┤
-│ • 11,835 Nuclei Community Signatures & Matchers                       │
+│ • 14,941 Nuclei Community Signatures & Matchers                       │
 │ • 15,219 HackerOne Disclosed Bug Bounty Reports (with Payouts)         │
 │ •  1,883 CISA Known Exploited Vulnerabilities (KEV) Catalog            │
-│ •  1,362 Curated Scenario Canary Recipes                               │
+│ •  2,692 Curated Scenario Canary Recipes                               │
 │ •     76 Subdomain Takeover Cloud Fingerprints                         │
 │ •     14 PortSwigger Advanced Web Research Methodologies               │
 └────────────────────────────────────────────────────────────────────────┘
@@ -214,7 +214,7 @@ python -m app.main --intel-query "Spring Boot Actuator"
 python -m app.main --intel-query "Next.js Server Actions"
 ```
 
-**EPSS/KEV prioritization (offline):** `intel update` also refreshes FIRST EPSS scores into the local DB (`epss_scores`) and preserves CISA KEV `dueDate` / `knownRansomwareCampaignUse`. Reports enrich CVE findings from the local DB only (read-only, never downloaded during a scan): each CVE finding carries an `intel` block (KEV membership, ransomware use, KEV due date, EPSS score/percentile) and a deterministic `priority` (P1–P4 from severity + KEV + ransomware + EPSS) that orders findings within each confidence group without changing severity, confidence or proof tier. The JSON report carries a top-level `intel` status block (freshness, KEV/EPSS coverage, stale warning) and the HTML report banners stale intel. Set `WEBRIPPER_INTEL_DB` to point scans, reports and `intel` commands at a custom intel DB.
+**EPSS/KEV prioritization (offline):** `intel update` also refreshes the highest FIRST EPSS scores (top 10,000 by EPSS; the API page cap) into the local DB (`epss_scores`) and preserves CISA KEV `dueDate` / `knownRansomwareCampaignUse`. Reports enrich CVE findings from the local DB only (read-only, never downloaded during a scan): each CVE finding carries an `intel` block (KEV membership, ransomware use, KEV due date, EPSS score/percentile) and a deterministic `priority` (P1–P4 from severity + KEV + ransomware + EPSS) that orders findings within each confidence group without changing severity, confidence or proof tier. The JSON report carries a top-level `intel` status block (freshness, KEV/EPSS coverage, stale warning) and the HTML report banners stale intel. Set `WEBRIPPER_INTEL_DB` to point scans, reports and `intel` commands at a custom intel DB.
 
 ---
 
@@ -743,6 +743,7 @@ python -m app.main watch [target] [-t TARGET|--target TARGET]
 
 # Local intel & false-positive feedback
 python -m app.main intel update [--offline] [--db PATH] [--version-tag TAG]
+    [--timeout SECONDS] [--sources cisa_kev,hackerone,nuclei,epss]
 python -m app.main intel feedback-stats [--feedback-profile NAME]
 python -m app.main intel dismiss <rule_id> [--target T]
     [--action {suppress,dismiss,downrank}] [--rationale TEXT]
@@ -791,7 +792,7 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 ### Available MCP Tools
 
 * **`webripper_scan`**: Runs an authorized background security audit against a target URL with configurable profiles and scanner filters (requires `'authorized': true` for active modules).
-* **`lookup_vulnerability_intelligence`**: Instantly searches 30,389 records across Nuclei, HackerOne, CISA KEV, and PortSwigger recipes using SQLite FTS5.
+* **`lookup_vulnerability_intelligence`**: Instantly searches 34,825 records across Nuclei, HackerOne, CISA KEV, and PortSwigger recipes using SQLite FTS5.
 * **`run_canary_probe`**: Executes a single canary verification probe (designed read-only) against a specific URL endpoint.
 * **`get_attack_chains`**: Synthesizes correlated multi-stage attack paths from past or active scan findings with weakest-link confidence validation.
 * **`list_scans`**: Queries scan history, finding counts, and risk grades from local SQLite history.
@@ -973,9 +974,15 @@ python -m app.main intel feedback-stats
 # Dismiss a known noisy rule or false positive locally
 python -m app.main intel dismiss <rule_id>
 
-# Fetch live delta updates for local CVE and threat intelligence database
-# (CISA KEV incl. due date/ransomware, FIRST EPSS, HackerOne, Nuclei)
-python -m app.main intel update
+# Fetch live updates for the local CVE/threat intelligence database:
+# CISA KEV catalog (incl. due date/ransomware), FIRST EPSS top-10,000
+# scores by EPSS, HackerOne hacktivity disclosed-report delta
+# (unauthenticated GraphQL, newest first), and the ProjectDiscovery
+# nuclei-templates archive (parsed locally; upstream-removed templates
+# pruned only on a clean full-archive parse). Per-source timeouts
+# (20-90s) and offline fallback per source; --sources refreshes a
+# subset, --timeout pins one timeout for every source.
+python -m app.main intel update [--sources cisa_kev,hackerone,nuclei,epss] [--timeout SECONDS]
 
 # Verify local intel DB integrity + freshness offline (read-only;
 # exit 1 on integrity errors or stale intel; --deep = full integrity_check,
@@ -983,7 +990,7 @@ python -m app.main intel update
 python -m app.main intel verify [--db PATH] [--json] [--deep] [--max-age-days N]
 ```
 
-> **Intel Freshness Warning**: At scan startup, WebRipper checks when the intel data was actually refreshed (`data_as_of` — offline/fallback re-stamps do not advance it, so `intel update --offline` cannot make stale data look fresh), falling back to `intel_version.updated_at`, `cisa_kev.date_added` and the bundled `cisa_kev.json` snapshot header (`catalogVersion` / `dateReleased`). Future timestamps, a corrupt/missing DB, and EPSS scores older than the limit also count as stale/unverifiable. If the data is older than 14 days (or metadata is missing), scan startup emits a clear warning naming the refresh command (`py -m app.main intel update`), reports carry the same warning in their `intel` block/banner, and scans **never auto-download** intel. `intel verify` runs the full offline integrity check (SQLite integrity, required tables/columns, CVE/date/EPSS row sanity, FTS drift, metadata count drift, bundled `cisa_kev.json` snapshot drift, freshness). A live `intel update` rewrites that snapshot from the same fetched catalog it ingests into the DB (full-snapshot semantics: CISA-removed KEV entries and older-dated EPSS scores are pruned), so the offline fallback and freshness header cannot lag the DB; per-source status (including fallback sources) is printed on every update.
+> **Intel Freshness Warning**: At scan startup, WebRipper checks when the intel data was actually refreshed (`data_as_of` — offline/fallback re-stamps do not advance it, so `intel update --offline` cannot make stale data look fresh), falling back to `intel_version.updated_at`, `cisa_kev.date_added` and the bundled `cisa_kev.json` snapshot header (`catalogVersion` / `dateReleased`). Future timestamps, a corrupt/missing DB, and EPSS scores older than the limit also count as stale/unverifiable. If the data is older than 14 days (or metadata is missing), scan startup emits a clear warning naming the refresh command (`py -m app.main intel update`), reports carry the same warning in their `intel` block/banner, and scans **never auto-download** intel. `intel verify` runs the full offline integrity check (SQLite integrity, required tables/columns, CVE/date/EPSS row sanity, FTS drift, metadata count drift, bundled `cisa_kev.json` snapshot drift, freshness). A live `intel update` rewrites that snapshot from the same fetched catalog it ingests into the DB (full-snapshot semantics: CISA-removed KEV entries and EPSS scores that fell out of the top-10,000 page are pruned), so the offline fallback and freshness header cannot lag the DB; per-source status (including fallback sources) is printed on every update.
 
 ---
 

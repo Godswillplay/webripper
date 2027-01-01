@@ -1307,6 +1307,9 @@ def _print_intel_update_summary(res: dict) -> None:
                 f"({report.get('records_processed', 0):,} records)")
         if report.get("error"):
             line += f" — {report['error']}"
+        for extra in ("removed_stale", "pruned_stale", "parse_failures"):
+            if report.get(extra):
+                line += f"; {extra}={report[extra]:,}"
         snapshot = report.get("snapshot") or {}
         if snapshot.get("status") == "written":
             line += (f"; cisa_kev.json snapshot synced "

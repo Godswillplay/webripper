@@ -4,7 +4,7 @@ Intelligence Database Builder & Ingestion Engine for WebRipper Recon 6.1.
 Compiles external security intelligence datasets into an indexed local
 SQLite FTS5 database (app/intelligence/intel.db):
 1. HackerOne Disclosed Reports Dataset (15,219 real-world bug bounty writeups)
-2. Nuclei Community Templates Catalog (11,835 request signatures & 1,300+ scenario canaries)
+2. Nuclei Community Templates Catalog (14,941 request signatures & 2,652 scenario canaries)
 3. CISA Known Exploited Vulnerabilities (KEV) Catalog (1,883 active CVEs)
 4. PortSwigger Web Security Research & Academy methodologies (14 advanced attack patterns)
 5. Subdomain Takeover Fingerprints (Can-I-Take-Over-XYZ cloud services)

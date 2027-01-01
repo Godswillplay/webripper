@@ -53,8 +53,8 @@ class TestIntelligenceFixes:
     def test_bundled_db_counts_and_fts_tables(self):
         engine = ScenarioEngine()
         stats = engine.stats()
-        assert stats["scenarios"] == 1362
-        assert stats["total_records"] == 30389
+        assert stats["scenarios"] == 2692
+        assert stats["total_records"] == 34825
 
         conn = sqlite3.connect(engine.db_path)
         try:
@@ -177,7 +177,7 @@ class TestIntelligenceFixes:
                         "dateAdded": "2025-02-01",
                     }]
                 }
-            if "h1_disclosures" in url:
+            if "hackerone.com/graphql" in url:
                 return [{
                     "id": "H1-999999",
                     "program": "AcmeCorp",

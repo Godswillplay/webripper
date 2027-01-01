@@ -1,0 +1,35 @@
+id: wr-admin-kibana-status
+
+info:
+  name: 'Kibana status API reachable'
+  author: webripper
+  severity: medium
+  description: 'The Kibana status API answers unauthenticated, fingerprinting version and plugin state.'
+  tags:
+    - admin
+    - panel
+    - devops
+    - elastic
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Put Kibana behind authentication or a private network.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/status"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'kibana'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-kibana-status"

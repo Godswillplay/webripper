@@ -1,0 +1,35 @@
+id: wr-admin-metabase-properties
+
+info:
+  name: 'Metabase session properties reachable'
+  author: webripper
+  severity: medium
+  description: 'Metabase session properties answer unauthenticated, disclosing version and setup state of a BI server holding database credentials.'
+  tags:
+    - admin
+    - panel
+    - bi
+    - unauth
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict Metabase to analyst networks and keep it patched.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/session/properties"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'metabase'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-metabase-properties"

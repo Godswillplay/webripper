@@ -1,0 +1,34 @@
+id: wr-exposed-bash-history
+
+info:
+  name: 'Shell history file readable'
+  author: webripper
+  severity: high
+  description: 'A .bash_history answers over HTTP, often containing passwords typed on command lines and internal hostnames.'
+  tags:
+    - exposure
+    - secrets
+    - logs
+  classification:
+    cwe-id: CWE-532
+  remediation: 'Remove history files from the web root and rotate anything typed in them.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.bash_history"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        condition: or
+        regex:
+          - '(?m)^(ssh|sudo|export)\s'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-bash-history"

@@ -1,0 +1,36 @@
+id: wr-auth-keycloak-realm-discovery
+
+info:
+  name: 'Keycloak realm discovery document'
+  author: webripper
+  severity: low
+  description: 'A Keycloak master-realm discovery document answers, fingerprinting the identity provider and its endpoints.'
+  tags:
+    - auth
+    - oidc
+    - keycloak
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Confirm the master realm is not the application realm and admin console is restricted.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/realms/master/.well-known/openid-configuration"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'issuer'
+          - 'authorization_endpoint'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-auth-keycloak-realm-discovery"

@@ -1,0 +1,35 @@
+id: wr-cloud-harbor-systeminfo
+
+info:
+  name: 'Harbor registry system info reachable'
+  author: webripper
+  severity: medium
+  description: 'Harbor systeminfo answers unauthenticated, disclosing registry version and auth mode.'
+  tags:
+    - cloud
+    - registry
+    - devops
+    - unauth
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict Harbor API exposure and keep it patched.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/v2.0/systeminfo"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'harbor_version'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-harbor-systeminfo"

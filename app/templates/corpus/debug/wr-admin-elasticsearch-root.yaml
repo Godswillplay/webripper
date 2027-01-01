@@ -1,0 +1,37 @@
+id: wr-admin-elasticsearch-root
+
+info:
+  name: 'Elasticsearch cluster root reachable'
+  author: webripper
+  severity: high
+  description: 'An Elasticsearch root document answers unauthenticated; exposed clusters are routinely ransomed or wiped.'
+  tags:
+    - admin
+    - panel
+    - devops
+    - elastic
+    - unauth
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Enable security features and never expose the REST port publicly.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'cluster_name'
+          - 'tagline'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-elasticsearch-root"

@@ -1,0 +1,34 @@
+id: wr-admin-strapi-admin
+
+info:
+  name: 'Strapi admin panel reachable'
+  author: webripper
+  severity: medium
+  description: 'A Strapi admin panel answers; headless CMS panels are a recurring auth-bypass target.'
+  tags:
+    - admin
+    - panel
+    - cms
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict the admin panel and keep Strapi patched.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/admin/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Strapi'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-strapi-admin"

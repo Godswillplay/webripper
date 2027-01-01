@@ -1,0 +1,36 @@
+id: wr-admin-alertmanager-status
+
+info:
+  name: 'Alertmanager status API reachable'
+  author: webripper
+  severity: medium
+  description: 'The Alertmanager status API answers unauthenticated, disclosing cluster peers and version.'
+  tags:
+    - admin
+    - panel
+    - devops
+    - monitoring
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict Alertmanager to monitoring networks.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/v2/status"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'cluster'
+          - 'version'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-alertmanager-status"

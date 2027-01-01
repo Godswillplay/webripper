@@ -1,0 +1,35 @@
+id: wr-exposed-jenkinsfile
+
+info:
+  name: 'Jenkinsfile readable'
+  author: webripper
+  severity: medium
+  description: 'A Jenkinsfile answers over HTTP, revealing pipeline structure and credential identifiers.'
+  tags:
+    - exposure
+    - devops
+    - ci
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Keep pipeline definitions out of the web root.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/Jenkinsfile"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'pipeline'
+          - 'node'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-jenkinsfile"

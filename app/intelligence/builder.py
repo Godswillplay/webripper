@@ -1,5 +1,5 @@
 """
-Intelligence Database Builder & Ingestion Engine for WebRipper Recon 6.4.
+Intelligence Database Builder & Ingestion Engine for WebRipper Recon 6.5.
 
 Compiles external security intelligence datasets into an indexed local
 SQLite FTS5 database (app/intelligence/intel.db):

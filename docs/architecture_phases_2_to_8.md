@@ -1,8 +1,8 @@
-# WebRipper Recon 6.4 — Phases 2, 3, 4 & 8 Technical Architecture Specification
+# WebRipper Recon 6.5 — Phases 2, 3, 4 & 8 Technical Architecture Specification
 
 ```
 ========================================================================================
-WEBRIPPER RECON 6.4 — ADVANCED CAPABILITIES ARCHITECTURE SPECIFICATION
+WEBRIPPER RECON 6.5 — ADVANCED CAPABILITIES ARCHITECTURE SPECIFICATION
 Phases Covered: Phase 2 (Deduplication), Phase 3 (Dual-Identity BOLA/IDOR/BFLA),
                 Phase 4 (Validated Attack Chains), Phase 8 (Continuous Diff Watch Mode)
 ========================================================================================
@@ -10,7 +10,7 @@ Phases Covered: Phase 2 (Deduplication), Phase 3 (Dual-Identity BOLA/IDOR/BFLA),
 
 ## Executive Summary & System Invariants
 
-This specification provides the engineering blueprint, algorithmic designs, data contracts, and implementation interfaces for four advanced capability phases of **WebRipper Recon 6.4**:
+This specification provides the engineering blueprint, algorithmic designs, data contracts, and implementation interfaces for four advanced capability phases of **WebRipper Recon 6.5**:
 
 1. **Phase 2 — Deduplication & Submission-Quality Guard**: 64-bit SimHash locality-sensitive clustering over finding titles, normalized evidence, and parameterized endpoint shapes, combined with duplicate risk scoring against the 34,825-record `intel.db` HackerOne disclosure database, producing grouped finding representations.
 2. **Phase 3 — Dual-Identity Differential Engine (BOLA/IDOR & BFLA)**: Multi-identity crawl recording and non-destructive differential replay across Identity A, Identity B, and Anonymous contexts to detect Broken Object Level Authorization (IDOR) and Broken Function Level Authorization (BFLA) using status code matrices, content similarity, and tenant ownership markers.
@@ -632,7 +632,7 @@ If Identity B receives `HTTP 200 OK` (with valid administrative data rather than
 
 ### 4.1 The Synthetic vs. Validated Attack Chain Problem
 
-In WebRipper Recon 6.4, `correlator.py` currently correlates isolated scanner findings into 23 composite attack chains. However, these chains are formed statically based on co-occurrence rules. For example:
+In WebRipper Recon 6.5, `correlator.py` currently correlates isolated scanner findings into 23 composite attack chains. However, these chains are formed statically based on co-occurrence rules. For example:
 * If `.git` is detected AND a database credential pattern is detected AND port 3306 is open, Chain 01 (*Source Code Leak → Credential Extraction → Database Access*) is emitted.
 * If the database port is firewalled against external hosts, or if the `.git` directory is a static false positive, the attack chain is purely hypothetical.
 
@@ -824,7 +824,7 @@ def _diff_finding_key(f: Any) -> str:
 When changes are detected, a concise Markdown briefing is generated:
 
 ```markdown
-# WebRipper Recon 6.4 — Attack Surface Delta Briefing
+# WebRipper Recon 6.5 — Attack Surface Delta Briefing
 
 > **Target**: `https://api.target.com`  
 > **Timestamp**: `2026-11-21T20:00:00Z`  
@@ -1049,4 +1049,4 @@ $$\begin{array}{|c|l|l|l|}
 
 ## 8. Conclusion
 
-This architecture specification delivers a complete, production-ready, and non-destructive roadmap for Phases 2, 3, 4, and 8 of WebRipper Recon 6.4. By uniting SimHash locality-sensitive deduplication, dual-identity differential authorization probing, weakest-link attack chain validation, and continuous diff watch mode, WebRipper Recon 6.4 achieves enterprise-grade signal-to-noise ratio and submission-quality security intelligence while maintaining strict deterministic exit codes, pure Python 3.11+ performance, and complete backward compatibility.
+This architecture specification delivers a complete, production-ready, and non-destructive roadmap for Phases 2, 3, 4, and 8 of WebRipper Recon 6.5. By uniting SimHash locality-sensitive deduplication, dual-identity differential authorization probing, weakest-link attack chain validation, and continuous diff watch mode, WebRipper Recon 6.5 achieves enterprise-grade signal-to-noise ratio and submission-quality security intelligence while maintaining strict deterministic exit codes, pure Python 3.11+ performance, and complete backward compatibility.

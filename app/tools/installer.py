@@ -1,5 +1,5 @@
 """
-Tool auto-installer and manager for WebRipper Recon 6.4.
+Tool auto-installer and manager for WebRipper Recon 6.5.
 
 Downloads and installs external security tools to %APPDATA%/WebRipper/tools/.
 Supports:

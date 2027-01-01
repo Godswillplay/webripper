@@ -1,5 +1,5 @@
 """
-Web asset extraction engine for WebRipper Recon 6.4.
+Web asset extraction engine for WebRipper Recon 6.5.
 
 Implements the full extraction pipeline:
   1. Fetch root HTML (+ recursive crawling with depth control)

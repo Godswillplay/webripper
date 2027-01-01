@@ -1,5 +1,5 @@
 """
-Screenshot capture scanner for WebRipper Recon 6.4.
+Screenshot capture scanner for WebRipper Recon 6.5.
 
 Auto-screenshots admin panels, login pages, and interesting endpoints.
 Uses Playwright (bundled with WebRipper) for browser-based captures.

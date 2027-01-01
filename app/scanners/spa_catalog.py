@@ -145,6 +145,7 @@ class SpaCatalogScanner(BaseScanner):
             total=min(float(getattr(s, "timeout", 15) or 15), 15.0))
         meta: Dict[str, Any] = {
             "catalog_entries": 0, "content_pages": 0,
+            "content_retries": 0,
             "forms_discovered": 0, "catalogs_found": 0,
             "catalog_urls_tried": 0, "js_files_analyzed": 0,
             "authenticated": authenticated, "context_base": base,
@@ -314,13 +315,28 @@ class SpaCatalogScanner(BaseScanner):
                     continue
                 async with sem:
                     status, final, ctype, body = await self._get(session, url)
-                if status != 200 or "/login" in urlparse(final).path.lower():
+                if status != 200 or not body.strip() \
+                        or "/login" in urlparse(final).path.lower():
                     continue
                 return url, final, body
             return None
 
-        results = await asyncio.gather(
-            *[one(e) for e in entries[:_MAX_CONTENT]])
+        results = list(await asyncio.gather(
+            *[one(e) for e in entries[:_MAX_CONTENT]]))
+        # Wave42: a single transient failure (5xx/timeout under
+        # parallel load on one app server) used to drop a content
+        # page's forms entirely -- Wave41 lost the whole XXE lesson
+        # this way while its catalog entry survived. Retry failed
+        # pages sequentially (no contention) when at least one page
+        # succeeded; all-failed means a login wall, not transience.
+        if any(results) and not all(results):
+            for _round in range(2):
+                failed = [i for i, r in enumerate(results) if r is None]
+                if not failed:
+                    break
+                for i in failed:
+                    meta["content_retries"] += 1
+                    results[i] = await one(entries[i])
         for entry, result in zip(entries[:_MAX_CONTENT], results):
             if result is None:
                 # Still record the catalog entry itself as surface.

@@ -288,7 +288,8 @@ class VulnScanner(BaseScanner):
                 f"{t.get('base_url')}|{t.get('param')}|"
                 f"{sorted((t.get('all_params') or {}).items())}"),
             cap=self._target_cap(targets))
-        if not targets:
+        if not targets and not (authorized
+                                and self._has_catalog_surface()):
             self._log("No parameterized URLs found to test")
             return self._build_result(start, tested=0, authorized=authorized, requests_sent=0)
 
@@ -987,7 +988,11 @@ class VulnScanner(BaseScanner):
             rest = [t for t in targets if id(t) not in catalog_ids]
             oracle_targets: List[Dict] = []
             _t0 = time.time()
-            if catalog and getattr(self._settings, "authorized", False):
+            # Run even with zero catalog targets when catalog
+            # entries/forms exist: orphan group probes prime those
+            # pages live (Wave42 XXE recovery).
+            if (catalog or self._has_catalog_surface()) and getattr(
+                    self._settings, "authorized", False):
                 oracle_targets = await self._assignment_proof_phase(
                     session, catalog, proxy)
             self._log(f"Vuln phases: assignment "
@@ -1070,6 +1075,18 @@ class VulnScanner(BaseScanner):
     # Assignment-form proof phase (catalog forms, authorized only)
     # ------------------------------------------------------------------
 
+    def _has_catalog_surface(self) -> bool:
+        """Catalog entries/forms in recon, even if every form was
+        fieldless or its content fetch failed (no targets built)."""
+        if not self._recon:
+            return False
+        return any(
+            isinstance(getattr(f, "metadata", None), dict)
+            and (f.metadata.get("catalog_entry")
+                 or f.metadata.get("catalog_form"))
+            for sr in getattr(self._recon, "scan_results", []) or []
+            for f in getattr(sr, "findings", []) or [])
+
     @staticmethod
     def _page_groups(targets: List[Dict]) -> List[List[Dict]]:
         groups: Dict[str, List[Dict]] = {}
@@ -1092,13 +1109,24 @@ class VulnScanner(BaseScanner):
         page_url = target.get("page_url") or ""
         if not page_url:
             return ""
-        try:
-            self._requests_sent = getattr(self, "_requests_sent", 0) + 1
-            async with session.get(page_url, proxy=proxy,
-                                   allow_redirects=True) as resp:
-                return await resp.text(errors="ignore")
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            return ""
+        # One transient 5xx/empty/timeout must not leave the group
+        # unprimed (Wave42: group probes gate on this body, so a
+        # single failed prime silently skipped the XXE pair).
+        for attempt in range(2):
+            try:
+                self._requests_sent = getattr(
+                    self, "_requests_sent", 0) + 1
+                async with session.get(page_url, proxy=proxy,
+                                       allow_redirects=True) as resp:
+                    body = await resp.text(errors="ignore")
+                    if resp.status < 500 and body.strip():
+                        return body
+                    if attempt == 1:
+                        return body
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                if attempt == 1:
+                    return ""
+        return ""
 
     def _emit_assignment(self, target, *, title, severity, vuln_type,
                          payload, status, body, quote, delta, controls,
@@ -1159,23 +1187,35 @@ class VulnScanner(BaseScanner):
         # probes would never run there. Synthesize a group-only
         # pseudo-target per such page from catalog_form findings.
         grouped_pages = {g[0].get("page_url") for g in groups}
+        grouped_paths = {urlparse(p).path for p in grouped_pages if p}
         orphan_pages = []
         if self._recon and hasattr(self._recon, "scan_results"):
             for sr in self._recon.scan_results:
                 for f in sr.findings:
                     meta = f.metadata if isinstance(
                         getattr(f, "metadata", None), dict) else {}
-                    page = str(meta.get("page_url") or "")
-                    if meta.get("catalog_form") and page \
+                    # Wave42: catalog_entry pages whose content
+                    # fetch failed carry no forms, but priming
+                    # re-fetches the page live and group probes
+                    # parse its forms there -- synthesize orphans
+                    # for them too, not just fieldless-form pages.
+                    if meta.get("catalog_entry"):
+                        page = str(getattr(f, "url", "") or "")
+                    elif meta.get("catalog_form"):
+                        page = str(meta.get("page_url") or "")
+                    else:
+                        continue
+                    if page.startswith("http") \
                             and page not in grouped_pages \
+                            and urlparse(page).path not in grouped_paths \
                             and page not in orphan_pages:
                         orphan_pages.append(page)
-        for page in orphan_pages[:16]:
+        for page in orphan_pages[:32]:
             groups.append([{"page_url": page, "base_url": page,
                             "param": "", "_orphan": True}])
         self._log(f"Assignment proof: {len(catalog)} catalog targets "
                   f"in {len(groups)} page groups "
-                  f"({len(orphan_pages[:16])} orphan)")
+                  f"({len(orphan_pages[:32])} orphan)")
         # Two lanes when a second disposable identity exists: page
         # context is per-session state, so groups sharing a session
         # must stay sequential, but distinct sessions can interleave.
@@ -1986,14 +2026,31 @@ class VulnScanner(BaseScanner):
                 field, canary)
 
             async def post_xml(body_text):
-                self._requests_sent = getattr(
-                    self, "_requests_sent", 0) + 1
-                async with session.post(
-                        action, data=body_text.encode(),
-                        headers={"Content-Type": "application/xml"},
-                        proxy=proxy, allow_redirects=True) as resp:
-                    return resp.status, await resp.text(
-                        errors="ignore")
+                # Wave42: one transient 5xx/transport error (lost
+                # lesson context under load) used to abandon the
+                # whole form -- and, via the lane's catch, every
+                # later group probe. Re-prime and retry once.
+                for attempt in range(2):
+                    try:
+                        self._requests_sent = getattr(
+                            self, "_requests_sent", 0) + 1
+                        async with session.post(
+                                action, data=body_text.encode(),
+                                headers={
+                                    "Content-Type": "application/xml"},
+                                proxy=proxy,
+                                allow_redirects=True) as resp:
+                            status = resp.status
+                            body = await resp.text(errors="ignore")
+                    except (aiohttp.ClientError,
+                            asyncio.TimeoutError):
+                        status, body = 0, ""
+                    if status and status < 500:
+                        return status, body
+                    if attempt == 0:
+                        await self._prime_page(
+                            session, {"page_url": page_url}, proxy)
+                return status, body
 
             b_status, b_body = await post_xml(benign_body)
             # External entity file read. Live lesson endpoints flip

@@ -375,7 +375,7 @@ def test_catalog_and_depth_parity():
     catalog = {c.id for c in list_checks("privacy")}
     assert set(DIFF_IDS) <= catalog
     assert len(catalog) == 145
-    assert len(list_checks()) == 2622  # Wave35 database D4 (+48)
+    assert len(list_checks()) == 2670  # Wave36 iac D4 (+48)
     entry = LANE_DEPTH["privacy"]
     assert entry.rating == "D4"
     assert entry.gt_planted == 104

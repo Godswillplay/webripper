@@ -6,6 +6,28 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 36 (2027-01-01): Twenty-fifth D4 lane: iac GT
+  16 -> 104 (offline corpus discovery over stack
+  snapshots + activity aggregates in app/iac_diff.py --
+  stack/secret graph with the real base analyzer run
+  per export: public/unencrypted/unlocked state,
+  hardcoded-secret, unpinned module/provider, approval/
+  plan-review/policy/drift/auto-apply/destroy-protection/
+  sensitive-output/insecure-default/long-lived-backend-
+  credential/config indicators in prod, secret
+  fingerprints shared across stacks or prod/non-prod,
+  policy drift outliers, ownerless/terminated-owner/
+  decommissioned-but-active stacks, duplicate identities,
+  stale/silent critical stacks, unknown and privileged
+  activity aggregates -- privileged-action/unpinned-
+  source/known-source intel, snapshot differential;
+  discovery corpus-seeded offline, aggregates are
+  provided data and never VERIFIED, POSSIBLE ceiling
+  holds, secret fingerprints hashed only, no backend,
+  registry or cloud contact).
+  Catalog 2622 -> 2670 (iac +48), GT 2611 ->
+  2699/2699, 0 clean/trap FP.
+
 - Wave 35 (2027-01-01): Twenty-fourth D4 lane: database GT
   22 -> 104 (offline corpus discovery over database
   snapshots + activity aggregates in app/database_diff.py --

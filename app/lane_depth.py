@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty-four lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-five lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -110,13 +110,18 @@ offline corpus discovery over contract/deployment snapshots
 weak-custody/spot-oracle/known-source intel, snapshot
 differential proof, and 104 planted GT cases (no chain,
 node, RPC or wallet contact in discovery/differential, key
-material redacted/hashed only); and database (Wave 35) --
+material redacted/hashed only); database (Wave 35) --
 own offline corpus discovery over database snapshots +
 activity aggregates, own privileged-action/dangerous-feature/
 known-source intel, snapshot differential proof, and 104
 planted GT cases (never connects to a database in
 discovery/differential, credential fingerprints hashed
-only).
+only); and iac (Wave 36) -- own offline corpus discovery
+over stack snapshots + activity aggregates, own
+privileged-action/unpinned-source/known-source intel,
+snapshot differential proof, and 104 planted GT cases (no
+backend, registry or cloud contact in
+discovery/differential, secret fingerprints hashed only).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -704,9 +709,29 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "supplied snapshots are invisible, MFA/SSO are export "
        "enforcement switches (IdP policy stays in identity_sso), "
        "and there is no live tenant collection."),
-    _d("iac", "D2.5", 16, 1, (),
-       "Terraform/CFN/ARM/Pulumi/Ansible analysis; smallest catalog "
-       "of the newer lanes, no plan/state graph depth yet."),
+    _d("iac", "D4", 104, 13,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (stack snapshots + "
+       "activity aggregates -> stack/secret graph, real base "
+       "analyzer per export: public/unencrypted/unlocked state, "
+       "hardcoded-secret, unpinned module/provider, approval/"
+       "plan-review/policy/drift/auto-apply/destroy-protection/"
+       "sensitive-output/insecure-default/long-lived-backend-"
+       "credential/config indicators in prod, secret "
+       "fingerprints shared across stacks or prod/non-prod, "
+       "policy drift outliers, ownerless/terminated-owner/"
+       "decommissioned-but-active stacks, duplicate "
+       "identities, stale/silent critical stacks, unknown and "
+       "privileged activity aggregates) with privileged-"
+       "action/unpinned-source/known-source intel, snapshot "
+       "differential proof, Terraform/CFN/ARM/Pulumi/Ansible "
+       "parser library plus state/backend/pinning/plan checks; "
+       "discovery is corpus-seeded offline, aggregates are "
+       "provided data (never VERIFIED), stacks absent from "
+       "supplied snapshots are invisible, secret fingerprints "
+       "are hashed only, and no backend, registry or cloud is "
+       "contacted."),
     _d("sast_whitebox", "D4", 104, 11,
        ("taint", "discovery", "differential", "intel", "graph",
         "correlation"),

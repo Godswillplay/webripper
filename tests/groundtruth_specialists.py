@@ -16328,6 +16328,168 @@ def _w35_traps():
 TRAPS.extend(_w35_traps())
 
 
+
+# ------------------------------------------------------- Wave 36 D4 push
+# iac was the twenty-fifth lane to D4 (16 planted;
+# Terraform/CFN/ARM/Pulumi/Ansible parser + thin lane already
+# present, but no cross-stack graph or snapshot differential).
+# Plants offline corpus discovery (stack snapshots + activity
+# aggregates, real base analyzer per export) and the snapshot
+# differential.  Fixture values differ from unit tests
+# (renamed stacks).
+# iac 16 -> 104 planted (+88), traps 1 -> 13.
+
+
+def _w36_rename(systems, prefix):
+    import copy as _copy
+    out = _copy.deepcopy(systems)
+    for e in out:
+        e["stack"] = prefix + e["stack"]
+        if e.get("stack_id") != "id-duplicate":
+            e["stack_id"] = prefix + e["stack_id"]
+    return out
+
+
+def _w36_cases():
+    from tests.test_wave36_d4 import (
+        _BAD_EXPORT, _DISCOVERY_EXPECTED, _DIFF_EXPECTED,
+        _bad_corpus, _diff_pair, _stack)
+    from app.iac import (analyze_iac_differential,
+                         discover_iac_corpus)
+    systems, events = _bad_corpus()
+    systems = _w36_rename(systems, "md-")
+    events = [dict(e, stack="md-" + e["stack"])
+              if e["stack"] == "public-state" else e
+              for e in events]
+    systems2, events2 = _bad_corpus()
+    systems2 = _w36_rename(systems2, "zz-")
+    events2 = [dict(e, stack="zz-" + e["stack"])
+               if e["stack"] == "public-state" else e
+               for e in events2]
+    base, cur = _diff_pair()
+    base2 = [_stack("md-diff2", environment="production"),
+             _stack("md-diff2-retired")]
+    cur2 = [dict(base2[0], apply_approval_required=False,
+                 auto_apply=True, export=_BAD_EXPORT,
+                 destroy_protection=False,
+                 drift_detection_enabled=False,
+                 hardcoded_secrets=True,
+                 insecure_variable_defaults=True,
+                 long_lived_backend_credentials=True,
+                 modules_pinned=False,
+                 plan_review_required=False),
+            dict(base2[1], status="decommissioned",
+                 enabled=True),
+            _stack("md-diff2-shadow")]
+    exp = lambda cid: ExpectedIssue(
+        cid, check_ids=(cid,), tier_ceiling="observed")
+    return [
+        PlantedCase(
+            "iac", "wave36-discovery",
+            lambda: discover_iac_corpus(
+                systems, events=events)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "iac", "wave36-differential",
+            lambda: analyze_iac_differential(base, cur)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED))),
+        PlantedCase(
+            "iac", "wave36-discovery-variant",
+            lambda: discover_iac_corpus(
+                systems2, events=events2)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "iac", "wave36-differential-variant",
+            lambda: analyze_iac_differential(base2, cur2)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED)[:12])),
+    ]
+
+
+PLANTED.extend(_w36_cases())
+
+
+def _w36_traps():
+    from tests.test_wave36_d4 import _diff_pair, _stack
+    from app.iac import (analyze_iac_differential,
+                         discover_iac_corpus)
+    base, cur = _diff_pair()
+    disc = lambda systems, events=(): (
+        lambda: discover_iac_corpus(
+            systems, events=list(events))[0])
+    diff = lambda a, b: (
+        lambda: analyze_iac_differential(a, b)[0])
+    return [
+        TrapCase("iac", "wave36-clean-prod",
+                 disc([_stack(f"md-clean-{i}",
+                              environment="production",
+                              policy_group="md-iac")
+                       for i in range(4)]),
+                 "clean prod corpus is silent"),
+        TrapCase("iac", "wave36-nonprod-weak",
+                 disc([_stack("md-lab", environment="lab",
+                              state_public=True,
+                              hardcoded_secrets=True)]),
+                 "non-prod weakness is not a prod finding"),
+        TrapCase("iac", "wave36-partial",
+                 disc([{"stack": "md-partial",
+                        "environment": "production"}]),
+                 "omitted fields invent no absence findings"),
+        TrapCase("iac", "wave36-identical-diff",
+                 diff(base, base), "identical snapshots silent"),
+        TrapCase("iac", "wave36-improvement-diff",
+                 diff(cur, base), "improvements not regressions"),
+        TrapCase("iac", "wave36-policy-split",
+                 disc([_stack(f"md-split-{i}",
+                              policy_group="md-split",
+                              policy_checks_enabled=(i >= 2))
+                       for i in range(4)]),
+                 "2/2 policy split has no drift outlier"),
+        TrapCase("iac", "wave36-same-stack-fingerprints",
+                 disc([_stack("md-solo",
+                              environment="production",
+                              secret_fingerprints=[
+                                  "fp-solo-" + "44" * 8,
+                                  "fp-solo-" + "44" * 8])]),
+                 "own fingerprint twice is not sharing"),
+        TrapCase("iac", "wave36-boundary-values",
+                 disc([_stack("md-boundary",
+                              environment="production",
+                              criticality="critical",
+                              state_retention_days=7,
+                              last_review_days_ago=365,
+                              last_activity_days_ago=90)]),
+                 "values at threshold are not breaches"),
+        TrapCase("iac", "wave36-failed-events",
+                 disc([_stack("md-ev", environment="production")],
+                      events=[{"stack": "md-ghost",
+                               "status": "failed",
+                               "action": "destroy"}]),
+                 "failed aggregates are not activity"),
+        TrapCase("iac", "wave36-known-source-event",
+                 disc([_stack("md-known",
+                              environment="production")],
+                      events=[{"stack": "ci-runner-1",
+                               "status": "success",
+                               "action": "plan"}]),
+                 "known automation source is not unknown"),
+        TrapCase("iac", "wave36-pinned-module-ref",
+                 disc([_stack("md-pinned",
+                              environment="production",
+                              module_source_refs=["v1.2.3"])]),
+                 "version-tag module ref is pinned"),
+        TrapCase("iac", "wave36-decommissioned-disabled",
+                 disc([_stack("md-retired",
+                              environment="production",
+                              status="decommissioned",
+                              enabled=False,
+                              state_public=True)]),
+                 "disabled decommissioned stack is silent"),
+    ]
+
+
+TRAPS.extend(_w36_traps())
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

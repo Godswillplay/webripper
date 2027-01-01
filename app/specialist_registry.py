@@ -396,7 +396,12 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.iac", entry_point="IacScanner",
         input_kind="Terraform HCL/plan/state, CloudFormation, ARM, Pulumi "
                    "or Ansible file or directory (shared parser library; "
-                   "cloud/container keep resource checks, dedup by asset_id)",
+                   "cloud/container keep resource checks, dedup by asset_id); "
+                   "Wave 36 D4: offline corpus discovery over stack "
+                   "snapshots + activity aggregates + snapshot "
+                   "differential (app.iac_diff, corpus-seeded, "
+                   "aggregates never VERIFIED, secret fingerprints "
+                   "hashed only, no backend/registry/cloud contact)",
         cli_flags=("--iac",),
         settings_fields=("iac_paths",),
         report_field="iac", scanner_names=("iac",),

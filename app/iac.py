@@ -2021,22 +2021,117 @@ def _finalize(findings: List[Finding], sources: List[str],
                        sources=sources, resources=resources)
 
 
+def discover_iac_corpus(corpus, *, events=()):
+    """Corpus discovery over stack snapshots + activity
+    aggregates (app.iac_diff, corpus-seeded offline, provided
+    data only, no backend/registry/cloud contact)."""
+    from .iac_diff import discover_iac_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_iac_differential(baseline, current):
+    """Snapshot differential between two IaC corpora
+    (app.iac_diff)."""
+    from .iac_diff import analyze_iac_differential as _d
+    return _d(baseline, current)
+
+
+discover_stack_corpus = discover_iac_corpus
+analyze_stack_differential = analyze_iac_differential
+
+_CORPUS_KEYS = ("iac_corpus", "stack_corpus",
+                "iac_snapshots", "stack_snapshots")
+_AGGREGATE_KEYS = ("iac_activity_aggregates",
+                   "activity_aggregates")
+_BASELINE_KEYS = ("iac_baseline_snapshot", "baseline_snapshot")
+_CURRENT_KEYS = ("iac_current_snapshot", "current_snapshot")
+
+
 def analyze_iac(data: Any, source: str = "",
-                discovered: bool = False) -> IacAnalysis:
+                discovered: bool = False, *,
+                iac_corpus: Any = None,
+                iac_activity_aggregates: Any = None,
+                iac_baseline_snapshot: Any = None,
+                iac_current_snapshot: Any = None) -> IacAnalysis:
     """Analyse one provided IaC document / export.
 
     ``discovered`` marks a file found inside a scanned tree (vs
     explicitly provided); it enables the state-file-exposure check.
+    Wave 36 bundle keys (``iac_corpus``,
+    ``iac_activity_aggregates``,
+    ``iac_baseline_snapshot``/``iac_current_snapshot``, or
+    matching kwargs) route to corpus discovery/differential
+    additively; corpus keys are consumed, never parsed as a
+    definition.
     """
     src = source or "provided"
-    if isinstance(data, str) and not data.strip():
+    bundle = dict(data) if isinstance(data, dict) else {}
+    corpus = iac_corpus
+    aggregates = iac_activity_aggregates
+    baseline = iac_baseline_snapshot
+    current = iac_current_snapshot
+    for key in _CORPUS_KEYS:
+        if corpus is None and bundle.get(key):
+            corpus = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _AGGREGATE_KEYS:
+        if aggregates is None and bundle.get(key):
+            aggregates = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _BASELINE_KEYS:
+        if baseline is None and bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if current is None and bundle.get(key) is not None:
+            current = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    remaining = bundle if isinstance(data, dict) else data
+    if isinstance(remaining, str) and not remaining.strip() \
+            and not corpus and baseline is None:
         return _finalize([], [src], [], files=0, resources=[],
                          formats=[])
-    parsed = parse_iac(data, source=src)
-    findings = _analyze_parsed(parsed, discovered=discovered)
-    return _finalize(findings, [src], list(parsed.errors), files=1,
-                     resources=list(parsed.resources),
-                     formats=[parsed.format])
+    if isinstance(remaining, dict) and not remaining \
+            and (corpus or baseline is not None):
+        result = _finalize([], [src], [], files=0, resources=[],
+                           formats=[])
+    else:
+        parsed = parse_iac(remaining, source=src)
+        findings = _analyze_parsed(parsed, discovered=discovered)
+        result = _finalize(findings, [src], list(parsed.errors),
+                           files=1,
+                           resources=list(parsed.resources),
+                           formats=[parsed.format])
+    extra = []
+    if corpus:
+        findings, discovery = discover_iac_corpus(
+            corpus, events=aggregates or ())
+        extra.extend(findings)
+        result.summary["discovery"] = discovery
+    if baseline is not None and current is not None:
+        findings, differential = analyze_iac_differential(
+            baseline, current)
+        extra.extend(findings)
+        result.summary["differential"] = differential
+    if extra:
+        result.findings = _dedupe(result.findings + extra)
+        result.findings.sort(
+            key=lambda f: (_SEV_ORDER.get(f.severity, 9),
+                           str(f.metadata.get("check_id")),
+                           f.file_path, f.line_number))
+        result.summary["findings"] = len(result.findings)
+        result.summary["by_severity"] = dict(Counter(
+            f.severity.value for f in result.findings))
+        result.summary["by_check_id"] = dict(Counter(
+            str(f.metadata.get("check_id"))
+            for f in result.findings))
+        result.summary["by_tier"] = dict(Counter(
+            f.tier for f in result.findings))
+    return result
 
 
 def analyze_iac_paths(paths: Sequence[str]) -> IacAnalysis:

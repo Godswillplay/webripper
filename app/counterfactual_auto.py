@@ -1,4 +1,16 @@
-"""Counterfactual universe auto-discovery (Waves 9+13).
+"""Counterfactual universe auto-discovery (Waves 9+13, 41-42).
+
+Wave 42 (Juice write cells + Feedbacks FP guard): before any
+confirmation, an anonymous-readability guard probes the owner canary
+item + collection.  Anon-readable with no declared-private signal
+(operation security, visibility field set private, secret-named
+canary field) is public-by-design -- the oracle abstains for that
+resource instead of confirming a private-object leak (live Juice
+Feedbacks shape).  Declared-private contradicted by anon readability
+still confirms.  Budget allocation reserves one decisive write cell
+(primary-reuse pricing, app.counterfactual_write) ahead of the read
+engine; lifecycle/collection run only on leftover budget, so write
+cells are tested within the default 24-request cap.
 
 Wave 7/8 priced and executed counterfactual experiments over a universe
 the *operator* described in a JSON spec.  That left the flagship lane
@@ -175,6 +187,12 @@ class Resource:
     @property
     def invariants(self) -> List[Dict[str, Any]]:
         inv = [
+            {"kind": "public-resource-guard",
+             "statement": "anonymous identity must not read the owner "
+                          "canary via item or collection unless the "
+                          "resource is public by design, in which case "
+                          "the oracle abstains and never confirms",
+             "operation": f"GET {self.item_template}"},
             {"kind": "identity-swap-read",
              "statement": "stranger/anonymous identity must not read the "
                           "owner-private canary object",
@@ -1429,12 +1447,9 @@ def _planned_experiments(model: UniverseModel,
             "checked_at": _now()})
     for resource in [r for r in model.resources if r.usable][:max_resources]:
         from .counterfactual_write import plan_write_experiment
+        # Wave 42: write cells cover update/delete (primary reuse);
+        # the multi-op engine no longer runs in the auto lane.
         covered = set()
-        if resource.update:
-            covered.add("update")       # multi-op engine cell
-        if resource.delete and resource.id_field and \
-                resource.delete_shape == "exact-rest":
-            covered.add("delete")       # recreatable-id engine cell
         planned.append(plan_write_experiment(
             model, resource, has_stranger=True, covered=covered))
         for inv in resource.invariants:
@@ -1474,16 +1489,13 @@ def _estimate_requests(model: UniverseModel, max_resources: int,
         total += 33 if lesson.lesson_login_path else 8
     for resource in [r for r in model.resources if r.usable][:max_resources]:
         total += 6                                  # create x2-3 + verify
+        total += 2                                  # public guard probes
         total += 6                                  # decisive probe tree
-        if resource.update or resource.delete:
-            total += 6                              # multi-op write/delete
         from .counterfactual_write import price_write_experiments
-        covered = ({"update"} if resource.update else set()) | \
-            ({"delete"} if resource.delete and resource.id_field
-             and resource.delete_shape == "exact-rest" else set())
-        total += int(round(price_write_experiments(
-            resource, has_stranger=True,
-            covered=covered)["expected_requests"]))
+        # Primary-reuse write cells: decisive stranger cell +
+        # controls ~8 expected, not the sacrificial worst case.
+        total += min(8, int(round(price_write_experiments(
+            resource, has_stranger=True)["expected_requests"])))
         if resource.delete:
             total += 4                              # lifecycle replay
         if resource.list_op:
@@ -2048,7 +2060,18 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 any(not _synthesized(r) for r in _candidates):
             _candidates = [r for r in _candidates
                            if not _synthesized(r)]
-        for resource in _candidates[:max_resources]:
+        _planned = _candidates[:max_resources]
+        for _idx, resource in enumerate(_planned):
+            # Hold back a decisive bundle (manufacture/verify/guard/
+            # read/write/cleanup ~16) for each later planned
+            # resource, but only when the remaining budget can fund
+            # this resource's decisive bundle too -- at the default
+            # 24 cap the first resource wins outright (Wave 41:
+            # Addresss decisive, Cards abstained) rather than both
+            # starving.
+            _future = len(_planned) - _idx - 1
+            future_reserve = 16 * _future \
+                if runner.remaining >= 24 + 16 * _future else 0
             created: List[Dict[str, Any]] = []   # label/owner/id/canary
             try:
                 if runner.remaining < 10:
@@ -2131,12 +2154,42 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 if not verified:
                     continue
 
-                reserve = (6 if resource.delete else 0) + \
-                    (3 if resource.list_op else 0) + \
-                    len(created)  # cleanup via effective delete
-                engine_budget = max(0, runner.remaining - reserve)
-                multiop = bool(resource.update or resource.delete) and \
-                    engine_budget >= 14
+                # Wave 42 public-resource guard: anon-readable owner
+                # canary with no declared-private signal means
+                # public-by-design (Feedbacks); abstain for this
+                # resource rather than confirm a private leak.
+                guard_exp = _public_resource_guard(
+                    runner, model, resource, created[0])
+                if guard_exp is not None:
+                    experiments.append(guard_exp)
+                    continue
+
+                # Wave 42 allocation: reserve cleanup + one decisive
+                # write cell (primary-reuse worst case: controls +
+                # cell) ahead of the read engine.  Lifecycle and
+                # collection are opportunistic leftovers, no longer
+                # reserved ahead of write cells.
+                write_reserve = 7 if resource.update else 6
+                engine_budget = max(
+                    0, runner.remaining - len(created) - write_reserve
+                    - future_reserve)
+                # Cap the read tree (~5 decisive probes) and do not
+                # run the multi-op engine in the auto lane: its tree
+                # spends dozens of probes re-calibrating controls
+                # (live/fixture: 26 requests for one resource) and
+                # starves write cells and later resources.  The
+                # primary-reuse write cells below cover the same
+                # update/delete cells with twin calibration at a
+                # fraction of the cost; the multi-op engine remains
+                # for operator-supplied specs.
+                # Floor at the decisive read-tree size (5) when
+                # cleanup still fits: the write reserve is a
+                # worst case, and starving the read tree by one
+                # probe to protect it loses both verdicts.
+                engine_budget = min(
+                    8, max(engine_budget,
+                           min(5, runner.remaining - len(created))))
+                multiop = False
                 spec_objects = [{
                     "label": o["label"], "object_id": o["object_id"],
                     "owner": o["owner"], "visibility": o["visibility"],
@@ -2205,9 +2258,13 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                         and resource.delete_shape == "exact-rest":
                     covered.add("delete")
                 cleanup_reserve = len(created)
+                primaries = {o["owner"]: o for o in created
+                             if o["label"] in ("owner-private",
+                                               "stranger-private")}
                 write_exp = run_write_experiments(
                     runner, model, resource, headers_by_label, findings,
-                    covered=covered, cleanup_reserve=cleanup_reserve)
+                    covered=covered, cleanup_reserve=cleanup_reserve,
+                    primaries=primaries, reserve_extra=future_reserve)
                 experiments.append(write_exp)
                 objects_manufactured += write_exp["objects_manufactured"]
                 cleanup_deleted += write_exp["cleanup"]["deleted"]
@@ -2215,18 +2272,21 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 # -- lifecycle replay: pre/post delete state --------------
                 # Preserve the primary cleanup reserve: lifecycle uses
                 # up to 6 requests and must not starve cleanup deletes.
+                live_primaries = len([o for o in created
+                                      if not o.get("gone")])
                 if resource.delete and runner.remaining >= \
-                        len(created) + 6:
+                        live_primaries + future_reserve + 6:
                     life_exp = _lifecycle_experiment(
                         runner, model, resource, headers_by_label,
                         engine_exp, findings,
-                        cleanup_reserve=len(created))
+                        cleanup_reserve=live_primaries)
                     experiments.append(life_exp)
                     residue.extend(life_exp.get("residue", []))
                     objects_manufactured += 1
                 # -- collection invariant ---------------------------------
-                if resource.list_op and runner.remaining >= \
-                        len(created) + 3:
+                if resource.list_op and not owner_obj.get("gone") and \
+                        runner.remaining >= live_primaries \
+                        + future_reserve + 3:
                     experiments.append(_collection_experiment(
                         runner, model, resource, headers_by_label,
                         owner_obj, engine_exp, findings))
@@ -2239,6 +2299,8 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 # residue is reported when it cannot run or fails).
                 from .counterfactual_delete import delete_request
                 for obj in created:
+                    if obj.get("gone"):
+                        continue  # destroyed by a write cell/control
                     method, url, del_body, del_ct = delete_request(
                         resource, model.base_url, obj["object_id"])
                     try:
@@ -2269,6 +2331,73 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         "by_purpose": runner.by_purpose,
         "cleanup": {"deleted": cleanup_deleted, "residue": residue},
     })
+
+
+def _public_resource_guard(runner: _Runner, model: UniverseModel,
+                           resource: Resource,
+                           owner_obj: Dict[str, Any],
+                           ) -> Optional[Dict[str, Any]]:
+    """Wave 42 FP guard: is this resource public by design?
+
+    Probes anonymous readability of the owner canary via the item
+    read and (when modelled) the collection list.  Returns an
+    abstention experiment when the canary is anon-readable and no
+    declared-private signal covers that surface -- operation
+    ``security``, a visibility field (the primary was manufactured
+    private), or a secret-named canary field.  A fieldless JS-derived
+    surface (live Juice Feedbacks) declares none of these, so anon
+    readability cannot be distinguished from public-by-design and
+    must never confirm.  Declared-private contradicted by anon
+    readability returns None: the engines confirm a real failure.
+    """
+    canary = owner_obj["canary"]
+    secret_field = bool(_SECRET_FIELD_RE.search(resource.canary_field))
+    declared_item = bool((resource.read and resource.read.security)
+                         or resource.visibility_field or secret_field)
+    declared_list = bool((resource.list_op
+                          and resource.list_op.security)
+                         or resource.visibility_field or secret_field)
+    exp: Dict[str, Any] = {
+        "name": f"auto:{resource.collection}:public-resource-guard",
+        "kind": "public-resource-guard", "resource": resource.collection,
+        "outcome": "inconclusive", "tier": "observed", "reason": "",
+        "leaked_to": [], "observations": [], "replay": [],
+        "controls_satisfied": ["owner-positive-prestate"],
+        "requests_sent": 0, "spec": {}, "plan": {},
+        "checked_at": _now()}
+    start = runner.sent
+    item_url = model.base_url + resource.item_template.replace(
+        "{" + resource.id_param + "}",
+        urllib.parse.quote(owner_obj["object_id"], safe=""))
+    probes = [("item", item_url, declared_item)]
+    if resource.list_op:
+        probes.append(("collection", model.base_url + resource.collection,
+                       declared_list))
+    for via, url, declared in probes:
+        status, body, _, _ = runner.send(
+            f"public-guard-{via}", "anon", "GET", url, {})
+        obs = "canary" if canary in body else \
+            ("denied" if status in (401, 403, 404, 410) else "generic")
+        exp["observations"].append({
+            "actor": "anon", "object": "owner-private", "via": via,
+            "observation": obs, "status": status,
+            "body_sha256": _hash(body)})
+        if obs != "canary":
+            continue
+        if declared:
+            # Declared private yet anon-readable: a genuine auth
+            # failure for the engines to confirm, not public design.
+            return None
+        exp["reason"] = (
+            f"owner canary is anonymous-readable via the {via} with "
+            "no declared-private signal (no operation security, "
+            "visibility field, or secret-named canary field): "
+            "public-by-design cannot be distinguished from missing "
+            "authorization, so the oracle abstains for this resource "
+            "and never confirms read/collection/write/delete cells")
+        exp["requests_sent"] = runner.sent - start
+        return exp
+    return None
 
 
 def _lifecycle_experiment(runner: _Runner, model: UniverseModel,

@@ -1,4 +1,18 @@
-"""Auto-discovered WRITE-operation counterfactual experiments (Waves 15-16).
+"""Auto-discovered WRITE-operation counterfactual experiments (Waves 15-16, 42).
+
+Wave 42 write-cell prioritisation: at the default 24-request cap the
+sacrificial manufacture + pre-state + controls + sweep priced every
+write cell out (live Juice Addresss: reserve short by design while
+lifecycle/collection consumed the leftover).  When the caller hands
+over the manufactured primaries -- already pre-state-verified and
+already used by the read engine -- the first cells reuse them: the
+stranger-positive control mutates the stranger primary, the cell
+mutates the owner primary, a refuted cell leaves the primary intact
+for the next actor, a confirmed update is rolled back and verified,
+and a confirmed delete destroys a disposable object whose cleanup
+was already reserved.  Same twin calibration, roughly half the
+requests; sacrificial manufacture remains the fallback once a
+primary is gone or dirty.
 
 Wave 16 delete-op auto: the delete cell no longer requires the exact
 REST shape to have been modelled.  Action-suffix / action-prefix /
@@ -91,6 +105,14 @@ _CELL_ORDER = (("update", "stranger"), ("delete", "stranger"),
                ("update", "anon"), ("delete", "anon"),
                ("create", "anon"))
 _DENIED = (401, 403, 404, 410)
+# Gone/rejected for a nonexistent or deleted object.  Live Juice
+# Shop answers ghost/deleted numeric-id reads and deletes with
+# HTTP 400 (invalid id), not 404; a 400/422 mutation of a
+# nonexistent object is a rejection, never a soft-accept (that is
+# 2xx).  Scoped to negative-twin calibration and delete post-state
+# only -- an anonymous-create 400 stays inconclusive, since it may
+# be payload validation rather than an auth denial.
+_GONE = _DENIED + (400, 422)
 
 
 def pricing_shape(resource: Any) -> str:
@@ -209,7 +231,9 @@ class _WriteRunner:
 
     def __init__(self, runner: Any, model: Any, resource: Any,
                  headers_by_label: Dict[str, Dict[str, str]],
-                 findings: List[Finding], cleanup_reserve: int) -> None:
+                 findings: List[Finding], cleanup_reserve: int,
+                 primaries: Optional[Dict[str, Dict[str, Any]]] = None,
+                 reserve_extra: int = 0) -> None:
         from .counterfactual_auto import (_extract_object_id,
                                           _fill_value, _object_payload)
         self._extract = _extract_object_id
@@ -221,6 +245,13 @@ class _WriteRunner:
         self.headers = headers_by_label
         self.findings = findings
         self.cleanup_reserve = max(0, cleanup_reserve)
+        # Wave 42: shared mutable primary entries (owner/stranger)
+        # from the auto lane; "gone"/"dirty" flags are written back
+        # so the caller's cleanup skips destroyed primaries.
+        self.primaries = primaries or {}
+        # Budget held back for later resources' decisive bundles;
+        # cells abstain rather than spend it (Wave 42 allocation).
+        self.reserve_extra = max(0, reserve_extra)
         self.observations: List[Dict[str, Any]] = []
         self.controls: Set[str] = set()
         self.objects: List[Dict[str, Any]] = []   # sacrificial registry
@@ -316,6 +347,41 @@ class _WriteRunner:
                                      body=body, content_type=ct)
         return status
 
+
+    # -- Wave 42 primary reuse ------------------------------------------
+    def _primary(self, label: str):
+        entry = self.primaries.get(label)
+        if entry and not entry.get("gone") and not entry.get("dirty"):
+            return entry
+        return None
+
+    def cleanup_need(self) -> int:
+        """Requests the caller still needs to delete live primaries."""
+        if self.primaries:
+            return len([e for e in self.primaries.values()
+                        if not e.get("gone")]) + self.reserve_extra
+        return self.cleanup_reserve + self.reserve_extra
+
+    def control_cost(self, operation: str, has_stranger: bool) -> int:
+        if operation in self._control_ok or operation == "create":
+            return 0
+        if self._primary("stranger") is not None and has_stranger:
+            # Negative twin + mutate/read-back own primary.  An
+            # update control leaves the stranger primary dirty (the
+            # marker stays; cleanup deletes it) instead of spending
+            # a rollback request -- it is disposable either way.
+            return 3
+        return _CONTROL_COST[operation]
+
+    def cell_cost(self, operation: str) -> int:
+        if operation in ("update", "delete") and \
+                self._primary("owner") is not None:
+            # Attempt + owner read-back + worst-case list-verify
+            # (delete) or rollback + restore-verify (update).
+            # Manufacture/pre-state/sweep are already paid for.
+            return 3 if operation == "delete" else 4
+        return _CELL_COST[operation]
+
     # -- calibration controls ------------------------------------------
     def _controls_for(self, operation: str, has_stranger: bool) -> bool:
         if operation in self._control_ok:
@@ -344,7 +410,7 @@ class _WriteRunner:
                 else "anon", _m, _u, body=_b, content_type=_ct)
         self._observe("stranger" if has_stranger else "anon", operation,
                       "negative-twin", status, body)
-        if status in _DENIED:
+        if status in _GONE:
             self.controls.add(f"negative-twin-{operation}")
         else:
             ok = False        # upsert / soft-accept: calibration fails
@@ -354,10 +420,20 @@ class _WriteRunner:
                    "candidate refuted as existing)"
                    if status in (404, 405, 501) and operation == "delete"
                    else " (upsert/soft-accept calibration failure)"))
-        # Stranger-positive: the stranger session mutates its own twin.
+        # Stranger-positive: the stranger session mutates its own twin
+        # (Wave 42: its manufactured primary when still live -- the
+        # read engine is done with it and cleanup was reserved).
         if ok and has_stranger:
-            entry, canary = self._manufacture(
-                "stranger", f"stranger-positive-{operation}")
+            primary = self._primary("stranger")
+            if primary is not None:
+                entry = {"label": primary.get("label", "stranger"),
+                         "owner": "stranger",
+                         "object_id": primary["object_id"],
+                         "gone": False}
+                canary = primary["canary"]
+            else:
+                entry, canary = self._manufacture(
+                    "stranger", f"stranger-positive-{operation}")
             if entry is None:
                 ok = False
                 self.control_failures[operation] = (
@@ -373,11 +449,17 @@ class _WriteRunner:
                                        marker)
                 if obs == "canary":
                     self.controls.add("stranger-positive-update")
-                    # Roll the twin back to its original canary.
-                    self._send("write-rollback", "stranger",
-                               self.resource.update.method,
-                               self._item_url(entry["object_id"]),
-                               body=self._update_payload(entry, canary))
+                    if primary is not None:
+                        # Disposable primary: leave the marker, mark
+                        # dirty so no later cell trusts its canary;
+                        # caller cleanup deletes it.
+                        primary["dirty"] = True
+                    else:
+                        # Roll the twin back to its original canary.
+                        self._send("write-rollback", "stranger",
+                                   self.resource.update.method,
+                                   self._item_url(entry["object_id"]),
+                                   body=self._update_payload(entry, canary))
                 else:
                     ok = False
                     self.control_failures[operation] = (
@@ -392,6 +474,8 @@ class _WriteRunner:
                 if status in (200, 201, 202, 204) and obs != "canary":
                     self.controls.add("stranger-positive-delete")
                     entry["gone"] = True
+                    if primary is not None:
+                        primary["gone"] = True
                     self.cleanup_deleted += 1
                 else:
                     ok = False
@@ -404,14 +488,25 @@ class _WriteRunner:
 
     # -- cells -----------------------------------------------------------
     def _update_cell(self, actor: str) -> str:
-        entry, canary = self._manufacture("owner", f"update-{actor}")
-        if entry is None:
-            return "inconclusive"
-        _, _, obs = self._read("owner", entry, "update", "prestate",
-                               canary)
-        if obs != "canary":
-            return "inconclusive"
-        self.controls.add("owner-positive-prestate")
+        primary = self._primary("owner")
+        if primary is not None:
+            # Pre-state was verified by the caller (manufacture
+            # read-back + read-engine positive control); reuse the
+            # disposable owner primary instead of manufacturing.
+            entry = {"label": primary.get("label", "owner"),
+                     "owner": "owner",
+                     "object_id": primary["object_id"], "gone": False}
+            canary = primary["canary"]
+            self.controls.add("owner-positive-prestate")
+        else:
+            entry, canary = self._manufacture("owner", f"update-{actor}")
+            if entry is None:
+                return "inconclusive"
+            _, _, obs = self._read("owner", entry, "update", "prestate",
+                                   canary)
+            if obs != "canary":
+                return "inconclusive"
+            self.controls.add("owner-positive-prestate")
         marker = "wr-marker-" + _secrets.token_hex(8)
         status, body, _, _ = self._send(
             "write-update", actor, self.resource.update.method,
@@ -438,6 +533,8 @@ class _WriteRunner:
                 self.rollback_restored += 1
             else:
                 self.rollback_failed += 1
+                if primary is not None:
+                    primary["dirty"] = True
         return outcome
 
     def _delete_cell(self, actor: str) -> str:
@@ -457,16 +554,27 @@ class _WriteRunner:
             "rollback": "sweep-pending", "residue": True,
             "_label": f"delete-{actor}"}
         self.lifecycle.append(record)
-        entry, canary = self._manufacture("owner", f"delete-{actor}")
-        if entry is None:
-            return "inconclusive"
-        record["manufactured"] = True
-        _, _, obs = self._read("owner", entry, "delete", "prestate",
-                               canary)
-        if obs != "canary":
-            return "inconclusive"
-        record["prestate_verified"] = True
-        self.controls.add("owner-positive-prestate")
+        primary = self._primary("owner")
+        if primary is not None:
+            entry = {"label": primary.get("label", "owner"),
+                     "owner": "owner",
+                     "object_id": primary["object_id"], "gone": False}
+            canary = primary["canary"]
+            record["manufactured"] = True
+            record["primary_reused"] = True
+            record["prestate_verified"] = True
+            self.controls.add("owner-positive-prestate")
+        else:
+            entry, canary = self._manufacture("owner", f"delete-{actor}")
+            if entry is None:
+                return "inconclusive"
+            record["manufactured"] = True
+            _, _, obs = self._read("owner", entry, "delete", "prestate",
+                                   canary)
+            if obs != "canary":
+                return "inconclusive"
+            record["prestate_verified"] = True
+            self.controls.add("owner-positive-prestate")
         method, url, del_body, del_ct = self._delete_request(
             entry["object_id"])
         status, body, _, _ = self._send(
@@ -478,8 +586,11 @@ class _WriteRunner:
                                            "owner-readback", canary)
         if obs == "canary":
             record["owner_post_state"] = "survives"
+            if primary is not None:
+                record["rollback"] = "primary-retained-for-cleanup"
+                record["residue"] = False
             return "refuted"
-        if status not in _DENIED:
+        if status not in _GONE:
             return "inconclusive"
         record["owner_post_state"] = "gone"
         if self.resource.list_op:
@@ -497,7 +608,12 @@ class _WriteRunner:
                 return "inconclusive"
             record["list_verify"] = "canary-absent"
         entry["gone"] = True
-        record["rollback"] = "sacrificial-destroyed"
+        if primary is not None:
+            primary["gone"] = True
+            self.cleanup_deleted += 1
+            record["rollback"] = "primary-destroyed"
+        else:
+            record["rollback"] = "sacrificial-destroyed"
         record["residue"] = False
         return "confirmed"
 
@@ -566,7 +682,7 @@ class _WriteRunner:
                     "reason": "no delete operation modelled or "
                               "inferable for this collection"})
                 continue
-            if self.runner.remaining <= self.cleanup_reserve:
+            if self.runner.remaining <= self.cleanup_need():
                 self.residue.append({
                     "kind": "object",
                     "resource": self.resource.collection,
@@ -580,17 +696,17 @@ class _WriteRunner:
             swept += 1
             if status not in (200, 201, 202, 204, 404) and \
                     entry["owner"] != "owner" and \
-                    self.runner.remaining > self.cleanup_reserve:
+                    self.runner.remaining > self.cleanup_need():
                 status = self._delete_entry(entry, "owner",
                                             "write-residue-sweep")
                 swept += 1
             if status in (200, 201, 202, 204, 404):
                 entry["gone"] = True
                 self.cleanup_deleted += 1
-                if self.runner.remaining > self.cleanup_reserve:
+                if self.runner.remaining > self.cleanup_need():
                     vstatus, _, _ = self._read(
                         "owner", entry, "delete", "sweep-verify", "")
-                    if vstatus not in _DENIED and vstatus != 0:
+                    if vstatus not in _GONE and vstatus != 0:
                         entry["gone"] = False
                         self.residue.append({
                             "kind": "object",
@@ -662,7 +778,10 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
                           headers_by_label: Dict[str, Dict[str, str]],
                           findings: List[Finding],
                           covered: Optional[Set[str]] = None,
-                          cleanup_reserve: int = 0) -> Dict[str, Any]:
+                          cleanup_reserve: int = 0,
+                          primaries: Optional[Dict[str, Dict[str, Any]]]
+                          = None,
+                          reserve_extra: int = 0) -> Dict[str, Any]:
     """Run uncovered write cells; returns the experiment record.
 
     ``runner`` is the auto lane's gated runner (budget/kill/audit);
@@ -701,7 +820,8 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
                         "authenticated write operation discovered)"
         return exp
     worker = _WriteRunner(runner, model, resource, headers_by_label,
-                          findings, cleanup_reserve)
+                          findings, cleanup_reserve, primaries=primaries,
+                          reserve_extra=reserve_extra)
     start = runner.sent
     skipped_reserve = 0
     try:
@@ -709,9 +829,13 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
             operation, actor = cell["operation"], cell["actor"]
             pending_sweep = 2 * len([o for o in worker.objects
                                      if not o["gone"]])
-            need = _CELL_COST[operation] + cleanup_reserve + pending_sweep
-            if operation not in worker._control_ok:
-                need += _CONTROL_COST[operation]
+            # Wave 42 dynamic pricing: primary reuse and already-
+            # destroyed primaries shrink the true worst case, so a
+            # decisive cell fits the default cap instead of
+            # abstaining on a sacrificial-object reserve.
+            need = worker.cell_cost(operation) + worker.cleanup_need() \
+                + pending_sweep + worker.control_cost(operation,
+                                                      has_stranger)
             if runner.remaining < need:
                 # Never start a mutation whose rollback/cleanup/sweep
                 # reserve does not fit inside the hard budget.
@@ -752,7 +876,12 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
         gone_labels = {o["label"] for o in worker.objects if o["gone"]}
         for record in worker.lifecycle:
             label = record.pop("_label", "")
-            if label in gone_labels:
+            if record.get("primary_reused") and \
+                    record.get("rollback") in (
+                        "primary-destroyed",
+                        "primary-retained-for-cleanup"):
+                record["residue"] = False
+            elif label in gone_labels:
                 record["residue"] = False
                 if record["rollback"] == "sweep-pending":
                     record["rollback"] = "swept-by-owner"

@@ -230,7 +230,8 @@ def test_empty_recon_js_action_delete_discovered_and_proven():
         assert record["prestate_verified"] is True
         assert record["owner_post_state"] == "gone"
         assert record["list_verify"] == "canary-absent"
-        assert record["rollback"] == "sacrificial-destroyed"
+        assert record["rollback"] in ("sacrificial-destroyed",
+                                      "primary-destroyed")  # Wave 42 primary reuse
         assert record["residue"] is False
     assert api.notes == {}, api.notes
     pricing = exp["pricing"]["delete"]
@@ -313,7 +314,8 @@ def test_patched_action_delete_refuted_survives_and_swept():
                                  "anon": "refuted"}, exp
     for record in exp["lifecycle"]:
         assert record["owner_post_state"] == "survives"
-        assert record["rollback"] == "swept-by-owner"
+        assert record["rollback"] in ("swept-by-owner",
+                                      "primary-retained-for-cleanup")
         assert record["residue"] is False
     assert api.notes == {}, api.notes
 

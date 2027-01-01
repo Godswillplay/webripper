@@ -6,6 +6,17 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 51: JS-sink noise cut. Vendored third-party code
+(source-map-reconstructed `node_modules`, swagger-ui bundles)
+no longer emits first-party sink/dangerous-pattern findings
+(library-version and source-map checks still run);
+`Function("return this")` constant idiom, comment-only lines,
+`location = null`, and constant `window.open(url, ...)` no
+longer flag. Live AltoroJ authorized rerun 144 findings/7
+VERIFIED -> 110/7, javascript category 36 -> 6 (real
+status_check eval/innerHTML retained). Tests:
+tests/test_wave51_js_sink_noise.py.
+
 Wave 50: form-login auth-bypass differential + session capture
 in auth_flow. `_check_login_sqli` now speaks both JSON token
 APIs and classic form logins (uid/passw fields, redirect +

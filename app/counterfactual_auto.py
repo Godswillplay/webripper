@@ -124,10 +124,11 @@ _LITERAL_SEGMENTS = {"register", "login", "signup", "signin", "me",
 _MAX_BODY = 512 * 1024
 # Conventional string carriers tried (all at once) when a complete
 # create/read/delete resource was discovered without any body fields.
-_SYNTH_CANARY_FIELDS = ("comment", "message", "name", "title",
-                        "description", "content", "text", "note",
-                        "caption", "fullName", "streetAddress",
-                        "city", "state", "country", "address")
+_SYNTH_CANARY_FIELDS = ("secret", "comment", "message", "name",
+                        "title", "description", "content", "text",
+                        "note", "caption", "fullName",
+                        "streetAddress", "city", "state", "country",
+                        "address")
 _SYNTH_FILLER_FIELDS = ("zipCode", "mobileNum", "phone")
 
 
@@ -396,6 +397,11 @@ def _build_model(base_url: str, ops: Sequence[Operation],
         seg = [s for s in collection.split("/") if s]
         if not seg or seg[-1].lower() in _ACCOUNT_SEGMENTS:
             continue
+        if len(seg) >= 2 and seg[-2].lower() in _ACCOUNT_SEGMENTS \
+                and re.fullmatch(r"v\d+", seg[-1], re.I):
+            # Versioned account collection (/users/v1): account
+            # surface, never an owned-object create sibling.
+            continue
         if op.method in ("GET", "PUT", "PATCH", "DELETE") and \
                 ("POST", collection) not in _keys and \
                 ("GET", collection) in _keys:
@@ -497,6 +503,10 @@ def _build_resources(operations: List[Operation]) -> List[Resource]:
             continue
         if segments[-1].lower() in _ACCOUNT_SEGMENTS:
             continue
+        if len(segments) >= 2 \
+                and segments[-2].lower() in _ACCOUNT_SEGMENTS \
+                and re.fullmatch(r"v\d+", segments[-1], re.I):
+            continue
         # Item operations: collection + /{param} exactly.
         item_ops: Dict[str, Operation] = {}
         id_param = ""
@@ -543,6 +553,18 @@ def _build_resources(operations: List[Operation]) -> List[Resource]:
                       for n in _SYNTH_FILLER_FIELDS] + \
                      [Field(name="rating", type="integer",
                             required=True)]
+            # A descriptive item param ({book_title}) is strong
+            # evidence the create schema requires that exact field
+            # as the client-chosen id; the generic carrier guess
+            # alone 400s on such schemas (live VAmPI Wave 42:
+            # book_title + secret required, neither was sent).
+            # Bare {id}/{uuid} stays server-assigned: no field.
+            if id_param and id_param.lower() not in (
+                    "id", "uuid", "guid") and (
+                    "_" in id_param
+                    or re.search(r"title|slug|name", id_param, re.I)):
+                fields = [f for f in fields if f.name != id_param]
+                fields.insert(0, Field(name=id_param, required=True))
             create.body_fields = fields
             create.sources = sorted(set(create.sources)
                                     | {"synthesized-fields"})
@@ -1640,15 +1662,25 @@ def _cell_plan(model: UniverseModel, candidates: List[Resource],
     if lesson is not None:
         from .counterfactual_lesson import price_lesson_experiment
         pricing = price_lesson_experiment(lesson)
-        price = pricing.get("expected_requests")
-        if not price and pricing.get("seeded_lesson", {}).get(
-                "decisive"):
-            price = pricing["seeded_lesson"]["expected_requests"]
+        seeded = pricing.get("seeded_lesson") or {}
+        if seeded.get("decisive"):
+            # Execution falls back to the seeded route whenever
+            # manufactured pre-state is unverifiable (live WebGoat
+            # shape), so the mandatory cell reserves that route's
+            # worst case -- priming + lesson login + bounded
+            # neighbour search + controls.  Pricing the ~7-request
+            # identity-swap tree expectation "funded" a cell that
+            # starved at 24/24 (Wave 42 integration).
+            price = seeded["worst_case_requests"]
+        else:
+            price = pricing.get("worst_case_requests") or \
+                pricing.get("expected_requests")
+        price = int(math.ceil(price)) if price else 8
         cells.append({
             "name": f"auto:lesson:{lesson.profile_template}",
             "kind": "lesson-profile",
             "resource": lesson.profile_template,
-            "price": int(math.ceil(price)) if price else 8,
+            "price": price, "decisive_price": price,
             "value": CELL_VALUES["lesson-profile"], "mandatory": True})
     for resource in candidates:
         cells.extend(_resource_cells(resource, has_stranger))
@@ -1839,9 +1871,20 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         encoding = "form" if (model.register is not None
                               and model.register.content_type
                               == "form") else "json"
-        identity_expected = identities_remaining * \
-            identity_attempt_prices(encoding)["expected"] \
-            if (model.register and model.login) else 0
+        prices = identity_attempt_prices(encoding)
+        if model.register and model.login and identities_remaining:
+            # First identity pays discovery (failed attempt +
+            # compact retry); later identities reuse the learned
+            # recipe.  Once a recipe is learned every remaining
+            # identity prices at the recipe rate.
+            if budget_plan["identity_recipe"]:
+                identity_expected = identities_remaining * \
+                    prices["recipe"]
+            else:
+                identity_expected = prices["discovery"] + \
+                    (identities_remaining - 1) * prices["recipe"]
+        else:
+            identity_expected = 0
         priced_need = sent + identity_expected + \
             sum(c["price"] for c in cells)
         if not cells:
@@ -2076,6 +2119,10 @@ def run_counterfactual_auto(recon: Any, settings: Any,
             return price
 
         def hidden_fields(path: str, cookie: str):
+            if allowance_left() < 1:
+                # Allowance enforcement covers auth-page GETs too:
+                # manufacture never spends the decisive reserve.
+                return {}, cookie
             headers = {"Cookie": cookie} if cookie else {}
             try:
                 status, body, resp_headers, _ = runner.send(
@@ -2219,7 +2266,10 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                                            password, email,
                                            login_hidden, cookie)
                 else:
-                    if encoding == "form":
+                    if encoding == "form" and allowance_left() >= 2:
+                        # Login-page GET + login POST must both fit
+                        # the allowance; with one request left, spend
+                        # it on the login POST itself.
                         hidden, cookie = hidden_fields(
                             m.login.path, cookie)
                     result = try_login(encoding, username, password,
@@ -2349,8 +2399,11 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         encoding = "form" if (model.register is not None
                               and model.register.content_type
                               == "form") else "json"
+        # Stranger reserve beside owner manufacture: the recipe
+        # rate, since owner manufacture learns the session recipe
+        # the stranger reuses (discovery is priced in the cap).
         identity_expected = identity_attempt_prices(
-            encoding)["expected"]
+            encoding)["recipe"]
 
         def _later_mandatory(kind: str, resource_name: str = "") -> int:
             """Funded mandatory reserve still owed after this cell."""
@@ -2824,7 +2877,12 @@ def _public_resource_guard(runner: _Runner, model: UniverseModel,
     readability returns None: the engines confirm a real failure.
     """
     canary = owner_obj["canary"]
-    secret_field = bool(_SECRET_FIELD_RE.search(resource.canary_field))
+    # A synthesized secret-named carrier is our guess, not the
+    # target's declaration: it must not defeat this guard.
+    synthesized = "synthesized-fields" in (
+        resource.create.sources if resource.create else [])
+    secret_field = bool(_SECRET_FIELD_RE.search(resource.canary_field)) \
+        and not synthesized
     declared_item = bool((resource.read and resource.read.security)
                          or resource.visibility_field or secret_field)
     declared_list = bool((resource.list_op

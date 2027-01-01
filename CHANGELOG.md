@@ -6,6 +6,30 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 42 fix lane (integration regressions): synthesized
+fieldless-create payloads now carry the descriptive item-param
+field as the client-chosen id plus a secret canary candidate
+(live VAmPI create had 400'd on the missing required
+`book_title`/`secret` shape and counterfactual proof was lost;
+a synthesized secret name does not count as declared-private
+evidence for the public-resource guard, and versioned account
+collections such as `/users/v1` no longer model as owned-object
+resources). The lesson-profile cell prices the seeded route's
+worst case (priming + lesson login + bounded neighbour search +
+controls) instead of the identity-swap tree expectation, form
+identity manufacture prices first-identity discovery + recipe
+reuse, and manufacture allowance enforcement covers auth-page
+GETs, so the decisive lesson cell is genuinely funded at the
+default budget instead of starving at 24/24. Live VAmPI
+authorized (fresh DB): counterfactual confirmed again, 17
+requests, 48 findings / 14 VERIFIED. Live WebGoat authorized
+(fresh HOME): lesson cell funded at 33, cap scaled 24 -> 44,
+manufacture spent exactly its allowance (owner 8/8, stranger
+3/3), seeded search ran its full 16-probe cap and abstained
+inconclusive on the search cap (all neighbour probes HTTP 500),
+not on budget; 194 findings / 32 VERIFIED held. Tests:
+tests/test_wave42_cf_fix.py.
+
 Wave 42 (Juice counterfactual write cells + Feedbacks FP guard):
 anonymous-readability public-resource guard abstains on
 public-by-design resources (no declared-private signal) instead of

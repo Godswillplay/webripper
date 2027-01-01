@@ -131,6 +131,18 @@ def identity_attempt_prices(encoding: str) -> Dict[str, int]:
     plus a login-page GET + retry POST when hidden-field
     reuse is rejected (5 worst).  JSON pays register + login (2),
     or register alone when it issues a token."""
+    # discovery = first form identity (one failed attempt at worst
+    # price + the compact retry at min price; live WebGoat owner
+    # manufacture spent 8), recipe = later identities reusing the
+    # learned session recipe at min price.  Pricing form identities
+    # at the flat expected price underfunded the reserve beside a
+    # seeded lesson cell (Wave 42 integration: 11 spent vs 8
+    # priced).  JSON register/login are single modelled POSTs whose
+    # first attempt is expected to land (live VAmPI/Juice: 2 each);
+    # the allowance reserve still protects decisive cells if a
+    # JSON retry burns.
     if encoding == "form":
-        return {"min": 3, "expected": 4, "worst": 5}
-    return {"min": 1, "expected": 2, "worst": 2}
+        return {"min": 3, "expected": 4, "worst": 5,
+                "discovery": 8, "recipe": 3}
+    return {"min": 1, "expected": 2, "worst": 2,
+            "discovery": 2, "recipe": 2}

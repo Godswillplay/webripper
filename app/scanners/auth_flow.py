@@ -3744,6 +3744,35 @@ class AuthFlowScanner(BaseScanner):
         candidates = candidates[:6]
         if not candidates:
             return
+        # Some apps store the login IP only when the frontend calls
+        # a dedicated writer endpoint after login (save-login-ip
+        # shape); poisoning the login POST alone never stores it
+        # (Wave54 Juice live: 0 writer hits, no finding). Collect
+        # discovered writers plus synthesized siblings.
+        writers: List = []
+        wseen = set()
+
+        def add_writer(url: str, methods=("GET", "POST")) -> None:
+            # Writer method varies (Juice: GET /rest/saveLoginIp);
+            # discovered method wins, synthesized try both.
+            if url and url not in wseen and "{" not in url:
+                wseen.add(url)
+                writers.append((url, methods))
+
+        for ep in endpoints:
+            if re.search(
+                    r"(?:save|record|update|store|set)[-_]?login[-_]?ip"
+                    r"|login[-_]?ip[-_]?(?:save|record|update)",
+                    ep.path, re.I):
+                add_writer(ep.url, (ep.method,) if ep.method in
+                           ("GET", "POST", "PUT", "PATCH")
+                           else ("GET", "POST"))
+        grandparent = parent.rsplit("/", 1)[0]
+        for base in (parent, grandparent):
+            for name in ("saveLoginIp", "save-login-ip",
+                         "record-login-ip"):
+                add_writer(origin + base + "/" + name)
+        writers = writers[:6]
         canary = "wrhdr" + _secrets.token_hex(5)
         payload = f"<svg/onload=alert({canary})>"
         for url in candidates:
@@ -3764,6 +3793,15 @@ class AuthFlowScanner(BaseScanner):
         hit_url, hit_ctype, hit_status = "", "", 0
         try:
             if status in (200, 201, 302, 303):
+                writer_bodies = []
+                for wurl, wmethods in writers:
+                    for wmethod in wmethods:
+                        w_status, w_headers, w_body = await self._req(
+                            session, wmethod, wurl,
+                            headers={**auth, **poison},
+                            json_body={} if wmethod != "GET" else None)
+                        writer_bodies.append(
+                            (wurl, w_status, w_headers, w_body))
                 for url in candidates:
                     r_status, r_headers, body = await self._req(
                         session, "GET", url, headers=auth)
@@ -3771,6 +3809,44 @@ class AuthFlowScanner(BaseScanner):
                         hit_url, hit_status = url, r_status
                         hit_ctype = r_headers.get("content-type", "")
                         break
+                if not hit_url:
+                    # Identity endpoints may serve login metadata
+                    # from the token cached at login, not the DB
+                    # (Wave54c Juice): re-login clean so the fresh
+                    # token carries the stored value, then re-read.
+                    _, _, relogin_body = await self._req(
+                        session, "POST", login.url,
+                        headers=self._anon_headers(), json_body=creds)
+                    token = ""
+                    try:
+                        parsed = json.loads(relogin_body)
+                        token = str(
+                            (parsed.get("authentication") or {})
+                            .get("token") or parsed.get("token")
+                            or "")
+                    except Exception:
+                        token = ""
+                    if token:
+                        fresh = {**self._anon_headers(),
+                                 **self._bearer(token)}
+                        for url in candidates:
+                            r_status, r_headers, body = \
+                                await self._req(
+                                    session, "GET", url,
+                                    headers=fresh)
+                            if payload in body:
+                                hit_url, hit_status = url, r_status
+                                hit_ctype = r_headers.get(
+                                    "content-type", "")
+                                break
+                if not hit_url:
+                    for wurl, w_status, w_headers, w_body in \
+                            writer_bodies:
+                        if payload in w_body:
+                            hit_url, hit_status = wurl, w_status
+                            hit_ctype = w_headers.get(
+                                "content-type", "")
+                            break
                 if not hit_url and payload in login_body:
                     hit_url, hit_status = login.url, status
         finally:
@@ -3778,6 +3854,11 @@ class AuthFlowScanner(BaseScanner):
             clean_status, _, _ = await self._req(
                 session, "POST", login.url,
                 headers=self._anon_headers(), json_body=creds)
+            for wurl, wmethods in writers:
+                for wmethod in wmethods:
+                    await self._req(
+                        session, wmethod, wurl, headers=auth,
+                        json_body={} if wmethod != "GET" else None)
             if status in (200, 201, 302, 303) and clean_status not in (
                     200, 201, 302, 303):
                 self._residue_ledger.append({

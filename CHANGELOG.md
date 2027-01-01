@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 54: gated live runs executed (Juice rerun, first DVGA run,
+installed-wheel smoke). Juice authorized held 40/118 challenges,
+64 VERIFIED; Wave 46 SVG-upload proof fired live (LIKELY), and
+the forwarding-header stored-reflection check now also calls
+discovered/synthesized save-login-ip writer endpoints (GET+POST),
+checks writer responses, and re-reads identity endpoints after a
+clean re-login (token-cached login metadata) -- live Juice:
+615 -> 616 findings, +1 LIKELY header-reflection, canary cleaned.
+DVGA 2.2.0 first live scan: 84 findings, 11 VERIFIED (10 unique
+GraphQL classes incl. HIGH SQLi); deep scenarios (cmdi, SSRF,
+stored XSS, JWT forge, file write) missed, recorded as limits.
+State-flip GET routes (/difficulty/<mode>, /start_over) joined
+the destructive-path guard after the crawler followed both DVGA
+difficulty links; rerun 81 findings/11 VERIFIED, guard endpoints
+gone. Wheel smoke PASS: webripper-6.5.0 wheel installs in a
+fresh venv, console script --version/checks list/help and a tiny
+live scan all work, no missing data files. Tests:
+tests/test_wave54_live_gated.py.
+
 Wave 53: authenticated root-seed discovery. Crawler auth merge
 now falls back to identity A cookie/token when no operator
 cookie/token is set (identity-only scans previously crawled

@@ -203,7 +203,7 @@ _RE_JS_API_PATH = re.compile(
 # stop/delete action is state-changing by accident.
 _RE_DESTRUCTIVE_PATH = re.compile(
     r"(?:^|/)(?:logout|signout|sign-out|log-out|stop|delete|destroy|"
-    r"remove|terminate|shutdown)(?:[/_\-.]|$)",
+    r"remove|terminate|shutdown|start[-_]over)(?:[/_\-.]|$)|(?:^|/)difficulty(?:/|$)",
     re.IGNORECASE)
 
 _LAZY_ATTRS = (

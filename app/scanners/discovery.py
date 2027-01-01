@@ -20,7 +20,7 @@ from urllib.parse import quote, urljoin, urlparse
 DESTRUCTIVE_PATH_RE = re.compile(
     r"/(?:createdb|create[-_]db|db[-_]init|init[-_]db|seed[-_]db|"
     r"populate[-_]db|reset[-_]db|drop[-_]db|wipe[-_]db|truncate|"
-    r"factory[-_]reset)(?:/|$)",
+    r"factory[-_]reset|start[-_]over)(?:/|$)",
     re.IGNORECASE,
 )
 
@@ -40,7 +40,7 @@ INPUT_PARAM_SOURCES = frozenset({
 # for every later target, and stop/delete are state-changing.
 _DESTRUCTIVE_PATH_RE = re.compile(
     r"(?:^|/)(?:logout|signout|sign-out|log-out|stop|delete|destroy|"
-    r"remove|terminate|shutdown)(?:[/_\-.]|$)", re.IGNORECASE)
+    r"remove|terminate|shutdown|start[-_]over)(?:[/_\-.]|$)|(?:^|/)difficulty(?:/|$)", re.IGNORECASE)
 
 
 def is_destructive_path(url_or_path: str) -> bool:

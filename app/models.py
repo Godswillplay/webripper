@@ -295,7 +295,7 @@ class RipperSettings:
     template_tags: str = ""       # Comma-separated template tag filter
     template_severity: str = ""   # Comma-separated template severity filter
     template_kev_only: bool = False  # Filter templates to local CISA KEV CVE IDs
-    template_budget: int = 500    # Max HTTP requests for template checks (covers the 154-template corpus; truncation warns loudly)
+    template_budget: int = 500    # Max HTTP requests for template checks (covers the 192-template corpus; truncation warns loudly)
     template_clustering: bool = True   # Dedupe identical safe template requests
     template_calibration: bool = True  # Random-path host baseline vs soft-404s
     whitebox_source_dir: str = ""  # Opt-in local source tree for white-box lane

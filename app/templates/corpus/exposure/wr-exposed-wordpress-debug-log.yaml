@@ -1,0 +1,34 @@
+id: wr-exposed-wordpress-debug-log
+
+info:
+  name: 'WordPress debug log readable'
+  author: webripper
+  severity: high
+  description: 'wp-content/debug.log answers over HTTP, leaking paths, plugin errors and sometimes credentials.'
+  tags:
+    - exposure
+    - wordpress
+    - logs
+  classification:
+    cwe-id: CWE-532
+  remediation: 'Disable WP_DEBUG_LOG in production and block the file at the server.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/wp-content/debug.log"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        condition: or
+        regex:
+          - 'PHP (Warning|Fatal error|Notice|Parse error)'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-wordpress-debug-log"

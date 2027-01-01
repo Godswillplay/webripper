@@ -1,0 +1,35 @@
+id: wr-admin-traefik-dashboard
+
+info:
+  name: 'Traefik dashboard reachable'
+  author: webripper
+  severity: high
+  description: 'The Traefik dashboard answers; exposed dashboards leak routing topology and have enabled takeover chains.'
+  tags:
+    - admin
+    - panel
+    - devops
+    - proxy
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Put the dashboard behind auth or disable it in production.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/dashboard/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Traefik'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-traefik-dashboard"

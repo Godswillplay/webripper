@@ -1,0 +1,40 @@
+id: wr-admin-sonarqube-status
+
+info:
+  name: 'SonarQube system status reachable'
+  author: webripper
+  severity: low
+  description: 'The SonarQube system status API answers, fingerprinting the code-quality server.'
+  tags:
+    - admin
+    - panel
+    - devops
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Restrict SonarQube to developer networks.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/system/status"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'version'
+        case-insensitive: true
+      - type: regex
+        part: body
+        condition: or
+        regex:
+          - '"status"\s*:\s*"(UP|DOWN|RESTARTING)"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-sonarqube-status"

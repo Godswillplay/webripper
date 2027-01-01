@@ -1,0 +1,35 @@
+id: wr-api-wordpress-users
+
+info:
+  name: 'WordPress REST user enumeration'
+  author: webripper
+  severity: medium
+  description: 'The WordPress REST users collection answers unauthenticated, handing out usernames for password spraying.'
+  tags:
+    - api
+    - wordpress
+    - unauth
+    - enumeration
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Require authentication for the users route or disable author archives.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/wp-json/wp/v2/users"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        condition: or
+        regex:
+          - '\{"id":\d+,"name":'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-wordpress-users"

@@ -24,6 +24,14 @@ All notable changes to WebRipper are recorded here. The version below is
   data and never VERIFIED, POSSIBLE ceiling holds, no probing beyond
   the existing authorized live lane). Catalog 2094 -> 2142
   (crypto_tls +48), GT 1719 -> 1797/1797, 0 clean/trap FP.
+- Wave 25 templates (2027-01-01): template corpus 154 -> 192 original
+  checks (+38 clean-room templates derived from the refreshed intel
+  class mix -- KEV product fingerprints, WordPress, CI/config exposure,
+  unauthenticated devops/AI/BI panels, Keycloak/Hasura surfaces; own
+  wording/matchers, negative controls, presence checks only, no
+  third-party template text). Each new template is executed in tests
+  against a local positive fixture, a catch-all soft-404 host and a
+  plain-404 host.
 
 - Wave 24 (2027-01-01): Thirteenth D4 lane: network_infra GT 32 -> 104
   (offline corpus discovery over network snapshots + flow-event

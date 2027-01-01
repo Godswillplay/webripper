@@ -1,0 +1,41 @@
+id: wr-admin-jupyter-api
+
+info:
+  name: 'Jupyter server API reachable'
+  author: webripper
+  severity: high
+  description: 'A Jupyter server API answers; notebook servers are a straight line to remote code execution when auth is weak.'
+  tags:
+    - admin
+    - panel
+    - ai
+    - unauth
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Require token/password auth and restrict network access.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'version'
+        case-insensitive: true
+      - type: regex
+        part: body
+        condition: or
+        regex:
+          - '"version"\s*:\s*"\d+\.\d+'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-jupyter-api"

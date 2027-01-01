@@ -1,0 +1,35 @@
+id: wr-exposed-wordpress-install
+
+info:
+  name: 'WordPress installer reachable'
+  author: webripper
+  severity: high
+  description: 'The WordPress install script answers; on a misconfigured site it can be driven to take over setup.'
+  tags:
+    - exposure
+    - wordpress
+    - admin
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Remove install.php after setup or block wp-admin/install.php.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/wp-admin/install.php"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'WordPress'
+          - 'install'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-wordpress-install"

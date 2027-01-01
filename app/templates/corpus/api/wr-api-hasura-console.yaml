@@ -1,0 +1,35 @@
+id: wr-api-hasura-console
+
+info:
+  name: 'Hasura console reachable'
+  author: webripper
+  severity: high
+  description: 'The Hasura console answers; an exposed console with a weak admin secret is full database control.'
+  tags:
+    - api
+    - graphql
+    - admin
+    - panel
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Disable the console in production or restrict it to operators.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/console"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'Hasura'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-hasura-console"

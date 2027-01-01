@@ -1,0 +1,35 @@
+id: wr-admin-ollama-tags
+
+info:
+  name: 'Ollama model API reachable unauthenticated'
+  author: webripper
+  severity: high
+  description: 'The Ollama tags API answers unauthenticated; exposed LLM runtimes get abused for free inference and model theft.'
+  tags:
+    - admin
+    - ai
+    - llm
+    - unauth
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Bind Ollama to localhost or put it behind authenticated proxying.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/tags"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'models'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-ollama-tags"

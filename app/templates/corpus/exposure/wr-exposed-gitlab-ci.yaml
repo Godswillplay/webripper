@@ -1,0 +1,35 @@
+id: wr-exposed-gitlab-ci
+
+info:
+  name: 'GitLab CI pipeline file readable'
+  author: webripper
+  severity: medium
+  description: 'A .gitlab-ci.yml answers over HTTP, revealing build stages, runners and deployment targets.'
+  tags:
+    - exposure
+    - devops
+    - ci
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Keep CI definitions out of the web root.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/.gitlab-ci.yml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'stages:'
+          - 'script:'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-gitlab-ci"

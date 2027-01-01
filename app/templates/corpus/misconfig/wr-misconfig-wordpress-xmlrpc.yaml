@@ -1,0 +1,34 @@
+id: wr-misconfig-wordpress-xmlrpc
+
+info:
+  name: 'WordPress XML-RPC endpoint enabled'
+  author: webripper
+  severity: medium
+  description: 'xmlrpc.php answers, enabling credential stuffing amplification and pingback abuse on many installs.'
+  tags:
+    - misconfig
+    - wordpress
+    - auth
+  classification:
+    cwe-id: CWE-770
+  remediation: 'Disable XML-RPC unless a client genuinely needs it.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/xmlrpc.php"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'XML-RPC'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-misconfig-wordpress-xmlrpc"

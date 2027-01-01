@@ -1,0 +1,36 @@
+id: wr-exposed-spring-application-properties
+
+info:
+  name: 'Spring application.properties readable'
+  author: webripper
+  severity: critical
+  description: 'A Spring application.properties answers over HTTP; these files commonly carry datasource passwords.'
+  tags:
+    - exposure
+    - config
+    - secrets
+    - spring
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Move config outside the web root and rotate any secrets it held.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/application.properties"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'spring.datasource'
+          - 'server.port'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-spring-application-properties"

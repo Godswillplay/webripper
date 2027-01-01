@@ -1,0 +1,35 @@
+id: wr-api-wordpress-rest-root
+
+info:
+  name: 'WordPress REST API index exposed'
+  author: webripper
+  severity: low
+  description: 'The WordPress REST index enumerates every registered route and namespace, mapping plugin surface for an attacker.'
+  tags:
+    - api
+    - wordpress
+    - discovery
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Trim exposed namespaces if the REST API is not public by design.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/wp-json/"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: and
+        words:
+          - 'namespaces'
+          - 'routes'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-api-wordpress-rest-root"

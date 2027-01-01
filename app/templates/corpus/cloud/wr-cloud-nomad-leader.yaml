@@ -1,0 +1,35 @@
+id: wr-cloud-nomad-leader
+
+info:
+  name: 'Nomad leader endpoint reachable'
+  author: webripper
+  severity: high
+  description: 'The Nomad status/leader endpoint answers unauthenticated, exposing the orchestrator control plane.'
+  tags:
+    - cloud
+    - devops
+    - orchestrator
+    - unauth
+  classification:
+    cwe-id: CWE-862
+  remediation: 'Enable Nomad ACLs and restrict the HTTP API to operators.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/v1/status/leader"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: regex
+        part: body
+        condition: or
+        regex:
+          - '"\d+\.\d+\.\d+\.\d+:\d+"'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-cloud-nomad-leader"

@@ -1,6 +1,6 @@
 # WebRipper template corpus
 
-154 original HTTP check templates written for WebRipper (own wording, no
+192 original HTTP check templates written for WebRipper (own wording, no
 third-party template text). Categories:
 
 - `exposure/` — files and configs that should never be web-readable
@@ -18,3 +18,8 @@ match only grades VERIFIED when the control does not match. Select with
 `--template-corpus` plus `--template-tags`, `--template-severity` or
 `--template-kev-only`. CVE templates carry `classification.cve-id`, so
 KEV selection works against local intel.
+
+Wave 25 added 38 templates derived clean-room from the refreshed intel
+class mix (WordPress, panels, unauthenticated devops/AI surfaces,
+exposure, and KEV product fingerprints): presence/fingerprint checks
+only, own wording and matchers, no third-party template text.

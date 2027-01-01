@@ -1,0 +1,34 @@
+id: wr-exposed-web-inf-web-xml
+
+info:
+  name: 'WEB-INF/web.xml readable'
+  author: webripper
+  severity: medium
+  description: 'WEB-INF/web.xml answers over HTTP, disclosing servlet mappings and sometimes embedded credentials.'
+  tags:
+    - exposure
+    - config
+    - java
+  classification:
+    cwe-id: CWE-538
+  remediation: 'Block WEB-INF at the container or reverse proxy.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/WEB-INF/web.xml"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'web-app'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-exposed-web-inf-web-xml"

@@ -1,0 +1,41 @@
+id: wr-admin-gitea-version
+
+info:
+  name: 'Gitea version API reachable'
+  author: webripper
+  severity: low
+  description: 'The Gitea version API answers, fingerprinting a self-hosted git forge for known CVEs.'
+  tags:
+    - admin
+    - panel
+    - devops
+    - git
+  classification:
+    cwe-id: CWE-200
+  remediation: 'Keep Gitea patched; restrict if the forge is private.'
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/v1/version"
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        condition: or
+        words:
+          - 'version'
+        case-insensitive: true
+      - type: regex
+        part: body
+        condition: or
+        regex:
+          - '\d+\.\d+\.\d+'
+        case-insensitive: true
+    negative-control:
+      method: GET
+      path:
+        - "{{BaseURL}}/wr-corpus-negative-control-admin-gitea-version"

@@ -1,5 +1,5 @@
 """
-Web asset extraction engine for WebRipper Recon 3.0.
+Web asset extraction engine for WebRipper Recon 6.2.
 
 Implements the full extraction pipeline:
   1. Fetch root HTML (+ recursive crawling with depth control)
@@ -43,6 +43,7 @@ from urllib.parse import (
 
 import aiohttp
 
+from . import DEFAULT_USER_AGENT
 from .localhost_resolver import lab_connector
 from .ledger import aiohttp_trace_configs
 from .urlutil import clean_extracted_url
@@ -73,7 +74,6 @@ logger = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_USER_AGENT = "WebRipper-Recon/3.0"
 
 _RE_SITEMAP_LOC = re.compile(r"<loc>\s*(.*?)\s*</loc>", re.IGNORECASE | re.DOTALL)
 _MAX_SITEMAP_URLS = 5000
@@ -913,7 +913,7 @@ class WebRipper:
                         ua_clean = (self._settings.user_agent or "").strip()
                         effective_ua = (
                             profile["user_agent"]
-                            if (not ua_clean or ua_clean.lower() == "webripper-recon/6.1")
+                            if (not ua_clean or ua_clean.lower() == DEFAULT_USER_AGENT.lower())
                             else ua_clean
                         )
                         pw_extra_headers = self._playwright_extra_headers()
@@ -1885,7 +1885,7 @@ class WebRipper:
                     ua_clean = (self._settings.user_agent or "").strip()
                     effective_ua = (
                         profile["user_agent"]
-                        if (not ua_clean or ua_clean.lower() == "webripper-recon/6.1")
+                        if (not ua_clean or ua_clean.lower() == DEFAULT_USER_AGENT.lower())
                         else ua_clean
                     )
                     pw_extra_headers = self._playwright_extra_headers()

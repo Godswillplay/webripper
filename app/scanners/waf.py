@@ -1,5 +1,5 @@
 """
-WAF (Web Application Firewall) detection scanner for WebRipper Recon 6.1.
+WAF (Web Application Firewall) detection scanner for WebRipper Recon 6.2.
 
 Detects WAFs via response headers, cookie patterns, and error page fingerprinting.
 Reports WAF type, confidence, and known bypass techniques.

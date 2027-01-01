@@ -1,5 +1,5 @@
 """
-Continuous Monitoring & Watch Mode Engine for WebRipper Recon 6.1.
+Continuous Monitoring & Watch Mode Engine for WebRipper Recon 6.2.
 
 Provides:
   - Authorised target configuration parsing & schedule interval parsing.
@@ -233,7 +233,7 @@ def _safe_domain(target_url: str) -> str:
 
 class WatchEngine:
     """
-    Continuous Monitoring & Watch Engine for WebRipper Recon 6.1.
+    Continuous Monitoring & Watch Engine for WebRipper Recon 6.2.
 
     Drives scheduled diff briefings, maintains baseline history,
     and produces change-only briefing.md and briefing.json reports.

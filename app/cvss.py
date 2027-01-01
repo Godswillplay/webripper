@@ -1,5 +1,5 @@
 """
-CVSS 3.1 auto-scoring and mathematical calculator for WebRipper Recon 6.1.
+CVSS 3.1 auto-scoring and mathematical calculator for WebRipper Recon 6.2.
 
 Provides:
 - Full FIRST CVSS v3.1 base metric specification equations.

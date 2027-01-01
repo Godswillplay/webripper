@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Callable, List, Optional
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
+from .. import DEFAULT_USER_AGENT
+
 _logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -324,7 +326,7 @@ def download_seclists(
         tmp_path = dest / f"{name}.tmp"
         try:
             cb(f"Downloading {name}...")
-            req = Request(url, headers={"User-Agent": "WebRipper-Recon/6.1"})
+            req = Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
             if opener is not None:
                 resp_ctx = opener.open(req, timeout=timeout)
             else:

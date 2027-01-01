@@ -1,10 +1,10 @@
-# build.ps1 -- WebRipper Recon 6.1 PyInstaller packaging script (Pure CLI / Console)
+# build.ps1 -- WebRipper Recon 6.2 PyInstaller packaging script (Pure CLI / Console)
 # Usage: .\build.ps1
 
 $ErrorActionPreference = "Stop"
 
 Write-Host ""
-Write-Host "  WebRipper Recon 6.1 -- Headless Engine Build Script" -ForegroundColor Cyan
+Write-Host "  WebRipper Recon 6.2 -- Headless Engine Build Script" -ForegroundColor Cyan
 Write-Host "  ===================================================" -ForegroundColor DarkGray
 Write-Host ""
 

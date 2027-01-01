@@ -1,5 +1,5 @@
 """
-CLI / Headless engine & Interactive Wizard for WebRipper Recon 6.1.
+CLI / Headless engine & Interactive Wizard for WebRipper Recon 6.2.
 
 Provides dual-mode operational flexibility:
   1. Interactive Terminal Wizard for human operators (prompt-driven)

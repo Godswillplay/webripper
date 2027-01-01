@@ -158,23 +158,29 @@ def test_version_consumers_derive_from_single_source():
     assert SERVER_VERSION == __version__
     short = ".".join(__version__.split(".")[:2])
     assert RipperSettings().user_agent == f"WebRipper-Recon/{short}"
+    from app import DEFAULT_USER_AGENT
+
+    assert DEFAULT_USER_AGENT == f"WebRipper-Recon/{short}"
 
 
 def test_no_stale_product_version_strings():
-    """No doc or module may still brand itself as the previous release.
+    """No doc or module may brand itself as anything but the current release.
 
-    CHANGELOG.md is excluded: it legitimately records the 5.0.0 line.
+    The expected branding is derived from app.__version__ (major.minor),
+    so this guard needs no edit on the next version bump. CHANGELOG.md
+    is excluded: it legitimately records older release lines.
     Third-party version literals (jQuery <3.5.0, Mozilla/5.0, SDK
     old_below thresholds) do not match these product patterns.
     """
-    patterns = [
-        re.compile(r"Recon 5\.0\b"),
-        re.compile(r"RECON 5\.0\b"),
-        re.compile(r"WebRipper[A-Za-z-]*/5\.0\b"),
-        re.compile(r"webripper-recon/5\.0\b"),
-        re.compile(r"WebRipper-Recon-5\.0\b"),
-        re.compile(r'"5\.0\.0"'),
-    ]
+    from app import __version__
+
+    short = ".".join(__version__.split(".")[:2])
+    pattern = re.compile(
+        r"(?:Recon|RECON) (\d+\.\d+)\b"
+        r"|WebRipper-Recon/(\d+\.\d+)\b"
+        r"|webripper-recon/(\d+\.\d+)\b"
+        r"|WebRipper-Recon-(\d+\.\d+)\b"
+    )
     roots = [ROOT / "app", ROOT / "benchmarks", ROOT / "docs"]
     files = [p for r in roots for p in r.rglob("*") if p.suffix in (".py", ".md")]
     files += [
@@ -187,18 +193,11 @@ def test_no_stale_product_version_strings():
     stale = []
     for path in files:
         text = path.read_text(encoding="utf-8", errors="ignore")
-        for pattern in patterns:
-            if pattern.search(text):
-                # app/mobile_deep.py SDK old_below="5.0.0" thresholds are
-                # third-party versions, not the product version.
-                if pattern.pattern == r'"5\.0\.0"' and all(
-                    "old_below" in line
-                    for line in text.splitlines()
-                    if '"5.0.0"' in line
-                ):
-                    continue
-                stale.append(f"{path.relative_to(ROOT)}: {pattern.pattern}")
-    assert not stale, f"stale product-version strings: {stale}"
+        for match in pattern.finditer(text):
+            found = next(g for g in match.groups() if g)
+            if found != short:
+                stale.append(f"{path.relative_to(ROOT)}: {match.group(0)}")
+    assert not stale, f"stale product-version strings (want Recon {short}): {stale}"
 
 
 def test_docs_state_current_version_catalog_and_d4_lanes():
@@ -218,3 +217,8 @@ def test_docs_state_current_version_catalog_and_d4_lanes():
         assert f"{len(SPECIALIST_MODULES)} specialist" in text
         for lane in d4:
             assert lane in text, f"{name} missing D4 lane {lane}"
+    benchmark = (ROOT / "BENCHMARK.md").read_text(encoding="utf-8")
+    assert f"Recon {short}" in benchmark, "BENCHMARK.md title version stale"
+    assert f"Harness Version:** `{__version__}`" in benchmark, (
+        "BENCHMARK.md harness version != app.__version__; regenerate it"
+    )

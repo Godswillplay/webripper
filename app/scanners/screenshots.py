@@ -1,5 +1,5 @@
 """
-Screenshot capture scanner for WebRipper Recon 6.1.
+Screenshot capture scanner for WebRipper Recon 6.2.
 
 Auto-screenshots admin panels, login pages, and interesting endpoints.
 Uses Playwright (bundled with WebRipper) for browser-based captures.
@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urlparse
 
+from .. import DEFAULT_USER_AGENT
 from ..ledger import record_exchange
 from .base import BaseScanner
 from ..models import Finding, ScanResult, Severity
@@ -282,7 +283,7 @@ class ScreenshotScanner(BaseScanner):
                 context = await browser.new_context(
                     viewport={"width": 1280, "height": 720},
                     ignore_https_errors=True,
-                    user_agent=self._settings.user_agent or "WebRipper-Recon/6.1",
+                    user_agent=self._settings.user_agent or DEFAULT_USER_AGENT,
                 )
 
                 # Inject custom_cookies + auth_cookie cleanly

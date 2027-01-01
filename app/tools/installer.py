@@ -1,5 +1,5 @@
 """
-Tool auto-installer and manager for WebRipper Recon 6.1.
+Tool auto-installer and manager for WebRipper Recon 6.2.
 
 Downloads and installs external security tools to %APPDATA%/WebRipper/tools/.
 Supports:
@@ -26,6 +26,7 @@ from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .. import DEFAULT_USER_AGENT
 from .base import extract_tar_capped, extract_zip_capped
 from .burp import BurpManager
 try:
@@ -412,7 +413,7 @@ class ToolInstaller:
         try:
             self._progress(f"Fetching latest {name} release from {owner}/{repo}...")
             url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-            req = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "WebRipper-Recon/6.1"})
+            req = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": DEFAULT_USER_AGENT})
             with urlopen(req, timeout=30) as resp:
                 release = json.loads(resp.read().decode())
 

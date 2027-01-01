@@ -29,6 +29,33 @@ All notable changes to WebRipper are recorded here. The version below is
   Catalog 2238 -> 2286 (detection_soc +48), GT 1950 ->
   2026/2026, 0 clean/trap FP.
 
+## 6.2.0 — 2027-01-01
+
+Waves 21-27 since 6.1.0. Seven more D4 lanes (saas_posture, voip_uc,
+iot_ot, network_infra, crypto_tls, wireless, forensics -- tenth
+through sixteenth), catalog 1909 -> 2238, planted GT 1438 ->
+1950/1950, 0 clean/trap FP. Template corpus 154 -> 192 original
+checks, and all 25 CVE templates now version-accounted (range /
+disclosure / unobservable modes; patched versions suppressed, no
+observable version caps at POSSIBLE). Intel feeds fixed (HackerOne
+hacktivity GraphQL + official Nuclei template archive; the old feed
+repo 404'd) and refreshed: KEV 1,883, EPSS 10,000, Nuclei templates
+11,835 -> 14,941, total records 40,389 -> 44,825, `intel verify
+--deep` clean. Stateful cart differential landed: live Juice Shop
+authorized business-logic findings 0 -> 3 VERIFIED (negative, zero
+and fractional quantity persisted).
+
+Honest limits: the D4 lanes are corpus-seeded offline discovery over
+provided snapshots/aggregates -- aggregates are never VERIFIED and
+the POSSIBLE ceiling holds; they do no live collection, capture,
+calling or probing. Templates are presence/version checks only, and
+no affected range was invented where the vendor scheme could not
+support one. The HackerOne feed still read-times-out from this VM's
+egress, so H1 counts are unchanged (15,219) via offline fallback.
+Live Juice huge-quantity and client price/total tamper were blocked
+or ignored on every variant tried and stay silent -- fixture-proven
+only, no live claim.
+
 - Wave 27 (2027-01-01): Sixteenth D4 lane: forensics GT 28 -> 104
   (offline corpus discovery over evidence-source snapshots +
   event aggregates in app/forensics_diff.py -- source/credential/

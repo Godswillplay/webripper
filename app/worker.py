@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Callable, List, Optional
 from urllib.parse import urlparse
 
+from . import DEFAULT_USER_AGENT
 from .models import (
     RipperSettings, ProgressEvent, EventType,
     RipReport, ReconReport, Severity,
@@ -997,7 +998,7 @@ class RipperWorker(threading.Thread):
                             tok = self.settings.auth_token.strip()
                             chain_headers["Authorization"] = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
                         ua_val = (getattr(self.settings, "user_agent", "") or "").strip()
-                        if ua_val and ua_val.lower() != "webripper-recon/6.1" and not any(k.lower() == "user-agent" for k in chain_headers):
+                        if ua_val and ua_val.lower() != DEFAULT_USER_AGENT.lower() and not any(k.lower() == "user-agent" for k in chain_headers):
                             chain_headers["User-Agent"] = ua_val
 
                         vc_sig = inspect.signature(verify_attack_chains)

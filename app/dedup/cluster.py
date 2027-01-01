@@ -1,5 +1,5 @@
 """
-WebRipper Recon 6.4 — Finding Clustering Engine.
+WebRipper Recon 6.5 — Finding Clustering Engine.
 
 Clusters findings with SimHash Hamming distance <= 4.
 Groups near-duplicate findings into a single representative finding.

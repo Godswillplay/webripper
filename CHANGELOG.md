@@ -6,6 +6,53 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 50: in progress.
+
+## 6.5.0 — 2027-01-01
+
+Waves 45-49 since 6.4.0: deeper authorized conversion, less
+noise, and harder cleanup. Juice Shop cross-owner object
+mutation and review-edit proofs plus encoded-media and
+listed-file follow-through took the live authorized fresh-DB
+run from 37/118 to 40/118 challenges (604 findings/51
+VERIFIED -> 618/63), and forwarding-header stored-reflection
+and SVG script-upload proofs were added. Disposable-object
+cleanup now uses bounded alternatives with read-back
+verification and a residue ledger, a repeat-run variance
+guard checks finding/VERIFIED stability across fresh-DB
+reruns, scan output defaults to `webripper_output/` (never
+cwd), and the auth-form SQLi authorized-gate skip logs
+instead of reading as tested-clean. Base-path scope
+containment cut the live authorized AltoroJ run from 201
+findings/7 VERIFIED to 133/7 (Tomcat examples/manager noise
+gone, wall 229s -> 89s) with a new CRITICAL LFI VERIFIED and
+a DOM open-redirect finding, and PyGoat manager seeded
+authorized is back to 4/4 lab classes with both SQLi
+parameters VERIFIED (91 unique/11 VERIFIED). Catalog
+unchanged at 2862; all 29 specialist lanes remain D4.
+
+Honest limits: the live numbers are local, authorized,
+fresh-DB runs against known-vulnerable targets -- they show
+conversion on those targets, not coverage of arbitrary
+apps. The Wave 46 Juice proofs have no live rerun yet
+(pending explicit approval), so their challenge conversion
+is unmeasured and not counted above, and the remaining
+Juice challenges surveyed sit at a constraint ceiling
+(specific-user/mass/destructive/exact-value/checkout shapes
+not chased). The Altoro authenticated lane was stopped by
+the safety classifier and not completed; only the depth
+numbers above are claimed. PyGoat is 4/4 only when seeded
+with --authorized (3/4 without it, by design of the Wave 10
+gate). Scope-path containment applies to single-segment
+directory targets only, entry-point and deep seed paths keep
+origin scope, and `--no-scope-path` opts out -- a target
+that is really broader than its mount would have
+out-of-mount surface dropped. Cleanup alternatives are
+bounded: what cannot be removed or read back is ledgered
+as residue, never claimed cleaned. The variance guard was
+measured on two targets on a shared host, where wall-time
+spread tracked host load, not scanner work.
+
 Wave 49: PyGoat password-param SQLi restored (below). Altoro
 authenticated lane stopped by safety classifier, not completed.
 

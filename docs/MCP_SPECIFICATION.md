@@ -1,4 +1,4 @@
-# WebRipper Recon 6.4 — Model Context Protocol (MCP) Specification
+# WebRipper Recon 6.5 — Model Context Protocol (MCP) Specification
 
 > **Protocol Version**: JSON-RPC 2.0  
 > **Transport**: Standard Input/Output (`stdio`)  
@@ -8,7 +8,7 @@
 
 ## 1. Overview & Architecture
 
-WebRipper Recon 6.4 implements a production-grade, zero-dependency **Model Context Protocol (MCP)** server. The server enables AI assistants (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**, **Claude Desktop**) to execute security reconnaissance scans, query vulnerability intelligence, perform targeted canary probes, and correlate attack chains.
+WebRipper Recon 6.5 implements a production-grade, zero-dependency **Model Context Protocol (MCP)** server. The server enables AI assistants (**Claude Code**, **Cursor**, **Antigravity**, **Hermes**, **Claude Desktop**) to execute security reconnaissance scans, query vulnerability intelligence, perform targeted canary probes, and correlate attack chains.
 
 ```
 ┌────────────────────────────────────────────────────────┐
@@ -75,7 +75,7 @@ WebRipper Recon 6.4 implements a production-grade, zero-dependency **Model Conte
 
 ## 3. Tool Specifications & Schemas
 
-WebRipper Recon 6.4 exposes **17 MCP tools** in `app/mcp/server.py`.
+WebRipper Recon 6.5 exposes **17 MCP tools** in `app/mcp/server.py`.
 
 ### 3.1 `webripper_scan`
 Executes a reconnaissance and vulnerability audit against an authorized target URL. Active modules (`vulns`, `bola`, `mcptarget`, `graphql`, `llmapp`) and `standard`/`aggressive` profiles require `"authorized": true`.

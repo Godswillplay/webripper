@@ -1,5 +1,5 @@
 """
-DNS reconnaissance scanner for WebRipper Recon 6.4.
+DNS reconnaissance scanner for WebRipper Recon 6.5.
 
 Enumerates DNS records (A, MX, NS, TXT, SOA), checks zone transfers,
 and analyzes email security (SPF, DMARC, DKIM).

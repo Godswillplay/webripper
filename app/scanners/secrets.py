@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import os
 import re
 import time
@@ -336,6 +337,57 @@ _NON_EMAIL_EXTS = (
     ".woff", ".woff2", ".ttf", ".eot", ".otf", ".js", ".mjs", ".css", ".map",
 )
 
+# Google API keys (AIza...) are routinely public by design in browser
+# code: Maps JavaScript, Places, Firebase web config and reCAPTCHA
+# keys are shipped to every visitor and are meant to be locked down
+# with HTTP-referrer + API restrictions, not secrecy. A browser-context
+# key is therefore INFO (verify restrictions), never CRITICAL/VERIFIED,
+# unless unrestricted use is separately proven. The same key in a
+# server-side config/.env file keeps full severity.
+_BROWSER_EXTS = (
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".vue", ".svelte",
+    ".html", ".htm", ".css", ".map",
+)
+_SERVER_EXTS = (
+    ".env", ".pem", ".key", ".crt", ".config", ".cfg", ".ini",
+    ".properties", ".yml", ".yaml", ".toml", ".php", ".py", ".rb",
+    ".java", ".go", ".rs", ".sh", ".bat", ".ps1", ".sql", ".bak",
+    ".conf", ".log",
+)
+_BROWSER_GOOGLE_CONTEXT = re.compile(
+    r"maps\.googleapis|googleapis\.com/maps|maps\.google|google\.maps"
+    r"|\bgapi\.|firebase|recaptcha|youtube[^\"']*iframe"
+    r"|places[^\"']*autocomplete",
+    re.IGNORECASE,
+)
+_BROWSER_GOOGLE_REMEDIATION = (
+    "Browser Google API keys (Maps/Places/Firebase/reCAPTCHA) are "
+    "public by design. Verify HTTP-referrer and API restrictions in "
+    "Google Cloud Console; only an unrestricted or server-side key "
+    "needs rotation."
+)
+
+
+def _path_extension(value: str) -> str:
+    clean = (value or "").split("#", 1)[0].split("?", 1)[0]
+    clean = re.sub(r"__[0-9a-f]+$", "", clean.lower())
+    return os.path.splitext(clean)[1]
+
+
+def is_browser_context(filepath: str, url: str, line: str = "") -> bool:
+    """True when content is shipped to browsers (JS/HTML/CSS/maps).
+
+    Server-side config/source extensions are never browser context;
+    ambiguous containers (JSON/text/XML) count as browser context only
+    with an explicit browser-API marker on the line.
+    """
+    exts = {_path_extension(url), _path_extension(filepath)}
+    if exts & set(_SERVER_EXTS):
+        return False
+    if exts & set(_BROWSER_EXTS):
+        return True
+    return bool(line and _BROWSER_GOOGLE_CONTEXT.search(line))
+
 
 class SecretScanner(BaseScanner):
     """Scans downloaded files for leaked secrets and sensitive data."""
@@ -352,6 +404,8 @@ class SecretScanner(BaseScanner):
         """Scan all downloaded text files for secret patterns."""
         start = time.time()
         self._seen_emails: Set[str] = set()
+        self._dedup_first: dict = {}
+        self._dedup_urls: dict = {}
         files = self._get_scannable_files()
         self._log(f"Scanning {len(files)} files for secrets...")
 
@@ -394,6 +448,41 @@ class SecretScanner(BaseScanner):
             results.append(f)
         return results
 
+    def _add_deduped_finding(self, finding: Finding) -> None:
+        """Emit *finding* unless an identical one was already emitted.
+
+        The same inline script / shared bundle is served on every
+        crawled page, so identical title+evidence (same secret value,
+        same OAuth client id) repeated per page is one finding. The
+        representative keeps the occurrence count and a sample of
+        affected URLs. Severity is part of the key so a browser-context
+        INFO Google key never absorbs the same key leaked from a
+        server config at CRITICAL (or vice versa).
+        """
+        first_map = getattr(self, "_dedup_first", None)
+        if first_map is None:
+            first_map = self._dedup_first = {}
+            self._dedup_urls = {}
+        evidence_norm = re.sub(r"\s+", " ", finding.evidence or "").strip()
+        key = (
+            finding.title,
+            finding.severity.value,
+            hashlib.sha256(evidence_norm.encode("utf-8", "ignore")).hexdigest(),
+        )
+        page_url = (finding.url or "").split("#", 1)[0]
+        rep = first_map.get(key)
+        if rep is None:
+            first_map[key] = finding
+            self._dedup_urls[key] = {page_url} if page_url else set()
+            self._add_finding(finding)
+            return
+        rep.metadata["occurrences"] = int(rep.metadata.get("occurrences", 1)) + 1
+        urls = self._dedup_urls.setdefault(key, set())
+        if page_url:
+            urls.add(page_url)
+        rep.metadata["affected_count"] = len(urls)
+        rep.metadata["affected_urls"] = sorted(urls)[:10]
+
     def _scan_file(self, filepath: str, url: str) -> None:
         """Scan a single file for secret patterns."""
         try:
@@ -428,7 +517,7 @@ class SecretScanner(BaseScanner):
                 # Check if this is a known documentation / example key
                 if _is_example_credential(evidence):
                     claimed_spans.append((m_start, m_end))
-                    self._add_finding(Finding(
+                    self._add_deduped_finding(Finding(
                         severity=Severity.INFO,
                         category="secrets",
                         title=f"Example / Documentation Credential: {pattern_name}",
@@ -474,7 +563,44 @@ class SecretScanner(BaseScanner):
                     "owasp": ei.get("owasp", ""),
                     "time_to_exploit": ei.get("time_to_exploit", ""),
                 }
-                if pattern_name not in _NON_SECRET_PATTERNS:
+                # Browser-context Google API keys are public by
+                # design (Maps/Firebase/reCAPTCHA): INFO, verify
+                # restrictions -- not a CRITICAL secret leak. Only
+                # separately proven unrestricted use raises this.
+                browser_google = (
+                    pattern_name == "Google API Key"
+                    and is_browser_context(filepath, url, line)
+                )
+                eff_severity = severity
+                eff_remediation = remediation
+                description = (
+                    f"{pattern_name} found in {os.path.basename(filepath)}"
+                )
+                if browser_google:
+                    eff_severity = Severity.INFO
+                    eff_remediation = _BROWSER_GOOGLE_REMEDIATION
+                    description += (
+                        " (browser context: public-by-design key, "
+                        "verify referrer/API restrictions)"
+                    )
+                    finding_meta.update({
+                        "browser_context": True,
+                        "public_by_design": "likely",
+                        "restriction_check_required": True,
+                        "exploit": (
+                            "Key is shipped to every browser visitor by "
+                            "design. Abuse is only possible if the key "
+                            "lacks HTTP-referrer/API restrictions, which "
+                            "must be proven separately."
+                        ),
+                        "impact": (
+                            "None if restricted to the site's referrers "
+                            "and intended APIs; quota/billing abuse if "
+                            "unrestricted."
+                        ),
+                        "time_to_exploit": "N/A unless unrestricted",
+                    })
+                if pattern_name not in _NON_SECRET_PATTERNS and not browser_google:
                     secret_val = ""
                     if pattern_name in ("AWS Secret Key", "Basic Auth"):
                         secret_val = (match.group(1) or "").strip()
@@ -495,16 +621,16 @@ class SecretScanner(BaseScanner):
                     if secret_val:
                         finding_meta["secret"] = secret_val
 
-                self._add_finding(Finding(
-                    severity=severity,
+                self._add_deduped_finding(Finding(
+                    severity=eff_severity,
                     category="secrets",
                     title=pattern_name,
-                    description=f"{pattern_name} found in {os.path.basename(filepath)}",
+                    description=description,
                     evidence=evidence,
                     file_path=filepath,
                     line_number=line_num,
                     url=url,
-                    remediation=remediation,
+                    remediation=eff_remediation,
                     metadata=finding_meta,
                 ))
 
@@ -521,12 +647,10 @@ class SecretScanner(BaseScanner):
                 continue
             if _EMAIL_FP_PATTERNS.search(email_lower):
                 continue
-            if email_lower in seen_emails:
-                continue
             seen_emails.add(email_lower)
 
             ei = _EXPLOIT_INFO.get("Email Address Exposed", {})
-            self._add_finding(Finding(
+            self._add_deduped_finding(Finding(
                 severity=Severity.INFO,
                 category="emails",
                 title="Email Address Exposed",

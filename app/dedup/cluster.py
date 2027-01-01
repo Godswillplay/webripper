@@ -9,6 +9,7 @@ metadata["grouped_locations"] with details of all clustered instances.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
@@ -1044,6 +1045,139 @@ def collapse_systemic_scan_results(scan_results: List[Any]) -> int:
         sr.findings = [f for i, f in enumerate(sr.findings) if i not in idxs]
 
     return removed_count
+
+
+# ---------------------------------------------------------------------------
+# Identical content-finding collapse (same title+evidence across URLs)
+# ---------------------------------------------------------------------------
+
+# Content-derived categories: the finding describes bytes shipped to
+# the browser (an inline-script sink, a secret value, a hardcoded
+# key), so byte-identical evidence on N crawled pages is one finding
+# served N times, not N findings. Active-probe categories are excluded:
+# the same payload succeeding on two endpoints is two instances.
+_IDENTICAL_CONTENT_CATEGORIES = frozenset({
+    "javascript", "secrets", "client_discovery", "emails",
+})
+
+
+def _identical_content_key(f: Any) -> Optional[Tuple[str, str, str, str]]:
+    cat = str(getattr(f, "category", "") or "").strip().lower()
+    if cat not in _IDENTICAL_CONTENT_CATEGORIES:
+        return None
+    title = str(getattr(f, "title", "") or "").strip().lower()
+    evidence = re.sub(
+        r"\s+", " ", str(getattr(f, "evidence", "") or "")).strip()
+    if not title or not evidence:
+        return None
+    sev = getattr(f, "severity", None)
+    sev_val = str(getattr(sev, "value", sev) or "").upper()
+    return (
+        cat,
+        title,
+        sev_val,
+        hashlib.sha256(evidence.encode("utf-8", "ignore")).hexdigest(),
+    )
+
+
+def _merge_identical_content_group(members: List[Any]) -> Any:
+    rep = max(members, key=_rep_rank)
+    if not hasattr(rep, "metadata") or not isinstance(rep.metadata, dict):
+        rep.metadata = {}
+    if len(members) == 1:
+        return rep
+    occurrences = 0
+    urls: Set[str] = set()
+    locations: List[Dict[str, Any]] = []
+    seen_loc_urls: Set[str] = set()
+    for m in members:
+        meta = getattr(m, "metadata", None)
+        meta = meta if isinstance(meta, dict) else {}
+        try:
+            occurrences += max(1, int(meta.get("occurrences", 1)))
+        except (TypeError, ValueError):
+            occurrences += 1
+        for u in meta.get("affected_urls") or []:
+            if isinstance(u, str) and u:
+                urls.add(u.split("#", 1)[0])
+        url = str(getattr(m, "url", "") or "")
+        page_url = url.split("#", 1)[0]
+        if page_url:
+            urls.add(page_url)
+        if page_url and page_url not in seen_loc_urls:
+            seen_loc_urls.add(page_url)
+            if len(locations) < 10:
+                locations.append(_extract_location(m))
+    rep.metadata["occurrences"] = occurrences
+    rep.metadata["dedup_count"] = len(members)
+    rep.metadata["affected_count"] = len(urls)
+    rep.metadata["affected_urls"] = sorted(urls)[:10]
+    if locations:
+        rep.metadata["grouped_locations"] = locations
+        rep.metadata["cluster_size"] = len(urls)
+    return rep
+
+
+def collapse_identical_content_findings(findings: List[Any]) -> List[Any]:
+    """Collapse identical title+evidence content findings across URLs.
+
+    Representative keeps ``metadata["occurrences"]`` (total repeats),
+    ``affected_count`` and an ``affected_urls`` sample (max 10).
+    Non-content categories and distinct evidence pass through in order.
+    """
+    if not findings:
+        return []
+    output: List[Any] = []
+    group_index: Dict[Tuple[str, str, str, str], int] = {}
+    group_members: Dict[Tuple[str, str, str, str], List[Any]] = {}
+    for f in findings:
+        key = _identical_content_key(f)
+        if key is None:
+            output.append(f)
+            continue
+        if key not in group_index:
+            group_index[key] = len(output)
+            group_members[key] = [f]
+            output.append(f)
+        else:
+            group_members[key].append(f)
+    for key, members in group_members.items():
+        if len(members) > 1:
+            output[group_index[key]] = _merge_identical_content_group(members)
+    return output
+
+
+def collapse_identical_content_scan_results(
+        scan_results: List[Any]) -> int:
+    """Cross-scanner version of :func:`collapse_identical_content_findings`.
+
+    The representative stays in its originating ScanResult; absorbed
+    duplicates are removed. Returns the number removed.
+    """
+    if not scan_results:
+        return 0
+    groups: Dict[Tuple[str, str, str, str],
+                 List[Tuple[int, int, Any]]] = {}
+    for sr_idx, sr in enumerate(scan_results):
+        for f_idx, f in enumerate(getattr(sr, "findings", None) or []):
+            key = _identical_content_key(f)
+            if key is not None:
+                groups.setdefault(key, []).append((sr_idx, f_idx, f))
+    remove_map: Dict[int, Set[int]] = {}
+    removed = 0
+    for entries in groups.values():
+        if len(entries) <= 1:
+            continue
+        rep = _merge_identical_content_group([e[2] for e in entries])
+        for sr_idx, f_idx, finding in entries:
+            if finding is not rep:
+                remove_map.setdefault(sr_idx, set()).add(f_idx)
+                removed += 1
+    for sr_idx, idxs in remove_map.items():
+        sr = scan_results[sr_idx]
+        sr.findings = [f for i, f in enumerate(sr.findings)
+                       if i not in idxs]
+    return removed
 
 
 # ---------------------------------------------------------------------------

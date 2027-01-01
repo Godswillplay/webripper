@@ -22,7 +22,7 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..models import Finding
+from ..models import Finding, Severity
 from .base import BaseValidator
 
 
@@ -70,6 +70,7 @@ _NON_SECRET_PATTERN_NAMES = frozenset({
     "gcp service account",
     "authorization header",
     "stripe live publishable key",
+    "google oauth client",
 })
 
 _FALLBACK_CRED_KEY_RE = re.compile(
@@ -126,6 +127,45 @@ def mask_secret(secret: str) -> str:
     return f"{secret[:prefix_len]}{masked_middle}{secret[-suffix_len:]}"
 
 
+def _is_public_google_credential(finding: Finding) -> bool:
+    """Public-by-design Google browser credentials.
+
+    OAuth client ids and browser-context API keys (Maps/Places/
+    Firebase/reCAPTCHA) are shipped to every visitor; entropy alone
+    never proves a leak, so they must not elevate to VERIFIED.
+    Separately proven unrestricted use (metadata flag set by an
+    active restriction check) is the only exception.
+    """
+    meta = finding.metadata if isinstance(
+        getattr(finding, "metadata", None), dict) else {}
+    if meta.get("unrestricted_proof") or meta.get("google_key_unrestricted"):
+        return False
+    pattern_name = str(meta.get("pattern_name", "") or "").lower()
+    title = (finding.title or "").lower()
+    hardcoded = meta.get("hardcoded_key")
+    kind = ""
+    if isinstance(hardcoded, dict):
+        kind = str(hardcoded.get("kind", "") or "").lower()
+    if pattern_name == "google oauth client" or \
+            "google oauth" in title:
+        return True
+    if pattern_name == "google api key" or title == "google api key" \
+            or kind == "google-api-key":
+        if meta.get("browser_context") or meta.get("public_by_design"):
+            return True
+        if kind == "google-api-key":
+            return True  # client-code discovery is browser context
+        try:
+            from ..scanners.secrets import is_browser_context
+            context = str(meta.get("context", "") or "")
+            return is_browser_context(
+                finding.file_path or "", finding.url or "",
+                f"{finding.evidence or ''} {context}")
+        except Exception:
+            return False
+    return False
+
+
 class SecretsValidator(BaseValidator):
     """Validator for candidate secret leaks and API credentials."""
 
@@ -148,6 +188,8 @@ class SecretsValidator(BaseValidator):
             return False
         if pattern_name in _NON_SECRET_PATTERN_NAMES:
             return False
+        if _is_public_google_credential(finding):
+            return False
 
         title = (finding.title or "").lower()
         if "cookie" in title:
@@ -166,6 +208,21 @@ class SecretsValidator(BaseValidator):
         pattern_name = str(finding.metadata.get("pattern_name", "") or "").lower()
         if str(getattr(finding, "confidence", "") or "").upper() == "INFO" or "example" in pattern_name:
             finding.metadata["validation_note"] = "Skipped: informational / documentation example credential."
+            return finding
+
+        if _is_public_google_credential(finding):
+            # Public-by-design browser credential: cap at
+            # INFO/POSSIBLE, never VERIFIED on entropy alone.
+            finding.severity = Severity.INFO
+            if str(getattr(finding, "confidence", "") or "").upper() \
+                    in ("VERIFIED", "LIKELY"):
+                finding.confidence = "POSSIBLE"
+            finding.metadata["browser_context"] = True
+            finding.metadata["validation_note"] = (
+                "Skipped: public-by-design Google browser credential; "
+                "verify referrer/API restrictions -- unrestricted use "
+                "must be proven separately."
+            )
             return finding
 
         token = self._extract_token(finding)

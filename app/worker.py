@@ -865,12 +865,19 @@ class RipperWorker(threading.Thread):
                 try:
                     from .dedup import (
                         cluster_findings,
+                        collapse_identical_content_scan_results,
                         collapse_systemic_scan_results,
                         deduplicate_bfla_exposure_duplicates,
                         deduplicate_scan_results,
                         DuplicateRiskScorer,
                     )
                     scorer = DuplicateRiskScorer()
+                    # Identical content findings (same inline-script
+                    # sink / secret value on every crawled page)
+                    # collapse to one with count + URL sample first,
+                    # so SimHash clustering sees representatives only.
+                    collapse_identical_content_scan_results(
+                        recon.scan_results)
                     for sr in recon.scan_results:
                         if sr.findings:
                             sr.findings = cluster_findings(sr.findings)

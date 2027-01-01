@@ -15,6 +15,8 @@ from .simhash import (
 )
 from .cluster import (
     cluster_findings,
+    collapse_identical_content_findings,
+    collapse_identical_content_scan_results,
     collapse_systemic_findings,
     collapse_systemic_scan_results,
     deduplicate_header_cookie_findings,
@@ -28,6 +30,8 @@ from .submission import (
 )
 
 __all__ = [
+    "collapse_identical_content_findings",
+    "collapse_identical_content_scan_results",
     "extract_endpoint_shape",
     "compute_finding_simhash",
     "simhash_hamming_distance",

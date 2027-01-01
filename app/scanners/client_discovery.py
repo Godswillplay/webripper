@@ -167,8 +167,14 @@ class ClientDiscoveryScanner(BaseScanner):
                 metadata={"feature_flags": list(surface.feature_flags)},
             ))
         for key in surface.hardcoded_keys:
+            # Google browser API keys (Maps/Firebase/reCAPTCHA) are
+            # public by design: INFO, verify restrictions, unless
+            # unrestricted use is separately proven.
+            is_google_browser_key = key.get("kind") == "google-api-key"
             self._add_finding(Finding(
-                severity=Severity.MEDIUM, category="client_discovery",
+                severity=(Severity.INFO if is_google_browser_key
+                          else Severity.MEDIUM),
+                category="client_discovery",
                 title=f"Hardcoded key in client code: {key['name']}",
                 description=("Secret-shaped value embedded in client code "
                              "(value redacted; fingerprint recorded). "
@@ -178,7 +184,11 @@ class ClientDiscoveryScanner(BaseScanner):
                           f"length={key['length']} source={key['source']}"),
                 url=base, confidence="POSSIBLE",
                 metadata={"hardcoded_key": dict(key),
-                          "cwe": "CWE-798"},
+                          "cwe": "CWE-798",
+                          **({"browser_context": True,
+                              "public_by_design": "likely",
+                              "restriction_check_required": True}
+                             if is_google_browser_key else {})},
             ))
         if surface.source_map_refs:
             self._add_finding(Finding(

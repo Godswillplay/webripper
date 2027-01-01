@@ -7,6 +7,7 @@ sensitive storage, outdated libraries, and source map exposure.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import time
@@ -230,6 +231,8 @@ class JavaScriptScanner(BaseScanner):
 
         self._sink_counts: Dict[tuple, int] = {}
         self._sink_first: Dict[tuple, Finding] = {}
+        self._sink_first_by_evidence: Dict[tuple, Finding] = {}
+        self._sink_urls: Dict[int, set] = {}
         self._log(f"Scanning {len(js_files)} JavaScript files...")
         seen_libs: set = set()
 
@@ -335,6 +338,11 @@ class JavaScriptScanner(BaseScanner):
     # class, same bundle, different minified offsets) that bury real
     # results and inflate counts. Occurrence total and the first
     # location are kept on the representative finding.
+    #
+    # Identical title+evidence also collapses across URLs/files: the
+    # same inline script (or shared bundle) is served on every crawled
+    # page, so one innerHTML sink repeated on 30 pages is one finding
+    # with an occurrence count and affected-URL sample, not 30.
     _MAX_SINK_FINDINGS_PER_FILE = 1
 
     def _add_capped_sink_finding(self, finding: Finding) -> None:
@@ -342,18 +350,38 @@ class JavaScriptScanner(BaseScanner):
         if counts is None:
             counts = self._sink_counts = {}
             self._sink_first = {}
-        key = (finding.title, finding.url, finding.file_path)
-        counts[key] = counts.get(key, 0) + 1
-        first = self._sink_first.get(key)
-        if first is None:
-            self._sink_first[key] = finding
+            self._sink_first_by_evidence = {}
+            self._sink_urls = {}
+        evidence_norm = re.sub(r"\s+", " ", finding.evidence or "").strip()
+        evidence_key = (
+            finding.title,
+            hashlib.sha256(
+                evidence_norm.encode("utf-8", "ignore")).hexdigest(),
+        )
+        file_key = (finding.title, finding.url, finding.file_path)
+        page_url = (finding.url or "").split("#", 1)[0]
+        rep = self._sink_first_by_evidence.get(evidence_key) \
+            or self._sink_first.get(file_key)
+        if rep is None:
+            self._sink_first[file_key] = finding
+            self._sink_first_by_evidence[evidence_key] = finding
+            self._sink_urls[id(finding)] = {page_url} if page_url else set()
             finding.metadata["occurrences"] = 1
+            finding.metadata["evidence_hash"] = evidence_key[1][:16]
             self._add_finding(finding)
             return
-        first.metadata["occurrences"] = counts[key]
-        if counts[key] <= self._MAX_SINK_FINDINGS_PER_FILE:
-            finding.metadata["occurrences"] = counts[key]
-            self._add_finding(finding)
+        # Register this file/evidence against the representative so
+        # later repeats in the same file collapse onto it too.
+        self._sink_first.setdefault(file_key, rep)
+        self._sink_first_by_evidence.setdefault(evidence_key, rep)
+        rep.metadata["occurrences"] = \
+            int(rep.metadata.get("occurrences", 1)) + 1
+        urls = self._sink_urls.setdefault(id(rep), set())
+        if page_url:
+            urls.add(page_url)
+        if len(urls) > 1:
+            rep.metadata["affected_count"] = len(urls)
+            rep.metadata["affected_urls"] = sorted(urls)[:10]
 
     # Vendored third-party code (source-map-reconstructed
     # node_modules, known vendor bundles) is not first-party sink
@@ -444,7 +472,8 @@ class JavaScriptScanner(BaseScanner):
             m = pattern.search(line)
             if m:
                 version = m.group(1)
-                dedup_key = (lib_name, version, url)
+                # Same library+version on every page is one finding.
+                dedup_key = (lib_name, version)
                 if seen_libs is not None:
                     if dedup_key in seen_libs:
                         continue

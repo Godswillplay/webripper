@@ -38,10 +38,11 @@ _HTTP_PROBE_PORTS = frozenset({
     8161, 8880, 8888, 9000, 9090, 9200,
 })
 
-# Service identification from banner patterns
+# Service identification from banner patterns. Specific services
+# precede generic HTTP: Docker/CouchDB/Elasticsearch/Jenkins answer
+# over HTTP, and an "HTTP/1.1" status line must not mask them.
 _SERVICE_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
     ("SSH", re.compile(r"SSH-\d", re.IGNORECASE), "SSH remote access"),
-    ("HTTP", re.compile(r"HTTP/\d", re.IGNORECASE), "Web server"),
     ("FTP", re.compile(r"220.*FTP", re.IGNORECASE), "FTP file transfer"),
     ("SMTP", re.compile(r"220.*SMTP|220.*mail", re.IGNORECASE), "Mail server"),
     ("MySQL", re.compile(r"mysql|MariaDB", re.IGNORECASE), "MySQL database"),
@@ -49,10 +50,38 @@ _SERVICE_PATTERNS: List[Tuple[str, re.Pattern, str]] = [
     ("POP3", re.compile(r"\+OK.*POP3", re.IGNORECASE), "POP3 mail"),
     ("Redis", re.compile(r"REDIS|(?:^|[\r\n])\-ERR\s|\+PONG|\-NOAUTH|\-DENIED", re.IGNORECASE), "Redis cache/database"),
     ("MongoDB", re.compile(r"MongoDB|ismaster", re.IGNORECASE), "MongoDB database"),
-    ("Elasticsearch", re.compile(r"elasticsearch|lucene", re.IGNORECASE), "Elasticsearch"),
+    ("Elasticsearch", re.compile(r"elasticsearch|lucene|x-elastic-product", re.IGNORECASE), "Elasticsearch"),
     ("RDP", re.compile(r"\x03\x00", re.IGNORECASE), "Remote Desktop"),
     ("IMAP", re.compile(r"\* OK.*IMAP", re.IGNORECASE), "IMAP mail"),
+    ("VNC", re.compile(r"^RFB \d{3}\.\d{3}", re.MULTILINE), "VNC remote desktop"),
+    ("Memcached", re.compile(r"^VERSION \d+\.\d+", re.MULTILINE), "Memcached cache"),
+    ("Docker", re.compile(r"\"ApiVersion\"\s*:|Docker/\d", re.IGNORECASE), "Docker API"),
+    ("CouchDB", re.compile(r"\"couchdb\"\s*:", re.IGNORECASE), "CouchDB database"),
+    ("Jenkins", re.compile(r"X-Jenkins", re.IGNORECASE), "Jenkins build server"),
+    ("Consul", re.compile(r"<title>[^<]*Consul|\"Consul\"", re.IGNORECASE), "HashiCorp Consul"),
+    ("Kubelet", re.compile(r"kubelet", re.IGNORECASE), "Kubernetes kubelet"),
+    ("Telnet", re.compile(r"telnet", re.IGNORECASE), "Telnet remote access"),
+    ("HTTP", re.compile(r"HTTP/\d", re.IGNORECASE), "Web server"),
 ]
+
+# Banner patterns that are just a service name word: they only count
+# as proof on the service's own port, never on an unrelated web page
+# that merely mentions the word.
+_WEAK_BANNER_SERVICES = frozenset({"Telnet", "Kubelet"})
+
+# Read-only protocol probes for dangerous services that never banner
+# first. One short request on the already-open connection; the reply
+# must match the service pattern above to count as proof. A bare TCP
+# accept (CDN/anycast edge, tarpit, unrelated service) proves nothing
+# about which service -- if any -- is behind the port.
+_PROTOCOL_PROBES: Dict[int, bytes] = {
+    6379: b"PING\r\n",                       # Redis -> +PONG / -NOAUTH
+    11211: b"version\r\n",                   # Memcached -> VERSION x.y
+    2375: b"GET /version HTTP/1.0\r\nHost: localhost\r\n\r\n",  # Docker
+    5984: b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n",         # CouchDB
+    8500: b"GET /ui/ HTTP/1.0\r\nHost: localhost\r\n\r\n",      # Consul
+    9200: b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n",         # Elasticsearch
+}
 
 # Known port-to-service mapping for when banner grabbing fails
 _PORT_SERVICES: Dict[int, Tuple[str, str]] = {
@@ -238,14 +267,19 @@ class PortScanner(BaseScanner):
                     fut = asyncio.open_connection(hostname, port)
                     reader, writer = await asyncio.wait_for(fut, timeout=connect_timeout)
 
-                    # Try to grab banner (probe web ports with HTTP request)
+                    # Grab banner; dangerous services that never
+                    # banner first get one read-only protocol probe,
+                    # web ports an HTTP HEAD.
                     banner = ""
                     try:
-                        if port in _HTTP_PROBE_PORTS:
+                        if port in _PROTOCOL_PROBES:
+                            writer.write(_PROTOCOL_PROBES[port])
+                            await writer.drain()
+                        elif port in _HTTP_PROBE_PORTS:
                             writer.write(b"HEAD / HTTP/1.0\r\nHost: " + hostname.encode() + b"\r\n\r\n")
                             await writer.drain()
-                        data = await asyncio.wait_for(reader.read(1024), timeout=banner_timeout)
-                        banner = data.decode("utf-8", errors="replace").strip()[:200]
+                        data = await asyncio.wait_for(reader.read(4096), timeout=banner_timeout)
+                        banner = data.decode("utf-8", errors="replace").strip()[:1024]
                     except (asyncio.TimeoutError, UnicodeDecodeError, OSError):
                         pass
 
@@ -280,6 +314,9 @@ class PortScanner(BaseScanner):
             if port in (110, 995) and banner.lstrip().startswith("+OK"):
                 return "POP3"
             for svc_name, pattern, _ in _SERVICE_PATTERNS:
+                if svc_name in _WEAK_BANNER_SERVICES and \
+                        _PORT_SERVICES.get(port, ("", ""))[0] != svc_name:
+                    continue
                 if pattern.search(banner):
                     return svc_name
 
@@ -288,13 +325,38 @@ class PortScanner(BaseScanner):
 
         return "Unknown"
 
+    @staticmethod
+    def _banner_proves_service(port: int, service: str, banner: str) -> bool:
+        """True only when the banner/protocol reply identifies *service*.
+
+        A bare TCP accept proves the port is open, not what is behind
+        it: CDN/anycast edges and tarpits accept on ports where no
+        such service exists.
+        """
+        if not banner:
+            return False
+        if service == "POP3" and port in (110, 995) and \
+                banner.lstrip().startswith("+OK"):
+            return True
+        if service in _WEAK_BANNER_SERVICES and \
+                _PORT_SERVICES.get(port, ("", ""))[0] != service:
+            return False
+        for svc_name, pattern, _ in _SERVICE_PATTERNS:
+            if svc_name == service:
+                return bool(pattern.search(banner))
+        return False
+
     def _report_open_port(self, hostname: str, port: int, service: str, banner: str) -> None:
         """Create a finding for an open port."""
         port_info = _PORT_SERVICES.get(port, ("Unknown", "Unknown service"))
         svc_desc = port_info[1] if port in _PORT_SERVICES else service
 
-        # Check if this is a dangerous service
-        if service in _DANGEROUS_SERVICES:
+        proven = self._banner_proves_service(port, service, banner)
+
+        # Dangerous-service severity requires banner/protocol proof.
+        # TCP-accept-only on a dangerous port (typical CDN edge) is
+        # an INFO open-port note with the suspected service named.
+        if service in _DANGEROUS_SERVICES and proven:
             sev, exploit = _DANGEROUS_SERVICES[service]
             self._add_finding(Finding(
                 severity=sev,
@@ -311,18 +373,34 @@ class PortScanner(BaseScanner):
                     "owasp": "A05:2021 Security Misconfiguration",
                     "time_to_exploit": "~5 minutes for unauthenticated services",
                     "port": port, "service": service, "banner": banner,
+                    "service_confirmed": True, "proof": "banner",
                 },
             ))
         else:
+            unconfirmed_dangerous = service in _DANGEROUS_SERVICES
             self._add_finding(Finding(
                 severity=Severity.INFO,
                 category="portscan",
-                title=f"Open port: {port}/{service}",
-                description=f"{service} ({svc_desc}) is running on port {port}.",
-                evidence=f"Port {port} OPEN — {service}" + (f"\nBanner: {banner}" if banner else ""),
+                title=(f"Open port: {port}/{service} (unconfirmed)"
+                       if unconfirmed_dangerous
+                       else f"Open port: {port}/{service}"),
+                description=(
+                    f"Port {port} accepts TCP connections but gave no "
+                    f"banner/protocol proof of {service} ({svc_desc}); "
+                    f"this may be a CDN/anycast edge, tarpit, or a "
+                    f"different service. Verify before treating as "
+                    f"exposed {service}."
+                    if unconfirmed_dangerous else
+                    f"{service} ({svc_desc}) is running on port {port}."
+                ),
+                evidence=f"Port {port} OPEN — {service}" + (f"\nBanner: {banner}" if banner else " (no banner; TCP accept only)"),
                 url=f"{hostname}:{port}",
                 metadata={
                     "port": port, "service": service, "banner": banner,
+                    "service_confirmed": proven,
+                    "proof": "banner" if proven else "tcp-accept-only",
+                    **({"suspected_service": service}
+                       if unconfirmed_dangerous else {}),
                     "cwe": "", "owasp": "",
                 },
             ))

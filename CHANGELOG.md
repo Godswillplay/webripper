@@ -6,6 +6,32 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 38 (2027-01-01): Twenty-seventh D4 lane:
+  backup_resilience GT 26 -> 104 (offline corpus discovery
+  over backup/vault/repository/job snapshots +
+  backup/restore/delete activity aggregates in
+  app/backup_diff.py -- backup/credential graph with the
+  real base analyzer run per export: encryption
+  disabled/weak, key colocation, immutability/WORM/
+  Object-Lock weakness, public exposure, unrestricted
+  sharing, isolation/3-2-1/air-gap and replication gaps,
+  weak retention, versioning/MFA-delete off, restore
+  testing unverified, stale/failed backups, cleartext
+  transport, overprivileged delete authority,
+  integrity/alerting off and config indicators in prod,
+  credential fingerprints shared across backups or
+  prod/non-prod, policy drift outliers, ownerless/
+  terminated-owner/decommissioned-but-active backups,
+  duplicate identities, stale/silent critical backups,
+  unknown and privileged activity aggregates --
+  privileged-action/known-source intel, snapshot
+  differential; discovery corpus-seeded offline,
+  aggregates are provided data and never VERIFIED,
+  POSSIBLE ceiling holds, credential fingerprints hashed
+  only, no backup, restore, delete or network contact).
+  Catalog 2718 -> 2766 (backup_resilience +48), GT 2772 ->
+  2850/2850, 0 clean/trap FP.
+
 - Wave 37 (2027-01-01): Twenty-sixth D4 lane:
   binary_malware GT 31 -> 104 (offline corpus discovery
   over binary/sample/artifact snapshots + analysis

@@ -255,7 +255,9 @@ def test_cli_backup_resilience_specialist_only(tmp_path):
     assert data["backup_resilience"]
     cov = {r["id"]: r for r in data["specialist_coverage"]["modules"]}
     assert cov["backup_resilience"]["status"] == "ran"
-    assert cov["backup_resilience"]["checks_total"] == len(CHECK_IDS)
+    from app.backup_diff import CHECK_IDS as DIFF_IDS
+    assert cov["backup_resilience"]["checks_total"] == \
+        len(CHECK_IDS) + len(DIFF_IDS)  # Wave38 D4 diff checks
     assert cov["backup_resilience"]["checks_fired"] >= 2
     assert all(f["confidence"] != "VERIFIED" for f in data["scans"][0]["findings"])
 

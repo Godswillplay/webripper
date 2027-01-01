@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty-six lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-seven lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -122,12 +122,19 @@ privileged-action/unpinned-source/known-source intel,
 snapshot differential proof, and 104 planted GT cases (no
 backend, registry or cloud contact in
 discovery/differential, secret fingerprints hashed only);
-and binary_malware (Wave 37) -- own offline corpus
+binary_malware (Wave 37) -- own offline corpus
 discovery over binary/sample/artifact snapshots + analysis
 aggregates, own privileged-action/import-risk/packer/
 known-source intel, snapshot differential proof, and 104
 planted GT cases (no execution, detonation or network
 contact in discovery/differential, signer/cert/hash
+fingerprints hashed only); and backup_resilience
+(Wave 38) -- own offline corpus discovery over
+backup/vault/repository/job snapshots + backup/restore/
+delete activity aggregates, own privileged-action/
+known-source intel, snapshot differential proof, and 104
+planted GT cases (no backup, restore, delete or network
+contact in discovery/differential, credential
 fingerprints hashed only).
 Every other lane remains
 below 100 planted
@@ -852,9 +859,33 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "supplied snapshots are invisible, signer/cert/hash "
        "fingerprints are hashed only, and nothing is "
        "executed, detonated or contacted over the network."),
-    _d("backup_resilience", "D2", 26, 3, (),
-       "Backup/DR posture (immutability, isolation, restore-test "
-       "evidence); structured config checks, no restore execution."),
+    _d("backup_resilience", "D4", 104, 15,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (backup/vault/repository/"
+       "job snapshots + backup/restore/delete activity "
+       "aggregates -> backup/credential graph, real base "
+       "analyzer per export: encryption disabled/weak, key "
+       "colocation, immutability/WORM/Object-Lock weakness, "
+       "public exposure, unrestricted sharing, isolation/"
+       "3-2-1/air-gap and replication gaps, weak retention, "
+       "versioning/MFA-delete off, restore testing unverified, "
+       "stale/failed backups, cleartext transport, "
+       "overprivileged delete authority, integrity/alerting "
+       "off and config indicators in prod, credential "
+       "fingerprints shared across backups or prod/non-prod, "
+       "policy drift outliers, ownerless/terminated-owner/"
+       "decommissioned-but-active backups, duplicate "
+       "identities, stale/silent critical backups, unknown "
+       "and privileged activity aggregates) with "
+       "privileged-action/known-source intel, snapshot "
+       "differential proof, backup/DR posture (immutability, "
+       "isolation, restore-test evidence); discovery is "
+       "corpus-seeded offline, aggregates are provided data "
+       "(never VERIFIED), backups absent from supplied "
+       "snapshots are invisible, credential fingerprints are "
+       "hashed only, and nothing is backed up, restored, "
+       "deleted or contacted over the network."),
     _d("ai_llm_mcp", "D2.5", 27, 3, (),
        "MCP tool/server config, RAG, prompt-injection and guardrail "
        "posture; live probing stays in the llm/mcp-target lanes."),

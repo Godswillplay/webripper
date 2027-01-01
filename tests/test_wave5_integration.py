@@ -49,12 +49,15 @@ def test_wave5_catalog_coverage():
     from app.backup_resilience import CHECK_IDS as BACKUP_CHECKS
     from app.check_catalog import list_checks
 
+    from app.backup_diff import CHECK_IDS as BACKUP_DIFF_CHECKS
     ids = {c.id for c in list_checks()}
     assert set(BACKUP_CHECKS) <= ids
+    assert set(BACKUP_DIFF_CHECKS) <= ids
     assert set(AI_CHECKS) <= ids
-    assert len(list_checks("backup_resilience")) == len(BACKUP_CHECKS)
+    assert len(list_checks("backup_resilience")) == \
+        len(BACKUP_CHECKS) + len(BACKUP_DIFF_CHECKS)  # Wave38 D4
     assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 2718  # Wave37 binary_malware D4 (+48)
+    assert len(list_checks()) == 2766  # Wave38 backup_resilience D4 (+48)
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

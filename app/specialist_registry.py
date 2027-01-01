@@ -487,7 +487,14 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.backup_resilience", entry_point="BackupResilienceScanner",
         input_kind="backup, DR, snapshot, replication, immutability/WORM, "
                    "encryption, retention, restore-drill, or BCP/RTO/RPO "
-                   "config/export file or directory (offline; never connects)",
+                   "config/export file or directory (offline; never "
+                   "connects); Wave 38 D4: offline corpus discovery "
+                   "over backup/vault/repository/job snapshots + "
+                   "backup/restore/delete activity aggregates + "
+                   "snapshot differential (app.backup_diff, "
+                   "corpus-seeded, aggregates never VERIFIED, "
+                   "credential fingerprints hashed only, no "
+                   "backup/restore/delete/network)",
         cli_flags=("--backup-resilience", "--backup"),
         settings_fields=("backup_resilience_paths",),
         report_field="backup_resilience", scanner_names=("backup_resilience",),

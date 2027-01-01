@@ -13,6 +13,15 @@ caps confidence at ``LIKELY`` (direct configuration facts) or ``POSSIBLE``
 (absence/heuristic indicators) -- never ``VERIFIED``.  Secrets/passphrases
 are always redacted in evidence and descriptions.  Ingest is bounded in
 files, bytes, lines, flatten nodes, and findings.
+
+Wave 38 D4: ``backup_corpus`` / ``backup_activity_aggregates`` /
+``backup_baseline_snapshot`` / ``backup_current_snapshot`` bundle keys
+(or matching kwargs) route additively to corpus discovery and snapshot
+differential in ``app.backup_diff`` (corpus-seeded offline over
+backup/vault/repository/job snapshots + backup/restore/delete activity
+aggregates, POSSIBLE ceiling, credential fingerprints hashed only);
+base findings are untouched and bundle keys are consumed, never
+analysed as backup configuration.
 """
 
 from __future__ import annotations
@@ -742,12 +751,104 @@ def _walk_paths(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
     return files, errors
 
 
-def analyze_backup_resilience(data: Any, *, source: str = "") -> ScanResult:
-    """Run offline backup & DR resilience analysis on a dict, list, or text."""
+def discover_backup_corpus(corpus, *, events=()):
+    """Corpus discovery over backup/vault/repository/job
+    snapshots + backup/restore/delete activity aggregates
+    (app.backup_diff, corpus-seeded offline, provided data
+    only, no backup/restore/delete/network)."""
+    from .backup_diff import discover_backup_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_backup_differential(baseline, current):
+    """Snapshot differential between two backup corpora
+    (app.backup_diff)."""
+    from .backup_diff import analyze_backup_differential as _d
+    return _d(baseline, current)
+
+
+discover_backup_resilience_corpus = discover_backup_corpus
+analyze_backup_resilience_differential = analyze_backup_differential
+
+_CORPUS_KEYS = ("backup_corpus", "backup_resilience_corpus",
+                "backup_snapshots", "vault_snapshots")
+_AGGREGATE_KEYS = ("backup_activity_aggregates",
+                   "backup_resilience_activity_aggregates",
+                   "activity_aggregates")
+_BASELINE_KEYS = ("backup_baseline_snapshot",
+                  "backup_resilience_baseline_snapshot",
+                  "baseline_snapshot")
+_CURRENT_KEYS = ("backup_current_snapshot",
+                 "backup_resilience_current_snapshot",
+                 "current_snapshot")
+
+
+def _checks_total() -> int:
+    from .backup_diff import CHECK_IDS as _DIFF_IDS
+    return len(CHECK_IDS) + len(_DIFF_IDS)
+
+
+def analyze_backup_resilience(
+    data: Any, *, source: str = "",
+    backup_corpus: Any = None,
+    backup_activity_aggregates: Any = None,
+    backup_baseline_snapshot: Any = None,
+    backup_current_snapshot: Any = None,
+) -> ScanResult:
+    """Run offline backup & DR resilience analysis on a dict, list, or text.
+
+    Wave 38 bundle keys (``backup_corpus``,
+    ``backup_activity_aggregates``,
+    ``backup_baseline_snapshot``/``backup_current_snapshot``,
+    or matching kwargs) route to corpus discovery/differential
+    additively; bundle keys are consumed, never analysed as
+    backup configuration, and base findings are untouched.
+    """
     started = time.time()
     collector = _Collector()
     errors: List[str] = []
     state = {"nodes": 0}
+    corpus = backup_corpus
+    aggregates = backup_activity_aggregates
+    baseline = backup_baseline_snapshot
+    current = backup_current_snapshot
+    # A JSON text export may carry the bundle keys too (scanner
+    # file path); parse it once here so routing still applies.
+    if isinstance(data, str) and (
+            source.lower().endswith(".json")
+            or data.lstrip().startswith(("{", "["))):
+        try:
+            parsed_bundle = _try_parse_json(data)
+        except (json.JSONDecodeError, RecursionError):
+            parsed_bundle = None
+        if isinstance(parsed_bundle, dict) and any(
+                k in parsed_bundle for k in
+                _CORPUS_KEYS + _AGGREGATE_KEYS
+                + _BASELINE_KEYS + _CURRENT_KEYS):
+            data = parsed_bundle
+    bundle = dict(data) if isinstance(data, dict) else {}
+    for key in _CORPUS_KEYS:
+        if corpus is None and bundle.get(key):
+            corpus = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _AGGREGATE_KEYS:
+        if aggregates is None and bundle.get(key):
+            aggregates = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _BASELINE_KEYS:
+        if baseline is None and bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if current is None and bundle.get(key) is not None:
+            current = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    if isinstance(data, dict):
+        data = bundle
 
     if isinstance(data, dict):
         _analyze_dict(data, collector, source, state)
@@ -774,13 +875,40 @@ def analyze_backup_resilience(data: Any, *, source: str = "") -> ScanResult:
         elif not errors:
             _analyze_text(data, collector, source)
 
+    extra: List[Finding] = []
+    discovery = differential = None
+    if corpus:
+        findings, discovery = discover_backup_corpus(
+            corpus, events=aggregates or ())
+        extra.extend(findings)
+    if baseline is not None and current is not None:
+        findings, differential = analyze_backup_differential(
+            baseline, current)
+        extra.extend(findings)
+    if extra:
+        seen = {(str(f.metadata.get("check_id")),
+                 str(f.metadata.get("subject")
+                     or f.file_path or f.title))
+                for f in collector.findings}
+        for finding in extra:
+            key = (str(finding.metadata.get("check_id")),
+                   str(finding.metadata.get("subject")
+                       or finding.file_path or finding.title))
+            if key not in seen:
+                seen.add(key)
+                collector.findings.append(finding)
+
     summary = {
         "findings": len(collector.findings),
         "checks_fired": len({f.metadata["check_id"] for f in collector.findings}),
-        "checks_total": len(CHECK_IDS),
+        "checks_total": _checks_total(),
         "truncated": collector.truncated,
         "tier": TIER,
     }
+    if discovery is not None:
+        summary["discovery"] = discovery
+    if differential is not None:
+        summary["differential"] = differential
     return ScanResult(
         scanner_name=CATEGORY,
         description="Backup & disaster-recovery resilience audit (offline, provided data)",
@@ -831,7 +959,7 @@ class BackupResilienceScanner:
             "files_scanned": files_scanned,
             "findings": len(all_findings),
             "checks_fired": len({f.metadata["check_id"] for f in all_findings}),
-            "checks_total": len(CHECK_IDS),
+            "checks_total": _checks_total(),
             "tier": TIER,
         }
         return ScanResult(

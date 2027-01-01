@@ -16665,6 +16665,175 @@ def _w37_traps():
 TRAPS.extend(_w37_traps())
 
 
+
+# ------------------------------------------------------- Wave 38 D4 push
+# backup_resilience was the twenty-seventh lane to D4 (26
+# planted; structured backup/DR config checks already
+# present, but no cross-backup graph or snapshot
+# differential).
+# Plants offline corpus discovery (backup/vault/repository/
+# job snapshots + backup/restore/delete activity aggregates,
+# real base analyzer per export) and the snapshot
+# differential.  Fixture values differ from unit tests
+# (renamed backups).
+# backup_resilience 26 -> 104 planted (+78), traps 3 -> 15.
+
+
+def _w38_rename(systems, prefix):
+    import copy as _copy
+    out = _copy.deepcopy(systems)
+    for e in out:
+        e["backup"] = prefix + e["backup"]
+        if e.get("backup_id") != "id-duplicate":
+            e["backup_id"] = prefix + e["backup_id"]
+    return out
+
+
+def _w38_cases():
+    from tests.test_wave38_d4 import (
+        _BAD_EXPORT, _DISCOVERY_EXPECTED, _DIFF_EXPECTED,
+        _backup, _bad_corpus, _diff_pair)
+    from app.backup_resilience import (
+        analyze_backup_differential, discover_backup_corpus)
+    systems, events = _bad_corpus()
+    systems = _w38_rename(systems, "md-")
+    events = [dict(e, backup="md-" + e["backup"])
+              if e["backup"] == "unencrypted" else e
+              for e in events]
+    systems2, events2 = _bad_corpus()
+    systems2 = _w38_rename(systems2, "zz-")
+    events2 = [dict(e, backup="zz-" + e["backup"])
+               if e["backup"] == "unencrypted" else e
+               for e in events2]
+    base, cur = _diff_pair()
+    base2 = [_backup("md-diff2", environment="production"),
+             _backup("md-diff2-peer"),
+             _backup("md-diff2-owner"),
+             _backup("md-diff2-retired")]
+    cur2 = [dict(base2[0],
+                 backup_target="http://backup.corp.example/up",
+                 export=dict(_BAD_EXPORT),
+                 credential_fingerprints=["fp-w38-" + "44" * 8]),
+            dict(base2[1],
+                 credential_fingerprints=["fp-w38-" + "44" * 8]),
+            dict(base2[2], owner=""),
+            dict(base2[3], status="decommissioned",
+                 enabled=True)]
+    exp = lambda cid: ExpectedIssue(
+        cid, check_ids=(cid,), tier_ceiling="observed")
+    return [
+        PlantedCase(
+            "backup_resilience", "wave38-discovery",
+            lambda: discover_backup_corpus(
+                systems, events=events)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "backup_resilience", "wave38-differential",
+            lambda: analyze_backup_differential(base, cur)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED))),
+        PlantedCase(
+            "backup_resilience", "wave38-discovery-variant",
+            lambda: discover_backup_corpus(
+                systems2, events=events2)[0],
+            tuple(exp(c) for c in
+                  sorted(_DISCOVERY_EXPECTED)[:25])),
+        PlantedCase(
+            "backup_resilience", "wave38-differential-variant",
+            lambda: analyze_backup_differential(base2, cur2)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED)[:5])),
+    ]
+
+
+PLANTED.extend(_w38_cases())
+
+
+def _w38_traps():
+    from tests.test_wave38_d4 import _backup, _diff_pair
+    from app.backup_resilience import (
+        analyze_backup_differential, discover_backup_corpus)
+    base, cur = _diff_pair()
+    disc = lambda systems, events=(): (
+        lambda: discover_backup_corpus(
+            systems, events=list(events))[0])
+    diff = lambda a, b: (
+        lambda: analyze_backup_differential(a, b)[0])
+    return [
+        TrapCase("backup_resilience", "wave38-clean-prod",
+                 disc([_backup(f"md-clean-{i}",
+                               environment="production",
+                               policy_group="md-backup")
+                       for i in range(4)]),
+                 "clean prod corpus is silent"),
+        TrapCase("backup_resilience", "wave38-nonprod-weak",
+                 disc([_backup("md-lab", environment="lab",
+                               encrypted=False,
+                               public_access=True)]),
+                 "non-prod weakness is not a prod finding"),
+        TrapCase("backup_resilience", "wave38-partial",
+                 disc([{"backup": "md-partial",
+                        "environment": "production"}]),
+                 "omitted fields invent no absence findings"),
+        TrapCase("backup_resilience", "wave38-identical-diff",
+                 diff(base, base), "identical snapshots silent"),
+        TrapCase("backup_resilience", "wave38-improvement-diff",
+                 diff(cur, base), "improvements not regressions"),
+        TrapCase("backup_resilience", "wave38-policy-split",
+                 disc([_backup(f"md-split-{i}",
+                               policy_group="md-split",
+                               immutability_required=(i >= 2))
+                       for i in range(4)]),
+                 "2/2 policy split has no drift outlier"),
+        TrapCase("backup_resilience",
+                 "wave38-same-backup-fingerprints",
+                 disc([_backup("md-solo",
+                               environment="production",
+                               credential_fingerprints=[
+                                   "fp-solo-" + "44" * 8,
+                                   "fp-solo-" + "44" * 8])]),
+                 "own fingerprint twice is not sharing"),
+        TrapCase("backup_resilience", "wave38-boundary-values",
+                 disc([_backup("md-boundary",
+                               environment="production",
+                               criticality="critical",
+                               retention_days=7,
+                               last_restore_test_days=180,
+                               last_backup_age_hours=48,
+                               last_review_days_ago=365,
+                               last_activity_days_ago=90)]),
+                 "values at threshold are not breaches"),
+        TrapCase("backup_resilience", "wave38-failed-events",
+                 disc([_backup("md-ev",
+                               environment="production")],
+                      events=[{"backup": "md-ghost",
+                               "status": "failed",
+                               "action": "delete_backup"}]),
+                 "failed aggregates are not activity"),
+        TrapCase("backup_resilience", "wave38-known-source-event",
+                 disc([_backup("md-known",
+                               environment="production")],
+                      events=[{"backup": "backup-scheduler-1",
+                               "status": "success",
+                               "action": "backup"}]),
+                 "known automation source is not unknown"),
+        TrapCase("backup_resilience", "wave38-loopback-transport",
+                 disc([_backup(
+                     "md-loopback", environment="production",
+                     backup_target="http://127.0.0.1:8080/local")]),
+                 "loopback cleartext target is not exposure"),
+        TrapCase("backup_resilience",
+                 "wave38-decommissioned-disabled",
+                 disc([_backup("md-retired",
+                               environment="production",
+                               status="decommissioned",
+                               enabled=False,
+                               encrypted=False)]),
+                 "disabled decommissioned backup is silent"),
+    ]
+
+
+TRAPS.extend(_w38_traps())
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

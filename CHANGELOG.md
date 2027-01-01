@@ -6,6 +6,15 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 47: scan output defaults to `webripper_output/` (never cwd;
+write-site guards, gitignore, tracked residue removed) and
+auth-form SQLi authorized-gate skip now logs instead of reading
+as tested-clean. Live: WebGoat 195/33V, VulnerableApp 331/40V,
+VAmPI 49/15V, AltoroJ 201/7V held; PyGoat 3/4 classes without
+--authorized (by design, wave10 gate). Tests:
+tests/test_wave47_output_residue.py,
+tests/test_wave47_pygoat_sqli_gate.py.
+
 Wave 46 lane A2 (Juice generic-safe): forwarding-header stored
 reflection proof (disposable own login carrying script markup in
 client-IP headers, control/read-back on identity endpoints, clean

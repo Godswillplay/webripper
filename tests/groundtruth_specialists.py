@@ -13423,6 +13423,435 @@ TRAPS.extend([
 ])
 
 
+# ------------------------------------------------------- Wave 29 D4 push
+# cloud was the eighteenth lane to D4 (15 planted; AWS/Azure/GCP
+# posture + CIEM graph + authorized live anonymous-exposure checks
+# already present, but no cross-account graph, snapshot
+# differential or own public-exposure/privileged-action/external-
+# access/EOL-runtime/weak-encryption intel).  This block plants
+# the new offline corpus-discovery organ (cloud account/tenant
+# snapshots + activity/audit aggregates, real base analyzer per
+# export) and the snapshot differential.
+# Fixture values differ from unit tests.
+# cloud 15 -> 104 planted (+89), traps 4 -> 12.
+
+
+def _w29_discovery(corpus, events=()):
+    from app.cloud import discover_cloud_corpus
+    return lambda: discover_cloud_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w29_diff(baseline, current):
+    from app.cloud import analyze_cloud_differential
+    return lambda: analyze_cloud_differential(
+        baseline, current)[0]
+
+
+def _w29_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W29_FP = "fp-harbor-cloud-" + "7a" * 16
+_W29_POLICY = "policy-harbor-" + "8b" * 16
+
+
+def _w29_account(name, **over):
+    account = {
+        "account": name, "account_id": f"hb-{name}",
+        "provider": "aws",
+        "environment": "standard", "criticality": "standard",
+        "status": "active", "owner": "harbor-cloud",
+        "owner_status": "active", "enabled": True,
+        "audit_logging_enabled": True,
+        "threat_detection_enabled": True,
+        "public_access_block_enabled": True,
+        "encryption_by_default": True, "mfa_enforced": True,
+        "key_rotation_enabled": True,
+        "config_recording_enabled": True,
+        "log_retention_days": 730, "credential_age_days": 20,
+        "admin_count": 3, "runtime": "python3.11",
+        "last_review_days_ago": 45, "last_activity_days_ago": 0,
+        "credential_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    account.update(over)
+    return account
+
+
+def _w29_bad_corpus():
+    prod = {"environment": "production"}
+    public_export = {"gcp": {"storage_buckets": [{
+        "name": "hb-public",
+        "iam_policy": {"bindings": [{
+            "role": "roles/storage.objectViewer",
+            "members": ["allUsers"]}]}}]}}
+    accounts = [
+        _w29_account("hb-audit", cloudtrail_enabled=False, **prod),
+        _w29_account("hb-threat", guardduty_enabled=False, **prod),
+        _w29_account("hb-pab", block_public_access=False, **prod),
+        _w29_account("hb-enc", default_encryption_enabled=False,
+                     **prod),
+        _w29_account("hb-mfa", privileged_mfa_enforced=False,
+                     **prod),
+        _w29_account("hb-rotation",
+                     kms_key_rotation_enabled=False, **prod),
+        _w29_account("hb-config", aws_config_enabled=False, **prod),
+        _w29_account("hb-retention", audit_log_retention_days=30,
+                     **prod),
+        _w29_account("hb-stale-key", access_key_age_days=200,
+                     **prod),
+        _w29_account("hb-admins", privileged_account_count=18,
+                     **prod),
+        _w29_account("hb-public", export=public_export, **prod),
+        _w29_account("hb-wildcard", admin_policy_indicator=True,
+                     **prod),
+        _w29_account("hb-external",
+                     cross_account_access_indicator=True, **prod),
+        _w29_account("hb-weak", min_tls_version="TLS1_0", **prod),
+        _w29_account("hb-metadata", imdsv1_indicator=True, **prod),
+        _w29_account("hb-eol", criticality="critical",
+                     support_days_remaining=-60),
+        _w29_account("hb-cred-prod",
+                     credential_fingerprints=[_W29_FP], **prod),
+        _w29_account("hb-cred-lab", environment="staging",
+                     credential_fingerprints=[_W29_FP]),
+        _w29_account("hb-policy-a",
+                     policy_logic_fingerprints=[_W29_POLICY],
+                     **prod),
+        _w29_account("hb-policy-b",
+                     policy_logic_fingerprints=[_W29_POLICY]),
+        _w29_account("hb-ownerless", owner="", **prod),
+        _w29_account("hb-terminated", owner_status="departed"),
+        _w29_account("hb-retired", status="retired", enabled=True),
+        _w29_account("hb-dup-a", account_id="hb-duplicate"),
+        _w29_account("hb-dup-b", account_id="hb-duplicate"),
+        _w29_account("hb-stale", criticality="high",
+                     last_access_review_days_ago=640),
+        _w29_account("hb-silent", criticality="critical",
+                     silent_days=30),
+    ]
+    for i in range(4):
+        accounts.append(_w29_account(
+            f"hb-drift-{i}", posture_policy="harbor-cloud",
+            threat_detection_enabled=(i != 0)))
+    events = [
+        {"account": "hb-ghost", "status": "recorded",
+         "kind": "activity"},
+        {"account": "hb-audit", "status": "success",
+         "action": "iam:AttachUserPolicy"},
+    ]
+    return accounts, events
+
+
+_W29_DISCOVERY = (
+    "audit_logging_disabled_prod_account",
+    "threat_detection_disabled_prod_account",
+    "public_access_block_disabled_prod_account",
+    "encryption_by_default_disabled_prod_account",
+    "mfa_enforcement_disabled_prod_account",
+    "key_rotation_disabled_prod_account",
+    "config_recording_disabled_prod_account",
+    "short_log_retention_prod_account",
+    "stale_credential_prod_account",
+    "admin_sprawl_prod_account",
+    "public_exposure_indicator_prod_account",
+    "wildcard_admin_indicator_prod_account",
+    "external_access_indicator_prod_account",
+    "weak_encryption_indicator_prod_account",
+    "metadata_service_indicator_prod_account",
+    "runtime_eol_critical_account",
+    "credential_fingerprint_shared_across_accounts",
+    "credential_fingerprint_shared_prod_nonprod",
+    "policy_fingerprint_shared_across_accounts",
+    "policy_drift_outlier", "ownerless_prod_account",
+    "terminated_owner_active_account",
+    "decommissioned_account_still_enabled",
+    "duplicate_account_identity",
+    "stale_review_critical_account",
+    "silent_critical_account", "activity_unknown_account",
+    "activity_privileged_action_aggregate",
+)
+
+
+def _w29_variant_corpus():
+    prod = {"environment": "prod"}
+    accounts = [
+        _w29_account("hv-audit", audit_logging_disabled=True,
+                     **prod),
+        _w29_account("hv-threat", guardduty_disabled=True, **prod),
+        _w29_account("hv-pab", public_access_block_disabled=True,
+                     **prod),
+        _w29_account("hv-enc",
+                     encryption_by_default_disabled=True, **prod),
+        _w29_account("hv-mfa", mfa_not_enforced=True, **prod),
+        _w29_account("hv-rotation", key_rotation_disabled=True,
+                     **prod),
+        _w29_account("hv-config", config_disabled=True, **prod),
+        _w29_account("hv-retention", retention_days=10, **prod),
+        _w29_account("hv-key", key_age_days=180, **prod),
+        _w29_account("hv-admins", administrator_count=40, **prod),
+        _w29_account("hv-public",
+                     public_principals=["allAuthenticatedUsers"],
+                     **prod),
+        _w29_account("hv-wildcard", wildcard_admin=True, **prod),
+        _w29_account("hv-external",
+                     external_principal_indicator=True, **prod),
+        _w29_account("hv-weak", encryption_algorithm="3des",
+                     **prod),
+        _w29_account("hv-metadata",
+                     legacy_metadata_indicator=True, **prod),
+        _w29_account("hv-eol", criticality="critical",
+                     runtime="nodejs16.x"),
+        _w29_account("hv-ownerless", owner="", **prod),
+        _w29_account("hv-stale", criticality="critical",
+                     review_days_ago=900),
+        _w29_account("hv-silent", criticality="critical",
+                     days_since_last_activity=21),
+    ]
+    events = [
+        {"account": "hv-shadow", "status": "success",
+         "kind": "activity"},
+        {"account": "hv-audit", "status": "success",
+         "kind": "root_login"},
+    ]
+    return accounts, events
+
+
+_W29_VARIANT = (
+    "audit_logging_disabled_prod_account",
+    "threat_detection_disabled_prod_account",
+    "public_access_block_disabled_prod_account",
+    "encryption_by_default_disabled_prod_account",
+    "mfa_enforcement_disabled_prod_account",
+    "key_rotation_disabled_prod_account",
+    "config_recording_disabled_prod_account",
+    "short_log_retention_prod_account",
+    "stale_credential_prod_account",
+    "admin_sprawl_prod_account",
+    "public_exposure_indicator_prod_account",
+    "wildcard_admin_indicator_prod_account",
+    "external_access_indicator_prod_account",
+    "weak_encryption_indicator_prod_account",
+    "metadata_service_indicator_prod_account",
+    "runtime_eol_critical_account", "ownerless_prod_account",
+    "stale_review_critical_account", "silent_critical_account",
+    "activity_unknown_account",
+    "activity_privileged_action_aggregate",
+)
+
+
+def _w29_diff_pair():
+    baseline_accounts = [
+        _w29_account("hb-controls", environment="production"),
+        _w29_account("hb-cred-a",
+                     credential_fingerprints=["fp-a-" + "78" * 8]),
+        _w29_account("hb-cred-b",
+                     credential_fingerprints=["fp-b-" + "9a" * 8]),
+        _w29_account("hb-owner"),
+        _w29_account("hb-retired", status="archived",
+                     enabled=False),
+        _w29_account("hb-review", last_review_days_ago=180),
+    ]
+    baseline = {"accounts": baseline_accounts,
+                "activity_aggregates": [{
+                    "account": "hb-controls", "status": "success",
+                    "kind": "activity"}]}
+    current = {
+        "accounts": [dict(a) for a in baseline_accounts],
+        "activity_aggregates": list(baseline["activity_aggregates"])}
+    by_name = {a["account"]: a for a in current["accounts"]}
+    by_name["hb-controls"].update(
+        audit_logging_enabled=False,
+        threat_detection_enabled=False,
+        public_access_block_enabled=False,
+        encryption_by_default=False, mfa_enforced=False,
+        key_rotation_enabled=False, config_recording_enabled=False,
+        log_retention_days=3, credential_age_days=400,
+        admin_count=25, public_exposure_indicator=True,
+        wildcard_admin_indicator=True,
+        external_access_indicator=True,
+        weak_encryption_indicator=True, runtime="python3.7")
+    by_name["hb-cred-a"]["credential_fingerprints"] = [_W29_FP]
+    by_name["hb-cred-b"]["credential_fingerprints"] = [_W29_FP]
+    by_name["hb-owner"]["owner_status"] = "terminated"
+    by_name["hb-retired"]["enabled"] = True
+    by_name["hb-review"]["last_review_days_ago"] = 800
+    current["activity_aggregates"].append(
+        {"account": "hb-shadow", "status": "success",
+         "kind": "activity"})
+    return baseline, current
+
+
+_W29_DIFF = (
+    "audit_logging_disabled", "threat_detection_disabled",
+    "public_access_block_disabled",
+    "encryption_by_default_disabled", "mfa_enforcement_disabled",
+    "key_rotation_disabled", "config_recording_disabled",
+    "retention_crossed_threshold",
+    "credential_age_crossed_threshold",
+    "admin_count_crossed_threshold",
+    "public_exposure_indicator_appeared",
+    "wildcard_admin_indicator_appeared",
+    "external_access_indicator_appeared",
+    "weak_encryption_indicator_appeared",
+    "runtime_support_ended",
+    "credential_fingerprint_newly_shared",
+    "account_became_ownerless_or_terminated",
+    "decommissioned_account_newly_enabled",
+    "review_staleness_crossed_threshold",
+    "new_shadow_activity_source",
+)
+
+
+def _w29_diff_variant():
+    baseline_accounts = [
+        _w29_account("hv-controls", environment="prod"),
+        _w29_account("hv-cred-a",
+                     credential_fingerprints=["fp-a-" + "bc" * 8]),
+        _w29_account("hv-cred-b",
+                     credential_fingerprints=["fp-b-" + "de" * 8]),
+        _w29_account("hv-owner"),
+        _w29_account("hv-retired", status="decommissioned",
+                     enabled=False),
+        _w29_account("hv-review", last_review_days_ago=300),
+    ]
+    baseline = {"accounts": baseline_accounts,
+                "activity_aggregates": []}
+    current = {"accounts": [dict(a) for a in baseline_accounts],
+               "activity_aggregates": [
+                   {"account": "hv-ghost", "status": "recorded",
+                    "kind": "activity"}]}
+    by_name = {a["account"]: a for a in current["accounts"]}
+    by_name["hv-controls"].update(
+        cloudtrail_disabled=True, defender_disabled=True,
+        block_public_access_disabled=True,
+        default_encryption_disabled=True, root_mfa_disabled=True,
+        key_rotation_disabled=True, aws_config_disabled=True,
+        retention_days=45, access_key_age_days=120,
+        privileged_account_count=15,
+        public_principals=["public"], wildcard_admin=True,
+        external_principal_indicator=True,
+        min_tls_version="1.1", support_days_remaining=-1)
+    by_name["hv-cred-a"]["credential_fingerprints"] = [_W29_FP]
+    by_name["hv-cred-b"]["credential_fingerprints"] = [_W29_FP]
+    by_name["hv-owner"]["owner"] = ""
+    by_name["hv-retired"]["enabled"] = True
+    by_name["hv-review"]["last_review_days_ago"] = 500
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("cloud", "wave29-discovery-corpus",
+                _w29_discovery(*_w29_bad_corpus()),
+                tuple(_w29_exp("cloud.discovery." + name)
+                      for name in _W29_DISCOVERY)),
+    PlantedCase("cloud", "wave29-discovery-variant",
+                _w29_discovery(*_w29_variant_corpus()),
+                tuple(_w29_exp("cloud.discovery." + name)
+                      for name in _W29_VARIANT)),
+    PlantedCase("cloud", "wave29-differential-regressions",
+                _w29_diff(*_w29_diff_pair()),
+                tuple(_w29_exp("cloud.diff." + name)
+                      for name in _W29_DIFF)),
+    PlantedCase("cloud", "wave29-differential-variant",
+                _w29_diff(*_w29_diff_variant()),
+                tuple(_w29_exp("cloud.diff." + name)
+                      for name in _W29_DIFF)),
+])
+
+CLEAN.extend([
+    CleanCase("cloud", "wave29-discovery-clean-corpus",
+              _w29_discovery(
+                  [_w29_account(f"hb-clean-{i}",
+                                environment="production"
+                                if i == 0 else "standard",
+                                criticality="critical"
+                                if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"account": "hb-clean-0",
+                           "status": "success",
+                           "kind": "activity"}])),
+    CleanCase("cloud", "wave29-differential-identical",
+              _w29_diff(_w29_diff_pair()[0], _w29_diff_pair()[0])),
+])
+
+TRAPS.extend([
+    TrapCase("cloud", "wave29-nonprod-decommissioned-scoped",
+             _w29_discovery([
+                 _w29_account("hb-trap-dev", environment="dev",
+                              audit_logging_enabled=False,
+                              threat_detection_enabled=False,
+                              owner="", mfa_enforced=False,
+                              log_retention_days=1),
+                 _w29_account("hb-trap-retired",
+                              status="decommissioned",
+                              enabled=False,
+                              owner_status="terminated")]),
+             "non-prod/decommissioned posture is out of prod scope"),
+    TrapCase("cloud", "wave29-failed-and-known-account-activity",
+             _w29_discovery(
+                 [_w29_account("hb-trap-main",
+                               environment="production")],
+                 events=[
+                     {"account": "hb-trap-ghost",
+                      "status": "failed",
+                      "kind": "privileged_action"},
+                     {"account": "security-harbor",
+                      "status": "success", "kind": "activity"},
+                     {"account": "hb-trap-main",
+                      "status": "denied",
+                      "kind": "privileged_action"}]),
+             "failed/denied activity and known accounts are not "
+             "shadow"),
+    TrapCase("cloud", "wave29-partial-export-no-absence",
+             _w29_discovery([
+                 {"account": "hb-trap-partial",
+                  "environment": "production"}]),
+             "omitted fields invent no absence findings"),
+    TrapCase("cloud", "wave29-differential-improvement",
+             _w29_diff(_w29_diff_pair()[1], _w29_diff_pair()[0]),
+             "improvements are not regressions"),
+    TrapCase("cloud", "wave29-policy-split-not-outlier",
+             _w29_discovery([
+                 _w29_account(f"hb-split-{i}",
+                              policy_group="harbor-split",
+                              audit_logging_enabled=(i >= 2))
+                 for i in range(4)]),
+             "a 2/2 policy split has no single drift outlier"),
+    TrapCase("cloud", "wave29-same-account-fingerprints",
+             _w29_discovery([
+                 _w29_account("hb-solo", environment="production",
+                              credential_fingerprints=[_W29_FP,
+                                                       _W29_FP],
+                              policy_fingerprints=[_W29_POLICY,
+                                                   _W29_POLICY])]),
+             "one account holding its own fingerprints is not "
+             "sharing"),
+    TrapCase("cloud", "wave29-thresholds-at-boundary",
+             _w29_discovery([
+                 _w29_account("hb-boundary",
+                              environment="production",
+                              criticality="critical",
+                              log_retention_days=90,
+                              credential_age_days=90,
+                              admin_count=10,
+                              last_review_days_ago=365,
+                              last_activity_days_ago=14)]),
+             "values exactly at threshold are not breaches"),
+    TrapCase("cloud", "wave29-nonprod-policy-fingerprint",
+             _w29_discovery([
+                 _w29_account("hb-policy-lab-a",
+                              environment="lab",
+                              policy_fingerprints=[_W29_POLICY]),
+                 _w29_account("hb-policy-lab-b",
+                              environment="dev",
+                              policy_fingerprints=[_W29_POLICY])]),
+             "policy fingerprints shared only outside prod are "
+             "not flagged"),
+])
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

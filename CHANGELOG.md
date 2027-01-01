@@ -6,6 +6,30 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 29 (2027-01-01): Eighteenth D4 lane: cloud GT
+  15 -> 104 (offline corpus discovery over cloud account/tenant
+  snapshots + activity/audit aggregates in app/cloud_diff.py --
+  account/credential/policy graph with the real base analyzer run
+  per export: audit logging, threat detection, account
+  public-access block, encryption by default, MFA enforcement,
+  key rotation and config recording off, short log retention,
+  stale credentials and admin sprawl in prod accounts,
+  public-exposure/wildcard-admin/external-access/weak-
+  encryption/metadata-service indicators in prod accounts,
+  end-of-life runtimes and silent or stale-reviewed critical
+  accounts, credential fingerprints shared across accounts or
+  prod/non-prod, policy fingerprints shared across accounts,
+  posture-policy drift outliers, ownerless/terminated-owner/
+  decommissioned-but-enabled accounts, duplicate identities,
+  unknown-account and privileged-action activity aggregates --
+  public-exposure/privileged-action/external-access/EOL-runtime/
+  weak-encryption/known-account intel, snapshot differential;
+  discovery corpus-seeded offline, aggregates are provided data
+  and never VERIFIED, POSSIBLE ceiling holds, no live cloud
+  calls or credentials).
+  Catalog 2286 -> 2334 (cloud +48), GT 2026 ->
+  2115/2115, 0 clean/trap FP.
+
 - Wave 28 (2027-01-01): Seventeenth D4 lane: detection_soc GT
   28 -> 104 (offline corpus discovery over detection rule/sensor
   snapshots + alert aggregates in app/detection_diff.py --

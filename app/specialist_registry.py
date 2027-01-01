@@ -69,7 +69,12 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="cloud", title="Cloud posture (AWS/Azure/GCP)",
         module="app.cloud", entry_point="CloudScanner",
         input_kind="posture JSON/YAML file, snapshot/IaC directory or Terraform plan JSON, "
-                   "or live cloud endpoint URL (authorized, dry-run default)",
+                   "or live cloud endpoint URL (authorized, dry-run default); "
+                   "Wave 29 D4: offline corpus discovery over cloud "
+                   "account/tenant snapshots + activity/audit aggregates + "
+                   "snapshot differential (app.cloud_diff, corpus-seeded, "
+                   "aggregates never VERIFIED, no live cloud calls or "
+                   "credentials)",
         cli_flags=("--cloud", "--cloud-posture", "--cloud-ciem",
                    "--live-cloud-target"),
         settings_fields=("cloud_paths", "cloud_ciem_paths",

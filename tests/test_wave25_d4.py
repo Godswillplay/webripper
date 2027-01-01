@@ -304,7 +304,7 @@ def test_catalog_and_depth_parity():
     catalog = {c.id for c in list_checks("crypto_tls")}
     assert set(DIFF_IDS) <= catalog
     assert len(catalog) == 121
-    assert len(list_checks()) == 2286  # Wave28 detection_soc D4 (+48)
+    assert len(list_checks()) == 2334  # Wave29 cloud D4 (+48)
     entry = LANE_DEPTH["crypto_tls"]
     assert entry.rating == "D4"
     assert entry.gt_planted == 104

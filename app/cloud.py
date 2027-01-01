@@ -13,6 +13,12 @@ was provided).  All findings use ``tier="observed"`` -- provided data is
 never VERIFIED -- and redact sensitive material (private keys, SAS
 signatures, access key secrets, user-data/plan secrets) before storing
 evidence.
+
+Wave 29 adds offline corpus discovery + snapshot differential over
+cloud account/tenant snapshots and activity/audit aggregates
+(``app.cloud_diff``); aggregates are provided data, never
+VERIFIED, discovery is corpus-seeded offline and no cloud API is
+called and no credential is used.
 """
 
 from __future__ import annotations
@@ -4024,6 +4030,14 @@ def _analyze_structured_doc(findings: List[Finding], doc: Any, file_path: str) -
     if not isinstance(doc, dict):
         return
 
+    # Wave 29 corpus/differential bundle (app.cloud_diff)
+    if any(k in doc for k in _BUNDLE_KEYS):
+        _disc, _diff, extra, rest = _split_bundle(doc)
+        _merge_bundle_findings(findings, extra)
+        if rest:
+            _analyze_structured_doc(findings, rest, file_path)
+        return
+
     # Terraform plan JSON (terraform show -json)
     if _is_terraform_plan(doc):
         _analyze_terraform_plan(findings, doc, file_path=file_path)
@@ -4177,10 +4191,111 @@ def has_cloud_snapshot_files(snapshot_dir: str) -> bool:
             '"resource_changes"',
             '"terraform_version"',
             '"terraform_plan"',
+            '"cloud_corpus"',
+            '"account_snapshots"',
+            '"activity_aggregates"',
         )
         if any(m in text for m in markers):
             return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Wave 29 D4 bundle routing (app.cloud_diff)
+# ---------------------------------------------------------------------------
+
+_CORPUS_KEYS = ("cloud_corpus", "account_snapshots",
+                "tenant_snapshots", "cloud_accounts")
+_AGGREGATE_KEYS = ("activity_aggregates",
+                   "cloud_activity_aggregates", "audit_aggregates")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _AGGREGATE_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def _catalog_total() -> int:
+    from .check_catalog import list_checks
+    return len(list_checks("cloud"))
+
+
+def discover_cloud_corpus(corpus, *, events=()):
+    """Corpus discovery over cloud account snapshots + activity
+    aggregates (app.cloud_diff, corpus-seeded offline, provided
+    data only, no cloud API called, no credential used)."""
+    from .cloud_diff import discover_cloud_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_cloud_differential(baseline, current):
+    """Snapshot differential between two cloud-account corpora
+    (app.cloud_diff)."""
+    from .cloud_diff import analyze_cloud_differential as _diff
+    return _diff(baseline, current)
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from posture data.
+
+    Returns (discovery, differential, extra_findings, rest).
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    aggregates = []
+    for key in _AGGREGATE_KEYS:
+        if bundle.get(key):
+            aggregates = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or aggregates:
+        found, discovery = discover_cloud_corpus(
+            corpus if corpus is not None else [],
+            events=aggregates if isinstance(aggregates, list)
+            else [aggregates])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_cloud_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
+
+
+def _merge_bundle_findings(findings, extra):
+    """Additive merge: bundle findings appended, deduplicated by
+    (check_id, subject/title) against base findings and each
+    other; base findings are never altered or dropped."""
+    seen = set()
+    for f in findings:
+        meta = f.metadata if isinstance(f.metadata, dict) else {}
+        seen.add((str(meta.get("check_id", "") or ""),
+                  str(meta.get("subject", "") or f.title)))
+    for f in extra:
+        meta = f.metadata if isinstance(f.metadata, dict) else {}
+        key = (str(meta.get("check_id", "") or ""),
+               str(meta.get("subject", "") or f.title))
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.append(f)
 
 
 # ---------------------------------------------------------------------------
@@ -4193,6 +4308,12 @@ def analyze_cloud_data(ctx: Any, cloud_data: Dict[str, Any]) -> ScanResult:
     started = time.time()
     findings: List[Finding] = []
     data = cloud_data if isinstance(cloud_data, dict) else {}
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    bundle_findings: List[Finding] = []
+    if any(k in data for k in _BUNDLE_KEYS):
+        discovery, differential, bundle_findings, data = \
+            _split_bundle(data)
 
     providers_checked: List[str] = []
     if _is_terraform_plan(data):
@@ -4211,13 +4332,18 @@ def analyze_cloud_data(ctx: Any, cloud_data: Dict[str, Any]) -> ScanResult:
         providers_checked.append("gcp")
         _analyze_gcp(findings, data["gcp"])
 
+    _merge_bundle_findings(findings, bundle_findings)
     _audit(ctx, f"{len(findings)} finding(s) across {providers_checked or ['none']}")
     return ScanResult(
         scanner_name="cloud_posture",
         description="AWS/Azure/GCP IAM, storage exposure, and metadata service posture",
         scan_time=time.time() - started,
         findings=findings,
-        metadata={"tier": "observed", "providers": providers_checked},
+        metadata={"tier": "observed", "providers": providers_checked,
+                  "discovery": discovery,
+                  "differential": differential,
+                  "summary": {"checks_total": _catalog_total(),
+                              "findings": len(findings)}},
     )
 
 
@@ -4261,7 +4387,9 @@ def analyze_cloud_snapshot(ctx: Any, snapshot_dir: str) -> ScanResult:
         scan_time=time.time() - started,
         findings=findings,
         metadata={"tier": "observed", "files_examined": files_examined,
-                  "skipped_files": skipped_files},
+                  "skipped_files": skipped_files,
+                  "summary": {"checks_total": _catalog_total(),
+                              "findings": len(findings)}},
     )
 
 
@@ -4304,6 +4432,8 @@ class CloudScanner:
                               metadata={"enabled": False})
         findings: List[Finding] = []
         providers: List[str] = []
+        discovery: Dict[str, Any] = {}
+        differential: Dict[str, Any] = {}
         sources: List[str] = []
         errors: List[str] = []
         files_examined = 0
@@ -4323,7 +4453,8 @@ class CloudScanner:
                     if isinstance(data.get("cloud"), dict):
                         data = data["cloud"]
                     if not any(k in data for k in (
-                            "aws", "azure", "gcp", "terraform_plan")) \
+                            "aws", "azure", "gcp", "terraform_plan")
+                            + _BUNDLE_KEYS) \
                             and not _is_terraform_plan(data):
                         result = analyze_cloud_snapshot(None, path)
                         files_examined += int(
@@ -4336,13 +4467,25 @@ class CloudScanner:
                     for prov in result.metadata.get("providers", []) or []:
                         if prov not in providers:
                             providers.append(prov)
+                    if result.metadata.get("discovery") and \
+                            not discovery:
+                        discovery = result.metadata["discovery"]
+                    if result.metadata.get("differential") and \
+                            not differential:
+                        differential = result.metadata["differential"]
                 else:
                     errors.append(f"{path}: not found")
                     continue
             except Exception as exc:  # one bad input must not kill the lane
                 errors.append(f"{path}: {exc}")
                 continue
-            findings.extend(result.findings)
+            for _f in result.findings:
+                if str((_f.metadata or {}).get("check_id", "")) \
+                        .startswith(("cloud.discovery.",
+                                     "cloud.diff.")):
+                    _merge_bundle_findings(findings, [_f])
+                else:
+                    findings.append(_f)
             sources.append(path)
         live_meta: Dict[str, Any] = {}
         if live_targets:
@@ -4365,7 +4508,10 @@ class CloudScanner:
                 "enabled": True, "tier": "observed",
                 "summary": {"files": files_examined,
                             "providers": providers,
+                            "checks_total": _catalog_total(),
                             "findings": len(findings)},
+                "discovery": discovery,
+                "differential": differential,
                 "providers": providers, "sources": sources,
                 "files_examined": files_examined, "errors": errors,
                 "live": live_meta,

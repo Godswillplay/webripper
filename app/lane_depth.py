@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty-five lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-six lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -116,12 +116,19 @@ activity aggregates, own privileged-action/dangerous-feature/
 known-source intel, snapshot differential proof, and 104
 planted GT cases (never connects to a database in
 discovery/differential, credential fingerprints hashed
-only); and iac (Wave 36) -- own offline corpus discovery
+only); iac (Wave 36) -- own offline corpus discovery
 over stack snapshots + activity aggregates, own
 privileged-action/unpinned-source/known-source intel,
 snapshot differential proof, and 104 planted GT cases (no
 backend, registry or cloud contact in
-discovery/differential, secret fingerprints hashed only).
+discovery/differential, secret fingerprints hashed only);
+and binary_malware (Wave 37) -- own offline corpus
+discovery over binary/sample/artifact snapshots + analysis
+aggregates, own privileged-action/import-risk/packer/
+known-source intel, snapshot differential proof, and 104
+planted GT cases (no execution, detonation or network
+contact in discovery/differential, signer/cert/hash
+fingerprints hashed only).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -821,9 +828,30 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "alert aggregates are provided data (never VERIFIED), "
        "systems absent from supplied snapshots are invisible, "
        "and there is no live SIEM/SOAR/EDR collection."),
-    _d("binary_malware", "D2.5", 31, 4, (),
-       "PE/ELF static triage with YARA-like rule evaluation; no "
-       "unpacking, emulation or detonation."),
+    _d("binary_malware", "D4", 104, 16,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (binary/sample/artifact "
+       "snapshots + analysis aggregates -> sample/signer "
+       "graph, real base analyzer per export: unsigned/"
+       "expired/revoked/weak-algorithm signing, unreviewed "
+       "packer/entropy, injection/credential/downloader-exec/"
+       "crypto import-table risk, RWX sections, overlay "
+       "anomalies, debug/PDB leakage, ASLR/DEP/CFG absent, "
+       "timestamp anomalies and analysis indicators in prod, "
+       "signer/cert/hash fingerprints shared across samples "
+       "or prod/non-prod, policy drift outliers, ownerless/"
+       "terminated-owner/decommissioned-but-active samples, "
+       "duplicate identities, stale/silent critical samples, "
+       "unknown and privileged activity aggregates) with "
+       "privileged-action/import-risk/packer/known-source "
+       "intel, snapshot differential proof, PE/ELF/Mach-O "
+       "static triage with YARA-like rule evaluation; "
+       "discovery is corpus-seeded offline, aggregates are "
+       "provided data (never VERIFIED), samples absent from "
+       "supplied snapshots are invisible, signer/cert/hash "
+       "fingerprints are hashed only, and nothing is "
+       "executed, detonated or contacted over the network."),
     _d("backup_resilience", "D2", 26, 3, (),
        "Backup/DR posture (immutability, isolation, restore-test "
        "evidence); structured config checks, no restore execution."),

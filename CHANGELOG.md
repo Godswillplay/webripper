@@ -6,6 +6,29 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 37 (2027-01-01): Twenty-sixth D4 lane:
+  binary_malware GT 31 -> 104 (offline corpus discovery
+  over binary/sample/artifact snapshots + analysis
+  aggregates in app/binary_malware_diff.py -- sample/signer
+  graph with the real base analyzer run per export:
+  unsigned/expired/revoked/weak-algorithm signing,
+  unreviewed packer/entropy, injection/credential/
+  downloader-exec/crypto import-table risk, RWX sections,
+  overlay anomalies, debug/PDB leakage, ASLR/DEP/CFG
+  absent, timestamp anomalies and analysis indicators in
+  prod, signer/cert/hash fingerprints shared across
+  samples or prod/non-prod, policy drift outliers,
+  ownerless/terminated-owner/decommissioned-but-active
+  samples, duplicate identities, stale/silent critical
+  samples, unknown and privileged activity aggregates --
+  privileged-action/import-risk/packer/known-source intel,
+  snapshot differential; discovery corpus-seeded offline,
+  aggregates are provided data and never VERIFIED,
+  POSSIBLE ceiling holds, signer fingerprints hashed
+  only, no execution, detonation or network contact).
+  Catalog 2670 -> 2718 (binary_malware +48), GT 2699 ->
+  2772/2772, 0 clean/trap FP.
+
 - Wave 36 (2027-01-01): Twenty-fifth D4 lane: iac GT
   16 -> 104 (offline corpus discovery over stack
   snapshots + activity aggregates in app/iac_diff.py --

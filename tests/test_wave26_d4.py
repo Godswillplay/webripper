@@ -288,7 +288,7 @@ def test_catalog_and_depth_parity():
     catalog = {c.id for c in list_checks("wireless")}
     assert set(DIFF_IDS) <= catalog
     assert len(catalog) == 143
-    assert len(list_checks()) == 2670  # Wave36 iac D4 (+48)
+    assert len(list_checks()) == 2718  # Wave37 binary_malware D4 (+48)
     entry = LANE_DEPTH["wireless"]
     assert entry.rating == "D4"
     assert entry.gt_planted == 104

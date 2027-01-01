@@ -246,7 +246,7 @@ def test_bundle_routing_and_scanner():
 
 
 def test_catalog_and_depth():
-    assert len(list_checks()) == 2670
+    assert len(list_checks()) == 2718  # Wave37 binary_malware D4 (+48)
     lane = LANE_DEPTH["iac"]
     assert lane.rating == "D4"
     assert lane.gt_planted == 104

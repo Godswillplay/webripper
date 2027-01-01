@@ -467,7 +467,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         title="Binary & malware static triage",
         module="app.binary_malware", entry_point="BinaryMalwareScanner",
         input_kind="PE/ELF/Mach-O binary, script, directory, or custom "
-                   ".yar/.yara rule file (static only; never executes)",
+                   ".yar/.yara rule file (static only; never executes); "
+                   "Wave 37 D4: offline corpus discovery over "
+                   "binary/sample/artifact snapshots + analysis "
+                   "aggregates + snapshot differential "
+                   "(app.binary_malware_diff, corpus-seeded, "
+                   "aggregates never VERIFIED, signer fingerprints "
+                   "hashed only, no execution/detonation/network)",
         cli_flags=("--binary-malware", "--binary-triage"),
         settings_fields=("binary_malware_paths",),
         report_field="binary_malware", scanner_names=("binary_malware",),

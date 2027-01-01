@@ -52,6 +52,8 @@ def test_catalog_covers_wave2():
     from app.iac import CHECK_IDS as IAC
     from app.saas_posture import CHECK_IDS as SAAS
     from app.iac_diff import CHECK_IDS as IAC_DIFF
+    from app.binary_malware import CHECK_IDS as BINARY
+    from app.binary_malware_diff import CHECK_IDS as BINARY_DIFF
     from app.saas_posture_diff import CHECK_IDS as SAAS_DIFF
 
     ids = {c.id for c in list_checks()}
@@ -59,6 +61,7 @@ def test_catalog_covers_wave2():
         assert set(group) <= ids
     assert len(list_checks("saas_posture")) == len(SAAS) + len(SAAS_DIFF)  # Wave21 D4 diff checks
     assert len(list_checks("iac")) == len(IAC) + len(IAC_DIFF)  # Wave36 D4 diff checks
+    assert len(list_checks("binary_malware")) == len(BINARY) + len(BINARY_DIFF)  # Wave37 D4 diff checks
     assert len(list_checks()) >= 1212  # Wave 3 catalog total
 
 

@@ -16490,6 +16490,181 @@ def _w36_traps():
 TRAPS.extend(_w36_traps())
 
 
+
+# ------------------------------------------------------- Wave 37 D4 push
+# binary_malware was the twenty-sixth lane to D4 (31 planted;
+# PE/ELF/Mach-O static triage already present, but no
+# cross-sample graph or snapshot differential).
+# Plants offline corpus discovery (sample snapshots + analysis
+# aggregates, real base analyzer per export) and the snapshot
+# differential.  Fixture values differ from unit tests
+# (renamed samples).
+# binary_malware 31 -> 104 planted (+73), traps 4 -> 16.
+
+
+def _w37_rename(systems, prefix):
+    import copy as _copy
+    out = _copy.deepcopy(systems)
+    for e in out:
+        e["sample"] = prefix + e["sample"]
+        if e.get("sample_id") != "id-duplicate":
+            e["sample_id"] = prefix + e["sample_id"]
+    return out
+
+
+def _w37_cases():
+    from tests.test_wave37_d4 import (
+        _BAD_EXPORT, _DISCOVERY_EXPECTED, _DIFF_EXPECTED,
+        _bad_corpus, _diff_pair, _sample)
+    from app.binary_malware import (
+        analyze_binary_malware_differential,
+        discover_binary_malware_corpus)
+    systems, events = _bad_corpus()
+    systems = _w37_rename(systems, "md-")
+    events = [dict(e, sample="md-" + e["sample"])
+              if e["sample"] == "unsigned" else e
+              for e in events]
+    systems2, events2 = _bad_corpus()
+    systems2 = _w37_rename(systems2, "zz-")
+    events2 = [dict(e, sample="zz-" + e["sample"])
+               if e["sample"] == "unsigned" else e
+               for e in events2]
+    base, cur = _diff_pair()
+    base2 = [_sample("md-diff2", environment="production",
+                     packer_entropy_reviewed=False,
+                     crypto_reviewed=False),
+             _sample("md-diff2-retired")]
+    cur2 = [dict(base2[0], signed=False, aslr=False,
+                 cfg=False, dep=False, export=_BAD_EXPORT,
+                 imports=["VirtualAllocEx", "CryptEncrypt",
+                          "MiniDumpWriteDump"],
+                 overlay_size=2_000_000, rwx_section=True,
+                 entropy=7.9),
+            dict(base2[1], status="decommissioned",
+                 enabled=True),
+            _sample("md-diff2-shadow")]
+    exp = lambda cid: ExpectedIssue(
+        cid, check_ids=(cid,), tier_ceiling="observed")
+    return [
+        PlantedCase(
+            "binary_malware", "wave37-discovery",
+            lambda: discover_binary_malware_corpus(
+                systems, events=events)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "binary_malware", "wave37-differential",
+            lambda: analyze_binary_malware_differential(
+                base, cur)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED))),
+        PlantedCase(
+            "binary_malware", "wave37-discovery-variant",
+            lambda: discover_binary_malware_corpus(
+                systems2, events=events2)[0],
+            tuple(exp(c) for c in
+                  sorted(_DISCOVERY_EXPECTED)[:20])),
+        PlantedCase(
+            "binary_malware", "wave37-differential-variant",
+            lambda: analyze_binary_malware_differential(
+                base2, cur2)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED)[:5])),
+    ]
+
+
+PLANTED.extend(_w37_cases())
+
+
+def _w37_traps():
+    from tests.test_wave37_d4 import _diff_pair, _sample
+    from app.binary_malware import (
+        analyze_binary_malware_differential,
+        discover_binary_malware_corpus)
+    base, cur = _diff_pair()
+    disc = lambda systems, events=(): (
+        lambda: discover_binary_malware_corpus(
+            systems, events=list(events))[0])
+    diff = lambda a, b: (
+        lambda: analyze_binary_malware_differential(a, b)[0])
+    return [
+        TrapCase("binary_malware", "wave37-clean-prod",
+                 disc([_sample(f"md-clean-{i}",
+                               environment="production",
+                               policy_group="md-signing")
+                       for i in range(4)]),
+                 "clean prod corpus is silent"),
+        TrapCase("binary_malware", "wave37-nonprod-weak",
+                 disc([_sample("md-lab", environment="lab",
+                               signed=False,
+                               signing_revoked=True)]),
+                 "non-prod weakness is not a prod finding"),
+        TrapCase("binary_malware", "wave37-partial",
+                 disc([{"sample": "md-partial",
+                        "environment": "production"}]),
+                 "omitted fields invent no absence findings"),
+        TrapCase("binary_malware", "wave37-identical-diff",
+                 diff(base, base), "identical snapshots silent"),
+        TrapCase("binary_malware", "wave37-improvement-diff",
+                 diff(cur, base), "improvements not regressions"),
+        TrapCase("binary_malware", "wave37-policy-split",
+                 disc([_sample(f"md-split-{i}",
+                               policy_group="md-split",
+                               signing_required=(i >= 2))
+                       for i in range(4)]),
+                 "2/2 policy split has no drift outlier"),
+        TrapCase("binary_malware",
+                 "wave37-same-sample-fingerprints",
+                 disc([_sample("md-solo",
+                               environment="production",
+                               signer_fingerprints=[
+                                   "fp-solo-" + "44" * 8,
+                                   "fp-solo-" + "44" * 8])]),
+                 "own fingerprint twice is not sharing"),
+        TrapCase("binary_malware", "wave37-boundary-values",
+                 disc([_sample("md-boundary",
+                               environment="production",
+                               criticality="critical",
+                               entropy=7.19,
+                               packer_entropy_reviewed=False,
+                               overlay_size=999_999,
+                               last_review_days_ago=365,
+                               last_activity_days_ago=90)]),
+                 "values at threshold are not breaches"),
+        TrapCase("binary_malware", "wave37-failed-events",
+                 disc([_sample("md-ev",
+                               environment="production")],
+                      events=[{"sample": "md-ghost",
+                               "status": "failed",
+                               "action": "detonate"}]),
+                 "failed aggregates are not activity"),
+        TrapCase("binary_malware", "wave37-known-source-event",
+                 disc([_sample("md-known",
+                               environment="production")],
+                      events=[{"sample": "ci-builder-1",
+                               "status": "success",
+                               "action": "scan"}]),
+                 "known automation source is not unknown"),
+        TrapCase("binary_malware", "wave37-reviewed-packed",
+                 disc([_sample("md-packed",
+                               environment="production",
+                               entropy=7.9,
+                               packer_detected=True,
+                               packer_entropy_reviewed=True,
+                               imports=["CryptEncrypt"],
+                               crypto_reviewed=True)]),
+                 "reviewed packer/crypto is not unreviewed"),
+        TrapCase("binary_malware",
+                 "wave37-decommissioned-disabled",
+                 disc([_sample("md-retired",
+                               environment="production",
+                               status="decommissioned",
+                               enabled=False,
+                               signed=False)]),
+                 "disabled decommissioned sample is silent"),
+    ]
+
+
+TRAPS.extend(_w37_traps())
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

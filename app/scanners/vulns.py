@@ -35,6 +35,37 @@ from ..models import Finding, ScanResult, Severity
 # Payloads — carefully crafted for detection, not damage
 # ---------------------------------------------------------------------------
 
+def assignment_lane_groups(groups, *, two_lanes, cf_lane=False):
+    """Split assignment page groups across identity lanes.
+
+    Wave 44 identity affinity: shared assignment/tracker state is
+    keyed to the first identity that completes an assignment --
+    that identity repeats fine, every later identity can 500 on a
+    tracker unique constraint (live-proven).  The counterfactual
+    experiment calibrates as the primary/owner identity before
+    this phase, so path-template (per-user profile) groups are
+    pinned to the primary lane -- or to the counterfactual
+    owner lane when CF manufactured that identity -- instead of
+    being split onto the secondary identity, where their proof
+    would die on the poisoned tracker.  Other groups keep the
+    two-lane split for wall time.
+    """
+    lanes = {"primary": [], "secondary": [], "counterfactual": []}
+    template = [g for g in groups
+                if any(t.get("path_template") for t in g)]
+    template_ids = {id(g) for g in template}
+    rest = [g for g in groups if id(g) not in template_ids]
+    lanes["counterfactual" if cf_lane else "primary"].extend(template)
+    # Balance: pinned template groups already load the primary
+    # lane, so the alternating split starts on the secondary.
+    offset = 1 if (template and two_lanes and not cf_lane) else 0
+    for i, group in enumerate(rest):
+        lane = "secondary" if two_lanes and (i + offset) % 2 \
+            else "primary"
+        lanes[lane].append(group)
+    return lanes
+
+
 # Per-family request attribution for phase-economy profiling.
 # Concurrent targets share _requests_sent, so family cost is tracked
 # via a contextvar set around each family call in _run_target.
@@ -1224,22 +1255,45 @@ class VulnScanner(BaseScanner):
         cookie_a = (getattr(self._settings, "identity_a_cookie", "")
                     or getattr(self._settings, "auth_cookie", "")
                     or "").strip()
+        # Wave 44 identity affinity (see assignment_lane_groups):
+        # path-template groups ride the identity the counterfactual
+        # experiment calibrated as -- primary, or the handed-off
+        # CF-manufactured owner when that is a distinct identity.
+        cf_headers = getattr(self._settings,
+                             "_counterfactual_owner_headers", None) \
+            or {}
+        cf_cookie = str(cf_headers.get("Cookie") or "").strip()
+        cf_lane = bool(cf_cookie and cf_cookie not in
+                       (cookie_a, cookie_b))
+        two_lanes = bool(cookie_b and cookie_b != cookie_a
+                         and len(groups) > 1)
+        grouped = assignment_lane_groups(
+            groups, two_lanes=two_lanes, cf_lane=cf_lane)
         # Lanes carry (session, groups, own_cookie, other_cookie):
         # the other manufactured identity is the IDOR canary source.
-        lanes = [(session, groups, cookie_a, cookie_b)]
-        session_b = None
-        if cookie_b and cookie_b != cookie_a and len(groups) > 1:
+        lanes = [(session, grouped["primary"], cookie_a, cookie_b)]
+        extra_sessions = []
+
+        def _lane_session(cookie):
             headers = self._build_headers()
-            headers["Cookie"] = cookie_b
-            session_b = aiohttp.ClientSession(
+            headers["Cookie"] = cookie
+            sess = aiohttp.ClientSession(
                 cookie_jar=aiohttp.DummyCookieJar(),
                 trace_configs=aiohttp_trace_configs(),
                 timeout=aiohttp.ClientTimeout(
                     total=min(self._settings.timeout, 10)),
                 connector=lab_connector(), headers=headers,
                 max_line_size=131072, max_field_size=131072)
-            lanes = [(session, groups[0::2], cookie_a, cookie_b),
-                     (session_b, groups[1::2], cookie_b, cookie_a)]
+            extra_sessions.append(sess)
+            return sess
+
+        if grouped["secondary"]:
+            lanes.append((_lane_session(cookie_b),
+                          grouped["secondary"], cookie_b, cookie_a))
+        if grouped["counterfactual"]:
+            lanes.append((_lane_session(cf_cookie),
+                          grouped["counterfactual"], cf_cookie,
+                          cookie_b or cookie_a))
 
         # Cross-identity canary precompute, before lanes start: the
         # other manufactured identity's own record id per path
@@ -1338,8 +1392,8 @@ class VulnScanner(BaseScanner):
                   for sess, gs, own, other in lanes),
                 return_exceptions=True)
         finally:
-            if session_b is not None:
-                await session_b.close()
+            for extra in extra_sessions:
+                await extra.close()
         self._log(f"Assignment proof: {len(oracle)} oracle targets, "
                   f"{len(catalog) - len(oracle)} fall through to "
                   f"generic families")

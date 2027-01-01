@@ -117,6 +117,45 @@ _DISCOVERY_TIER = {"whitebox": 0, "client_discovery": 0, "endpoints": 0, "paths"
                    "spa_catalog": 1, "cold_proof": 1}
 # Scanners that consume other scanners' results: run late.
 _LATE_TIER = {"scenarios": 3, "cves": 2}
+# Wave 44 orchestration policy: an executing counterfactual
+# experiment manufactures disposable identities and calibrates
+# against shared per-user state (own/neighbour object reads,
+# assignment/tracker rows).  Stateful active lanes that complete
+# shared assignments first can poison that state for every later
+# identity (live-proven: item route 500s for all ids, experiment
+# can only abstain), so the experiment runs after discovery +
+# auth bootstrap -- the surface/identities it consumes -- and
+# before every stateful active lane.  Generic ordering, no
+# target or lane names beyond the experiment itself.
+_COUNTERFACTUAL_TIER = 1.5
+_ACTIVE_TIER = 2
+
+
+def orchestration_tier(scanner_name: str) -> float:
+    """Execution tier for a scanner under the ordering policy."""
+    name = str(scanner_name or "").lower()
+    if name in _DISCOVERY_TIER:
+        return float(_DISCOVERY_TIER[name])
+    if name == "counterfactual":
+        return _COUNTERFACTUAL_TIER
+    if name in _LATE_TIER:
+        return float(_LATE_TIER[name])
+    return float(_ACTIVE_TIER)
+
+
+def orchestration_order(scanners: Sequence[Any]) -> List[Any]:
+    """Stable tier ordering (discovery, counterfactual, active, late).
+
+    Used directly when the hypothesis planner is disabled so the
+    counterfactual-before-stateful policy holds either way; the
+    planner layers hypothesis priority inside the active tier.
+    """
+    indexed = list(enumerate(scanners))
+    return [scanner for _, scanner in sorted(
+        indexed,
+        key=lambda pair: (
+            orchestration_tier(getattr(pair[1], "name", "")),
+            pair[0]))]
 # Active families the planner may skip when a budget is exhausted.
 ACTIVE_SCANNERS = frozenset({
     "vulns", "access", "business_logic", "bola", "cors", "scenarios",
@@ -772,16 +811,15 @@ class IntentPlanner:
         """
         indexed = list(enumerate(scanners))
 
-        def sort_key(pair: Tuple[int, Any]) -> Tuple[int, float, int]:
+        def sort_key(pair: Tuple[int, Any]) -> Tuple[float, float, int]:
             index, scanner = pair
             name = str(getattr(scanner, "name", "") or "").lower()
-            if name in _DISCOVERY_TIER:
-                return (_DISCOVERY_TIER[name], 0.0, index)
-            if name in _LATE_TIER:
-                return (_LATE_TIER[name], 0.0, index)
+            tier = orchestration_tier(name)
+            if tier != _ACTIVE_TIER or name in _LATE_TIER:
+                return (tier, 0.0, index)
             pending = self.ledger.pending_for_scanner(name)
             best = max((h.priority for h in pending), default=0.0)
-            return (2, -best, index)
+            return (tier, -best, index)
 
         return [scanner for _, scanner in sorted(indexed, key=sort_key)]
 

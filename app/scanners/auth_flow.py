@@ -758,9 +758,24 @@ class AuthFlowScanner(BaseScanner):
             if token_a and token_b and token_a != token_b:
                 await guarded("object_bola", self._check_object_bola(
                     session, endpoints, ident_a, token_a, token_b))
+            await guarded("manufactured_admin_cleanup",
+                          self._cleanup_manufactured_admin(
+                              session, endpoints, register))
+            # Manufactured A/B/victim accounts are retained for
+            # downstream lanes; ledger that residue honestly instead
+            # of pretending the scan left nothing behind.
+            for label, ident in (("a", ident_a), ("b", ident_b),
+                                 ("victim", victim)):
+                if ident:
+                    self._residue_ledger.append({
+                        "kind": f"manufactured_identity_{label}",
+                        "object_id": ident.get("user_id"),
+                        "outcome": "retained_for_downstream_lanes",
+                        "attempts": [], "verified": False})
             return {"bootstrapped": bool(ident_a or ident_b),
                     "register_path": register.path, "login_path": login.path,
-                    "profile_path": profile.path if profile else ""}
+                    "profile_path": profile.path if profile else "",
+                    "residue_ledger": list(self._residue_ledger)}
 
     @staticmethod
     def _find(endpoints: List[_Endpoint], pattern: re.Pattern,
@@ -1274,17 +1289,16 @@ class AuthFlowScanner(BaseScanner):
                 "proof_attached": True,
             },
         ))
-        # Best-effort cleanup of the disposable privileged account via a
-        # discovered user-delete template (its own account only).
-        for ep in endpoints:
-            if ep.method == "DELETE" and ep.path.count("{") == 1 \
-                    and re.search(r"user|account|member", ep.path, re.IGNORECASE):
-                url = re.sub(r"\{[^}]+\}", quote(ident_c["username"], safe=""),
-                             ep.url, count=1)
-                await self._req(session, "DELETE", url,
-                                headers={**self._anon_headers(),
-                                         **self._bearer(ident_c["token"])})
-                break
+        # Retain the disposable privileged account for this lane only:
+        # residue cleanup may delete scanner-created objects as this
+        # manufactured-admin session, and _cleanup_manufactured_admin
+        # removes/inerts the account itself after the other proofs.
+        # It is never published to downstream lanes.
+        self._manufactured_admin_headers = {
+            **self._anon_headers(), **self._bearer(ident_c["token"])}
+        self._manufactured_admin_id = ident_c.get("user_id")
+        self._manufactured_admin_marker = ident_c.get("username") or \
+            ident_c.get("email") or ""
 
 
     # -- proof 4: basket/cart BOLA -------------------------------------------
@@ -1930,30 +1944,213 @@ class AuthFlowScanner(BaseScanner):
             delta=f"like count +{int(delta)} from one identity; "
                   f"{residue}")
 
+    # -- residue reduction for disposable objects -------------------------
+    @property
+    def _residue_ledger(self) -> List[Dict[str, Any]]:
+        ledger = self.__dict__.get("_residue_ledger_store")
+        if ledger is None:
+            ledger = self.__dict__["_residue_ledger_store"] = []
+        return ledger
+
+    async def _cleanup_disposable(
+            self, session, *, kind: str, object_id: Any, canary: str,
+            collection_url: str, owner_headers: Dict[str, str],
+            inert_payload: Dict[str, Any],
+            delete_template_url: str = "",
+            update_template_urls: Tuple[Tuple[str, str], ...] = (),
+            verify_url: str = "", harmful_marker: str = "",
+            max_attempts: int = 8) -> Dict[str, Any]:
+        """Reduce residue from one scanner-created disposable object.
+
+        Only objects the scanner created in this run, identified by a
+        canary marker the caller verified in the create response or a
+        read-back listing, may be passed here; without a canary (or
+        without an id) nothing is requested, so observed objects are
+        never touched. Alternatives are tried in order, bounded by
+        ``max_attempts`` mutating requests: DELETE as owner, DELETE
+        as a manufactured-admin session (only when the mass-
+        assignment proof legitimately obtained one), update-to-inert
+        (rename/deactivate, payload removed) via discovered update
+        templates or the inferred REST item sibling, then soft-delete
+        flags. Every attempt is ledgered with method/path/actor/
+        status; failure is reported as ``residue_remains``, never
+        hidden. No checkout/order path is ever used.
+        """
+        entry: Dict[str, Any] = {
+            "kind": kind, "object_id": object_id,
+            "outcome": "residue_remains", "attempts": [],
+            "verified": False}
+        if not canary:
+            entry["outcome"] = "skipped_no_canary"
+            self._residue_ledger.append(entry)
+            return entry
+        if object_id is None or not collection_url:
+            entry["outcome"] = "skipped_no_id"
+            self._residue_ledger.append(entry)
+            return entry
+        item_url = (collection_url.rstrip("/") + "/"
+                    + quote(str(object_id), safe=""))
+
+        def fill(template: str) -> str:
+            return re.sub(r"\{[^}]+\}",
+                          quote(str(object_id), safe=""),
+                          template, count=1)
+
+        delete_url = fill(delete_template_url) if delete_template_url \
+            else item_url
+        updates = [(m.upper(), fill(u)) for m, u in update_template_urls
+                   if m.upper() in ("PUT", "PATCH")]
+        if not updates:
+            updates = [("PUT", item_url), ("PATCH", item_url)]
+        actors: List[Tuple[str, Dict[str, str]]] = [
+            ("owner", owner_headers or self._anon_headers())]
+        admin_headers = getattr(self, "_manufactured_admin_headers",
+                                None)
+        if admin_headers and admin_headers.get("Authorization") != \
+                actors[0][1].get("Authorization"):
+            actors.append(("manufactured_admin", admin_headers))
+        soft_payload = {"deleted": True, "isActive": False,
+                        "active": False, "enabled": False,
+                        "visible": False}
+        plan: List[Tuple[str, str, str, Dict[str, str],
+                         Optional[Dict[str, Any]], str]] = []
+        for actor, headers in actors:
+            plan.append(("DELETE", delete_url, actor, headers, None,
+                         "deleted"))
+        for method, url in updates:
+            for actor, headers in actors:
+                plan.append((method, url, actor, headers,
+                             dict(inert_payload), "inerted"))
+        for method, url in updates:
+            plan.append((method, url, actors[0][0], actors[0][1],
+                         dict(soft_payload), "soft_deleted"))
+        seen = set()
+        for method, url, actor, headers, payload, outcome in plan:
+            key = (method, url, actor,
+                   json.dumps(payload, sort_keys=True, default=str))
+            if key in seen or len(entry["attempts"]) >= max_attempts:
+                continue
+            seen.add(key)
+            status, _, _ = await self._req(
+                session, method, url, headers=headers,
+                json_body=payload)
+            entry["attempts"].append({
+                "method": method, "path": urlparse(url).path,
+                "actor": actor, "status": status,
+                "action": ("delete" if method == "DELETE" else
+                           "soft_delete" if outcome == "soft_deleted"
+                           else "update_inert")})
+            if status not in (200, 201, 204):
+                continue
+            if verify_url and harmful_marker:
+                v_status, _, v_body = await self._req(
+                    session, "GET", verify_url, headers=actors[0][1])
+                if v_status == 200 and harmful_marker in (v_body or ""):
+                    continue  # still harmful; try the next alternative
+                entry["verified"] = v_status == 200
+            entry["outcome"] = ("inerted" if outcome == "soft_deleted"
+                                else outcome)
+            break
+        self._residue_ledger.append(entry)
+        return entry
+
+    @staticmethod
+    def _residue_sentence(entry: Dict[str, Any], noun: str) -> str:
+        attempts = ", ".join(
+            f"{a['method']} as {a['actor']} -> HTTP {a['status']}"
+            for a in entry.get("attempts") or []) or "no attempt"
+        if entry.get("outcome") == "deleted":
+            return (f"The disposable {noun} was deleted afterwards "
+                    f"(residue cleanup: {attempts}).")
+        if entry.get("outcome") == "inerted":
+            return (f"Delete was denied for the disposable {noun}, "
+                    f"so it was updated to an inert state instead "
+                    f"(payload removed/renamed/deactivated; residue "
+                    f"cleanup: {attempts}). The inert row may remain.")
+        return (f"Residue remains: the disposable {noun} could not "
+                f"be deleted or inerted (residue cleanup attempted: "
+                f"{attempts}).")
+
+    @staticmethod
+    def _residue_evidence(entry: Dict[str, Any]) -> str:
+        lines = [f"residue cleanup {a['method']} {a['path']} as "
+                 f"{a['actor']} -> HTTP {a['status']}"
+                 for a in entry.get("attempts") or []]
+        lines.append(f"residue outcome: {entry.get('outcome')}")
+        return "\n".join(lines)
+
+    async def _cleanup_manufactured_admin(self, session, endpoints,
+                                          register) -> None:
+        """Clean up the mass-assignment admin account itself, last.
+
+        It is retained during the other proofs only so residue
+        cleanup can delete as manufactured admin; it is never
+        published to downstream lanes.
+        """
+        headers = getattr(self, "_manufactured_admin_headers", None)
+        admin_id = getattr(self, "_manufactured_admin_id", None)
+        marker = getattr(self, "_manufactured_admin_marker", "")
+        if not headers:
+            return
+        self._manufactured_admin_headers = None
+        delete_template = ""
+        updates = []
+        for ep in endpoints:
+            segs = [x.lower() for x in ep.path.split("/") if x]
+            if ep.path.count("{") != 1 or not any(
+                    x in ("users", "accounts", "members", "customers")
+                    for x in segs):
+                continue
+            if ep.method == "DELETE":
+                delete_template = delete_template or ep.url
+            if ep.method in ("PUT", "PATCH"):
+                updates.append((ep.method, ep.url))
+        inert_name = "wr-residue-" + _secrets.token_hex(5)
+        rotated = "Wr-" + _secrets.token_hex(9) + "!9"
+        await self._cleanup_disposable(
+            session, kind="manufactured_admin_account",
+            object_id=admin_id, canary=marker,
+            collection_url=register.url, owner_headers=headers,
+            inert_payload={"email": f"{inert_name}@example.invalid",
+                           "username": inert_name,
+                           "password": rotated,
+                           "passwordRepeat": rotated,
+                           "isActive": False, "active": False,
+                           "role": "customer"},
+            delete_template_url=delete_template,
+            update_template_urls=tuple(updates))
+
     # -- proof 5a: registration validation (empty / XSS identity) ------------
     async def _check_registration_validation(self, session, register,
                                              login, endpoints,
                                              ident_a) -> None:
         """Empty-identity and stored-XSS-in-email registration.
 
-        Both accounts are disposable probe accounts, deleted after
-        proof when a user-delete template is discovered. Empty
+        Both accounts are disposable probe accounts; residue cleanup
+        (delete owner/manufactured-admin, else update-to-inert, else
+        soft-delete flags) runs after proof and is ledgered. Empty
         identity is only claimed when login with the empty identity
         issues a token or the account appears in a user listing;
         XSS identity only when the payload persists unencoded in a
         user listing read-back.
         """
         delete_template = users_ep = None
+        update_templates = []
         for ep in endpoints:
             segs = [x.lower() for x in ep.path.split("/") if x]
-            if ep.method == "DELETE" and ep.path.count("{") == 1 and \
-                    any(x in ("users", "accounts", "members",
-                               "customers") for x in segs):
-                delete_template = delete_template or ep
+            if ep.path.count("{") == 1 and any(
+                    x in ("users", "accounts", "members", "customers")
+                    for x in segs):
+                if ep.method == "DELETE":
+                    delete_template = delete_template or ep
+                if ep.method in ("PUT", "PATCH"):
+                    update_templates.append((ep.method, ep.url))
             if ep.method == "GET" and "{" not in ep.path and segs and \
                     segs[-1] in ("users", "accounts", "members",
                                  "customers"):
                 users_ep = users_ep or ep
+        collection_url = users_ep.url if users_ep is not None \
+            else register.url
         auth_a = self._auth_headers(ident_a) if ident_a else \
             self._anon_headers()
 
@@ -1971,22 +2168,26 @@ class AuthFlowScanner(BaseScanner):
                         return st, body
             return 0, ""
 
-        async def delete_user(user_id, token=""):
-            if user_id is None or delete_template is None:
-                return 0
-            url = re.sub(r"\{[^}]+\}", quote(str(user_id), safe=""),
-                         delete_template.url, count=1)
-            last = 0
-            for headers in ({**self._anon_headers(),
-                             **self._bearer(token)} if token else None,
-                            auth_a):
-                if headers is None:
-                    continue
-                last, _, _ = await self._req(session, "DELETE", url,
-                                             headers=headers)
-                if last in (200, 201, 204):
-                    return last
-            return last
+        async def cleanup_user(user_id, canary, token="",
+                               harmful=""):
+            inert_name = "wr-residue-" + _secrets.token_hex(5)
+            rotated = "Wr-" + _secrets.token_hex(9) + "!9"
+            owner = ({**self._anon_headers(), **self._bearer(token)}
+                     if token else auth_a)
+            return await self._cleanup_disposable(
+                session, kind="probe_user", object_id=user_id,
+                canary=canary, collection_url=collection_url,
+                owner_headers=owner,
+                inert_payload={
+                    "email": f"{inert_name}@example.invalid",
+                    "username": inert_name, "password": rotated,
+                    "passwordRepeat": rotated, "isActive": False,
+                    "active": False},
+                delete_template_url=(delete_template.url
+                                     if delete_template else ""),
+                update_template_urls=tuple(update_templates),
+                verify_url=collection_url if harmful else "",
+                harmful_marker=harmful)
 
         def created_id(resp_body):
             try:
@@ -1995,7 +2196,15 @@ class AuthFlowScanner(BaseScanner):
                 return None
             return _find_key_recursive(data, {"id"})
 
-        # (a) Empty identity.
+        # (a) Empty identity. Record pre-existing empty-email ids so
+        # cleanup can never touch an observed account that was
+        # already there; only a newly created id is disposable.
+        _, pre_listing = await list_users()
+        pre_empty_ids = {
+            str(rec["id"]) for rec in (_record_list(pre_listing) or [])
+            if isinstance(rec, dict)
+            and str(rec.get("email") or "") == ""
+            and rec.get("id") is not None}
         payload = _auth_payload(register.params, "", "", "")
         for key in list(payload):
             payload[key] = ""
@@ -2016,11 +2225,17 @@ class AuthFlowScanner(BaseScanner):
             for rec in (_record_list(listing) or []):
                 if isinstance(rec, dict) and \
                         str(rec.get("email") or "") == "" and \
-                        rec.get("id") is not None:
+                        rec.get("id") is not None and \
+                        str(rec["id"]) not in pre_empty_ids:
                     uid = uid if uid is not None else rec["id"]
                     listed = True
+        if uid is not None and str(uid) in pre_empty_ids:
+            uid = None
         if empty_token or listed:
-            cleanup = await delete_user(uid, empty_token)
+            residue = await cleanup_user(
+                uid, f"empty-identity-probe-{uid}", empty_token)
+            cleanup = next((a["status"] for a in residue["attempts"]
+                            if a["method"] == "DELETE"), 0)
             self._proof_finding(
                 title=f"Empty identity registration accepted: "
                       f"{register.path}",
@@ -2032,15 +2247,14 @@ class AuthFlowScanner(BaseScanner):
                        "the empty-email account appears in the "
                        "user listing. ")
                     + "Server-side registration validation is "
-                      "missing (client-side checks only). The "
-                      f"probe account was deleted afterwards "
-                      f"(cleanup HTTP {cleanup})."),
+                      "missing (client-side checks only). "
+                    + self._residue_sentence(residue, "probe account")),
                 evidence=(
                     f"POST {register.path} empty identity -> "
                     f"HTTP {st}\n"
                     f"login empty identity -> "
                     f"{'token issued' if empty_token else 'no token'}"
-                    f"\nDELETE probe account -> HTTP {cleanup}"),
+                    "\n" + self._residue_evidence(residue)),
                 url=register.url,
                 remediation="Validate identity fields server-side: "
                             "non-empty, well-formed email and a "
@@ -2052,9 +2266,10 @@ class AuthFlowScanner(BaseScanner):
                 response={"register_status": st,
                           "empty_login_token": bool(empty_token),
                           "listed": listed,
-                          "cleanup_status": cleanup},
+                          "cleanup_status": cleanup,
+                          "residue": residue},
                 delta="empty-identity account created and usable/"
-                      "listed; deleted after proof",
+                      "listed; residue cleanup ledgered",
                 severity=Severity.MEDIUM)
 
         # (b) Stored-XSS payload in the email identity field.
@@ -2086,12 +2301,18 @@ class AuthFlowScanner(BaseScanner):
                 if isinstance(rec, dict) and \
                         str(rec.get("email") or "") == payload_email:
                     uid = rec.get("id")
+        probe_token, _ = await self._login_full(
+            session, login, f"wr{canary}", password, payload_email)
         if not persisted:
             # No listing read-back: login response carrying the raw
             # payload is weaker; do not claim stored XSS on it.
-            await delete_user(uid)
+            await cleanup_user(uid, canary, probe_token,
+                               harmful=canary)
             return
-        cleanup = await delete_user(uid)
+        residue = await cleanup_user(uid, canary, probe_token,
+                                     harmful=canary)
+        cleanup = next((a["status"] for a in residue["attempts"]
+                        if a["method"] == "DELETE"), 0)
         self._proof_finding(
             title=f"Stored XSS via registration email field: "
                   f"{register.path}",
@@ -2100,13 +2321,13 @@ class AuthFlowScanner(BaseScanner):
                 "carrying an iframe/javascript XSS payload, and the "
                 "user listing read-back contains the payload "
                 "unencoded, so any view rendering account emails "
-                "without encoding executes it. The probe account "
-                f"was deleted afterwards (cleanup HTTP {cleanup})."),
+                "without encoding executes it. "
+                + self._residue_sentence(residue, "probe account")),
             evidence=(
                 f"POST {register.path} XSS-payload email -> HTTP {st}\n"
                 f"GET user listing -> HTTP {list_status} "
                 "(payload present unencoded)\n"
-                f"DELETE probe account -> HTTP {cleanup}"),
+                + self._residue_evidence(residue)),
             url=register.url,
             remediation="Validate email format server-side and "
                         "contextually encode account fields on render.",
@@ -2116,9 +2337,10 @@ class AuthFlowScanner(BaseScanner):
                      "field": "email"},
             response={"register_status": st,
                       "listing_status": list_status,
-                      "cleanup_status": cleanup},
+                      "cleanup_status": cleanup,
+                      "residue": residue},
             delta="XSS payload persisted unencoded in account email; "
-                  "account deleted after proof")
+                  "residue cleanup ledgered")
 
     # -- proof 5b: low-privilege catalog create with stored XSS --------------
     async def _check_catalog_create_xss(self, session, endpoints,
@@ -2127,8 +2349,9 @@ class AuthFlowScanner(BaseScanner):
 
         Function-level authorization missing on catalog create is
         itself the finding; an iframe/javascript payload in the
-        description read back unencoded adds stored XSS. Item is
-        deleted after proof (cleanup status reported honestly).
+        description read back unencoded adds stored XSS. Residue
+        cleanup after proof: delete owner/manufactured-admin, else
+        update-to-inert, else soft-delete flags; ledgered honestly.
         """
         from .business import _is_privileged
         claims = {str(k).lower(): v for k, v in
@@ -2136,6 +2359,7 @@ class AuthFlowScanner(BaseScanner):
         if _is_privileged(claims):
             return
         create_ep = list_ep = delete_template = None
+        update_templates = []
         for ep in endpoints:
             segs = [x.lower() for x in ep.path.split("/") if x]
             if not any(x in _CATALOG_SEGMENTS for x in segs):
@@ -2144,8 +2368,11 @@ class AuthFlowScanner(BaseScanner):
                 create_ep = create_ep or ep
             if ep.method == "GET" and "{" not in ep.path:
                 list_ep = list_ep or ep
-            if ep.method == "DELETE" and ep.path.count("{") == 1:
-                delete_template = delete_template or ep
+            if ep.path.count("{") == 1:
+                if ep.method == "DELETE":
+                    delete_template = delete_template or ep
+                if ep.method in ("PUT", "PATCH"):
+                    update_templates.append((ep.method, ep.url))
         if list_ep is None:
             return
         if create_ep is None:
@@ -2178,12 +2405,21 @@ class AuthFlowScanner(BaseScanner):
             session, "GET", list_ep.url, headers=self._anon_headers())
         persisted = get_status == 200 and canary in (get_body or "") \
             and "<iframe" in (get_body or "")
-        cleanup_status = 0
-        if created_id is not None and delete_template is not None:
-            url = re.sub(r"\{[^}]+\}", quote(str(created_id), safe=""),
-                         delete_template.url, count=1)
-            cleanup_status, _, _ = await self._req(
-                session, "DELETE", url, headers=auth)
+        residue = await self._cleanup_disposable(
+            session, kind="catalog_item", object_id=created_id,
+            canary=canary, collection_url=list_ep.url,
+            owner_headers=auth,
+            inert_payload={
+                "name": "wr-residue-" + _secrets.token_hex(5),
+                "description": "removed by scanner cleanup",
+                "price": 0.01, "visible": False, "active": False},
+            delete_template_url=(delete_template.url
+                                 if delete_template else ""),
+            update_template_urls=tuple(update_templates),
+            verify_url=list_ep.url, harmful_marker=canary)
+        cleanup_status = next(
+            (a["status"] for a in residue["attempts"]
+             if a["method"] == "DELETE"), 0)
         if not persisted:
             return
         self._proof_finding(
@@ -2196,14 +2432,14 @@ class AuthFlowScanner(BaseScanner):
                 "payload; the anonymous catalog read-back contains "
                 "the payload unencoded. Catalog creation lacks "
                 "function-level authorization and description "
-                "encoding. The disposable item was deleted "
-                f"afterwards (cleanup HTTP {cleanup_status})."),
+                "encoding. "
+                + self._residue_sentence(residue, "item")),
             evidence=(
                 f"POST {create_ep.path} as customer -> HTTP "
                 f"{create_status}\n"
                 f"GET catalog anonymous -> HTTP {get_status} "
                 "(canary + iframe payload present)\n"
-                f"DELETE disposable item -> HTTP {cleanup_status}"),
+                + self._residue_evidence(residue)),
             url=create_ep.url,
             remediation="Restrict catalog writes to admin roles "
                         "server-side and encode/sanitize rich-text "
@@ -2214,7 +2450,8 @@ class AuthFlowScanner(BaseScanner):
                      "identity": "disposable customer"},
             response={"create_status": create_status,
                       "readback_status": get_status,
-                      "cleanup_status": cleanup_status},
+                      "cleanup_status": cleanup_status,
+                      "residue": residue},
             delta="customer-created item with XSS description "
                   "persisted in anonymous read-back")
 

@@ -2468,6 +2468,21 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                     "owner",
                     reserve=mandatory_reserve
                     + (0 if stranger_headers else identity_expected))
+            if owner_headers:
+                # Wave 44 identity handoff: shared assignment/
+                # tracker state is keyed to the first completing
+                # identity, so downstream stateful assignment
+                # proof for per-user profile resources must be
+                # able to ride this disposable owner identity
+                # instead of dying on the poisoned tracker.
+                # Private settings attr only (never serialized,
+                # like the approval gate); supplied identities
+                # already ride identity_a/auth_cookie.
+                try:
+                    settings._counterfactual_owner_headers = \
+                        dict(owner_headers)
+                except Exception:
+                    pass
         if owner_headers and not stranger_headers:
             # No stranger manufacture into an ownerless universe:
             # the decisive cells need the owner positive control.

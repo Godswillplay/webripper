@@ -123,6 +123,11 @@ class RipperWorker(threading.Thread):
         self._completed_families: set = set()
         self._completed_scanners: set = set()
         self._is_primary_target: bool = True
+        # Wave 44: True once an executing counterfactual experiment
+        # has been disposed of inside the scanner tranche (run or
+        # skipped by a rail), so Phase 2.95 never re-runs it late
+        # against state the active lanes may have poisoned.
+        self._counterfactual_handled: bool = False
         self._approval_prompt = approval_prompt
         self._approval_gate = None
         self._imported_surface = None
@@ -175,6 +180,31 @@ class RipperWorker(threading.Thread):
             message="Reconnaissance mission aborted by operator.",
             phase="Aborted",
         ))
+
+    @staticmethod
+    def _counterfactual_enabled(cfg: Any) -> bool:
+        return bool(
+            getattr(cfg, "counterfactual", False)
+            or getattr(cfg, "counterfactual_corpus_paths", None)
+            or {"counterfactual", "counterfactual-authz"} & {
+                str(s).strip().lower() for s in
+                (getattr(cfg, "active_scanners", []) or [])})
+
+    @staticmethod
+    def _counterfactual_early(cfg: Any) -> bool:
+        """Wave 44 ordering policy: an *executing* counterfactual
+        experiment is scheduled inside the scanner tranche, after
+        discovery/auth bootstrap and before stateful active lanes
+        that can poison shared assignment/tracker state.  Dry-run
+        plans and corpus-only offline bundles send no requests and
+        keep the late Phase 2.95 slot with its richer surface."""
+        if not getattr(cfg, "counterfactual_execute", False):
+            return False
+        return bool(
+            getattr(cfg, "counterfactual", False)
+            or {"counterfactual", "counterfactual-authz"} & {
+                str(s).strip().lower() for s in
+                (getattr(cfg, "active_scanners", []) or [])})
 
     def run(self):
         """Thread entry point. Runs crawl then scanners then tools then correlator."""
@@ -907,13 +937,13 @@ class RipperWorker(threading.Thread):
             # Phase 2.95: Twin-calibrated counterfactual authorization
             # experiments (opt-in, dry-run default): manufactured ground
             # truth over a disposable identity universe, cheapest
-            # decisive adaptive probe tree behind rails.
-            if getattr(self.settings, "counterfactual", False) or \
-                    getattr(self.settings,
-                            "counterfactual_corpus_paths", None) or \
-                    {"counterfactual", "counterfactual-authz"} & {
-                        str(s).strip().lower() for s in
-                        (getattr(self.settings, "active_scanners", []) or [])}:
+            # decisive adaptive probe tree behind rails.  Wave 44:
+            # executing experiments already ran inside the scanner
+            # tranche (before stateful lanes could poison shared
+            # tracker state); this late slot remains for dry-run /
+            # corpus-only runs and primary-target-unreachable cases.
+            if not getattr(self, "_counterfactual_handled", False) \
+                    and self._counterfactual_enabled(self.settings):
                 try:
                     from .counterfactual import (
                         add_counterfactual_hypotheses,
@@ -2431,6 +2461,25 @@ class RipperWorker(threading.Thread):
             except ImportError:
                 pass
 
+        # Wave 44: executing counterfactual experiment joins the
+        # scanner tranche on the primary target; the orchestration
+        # tier ordering (app.hypothesis) places it after discovery /
+        # auth bootstrap and before stateful active lanes.  One
+        # experiment per scan (primary surface), same rails/budget
+        # as the late phase it replaces.
+        if self._counterfactual_early(cfg) and \
+                getattr(self, "_is_primary_target", True) and \
+                not getattr(self, "_counterfactual_handled", False):
+            try:
+                from .counterfactual import CounterfactualScanner
+                scanners.append(CounterfactualScanner(
+                    rip_report, cfg,
+                    approval_gate=getattr(
+                        self, "_approval_gate", None),
+                    progress_callback=self._on_progress))
+            except ImportError:
+                pass
+
         # Selective scanner filtering if active_scanners list is configured
         if active_set:
             _scanner_aliases = {
@@ -2503,6 +2552,12 @@ class RipperWorker(threading.Thread):
                 s for s in scanners
                 if s.name.lower() in normalized_active
                 or _scanner_aliases.get(s.name.lower(), "") in normalized_active
+                # An explicitly enabled executing counterfactual
+                # experiment is not a scanner-selection item: it
+                # ran in Phase 2.95 regardless of active_scanners
+                # before Wave 44 and keeps that contract early.
+                or (s.name.lower() == "counterfactual"
+                    and getattr(cfg, "counterfactual", False))
             ]
 
         if getattr(self, "_shared_origin_dedup", False):
@@ -2644,6 +2699,11 @@ class RipperWorker(threading.Thread):
         while remaining:
             if planner.enabled:
                 remaining = planner.order_scanners(remaining)
+            else:
+                # Ordering policy (discovery -> counterfactual ->
+                # stateful active) holds with the planner off too.
+                from .hypothesis import orchestration_order
+                remaining = orchestration_order(remaining)
             scanner = remaining.pop(0)
             scanner_name_low = scanner.name.lower()
             fam = get_scanner_family(scanner.name)
@@ -2656,7 +2716,12 @@ class RipperWorker(threading.Thread):
                     message=f"Resume: skipping already-completed scanner '{scanner.name}' (family '{fam}')",
                 ))
                 continue
+            if scanner_name_low == "counterfactual":
+                # Disposed of in-tranche from here (run or rail
+                # skip): Phase 2.95 must not re-run it late.
+                self._counterfactual_handled = True
             scanner._recon = recon
+            scanner._planner = planner
             scanner._perf_cache = perf
             # Seeded memoization: identical (origin, path-shape, surface,
             # auth) scanner inputs already ran for a previous seeded URL.
@@ -2763,8 +2828,14 @@ class RipperWorker(threading.Thread):
                                          "steering directive")
                 continue
 
-            # Approval gate: deny blocks the whole action class
-            if getattr(self, "_approval_gate", None) is not None and \
+            # Approval gate: deny blocks the whole action class.
+            # Counterfactual self-gates inside run_counterfactual
+            # (active-probe + state-changing manufacture) and
+            # records a proven abstention on denial, as the late
+            # phase always did; a loop-level skip would lose that
+            # record without tightening any rail.
+            if scanner_name_low != "counterfactual" and \
+                    getattr(self, "_approval_gate", None) is not None and \
                     not self._approval_gate.check(scanner.name):
                 self._on_progress(ProgressEvent(
                     event_type=EventType.LOG,
@@ -2813,6 +2884,22 @@ class RipperWorker(threading.Thread):
             try:
                 with ledger_context(getattr(self, "_traffic_ledger", None), scanner.name):
                     result = scanner.scan()
+                if scanner_name_low == "counterfactual" and \
+                        (result.metadata or {}).get(
+                            "deferred_to_late_phase"):
+                    # No lesson/tracker shape on the early
+                    # surface: zero requests spent, Phase 2.95
+                    # runs the experiment on the late surface.
+                    self._counterfactual_handled = False
+                    if perf is not None and cand_snapshot is not None:
+                        perf.rollback_all_candidates(cand_snapshot)
+                    self._on_progress(ProgressEvent(
+                        event_type=EventType.LOG,
+                        message=("Counterfactual deferred to late "
+                                 "phase (no lesson/tracker shape "
+                                 "modelled early)"),
+                        phase="Counterfactual"))
+                    continue
                 if perf is not None:
                     if budget is not None and \
                             budget.requests_denied > denied_before:

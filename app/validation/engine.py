@@ -102,6 +102,20 @@ class ValidationEngine:
             getattr(finding, "metadata", None), dict) else {}
         proof = meta.get("proof") if isinstance(
             meta.get("proof"), dict) else {}
+        # Wave 44: a completed counterfactual experiment is a
+        # twin-calibrated differential proof over its own disposable
+        # identity universe.  Replaying it here with bootstrap
+        # identities (or after stateful lanes poisoned shared
+        # tracker state) is unsound and must not downgrade it;
+        # explicit retest still replays via replay_authz_finding.
+        if str(proof.get("validator") or "").startswith(
+                "counterfactual"):
+            if str(getattr(finding, "confidence", "")).upper() \
+                    != "VERIFIED":
+                return False
+            eff_conf, _reason, _receipt = enforce_receipt_gate(
+                finding, mutate=True)
+            return eff_conf == "VERIFIED"
         if not meta.get("assignment_proof") or \
                 proof.get("validator") != "assignment_proof":
             return False

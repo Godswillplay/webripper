@@ -176,7 +176,10 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="wireless", title="Wireless / RF",
         module="app.wireless", entry_point="WirelessScanner",
-        input_kind="Wi-Fi survey/config, pcap/pcapng capture, Bluetooth/BLE or Zigbee/Z-Wave/Thread/Matter/LoRaWAN/NFC-RFID file or directory; Wave 6 depth: bounded pcap correlation (handshake/PMKID, deauth flood, rogue-AP timeline; no TX, offline, observed tier)",
+        input_kind="Wi-Fi survey/config, pcap/pcapng capture, Bluetooth/BLE or Zigbee/Z-Wave/Thread/Matter/LoRaWAN/NFC-RFID file or directory; Wave 6 depth: bounded pcap correlation (handshake/PMKID, deauth flood, rogue-AP timeline; no TX, offline, observed tier); "
+                   "Wave 26 D4: offline corpus discovery over wireless system/AP snapshots + client-event aggregates + snapshot "
+                   "differential (app.wireless_diff, corpus-seeded, aggregates "
+                   "never VERIFIED, passive only, no live capture/probing)",
         cli_flags=("--wireless",),
         settings_fields=("wireless_paths",),
         report_field="wireless", scanner_names=("wireless",),

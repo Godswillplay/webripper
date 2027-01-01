@@ -16,6 +16,12 @@ as VERIFIED).  PSKs, PINs, link/network keys and other secrets are masked
 to a length + SHA-256 fingerprint before they can reach evidence,
 metadata, summaries or error strings.  Inputs are bounded (files, bytes,
 records, findings, evidence length).
+
+Wave 26 adds offline corpus discovery + snapshot differential over
+wireless system/AP snapshots and client-event aggregates
+(``app.wireless_diff``); client aggregates are provided data, never
+VERIFIED, discovery is corpus-seeded offline and passive only --
+no live capture, transmission or probing.
 """
 
 from __future__ import annotations
@@ -2264,10 +2270,14 @@ class WirelessResult:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "summary": self.summary,
+            "discovery": self.discovery,
+            "differential": self.differential,
             "sources": list(self.sources),
             "errors": list(self.errors),
             "access_points": [ap.to_dict() for ap in self.access_points],
@@ -2292,6 +2302,8 @@ class WirelessResult:
                         "offline)",
             findings=list(self.findings),
             metadata={"summary": self.summary,
+                      "discovery": self.discovery,
+                      "differential": self.differential,
                       "access_points": [ap.to_dict()
                                         for ap in self.access_points],
                       "bluetooth_devices": [d.to_dict() for d in
@@ -2304,10 +2316,86 @@ _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
               Severity.LOW: 3, Severity.INFO: 4}
 
 
+def _catalog_total() -> int:
+    from .check_catalog import list_checks
+    return len(list_checks("wireless"))
+
+
+def discover_wireless_corpus(corpus, *, events=()):
+    """Corpus discovery over wireless system/AP snapshots +
+    client-event aggregates (app.wireless_diff, corpus-seeded
+    offline, passive only, nothing captured or probed)."""
+    from .wireless_diff import discover_wireless_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_wireless_differential(baseline, current):
+    """Snapshot differential between two wireless system corpora
+    (app.wireless_diff)."""
+    from .wireless_diff import analyze_wireless_differential as _diff
+    return _diff(baseline, current)
+
+
+_CORPUS_KEYS = ("wireless_corpus", "system_snapshots",
+                "ap_snapshots")
+_EVENT_KEYS = ("client_events", "client_aggregates",
+               "association_events", "wireless_events")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _EVENT_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from survey data.
+
+    Returns (discovery, differential, extra_findings, rest).
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    events = []
+    for key in _EVENT_KEYS:
+        if bundle.get(key):
+            events = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or events:
+        found, discovery = discover_wireless_corpus(
+            corpus if corpus is not None else [],
+            events=events if isinstance(events, list) else [events])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_wireless_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
+
+
 def _finalize(findings: List[Finding], aps: List[AccessPoint],
               devices: List[BluetoothDevice], sources: List[str],
               errors: List[str],
-              extra_summary: Optional[Dict[str, Any]] = None
+              extra_summary: Optional[Dict[str, Any]] = None,
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None
               ) -> WirelessResult:
     seen = set()
     unique: List[Finding] = []
@@ -2341,12 +2429,15 @@ def _finalize(findings: List[Finding], aps: List[AccessPoint],
         "ssids": len({ap.ssid for ap in aps if ap.ssid}),
         "sources": list(sources),
         "tier": TIER,
+        "checks_total": _catalog_total(),
     }
     if extra_summary:
         summary.update(extra_summary)
     return WirelessResult(findings=unique, access_points=aps[:MAX_RECORDS],
                           bluetooth_devices=devices[:MAX_RECORDS],
-                          summary=summary, errors=errors, sources=sources)
+                          summary=summary, errors=errors, sources=sources,
+                          discovery=discovery or {},
+                          differential=differential or {})
 
 
 def _sniff_text(text: str, source: str, aps: List[AccessPoint],
@@ -2434,13 +2525,23 @@ def analyze_wireless(data: Any) -> WirelessResult:
     dict with ``access_points``/``aps``, ``bluetooth_devices``/``devices``,
     ``configs`` ({name: text}), ``hostapd``/``wpa_supplicant`` text,
     ``zigbee``/``zwave``/``thread``/``matter``/``lorawan``/``nfc``/``rfid``
-    sections and ``text``.
+    sections and ``text``.  A dict may instead/additionally carry
+    the Wave 26 bundle keys (``wireless_corpus``/
+    ``system_snapshots`` + ``client_events``, ``baseline_snapshot``
+    + ``current_snapshot``), analysed by app.wireless_diff and
+    excluded from the survey analysis.
     """
     aps: List[AccessPoint] = []
     devices: List[BluetoothDevice] = []
     findings: List[Finding] = []
     sources: List[str] = []
     errors: List[str] = []
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    if isinstance(data, dict) and any(k in data for k in _BUNDLE_KEYS):
+        discovery, differential, extra, data = _split_bundle(data)
+        findings.extend(extra)
+        sources.append("wireless_corpus")
 
     def add_aps(payload: Any, source: str) -> None:
         parsed = parse_ap_list(payload, source)
@@ -2469,6 +2570,8 @@ def analyze_wireless(data: Any) -> WirelessResult:
         else:
             sources.append("access_points")
             add_aps(list(data), "access_points")
+    elif isinstance(data, dict) and not data:
+        pass  # bundle-only input; discovery/differential already ran
     elif isinstance(data, dict):
         handled = False
         for key in ("access_points", "aps", "wifi", "networks"):
@@ -2534,7 +2637,8 @@ def analyze_wireless(data: Any) -> WirelessResult:
     else:
         errors.append(f"unsupported wireless input: {type(data).__name__}")
     extra = {"pcap": pcap_summary} if pcap_summary else None
-    return _finalize(findings, aps, devices, sources, errors, extra)
+    return _finalize(findings, aps, devices, sources, errors, extra,
+                     discovery=discovery, differential=differential)
 
 
 def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
@@ -2564,6 +2668,8 @@ def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
     findings: List[Finding] = []
     sources: List[str] = []
     pcap_summary: Dict[str, Any] = {}
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
     for path in files[:MAX_FILES]:
         name = os.path.basename(path)
         if name.lower().endswith((".pcap", ".pcapng", ".cap")):
@@ -2600,6 +2706,10 @@ def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
                 _sniff_text(text, name, aps, devices, findings)
                 continue
             sub = analyze_wireless(doc)
+            if sub.discovery:
+                discovery = sub.discovery
+            if sub.differential:
+                differential = sub.differential
             aps.extend(sub.access_points)
             devices.extend(sub.bluetooth_devices)
             for finding in sub.findings:
@@ -2613,7 +2723,9 @@ def analyze_wireless_paths(paths: Sequence[str]) -> WirelessResult:
     if len(aps) >= 2:
         findings.extend(_rogue_ap_findings(aps))
     extra = {"pcap": pcap_summary} if pcap_summary else None
-    result = _finalize(findings, aps, devices, sources, errors, extra)
+    result = _finalize(findings, aps, devices, sources, errors, extra,
+                       discovery=discovery,
+                       differential=differential)
     result.summary["files"] = len(files[:MAX_FILES])
     return result
 

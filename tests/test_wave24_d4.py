@@ -319,7 +319,7 @@ def test_catalog_and_depth_parity():
     catalog = {c.id for c in list_checks("network_infra")}
     assert set(DIFF_IDS) <= catalog
     assert len(catalog) == 79
-    assert len(list_checks()) == 2142  # Wave25 crypto_tls D4 (+48)
+    assert len(list_checks()) == 2190  # Wave26 wireless D4 (+48)
     entry = LANE_DEPTH["network_infra"]
     assert entry.rating == "D4"
     assert entry.gt_planted == 104

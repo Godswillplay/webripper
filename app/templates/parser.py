@@ -26,7 +26,10 @@ from .models import (
     TemplateNegativeControl,
     TemplateRequest,
     TemplateSkipRecord,
+    TemplateVersionCheck,
+    TemplateVersionSource,
 )
+from .version import parse_affected_spec, parse_version
 from .yaml_loader import YamlParseError, load_yaml
 
 UNSUPPORTED_SECTIONS: Tuple[str, ...] = (
@@ -192,6 +195,96 @@ def _parse_negative_control(raw_nc: Any) -> Optional[TemplateNegativeControl]:
     return TemplateNegativeControl(method=method, path=path, headers=headers, body=body)
 
 
+_VALID_VERSION_SOURCE_TYPES = frozenset({"header", "body", "meta", "json"})
+
+
+def _parse_version_check(
+    raw_vc: Any,
+) -> Tuple[Optional[TemplateVersionCheck], List[str]]:
+    """Parse a `version:` block; invalid blocks are dropped with reasons
+    (the template still runs fingerprint-only, never silently)."""
+    reasons: List[str] = []
+    if raw_vc is None:
+        return None, reasons
+    if not isinstance(raw_vc, dict):
+        return None, ["invalid version block (expected mapping) skipped"]
+
+    product = str(raw_vc.get("product") or "").strip()
+    affected = str(raw_vc.get("affected") or "").strip()
+    fixed_in = str(
+        raw_vc.get("fixed-in", raw_vc.get("fixed_in", "")) or "").strip()
+    if not affected and not fixed_in:
+        reasons.append(
+            "version block declares neither 'affected' nor 'fixed-in' skipped")
+        return None, reasons
+    if affected:
+        try:
+            parse_affected_spec(affected)
+        except ValueError as exc:
+            reasons.append(f"version block skipped: {exc}")
+            return None, reasons
+    if fixed_in and parse_version(fixed_in) is None:
+        reasons.append(
+            f"version block skipped: unparseable fixed-in {fixed_in!r}")
+        return None, reasons
+
+    raw_sources = raw_vc.get("extract", raw_vc.get("sources"))
+    if isinstance(raw_sources, dict):
+        raw_sources = [raw_sources]
+    sources: List[TemplateVersionSource] = []
+    if isinstance(raw_sources, list):
+        for raw_src in raw_sources:
+            if not isinstance(raw_src, dict):
+                reasons.append("invalid version extract entry skipped")
+                continue
+            stype = str(raw_src.get("type") or "body").strip().lower()
+            if stype not in _VALID_VERSION_SOURCE_TYPES:
+                reasons.append(
+                    f"unsupported version extract type '{stype}' skipped")
+                continue
+            header = str(raw_src.get("header") or "").strip()
+            name = str(raw_src.get("name") or "").strip()
+            path = str(raw_src.get("path") or "").strip()
+            regex = str(raw_src.get("regex") or "").strip()
+            try:
+                group = int(raw_src.get("group", 1) or 1)
+            except (TypeError, ValueError):
+                group = 1
+            if stype == "header" and not header:
+                reasons.append("header version extract missing 'header' skipped")
+                continue
+            if stype == "meta" and not name:
+                reasons.append("meta version extract missing 'name' skipped")
+                continue
+            if stype == "json" and not path:
+                reasons.append("json version extract missing 'path' skipped")
+                continue
+            if stype == "body" and not regex:
+                reasons.append("body version extract missing 'regex' skipped")
+                continue
+            if regex:
+                from .version import is_catastrophic_regex
+                if is_catastrophic_regex(regex):
+                    reasons.append(
+                        "version extract regex refused (catastrophic shape)")
+                    continue
+                try:
+                    re.compile(regex)
+                except re.error as exc:
+                    reasons.append(f"version extract regex invalid: {exc}")
+                    continue
+            sources.append(TemplateVersionSource(
+                type=stype, header=header, name=name, path=path,
+                regex=regex, group=max(0, group)))
+    if not sources:
+        reasons.append(
+            "version block has no usable extract sources skipped")
+        return None, reasons
+    return TemplateVersionCheck(
+        product=product, affected=affected, fixed_in=fixed_in,
+        sources=sources), reasons
+
+
 def _parse_matcher(raw_m: Any) -> Tuple[Optional[TemplateMatcher], Optional[str]]:
     if not isinstance(raw_m, dict):
         return None, "invalid matcher entry (expected mapping)"
@@ -300,6 +393,7 @@ def _parse_extractor(raw_e: Any) -> Tuple[Optional[TemplateExtractor], Optional[
 def _parse_request(
     raw_req: Any,
     fallback_nc: Optional[TemplateNegativeControl] = None,
+    fallback_version: Optional[TemplateVersionCheck] = None,
 ) -> Tuple[Optional[TemplateRequest], List[str]]:
     reasons: List[str] = []
     if not isinstance(raw_req, dict):
@@ -353,6 +447,13 @@ def _parse_request(
 
     nc_raw = raw_req.get("negative-control", raw_req.get("negative_control"))
     negative_control = _parse_negative_control(nc_raw) if nc_raw is not None else fallback_nc
+    vc_raw = raw_req.get("version", raw_req.get("version-check",
+                                                 raw_req.get("version_check")))
+    if vc_raw is not None:
+        version_check, vc_reasons = _parse_version_check(vc_raw)
+        reasons.extend(vc_reasons)
+    else:
+        version_check = fallback_version
     follow_redirects = bool(raw_req.get("redirects", raw_req.get("follow_redirects", False)))
     stop_at_first_match = bool(
         raw_req.get("stop-at-first-match", raw_req.get("stop_at_first_match", False))
@@ -367,6 +468,7 @@ def _parse_request(
         matchers_condition=matchers_condition,
         extractors=extractors,
         negative_control=negative_control,
+        version_check=version_check,
         follow_redirects=follow_redirects,
         stop_at_first_match=stop_at_first_match,
         skip_reasons=list(reasons),
@@ -405,6 +507,10 @@ def parse_template_text(text: str, source_path: str = "<memory>") -> Template:
                 variables[str(k)] = str(v)
 
     top_nc = _parse_negative_control(data.get("negative-control", data.get("negative_control")))
+    top_version, top_version_reasons = _parse_version_check(
+        data.get("version", data.get("version-check",
+                                     data.get("version_check"))))
+    skip_reasons.extend(top_version_reasons)
 
     # Collect HTTP request blocks from `http:` and/or legacy `requests:`
     raw_http_entries: List[Any] = []
@@ -421,7 +527,8 @@ def parse_template_text(text: str, source_path: str = "<memory>") -> Template:
 
     requests: List[TemplateRequest] = []
     for entry in raw_http_entries:
-        req, req_reasons = _parse_request(entry, fallback_nc=top_nc)
+        req, req_reasons = _parse_request(
+            entry, fallback_nc=top_nc, fallback_version=top_version)
         skip_reasons.extend(req_reasons)
         if req is not None:
             requests.append(req)

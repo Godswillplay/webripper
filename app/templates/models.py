@@ -63,6 +63,32 @@ class TemplateNegativeControl:
 
 
 @dataclass
+class TemplateVersionSource:
+    """One place a product version may be observable in a response."""
+    type: str = "body"  # header | body | meta | json
+    header: str = ""    # header name, for type=header
+    name: str = ""      # meta name/property, for type=meta
+    path: str = ""      # dotted JSON path, for type=json
+    regex: str = ""     # optional capture regex (group 1 / (?P<version>))
+    group: int = 1
+
+
+@dataclass
+class TemplateVersionCheck:
+    """Version confirmation declared next to a request's matchers.
+
+    ``affected`` is a range spec (see app.templates.version) and/or
+    ``fixed_in`` the first patched release.  A fingerprint match whose
+    observed version is refuted is suppressed; one with no observable
+    version stays fingerprint-only POSSIBLE.
+    """
+    product: str = ""
+    affected: str = ""
+    fixed_in: str = ""
+    sources: List[TemplateVersionSource] = field(default_factory=list)
+
+
+@dataclass
 class TemplateRequest:
     """Single HTTP request block inside a template's `http:` / `requests:` section."""
     method: str = "GET"
@@ -73,6 +99,7 @@ class TemplateRequest:
     matchers_condition: str = "or"  # and | or
     extractors: List[TemplateExtractor] = field(default_factory=list)
     negative_control: Optional[TemplateNegativeControl] = None
+    version_check: Optional[TemplateVersionCheck] = None
     follow_redirects: bool = False
     stop_at_first_match: bool = False
     skip_reasons: List[str] = field(default_factory=list)

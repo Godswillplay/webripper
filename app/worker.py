@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from . import DEFAULT_USER_AGENT
 from .models import (
     RipperSettings, ProgressEvent, EventType,
-    RipReport, ReconReport, Severity,
+    RipReport, ReconReport, Severity, resolve_output_dir,
 )
 from .ledger import (OutcomeMatrix, TrafficLedger, bind_finding_exchanges,
                      build_outcome_matrix, ledger_context, source_context)
@@ -1757,7 +1757,7 @@ class RipperWorker(threading.Thread):
             if not db_path and not resume and not explicit_id:
                 return
             if not db_path:
-                out_dir = getattr(self.settings, "output_dir", "") or os.getcwd()
+                out_dir = resolve_output_dir(getattr(self.settings, "output_dir", ""))
                 db_path = os.path.join(out_dir, "webripper_session.db")
             from .session_store import ScanSessionStore
             self._session_store = ScanSessionStore(db_path)

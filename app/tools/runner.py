@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from ..models import Finding, ScanResult, Severity
+from ..models import Finding, ScanResult, Severity, resolve_output_dir
 from .base import get_tools_dir
 
 
@@ -36,10 +36,11 @@ def _find(name: str) -> Optional[str]:
     return _find_tool(name)
 
 
-def _ensure_output_dir(output_dir: str) -> None:
-    """Create output_dir if non-empty."""
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
+def _ensure_output_dir(output_dir: str) -> str:
+    """Resolve (empty -> default, never cwd), create, and return output_dir."""
+    output_dir = resolve_output_dir(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
+    return output_dir
 
 
 def _ensure_scheme(target: str, default_scheme: str = "https") -> str:
@@ -163,7 +164,7 @@ def run_nmap(target: str, output_dir: str, timeout: int = 180,
     if not path:
         return []
 
-    _ensure_output_dir(output_dir)
+    output_dir = _ensure_output_dir(output_dir)
     xml_file = os.path.join(output_dir, "nmap_output.xml")
 
     clean_target, target_port, is_ipv6 = _extract_host_port_and_ipv6(target)
@@ -319,7 +320,7 @@ def run_nikto(target: str, output_dir: str, timeout: int = 120,
     if not path:
         return []
 
-    _ensure_output_dir(output_dir)
+    output_dir = _ensure_output_dir(output_dir)
     nikto_target = _ensure_scheme(target)
     json_file = os.path.join(output_dir, "nikto_output.json")
     cmd = [path, "-h", nikto_target, "-Format", "json", "-output", json_file]
@@ -472,7 +473,7 @@ def run_nuclei(target: str, output_dir: str, timeout: int = 180,
     if not path:
         return []
 
-    _ensure_output_dir(output_dir)
+    output_dir = _ensure_output_dir(output_dir)
     tpl_start = time.monotonic()
     tpl_ok = ensure_nuclei_templates(path, cb)
     if not tpl_ok and not _has_nuclei_templates():
@@ -583,7 +584,7 @@ def run_gobuster(target: str, output_dir: str, wordlist: str = "",
     if not path:
         return []
 
-    _ensure_output_dir(output_dir)
+    output_dir = _ensure_output_dir(output_dir)
     target = _ensure_scheme(target)
 
     if not wordlist:
@@ -681,7 +682,7 @@ def run_sslscan(target: str, output_dir: str, timeout: int = 60,
     if not path:
         return []
 
-    _ensure_output_dir(output_dir)
+    output_dir = _ensure_output_dir(output_dir)
     host, port_num, is_ipv6 = _extract_host_port_and_ipv6(target)
     if not _is_safe_positional_host(host):
         cb("sslscan: refusing target host that looks like a CLI flag")
@@ -767,7 +768,7 @@ def run_subfinder(target: str, output_dir: str, timeout: int = 120,
     except ValueError:
         pass
 
-    _ensure_output_dir(output_dir)
+    output_dir = _ensure_output_dir(output_dir)
     json_file = os.path.join(output_dir, "subfinder_output.jsonl")
     cmd = [path, "-d", host, "-json", "-o", json_file, "-silent"]
 
@@ -843,7 +844,7 @@ def run_httpx(target: str, output_dir: str, timeout: int = 120,
     if not path:
         return []
 
-    _ensure_output_dir(output_dir)
+    output_dir = _ensure_output_dir(output_dir)
     httpx_target = _ensure_scheme(target)
     json_file = os.path.join(output_dir, "httpx_output.jsonl")
     cmd = [path, "-u", httpx_target, "-json", "-o", json_file, "-silent", "-title", "-tech-detect", "-status-code"]
@@ -1057,7 +1058,7 @@ def run_all_tools(
 ) -> Tuple[List[Finding], Dict[str, str]]:
     """Run all detected tools. Returns (findings, manual_commands)."""
     cb = progress_cb or (lambda s: None)
-    _ensure_output_dir(output_dir)
+    output_dir = _ensure_output_dir(output_dir)
     all_findings: List[Finding] = []
     manual_commands: Dict[str, str] = {}
 

@@ -56,6 +56,7 @@ from .models import (
     RipperSettings,
     RipReport,
     _format_size,
+    resolve_output_dir,
 )
 from .stealth import (
     STEALTH_CHROMIUM_ARGS,
@@ -275,7 +276,13 @@ def _normalize_url(url: str, base: str) -> Optional[str]:
 
 
 def _sanitize_path(url: str, output_dir: str) -> str:
-    """Convert a URL into a safe local filesystem path under *output_dir*."""
+    """Convert a URL into a safe local filesystem path under *output_dir*.
+
+    An empty *output_dir* resolves to the default output directory, never
+    cwd: joining the host dir onto "" is what littered repo roots with
+    ``127.0.0.1_<port>/`` mirror dirs.
+    """
+    output_dir = resolve_output_dir(output_dir)
     parsed = urlparse(url)
     # hostname/port only: netloc would embed URL userinfo (passwords)
     # into on-disk directory names and report local_path fields.
@@ -1820,7 +1827,7 @@ class WebRipper:
                 safe_name = _WINDOWS_RESERVED.sub("_", src_path).replace("..", "_").lstrip("/\\")
                 parsed_map = urlparse(map_url)
                 host = _WINDOWS_RESERVED.sub("_", parsed_map.hostname or "unknown")
-                base_out = Path(self._settings.output_dir, host, "_sourcemap").resolve()
+                base_out = Path(resolve_output_dir(self._settings.output_dir), host, "_sourcemap").resolve()
                 target_path = (base_out / safe_name).resolve()
                 try:
                     target_path.relative_to(base_out)
@@ -2329,11 +2336,9 @@ class WebRipper:
 
     def _write_report(self, report: RipReport) -> None:
         try:
-            if self._settings.output_dir:
-                os.makedirs(self._settings.output_dir, exist_ok=True)
-                report_path = os.path.join(self._settings.output_dir, "report.json")
-            else:
-                report_path = "report.json"
+            out_dir = resolve_output_dir(self._settings.output_dir)
+            os.makedirs(out_dir, exist_ok=True)
+            report_path = os.path.join(out_dir, "report.json")
             with open(report_path, "w", encoding="utf-8") as f:
                 f.write(report.to_json(indent=2))
             self._emit_log(f"Report saved to {report_path}")
@@ -2489,7 +2494,7 @@ class WebRipper:
 
     def _ensure_parent_dirs(self, local_path: str) -> str:
         """Create parent directories and resolve existing file/directory collisions under _fs_lock."""
-        out_abs = os.path.abspath(self._settings.output_dir or ".")
+        out_abs = os.path.abspath(resolve_output_dir(self._settings.output_dir))
         parent_dir = os.path.dirname(os.path.abspath(local_path))
 
         # Walk ancestors between out_abs and parent_dir; if any ancestor is an existing file,

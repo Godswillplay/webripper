@@ -23,6 +23,25 @@ from typing import Any, Dict, List, Optional
 from . import DEFAULT_USER_AGENT, __version__
 from .ledger import redact_headers, redact_url
 
+#: Where scan output goes when the operator did not choose a directory.
+#: Already the convention for automation plans and .gitignore.  An empty
+#: ``output_dir`` used to mean "cwd", which mirrored every crawl into
+#: ``<host>_<port>/`` dirs in whatever directory the scan was launched
+#: from (66 such dirs accumulated in the repo root).
+DEFAULT_OUTPUT_DIR = "webripper_output"
+
+
+def resolve_output_dir(value: Any) -> str:
+    """Return *value* if an output dir was actually chosen, else the default.
+
+    ``""``/``None``/whitespace mean "not supplied" (CLI/MCP pass ``""``
+    when --out-dir is omitted) and resolve to :data:`DEFAULT_OUTPUT_DIR`
+    so scans never write into cwd by default.  An explicit ``"."`` is a
+    deliberate choice and is preserved.
+    """
+    text = str(value or "").strip()
+    return text if text else DEFAULT_OUTPUT_DIR
+
 
 def _redact_urlish(value: Any) -> str:
     """Redact userinfo / credential query values from a URL-like string.
@@ -156,7 +175,9 @@ class ScanProfile(Enum):
 class RipperSettings:
     """Configuration for a crawl + scan session."""
     url: str = ""
-    output_dir: str = ""
+    # Empty is normalized to DEFAULT_OUTPUT_DIR in __post_init__: scans
+    # must not mirror output into cwd/repo root by default.
+    output_dir: str = DEFAULT_OUTPUT_DIR
 
     # Crawl behavior
     same_origin_only: bool = True
@@ -425,6 +446,7 @@ class RipperSettings:
     ai_endpoint: str = "http://127.0.0.1:11434"
 
     def __post_init__(self) -> None:
+        self.output_dir = resolve_output_dir(self.output_dir)
         if self.counterfactual_budget != 24:
             # Any non-default budget was operator-set (CLI/MCP also
             # flag an explicit default value): hard cap.

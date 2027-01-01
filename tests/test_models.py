@@ -18,7 +18,8 @@ class TestRipperSettings:
     def test_defaults(self):
         s = RipperSettings()
         assert s.url == ""
-        assert s.output_dir == ""
+        # Default output dir, never cwd (see test_wave47_output_residue).
+        assert s.output_dir == "webripper_output"
         assert s.same_origin_only is True
         assert s.include_external is False
         assert s.max_files == 1000

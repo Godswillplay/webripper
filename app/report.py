@@ -20,7 +20,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from . import __version__
 from .anomalies import build_anomaly_summary
 from .ledger import is_sensitive_name, redact_url, strip_controls
-from .models import Finding, ReconReport, ScanResult, Severity, _format_size
+from .models import Finding, ReconReport, ScanResult, Severity, _format_size, resolve_output_dir
 from .cvss import score_finding, CVSSScore
 from .sarif import generate_sarif_report, save_sarif_report
 from .validation.receipt import extract_captured_blobs, verify_receipt_evidence
@@ -2609,14 +2609,14 @@ def _generate_json_report(report: ReconReport) -> str:
 # ---------------------------------------------------------------------------
 
 def save_report(report: ReconReport, output_dir: str) -> Tuple[str, str]:
-    """Save HTML and JSON reports to the output directory."""
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-        html_path = os.path.join(output_dir, "recon_report.html")
-        json_path = os.path.join(output_dir, "recon_report.json")
-    else:
-        html_path = "recon_report.html"
-        json_path = "recon_report.json"
+    """Save HTML and JSON reports to the output directory.
+
+    Empty *output_dir* means the default output directory, not cwd.
+    """
+    output_dir = resolve_output_dir(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
+    html_path = os.path.join(output_dir, "recon_report.html")
+    json_path = os.path.join(output_dir, "recon_report.json")
 
     html_text = generate_html_report(report)
     json_text = generate_json_report(report)

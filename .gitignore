@@ -21,11 +21,22 @@ dist/
 
 # WebRipper Dynamic Output & Reports
 webripper_output/
+webripper_watch_output/
 recon_report*.html
 recon_report*.json
 recon_diff*.json
 report.html
 report.json
+retest_report.json
+webripper_session.db*
+webripper_crash.log
+
+# Crawl-mirror residue if a scan is ever pointed at the repo root
+# explicitly (default output is webripper_output/, see resolve_output_dir)
+/127.0.0.1_*/
+/localhost_*/
+/unknown_host/
+/logs/
 
 # OS & Temp
 .DS_Store

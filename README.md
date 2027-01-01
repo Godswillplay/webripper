@@ -374,7 +374,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `-o`, `--output` | — | Output report path (HTML file, e.g. report.html) |
-| `--out-dir` | — | Directory for downloaded assets and artifacts |
+| `--out-dir` | `webripper_output/` | Directory for downloaded assets and artifacts |
 | `--json` | — | JSON output path |
 | `--sarif` | — | SARIF 2.1.0 output path |
 | `--sarif-all` | — | Include POSSIBLE and INFO findings in SARIF export (default: VERIFIED + LIKELY only) |

@@ -874,7 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--headless", action="store_true", help="Explicit headless mode for AI agents and CI/CD")
     p.add_argument("--profile", choices=["quick", "standard", "aggressive"], default="standard", help="Scan intensity profile")
     p.add_argument("-o", "--output", help="Output report path (HTML file, e.g. report.html)")
-    p.add_argument("--out-dir", help="Directory for downloaded assets and artifacts")
+    p.add_argument("--out-dir", help="Directory for downloaded assets and artifacts (default: webripper_output/)")
     p.add_argument("--json", dest="json_output", help="JSON output path")
     p.add_argument("--sarif", dest="sarif_output", help="SARIF 2.1.0 output path")
     p.add_argument("--sarif-all", dest="sarif_all", action="store_true", help="Include POSSIBLE and INFO findings in SARIF export (default: VERIFIED + LIKELY only)")

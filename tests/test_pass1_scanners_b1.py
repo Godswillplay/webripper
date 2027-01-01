@@ -651,11 +651,13 @@ class TestJavaScriptScannerFixes:
         assert not any("eval()" in t for t in titles)
         assert not any("location.href" in t for t in titles)
 
-        # Both minified innerHTML sinks on line 3 must be caught with local snippet context
+        # Both minified innerHTML sinks on line 3 must be caught; wave48
+        # dedup keeps one representative per (title, file) with the
+        # occurrence total and first snippet context.
         inner_findings = [f for f in res.findings if f.title == "innerHTML assignment"]
-        assert len(inner_findings) == 2
-        assert any("userInput1" in f.evidence for f in inner_findings)
-        assert any("userInput2" in f.evidence for f in inner_findings)
+        assert len(inner_findings) == 1
+        assert inner_findings[0].metadata.get("occurrences") == 2
+        assert "userInput1" in inner_findings[0].evidence
 
         # Outdated Lodash 4.17.15 from HTML <script src> must be caught
         assert any("Outdated Lodash (4.17.15 < 4.17.21)" in t for t in titles)

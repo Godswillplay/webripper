@@ -18,7 +18,9 @@ payload (`../WEB-INF/web.xml`), DOM open-redirect taint check
 one per (title, file) with occurrence counts. Live AltoroJ
 authorized: 201/7V -> 133/7V (Tomcat examples/manager noise gone,
 new CRITICAL LFI VERIFIED + DOM redirect, wall 229s -> 89s).
-Tests: tests/test_wave48_scope_path.py.
+Tests: tests/test_wave48_scope_path.py. PyGoat manager seeded
+with --authorized: 4/4 lab classes VERIFIED again (SQLi back;
+wave47 3/4 was the omitted flag), 90 uniq/10 VERIFIED.
 
 Wave 47: scan output defaults to `webripper_output/` (never cwd;
 write-site guards, gitignore, tracked residue removed) and

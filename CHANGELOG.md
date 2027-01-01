@@ -6,6 +6,18 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 42 (counterfactual budget economy): experiment cells are
+priced and reserved before identity manufacture, manufacture
+reuses the learned session recipe (encoding, credential shape,
+hidden-field reuse, register-issued token) with retries priced
+against the reserve, optional cells fund by value per request so
+later decisive reads are never starved, and the default base
+budget scales to the priced modelled universe up to the new
+`--counterfactual-budget-ceiling` (96); an operator-set
+`--counterfactual-budget` stays a hard cap. Fixes the Wave 41
+WebGoat shape (whole budget burned manufacturing identities) and
+Juice write-cell abstention at the flat cap.
+
 Wave 41 (live-proof era): counterfactual auto-discovery now models
 fieldless JS-derived surfaces -- account-collection create beside a
 login is registration by shape, complete create/read/delete resources

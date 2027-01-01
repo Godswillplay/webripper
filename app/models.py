@@ -393,7 +393,9 @@ class RipperSettings:
     counterfactual_execute: bool = False  # execute probes (needs authorized+allowlist+approval)
     counterfactual_spec: str = ""    # JSON spec file: disposable identity universe (no credentials)
     counterfactual_spec_json: str = ""  # inline JSON spec (MCP; never serialized with canaries)
-    counterfactual_budget: int = 24  # hard probe budget across counterfactual experiments
+    counterfactual_budget: int = 24  # base probe budget; auto lane scales to priced need up to ceiling (sub-default = hard cap)
+    counterfactual_budget_ceiling: int = 96  # hard ceiling for adaptive budget scaling (pin = budget for flat cap)
+    counterfactual_budget_explicit: bool = False  # operator set the budget: hard cap, no adaptive scaling
     counterfactual_severity_probe: bool = True  # after stranger-confirmed, probe anon to split severity
     counterfactual_auto: bool = True  # no spec: auto-discover universe from OpenAPI/captured surface
     counterfactual_max_resources: int = 2  # owned-object resources modelled/manufactured per run
@@ -423,6 +425,10 @@ class RipperSettings:
     ai_endpoint: str = "http://127.0.0.1:11434"
 
     def __post_init__(self) -> None:
+        if self.counterfactual_budget != 24:
+            # Any non-default budget was operator-set (CLI/MCP also
+            # flag an explicit default value): hard cap.
+            self.counterfactual_budget_explicit = True
         if self.rate_limit_delay is not None:
             self.delay = self.rate_limit_delay
         elif self.delay:
@@ -625,6 +631,8 @@ class RipperSettings:
             "counterfactual_execute": self.counterfactual_execute,
             "counterfactual_spec": self.counterfactual_spec,
             "counterfactual_budget": self.counterfactual_budget,
+            "counterfactual_budget_ceiling": self.counterfactual_budget_ceiling,
+            "counterfactual_budget_explicit": self.counterfactual_budget_explicit,
             "counterfactual_severity_probe": self.counterfactual_severity_probe,
             "counterfactual_auto": self.counterfactual_auto,
             "counterfactual_max_resources": self.counterfactual_max_resources,

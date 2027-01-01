@@ -575,6 +575,7 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
                    "in the spec or --counterfactual-corpus files)",
         cli_flags=("--counterfactual", "--counterfactual-execute",
                    "--counterfactual-spec", "--counterfactual-budget",
+                   "--counterfactual-budget-ceiling",
                    "--no-counterfactual-severity-probe",
                    "--no-counterfactual-auto",
                    "--counterfactual-max-resources",

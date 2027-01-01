@@ -42,6 +42,16 @@ shells for own/nonexistent ids, the catalog trap and
 anon/unprimed-stranger denials calibrate the marker leak; a patched
 twin (every neighbour a shell) abstains, never refutes, because a
 denied seeded object is indistinguishable from a nonexistent one.
+
+Wave 43 (tracker-conflict twin): assignment-tracker state poisoned
+by an earlier identity can make the lesson login and every item
+read -- own id included -- answer HTTP 500 while the own-profile
+read still yields id/marker.  The own-id item control is therefore
+paid before the neighbour search: a 5xx there proves the item
+route errors server-side for every id and abstains with zero
+neighbour probes spent, instead of burning the search cap and
+blaming it.  All-5xx neighbours under a calibrated own-id shell
+likewise abstain for that proven reason.
 """
 
 from __future__ import annotations
@@ -442,9 +452,13 @@ def _seeded_pricing(lesson: LessonModel) -> Dict[str, Any]:
                             "negative-twin", "public-trap",
                             "anon-denied", "stranger-denied"],
         "reason": "priming and lesson-session manufacture are paid "
-                  "once; the seeded neighbour search is hard-capped "
-                  "and stops at the first differential profile, "
-                  "shell controls calibrate the leak",
+                  "once; the own-id item shell control is paid "
+                  "before the search (a 5xx there proves a "
+                  "server-side item-route conflict and abstains "
+                  "with zero neighbour probes spent), the seeded "
+                  "neighbour search is hard-capped and stops at "
+                  "the first differential profile, shell controls "
+                  "calibrate the leak",
     }
 
 
@@ -924,6 +938,9 @@ def _run_seeded_lesson(runner: Any, base: str, lesson: LessonModel,
         "credential_pairs_tried": 0,
         "neighbor_probes": 0,
         "neighbor_search_cap": len(NEIGHBOR_OFFSETS),
+        "neighbor_server_errors": 0,
+        "lesson_login_status": 0,
+        "own_item_status": 0,
     }
     exp["seeded_lesson"] = seeded
     exp["cleanup"]["residue"].append({
@@ -952,6 +969,7 @@ def _run_seeded_lesson(runner: Any, base: str, lesson: LessonModel,
             "lesson-login", "owner", "POST",
             base + lesson.lesson_login_path, headers_by_label["owner"],
             body=payload, content_type="form")
+        seeded["lesson_login_status"] = status
         observe("owner", "lesson-login", status, body)
         status, body, _, _ = runner.send(
             "lesson-own-profile", "owner", "GET",
@@ -973,6 +991,35 @@ def _run_seeded_lesson(runner: Any, base: str, lesson: LessonModel,
     controls.add("lesson-session")
     controls.add("owner-positive")
 
+    # -- own-id item diagnostic, before any neighbour search -------
+    # Wave 43 live diagnosis: assignment-tracker state poisoned by
+    # an earlier identity makes the lesson login and *every* item
+    # read (own id included) answer HTTP 500 while the own-profile
+    # read still yields id/marker.  Searching neighbours then can
+    # never be decisive and only burns the cap.  The own-id item
+    # control is already priced among the shell controls; paying
+    # it first either proves that server-side conflict (abstain,
+    # zero neighbour probes) or calibrates the shell the search
+    # and the later controls reuse -- worst-case price unchanged.
+    own_item_status, own_item_body, _, _ = runner.send(
+        "lesson-own-item", "owner", "GET",
+        _item_url(base, lesson, attacker_id), headers_by_label["owner"])
+    seeded["own_item_status"] = own_item_status
+    observe("owner", "own-item", own_item_status, own_item_body)
+    if own_item_status >= 500:
+        login_note = (
+            f" and the lesson login itself answered HTTP "
+            f"{seeded['lesson_login_status']}"
+            if seeded["lesson_login_status"] >= 500 else "")
+        return finish(
+            "inconclusive",
+            f"own-id item route answers HTTP {own_item_status} "
+            f"while the own-profile read succeeds{login_note}; "
+            "the item route is erroring server-side for every id "
+            "(assignment/tracker state conflict), so a neighbour "
+            "search cannot confirm or refute and none was spent; "
+            "oracle abstains for that proven reason, not clean")
+
     victim_id = victim_marker = ""
     for offset in NEIGHBOR_OFFSETS:
         cand = int(attacker_id) + offset
@@ -983,6 +1030,8 @@ def _run_seeded_lesson(runner: Any, base: str, lesson: LessonModel,
             "lesson-neighbor", "owner", "GET",
             _item_url(base, lesson, str(cand)),
             headers_by_label["owner"])
+        if status >= 500:
+            seeded["neighbor_server_errors"] += 1
         fields = _profile_fields(body)
         field_id = ""
         for key, value in fields.items():
@@ -1018,6 +1067,18 @@ def _run_seeded_lesson(runner: Any, base: str, lesson: LessonModel,
             victim_id, victim_marker = str(cand), marker
             break
     if not victim_id:
+        if seeded["neighbor_probes"] and \
+                seeded["neighbor_server_errors"] == \
+                seeded["neighbor_probes"]:
+            return finish(
+                "inconclusive",
+                f"every seeded neighbour probe answered a server "
+                f"error ({seeded['neighbor_server_errors']}/"
+                f"{seeded['neighbor_probes']} HTTP 5xx) while the "
+                "own-id item shell calibrated; the item route "
+                "errors per neighbour id, so the search cannot "
+                "confirm or refute; oracle abstains for that "
+                "proven reason, not clean")
         return finish(
             "inconclusive",
             f"no seeded neighbour profile leaked within the bounded "
@@ -1029,11 +1090,10 @@ def _run_seeded_lesson(runner: Any, base: str, lesson: LessonModel,
     exp["marker_sha256"] = _hash(victim_marker)[:16]
 
     # -- shell / trap / denial controls ------------------------------
-    status, body, _, _ = runner.send(
-        "lesson-own-item", "owner", "GET",
-        _item_url(base, lesson, attacker_id), headers_by_label["owner"])
-    observe("owner", "own-item", status, body, victim_marker)
-    if victim_marker in body:
+    # Own-id shell was paid before the search (diagnostic above);
+    # its stored body is checked against the victim marker here
+    # instead of re-probing the same cell.
+    if victim_marker in own_item_body:
         return finish(
             "inconclusive",
             "own-id item response contains the victim marker; "

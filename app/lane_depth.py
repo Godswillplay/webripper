@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty-three lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-four lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -104,13 +104,19 @@ data-activity aggregates, own sensitive-category/children's/
 sensitive-export/known-source intel, snapshot differential
 proof, and 104 planted GT cases (no live consent-flow
 crawling or third-party contact in discovery/differential,
-raw personal data never shown); and web3 (Wave 34) -- own
+raw personal data never shown); web3 (Wave 34) -- own
 offline corpus discovery over contract/deployment snapshots
 + contract-activity aggregates, own privileged-action/
 weak-custody/spot-oracle/known-source intel, snapshot
 differential proof, and 104 planted GT cases (no chain,
 node, RPC or wallet contact in discovery/differential, key
-material redacted/hashed only).
+material redacted/hashed only); and database (Wave 35) --
+own offline corpus discovery over database snapshots +
+activity aggregates, own privileged-action/dangerous-feature/
+known-source intel, snapshot differential proof, and 104
+planted GT cases (never connects to a database in
+discovery/differential, credential fingerprints hashed
+only).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -532,9 +538,28 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "hashed only and never shown, and discovery/"
        "differential contact no chain, node, RPC endpoint or "
        "wallet."),
-    _d("database", "D2.5", 22, 4, ("graph",),
-       "Multi-engine posture plus privilege-graph paths/choke points, "
-       "RLS/masking/audit/TDE gaps; never connects to a database."),
+    _d("database", "D4", 104, 13,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (database snapshots + "
+       "activity aggregates -> instance/credential graph, real "
+       "base analyzer per export: public/auth-disabled/default-"
+       "credential/TLS/encryption/audit/backup/restore/RLS-"
+       "masking/app-superuser/public-grant/dangerous-feature/"
+       "EOL/admin-UI/config indicators in prod, credential "
+       "fingerprints shared across databases or prod/non-prod, "
+       "policy drift outliers, ownerless/terminated-owner/"
+       "decommissioned-but-active databases, duplicate "
+       "identities, stale/silent critical databases, unknown "
+       "and privileged activity aggregates) with privileged-"
+       "action/dangerous-feature/known-source intel, snapshot "
+       "differential proof, multi-engine posture plus "
+       "privilege-graph paths/choke points and RLS/masking/"
+       "audit/TDE gaps; discovery is corpus-seeded offline, "
+       "aggregates are provided data (never VERIFIED), "
+       "instances absent from supplied snapshots are invisible, "
+       "credential fingerprints are hashed only, and it never "
+       "connects to a database."),
     _d("email_security", "D4", 104, 13,
        ("live", "discovery", "differential", "intel"),
        "Own offline corpus discovery (domain-portfolio snapshots + "

@@ -6,6 +6,26 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 35 (2027-01-01): Twenty-fourth D4 lane: database GT
+  22 -> 104 (offline corpus discovery over database
+  snapshots + activity aggregates in app/database_diff.py --
+  instance/credential graph with the real base analyzer run
+  per export: public/auth-disabled/default-credential/TLS/
+  encryption/audit/backup/restore/RLS-masking/app-superuser/
+  public-grant/dangerous-feature/EOL/admin-UI/config
+  indicators in prod, credential fingerprints shared across
+  databases or prod/non-prod, policy drift outliers,
+  ownerless/terminated-owner/decommissioned-but-active
+  databases, duplicate identities, stale/silent critical
+  databases, unknown and privileged activity aggregates --
+  privileged-action/dangerous-feature/known-source intel,
+  snapshot differential; discovery corpus-seeded offline,
+  aggregates are provided data and never VERIFIED, POSSIBLE
+  ceiling holds, credential fingerprints hashed only, never
+  connects to a database).
+  Catalog 2574 -> 2622 (database +48), GT 2529 ->
+  2611/2611, 0 clean/trap FP.
+
 - Wave 34 (2027-01-01): Twenty-third D4 lane: web3 GT
   21 -> 104 (offline corpus discovery over contract/
   deployment snapshots + contract-activity aggregates in

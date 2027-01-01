@@ -279,7 +279,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.database", entry_point="DatabaseScanner",
         input_kind="DB config/scan/query-log/backup file or directory (never connects); "
                    "Wave 3 depth: privilege-graph paths, choke points, "
-                   "RLS/masking/audit/TDE gaps (app.database_graph)",
+                   "RLS/masking/audit/TDE gaps (app.database_graph); "
+                   "Wave 35 D4: offline corpus discovery over "
+                   "database snapshots + activity aggregates + "
+                   "snapshot differential (app.database_diff, "
+                   "corpus-seeded, aggregates never VERIFIED, "
+                   "credential fingerprints hashed only, never "
+                   "connects to a database)",
         cli_flags=("--database",),
         settings_fields=("database_paths",),
         report_field="database", scanner_names=("database",),

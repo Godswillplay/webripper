@@ -2629,7 +2629,37 @@ def _analyze_lines(lines: List[Line], sources: List[str],
                      graph_summary)
 
 
-def analyze_database(data: Any) -> DatabaseResult:
+def discover_database_corpus(corpus, *, events=()):
+    """Corpus discovery over database snapshots + activity
+    aggregates (app.database_diff, corpus-seeded offline,
+    provided data only, never connects to a database)."""
+    from .database_diff import discover_database_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_database_differential(baseline, current):
+    """Snapshot differential between two database corpora
+    (app.database_diff)."""
+    from .database_diff import analyze_database_differential as _d
+    return _d(baseline, current)
+
+
+discover_instance_corpus = discover_database_corpus
+analyze_instance_differential = analyze_database_differential
+
+_CORPUS_KEYS = ("database_corpus", "instance_corpus",
+                "database_snapshots", "instance_snapshots")
+_AGGREGATE_KEYS = ("database_activity_aggregates",
+                   "activity_aggregates")
+_BASELINE_KEYS = ("database_baseline_snapshot", "baseline_snapshot")
+_CURRENT_KEYS = ("database_current_snapshot", "current_snapshot")
+
+
+def analyze_database(data: Any, *, database_corpus: Any = None,
+                     database_activity_aggregates: Any = None,
+                     database_baseline_snapshot: Any = None,
+                     database_current_snapshot: Any = None
+                     ) -> DatabaseResult:
     """Analyse a provided bundle.
 
     Accepted shapes: raw config/log/scan text, a JSON string, or a
@@ -2637,9 +2667,61 @@ def analyze_database(data: Any) -> DatabaseResult:
     multiline string values treated as export text).  Section keys
     such as ``config``, ``scan``, ``query_log`` and ``backup`` are
     recognised but not required -- detectors key off content.
+    Wave 35 bundle keys (``database_corpus``,
+    ``database_activity_aggregates``,
+    ``database_baseline_snapshot``/``database_current_snapshot``,
+    or matching kwargs) route to corpus discovery/differential
+    additively; corpus keys are consumed, never flattened.
     """
-    lines, errors = _to_lines(data, "provided")
-    return _analyze_lines(lines, ["provided"], errors)
+    bundle = dict(data) if isinstance(data, dict) else {}
+    corpus = database_corpus
+    aggregates = database_activity_aggregates
+    baseline = database_baseline_snapshot
+    current = database_current_snapshot
+    for key in _CORPUS_KEYS:
+        if corpus is None and bundle.get(key):
+            corpus = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _AGGREGATE_KEYS:
+        if aggregates is None and bundle.get(key):
+            aggregates = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _BASELINE_KEYS:
+        if baseline is None and bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if current is None and bundle.get(key) is not None:
+            current = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    remaining = bundle if isinstance(data, dict) else data
+    lines, errors = _to_lines(remaining, "provided")
+    result = _analyze_lines(lines, ["provided"], errors)
+    extra = []
+    if corpus:
+        findings, discovery = discover_database_corpus(
+            corpus, events=aggregates or ())
+        extra.extend(findings)
+        result.summary["discovery"] = discovery
+    if baseline is not None and current is not None:
+        findings, differential = analyze_database_differential(
+            baseline, current)
+        extra.extend(findings)
+        result.summary["differential"] = differential
+    if extra:
+        result.findings = _dedupe(result.findings + extra)
+        result.findings.sort(
+            key=lambda f: (_SEV_ORDER.get(f.severity, 9),
+                           str(f.metadata.get("area")),
+                           str(f.metadata.get("kind"))))
+        result.summary["findings"] = len(result.findings)
+        result.summary["by_severity"] = dict(Counter(
+            f.severity.value for f in result.findings))
+    return result
 
 
 def analyze_database_paths(paths: Sequence[str]) -> DatabaseResult:

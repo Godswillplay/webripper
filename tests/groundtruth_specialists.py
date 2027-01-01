@@ -16193,6 +16193,141 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 35 D4 push
+# database was the twenty-fourth lane to D4 (22 planted;
+# multi-engine posture plus privilege-graph already present,
+# but no cross-instance graph or snapshot differential).
+# Plants offline corpus discovery (database snapshots +
+# activity aggregates, real base analyzer per export) and
+# the snapshot differential.  Fixture values differ from
+# unit tests (renamed instances).
+# database 22 -> 104 planted (+82), traps 4 -> 13.
+
+
+def _w35_rename(systems, prefix):
+    import copy as _copy
+    out = _copy.deepcopy(systems)
+    for e in out:
+        e["database"] = prefix + e["database"]
+        if e.get("database_id") != "id-duplicate":
+            e["database_id"] = prefix + e["database_id"]
+    return out
+
+
+def _w35_cases():
+    from tests.test_wave35_d4 import (
+        _DISCOVERY_EXPECTED, _DIFF_EXPECTED, _bad_corpus,
+        _db, _diff_pair)
+    from app.database import (analyze_database_differential,
+                              discover_database_corpus)
+    systems, events = _bad_corpus()
+    systems = _w35_rename(systems, "md-")
+    events = [dict(e, database="md-" + e["database"])
+              if e["database"] == "public" else e
+              for e in events]
+    systems2, events2 = _bad_corpus()
+    systems2 = _w35_rename(systems2, "zz-")
+    events2 = [dict(e, database="zz-" + e["database"])
+               if e["database"] == "public" else e
+               for e in events2]
+    base, cur = _diff_pair()
+    base2 = [_db("md-diff2", environment="production")]
+    cur2 = [dict(base2[0], admin_ui_exposed=True,
+                 app_superuser=True, audit_logging=False,
+                 auth_enabled=False, backup_encrypted=False,
+                 backup_enabled=False)]
+    exp = lambda cid: ExpectedIssue(
+        cid, check_ids=(cid,), tier_ceiling="observed")
+    return [
+        PlantedCase(
+            "database", "wave35-discovery",
+            lambda: discover_database_corpus(
+                systems, events=events)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "database", "wave35-differential",
+            lambda: analyze_database_differential(base, cur)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED))),
+        PlantedCase(
+            "database", "wave35-discovery-variant",
+            lambda: discover_database_corpus(
+                systems2, events=events2)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "database", "wave35-differential-variant",
+            lambda: analyze_database_differential(base2, cur2)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED)[:6])),
+    ]
+
+
+PLANTED.extend(_w35_cases())
+
+
+def _w35_traps():
+    from tests.test_wave35_d4 import _db, _diff_pair
+    from app.database import (analyze_database_differential,
+                              discover_database_corpus)
+    base, cur = _diff_pair()
+    disc = lambda systems, events=(): (
+        lambda: discover_database_corpus(
+            systems, events=list(events))[0])
+    diff = lambda a, b: (
+        lambda: analyze_database_differential(a, b)[0])
+    return [
+        TrapCase("database", "wave35-clean-prod",
+                 disc([_db(f"md-clean-{i}",
+                           environment="production",
+                           policy_group="md-db")
+                       for i in range(4)]),
+                 "clean prod corpus is silent"),
+        TrapCase("database", "wave35-nonprod-weak",
+                 disc([_db("md-lab", environment="lab",
+                           public_access=True,
+                           auth_enabled=False)]),
+                 "non-prod weakness is not a prod finding"),
+        TrapCase("database", "wave35-partial",
+                 disc([{"database": "md-partial",
+                        "environment": "production"}]),
+                 "omitted fields invent no absence findings"),
+        TrapCase("database", "wave35-identical-diff",
+                 diff(base, base), "identical snapshots silent"),
+        TrapCase("database", "wave35-improvement-diff",
+                 diff(cur, base), "improvements not regressions"),
+        TrapCase("database", "wave35-policy-split",
+                 disc([_db(f"md-split-{i}",
+                           policy_group="md-split",
+                           tls_required=(i >= 2))
+                       for i in range(4)]),
+                 "2/2 policy split has no drift outlier"),
+        TrapCase("database", "wave35-same-db-fingerprints",
+                 disc([_db("md-solo", environment="production",
+                           credential_fingerprints=[
+                               "fp-solo-" + "44" * 8,
+                               "fp-solo-" + "44" * 8])]),
+                 "own fingerprint twice is not sharing"),
+        TrapCase("database", "wave35-boundary-values",
+                 disc([_db("md-boundary",
+                           environment="production",
+                           criticality="critical",
+                           backup_retention_days=7,
+                           last_backup_days_ago=7,
+                           patch_age_days=180,
+                           last_review_days_ago=365,
+                           last_activity_days_ago=14)]),
+                 "values at threshold are not breaches"),
+        TrapCase("database", "wave35-failed-events",
+                 disc([_db("md-ev", environment="production")],
+                      events=[{"database": "md-ghost",
+                               "status": "failed",
+                               "action": "grant_superuser"}]),
+                 "failed aggregates are not activity"),
+    ]
+
+
+TRAPS.extend(_w35_traps())
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

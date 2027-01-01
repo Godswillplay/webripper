@@ -24,6 +24,12 @@ Lanes:
 * artifact inventory -- suspicious/double extensions, masquerade names,
   timestomping indicators, ADS-like names, unicode-spoof names, autorun
   entries pointing at user-writable locations.
+
+Wave 27 adds offline corpus discovery + snapshot differential over
+evidence-source snapshots and event aggregates
+(``app.forensics_diff``); aggregates are provided data, never
+VERIFIED, discovery is corpus-seeded offline and nothing is
+collected, fetched or probed.
 """
 
 from __future__ import annotations
@@ -1742,10 +1748,14 @@ class ForensicsResult:
     summary: Dict[str, Any] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "summary": self.summary,
+            "discovery": self.discovery,
+            "differential": self.differential,
             "sources": list(self.sources),
             "errors": list(self.errors),
             "findings": [
@@ -1766,6 +1776,8 @@ class ForensicsResult:
                         "and artifact listings (observed tier)",
             findings=list(self.findings),
             metadata={"summary": self.summary,
+                      "discovery": self.discovery,
+                      "differential": self.differential,
                       "iocs": [i.to_dict() for i in self.iocs],
                       "timeline": self.timeline,
                       "sources": list(self.sources),
@@ -1782,7 +1794,10 @@ def _finalize(findings: List[Finding], iocs: List[IOC],
               evtx_records: int = 0,
               binary_artifacts: Optional[List[Dict[str, Any]]] = None,
               sigma_rule_count: int = 0,
-              sigma_match_count: int = 0) -> ForensicsResult:
+              sigma_match_count: int = 0,
+              discovery: Optional[Dict[str, Any]] = None,
+              differential: Optional[Dict[str, Any]] = None
+              ) -> ForensicsResult:
     seen = set()
     unique: List[Finding] = []
     for f in findings:
@@ -1811,12 +1826,90 @@ def _finalize(findings: List[Finding], iocs: List[IOC],
         "iocs_by_type": dict(Counter(i.type for i in iocs)),
         "sources": list(sources),
         "tier": TIER,
+        "checks_total": _catalog_total(),
     }
     res = ForensicsResult(findings=unique, iocs=iocs, events=events,
                           timeline=timeline, summary=summary,
-                          errors=errors, sources=sources)
+                          errors=errors, sources=sources,
+                          discovery=discovery or {},
+                          differential=differential or {})
     res.binary_artifact_details = bin_list  # type: ignore[attr-defined]
     return res
+
+
+def _catalog_total() -> int:
+    from .check_catalog import list_checks
+    return len(list_checks("forensics"))
+
+
+def discover_forensics_corpus(corpus, *, events=()):
+    """Corpus discovery over evidence-source snapshots + event
+    aggregates (app.forensics_diff, corpus-seeded offline,
+    provided data only, nothing collected or probed)."""
+    from .forensics_diff import discover_forensics_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_forensics_differential(baseline, current):
+    """Snapshot differential between two evidence-source corpora
+    (app.forensics_diff)."""
+    from .forensics_diff import analyze_forensics_differential as _diff
+    return _diff(baseline, current)
+
+
+_CORPUS_KEYS = ("forensics_corpus", "source_snapshots",
+                "evidence_sources")
+_AGGREGATE_KEYS = ("event_aggregates", "source_events",
+                   "forensic_event_aggregates")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _AGGREGATE_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from evidence data.
+
+    Returns (discovery, differential, extra_findings, rest).
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    aggregates = []
+    for key in _AGGREGATE_KEYS:
+        if bundle.get(key):
+            aggregates = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or aggregates:
+        found, discovery = discover_forensics_corpus(
+            corpus if corpus is not None else [],
+            events=aggregates if isinstance(aggregates, list)
+            else [aggregates])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_forensics_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
 
 
 def analyze_forensics(data: Any, *, default_year: Optional[int] = None,
@@ -1830,7 +1923,11 @@ def analyze_forensics(data: Any, *, default_year: Optional[int] = None,
     artifact dicts; or a dict with ``logs`` ({name: text|lines} or list),
     ``events``, ``artifacts``/``files``, ``autoruns``, ``evtx_files``,
     ``binary_artifacts``, ``sigma_rules``, ``text`` (extra IOC source text)
-    and ``allowlist``.
+    and ``allowlist``.  A dict may instead/additionally carry the
+    Wave 27 bundle keys (``forensics_corpus``/``source_snapshots``
+    + ``event_aggregates``, ``baseline_snapshot`` +
+    ``current_snapshot``), analysed by app.forensics_diff and
+    excluded from the evidence analysis.
     """
     from .forensics_evtx import (
         analyze_evtx_events,
@@ -1844,6 +1941,12 @@ def analyze_forensics(data: Any, *, default_year: Optional[int] = None,
         load_sigma_rules,
     )
 
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    bundle_findings: List[Finding] = []
+    if isinstance(data, dict) and any(k in data for k in _BUNDLE_KEYS):
+        discovery, differential, bundle_findings, data = \
+            _split_bundle(data)
     events: List[ForensicEvent] = []
     artifact_findings: List[Finding] = []
     binary_details: List[Dict[str, Any]] = []
@@ -1965,7 +2068,8 @@ def analyze_forensics(data: Any, *, default_year: Optional[int] = None,
         + correlate_cross_source(events, allowlist=allow, sigma_findings=sigma_findings)
     )
     findings = (
-        analyze_auth(events)
+        bundle_findings
+        + analyze_auth(events)
         + analyze_web(events)
         + evtx_findings
         + sigma_findings
@@ -1978,6 +2082,8 @@ def analyze_forensics(data: Any, *, default_year: Optional[int] = None,
         binary_artifacts=binary_details,
         sigma_rule_count=len(compiled_rules),
         sigma_match_count=len(sigma_findings),
+        discovery=discovery,
+        differential=differential,
     )
 
 
@@ -2087,7 +2193,7 @@ def analyze_forensics_paths(paths: Sequence[str], *,
             if isinstance(doc, dict) and any(
                     k in doc for k in ("logs", "events", "artifacts",
                                        "files", "autoruns", "allowlist",
-                                       "sigma_rules")):
+                                       "sigma_rules") + _BUNDLE_KEYS):
                 sub_logs = doc.get("logs") or {}
                 if isinstance(sub_logs, dict):
                     merged_logs.update(sub_logs)
@@ -2100,6 +2206,9 @@ def analyze_forensics_paths(paths: Sequence[str], *,
                 if doc.get("sigma_rules"):
                     sr = doc["sigma_rules"]
                     bundle["sigma_rules"].extend(sr if isinstance(sr, list) else [sr])
+                for key in _BUNDLE_KEYS:
+                    if doc.get(key) is not None:
+                        bundle[key] = doc[key]
             elif isinstance(doc, list) and doc and all(
                     isinstance(d, dict) and _entry_path(d) and not (
                         d.get("event") or d.get("ts"))

@@ -6,6 +6,28 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 27 (2027-01-01): Sixteenth D4 lane: forensics GT 28 -> 104
+  (offline corpus discovery over evidence-source snapshots +
+  event aggregates in app/forensics_diff.py -- source/credential/
+  indicator graph with the real base analyzer run per export:
+  audit logging, central forwarding, integrity chaining,
+  evidence encryption, tamper protection and process/command-
+  line/script-block logging off, short retention and large
+  clock skew in prod sources, log-cleared/auth-compromise/
+  persistence/credential-access/artifact-tampering indicators
+  in prod sources, end-of-life collectors and silent or stale-
+  reviewed critical sources, credential fingerprints shared
+  across sources or prod/non-prod, indicator fingerprints
+  shared across sources, collection-policy drift outliers,
+  ownerless/terminated-owner/decommissioned-but-enabled
+  sources, duplicate identities, unknown-source and log-cleared
+  event aggregates -- known-source/collector intel, snapshot
+  differential; discovery corpus-seeded offline, aggregates are
+  provided data and never VERIFIED, POSSIBLE ceiling holds, no
+  memory/disk forensics or live collection).
+  Catalog 2190 -> 2238 (forensics +48), GT 1874 -> 1950/1950,
+  0 clean/trap FP.
+
 - Wave 26 (2027-01-01): Fifteenth D4 lane: wireless GT 27 -> 104
   (offline corpus discovery over wireless system/AP snapshots +
   client-event aggregates in app/wireless_diff.py -- system/SSID/

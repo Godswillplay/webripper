@@ -987,7 +987,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--counterfactual", dest="counterfactual", action="store_true", help="Enable twin-calibrated counterfactual authorization experiments over a disposable identity universe (dry-run plan only unless --counterfactual-execute; without --counterfactual-spec the universe is auto-discovered from the OpenAPI spec / captured session and manufactured)")
     p.add_argument("--counterfactual-execute", dest="counterfactual_execute", action="store_true", help="Execute counterfactual probes; requires --authorized and --live-allowlist/--scope-hosts plus active-probe approval (read GET/HEAD; multi-operation write/delete only on disposable objects with verified rollback; hard budget, kill switch, audit)")
     p.add_argument("--counterfactual-spec", dest="counterfactual_spec", default="", help="JSON spec file for counterfactual experiments: identities by session source (identity_a/identity_b/anonymous, never credentials) and disposable canary objects (private twin/shared/public/deleted)")
-    p.add_argument("--counterfactual-budget", dest="counterfactual_budget", type=_int_range(1, 100000, "--counterfactual-budget"), default=24, help="Hard probe budget across counterfactual experiments (default: 24)")
+    p.add_argument("--counterfactual-budget", dest="counterfactual_budget", type=_int_range(1, 100000, "--counterfactual-budget"), default=None, help="Probe budget across counterfactual experiments; unset = base 24 scaled by the auto-discovery lane to the priced modelled universe up to --counterfactual-budget-ceiling, any explicit value is a hard cap")
+    p.add_argument("--counterfactual-budget-ceiling", dest="counterfactual_budget_ceiling", type=_int_range(1, 100000, "--counterfactual-budget-ceiling"), default=96, help="Hard ceiling for adaptive counterfactual budget scaling (default: 96; set equal to --counterfactual-budget to pin a flat cap)")
     p.add_argument("--no-counterfactual-severity-probe", dest="counterfactual_severity_probe", action="store_false", default=True, help="Do not spend one extra anonymous probe after a stranger-confirmed counterfactual leak to split stranger vs anonymous severity")
     p.add_argument("--no-counterfactual-auto", dest="counterfactual_auto", action="store_false", default=True, help="Disable counterfactual universe auto-discovery (require an explicit --counterfactual-spec)")
     p.add_argument("--counterfactual-max-resources", dest="counterfactual_max_resources", type=_int_range(1, 20, "--counterfactual-max-resources"), default=2, help="Owned-object resources modelled/manufactured per auto-discovery run (default: 2)")
@@ -2631,7 +2632,12 @@ def _specialist_settings(opts) -> RipperSettings:
             getattr(opts, "counterfactual_execute", False)),
         counterfactual_spec=getattr(opts, "counterfactual_spec", "") or "",
         counterfactual_budget=max(
-            1, int(getattr(opts, "counterfactual_budget", 24) or 24)),
+            1, int(getattr(opts, "counterfactual_budget", None) or 24)),
+        counterfactual_budget_explicit=(
+            getattr(opts, "counterfactual_budget", None) is not None),
+        counterfactual_budget_ceiling=max(
+            1, int(getattr(opts, "counterfactual_budget_ceiling", 96)
+                   or 96)),
         counterfactual_severity_probe=bool(
             getattr(opts, "counterfactual_severity_probe", True)),
         counterfactual_auto=bool(
@@ -3860,7 +3866,12 @@ def _scan_target(
             getattr(opts, "counterfactual_execute", False)),
         counterfactual_spec=getattr(opts, "counterfactual_spec", "") or "",
         counterfactual_budget=max(
-            1, int(getattr(opts, "counterfactual_budget", 24) or 24)),
+            1, int(getattr(opts, "counterfactual_budget", None) or 24)),
+        counterfactual_budget_explicit=(
+            getattr(opts, "counterfactual_budget", None) is not None),
+        counterfactual_budget_ceiling=max(
+            1, int(getattr(opts, "counterfactual_budget_ceiling", 96)
+                   or 96)),
         counterfactual_severity_probe=bool(
             getattr(opts, "counterfactual_severity_probe", True)),
         counterfactual_auto=bool(

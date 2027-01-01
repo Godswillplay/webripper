@@ -221,7 +221,12 @@ TOOLS: List[Dict[str, Any]] = [
                 "counterfactual_budget": {
                     "type": "integer",
                     "default": 24,
-                    "description": "Hard probe budget across counterfactual experiments"
+                    "description": "Probe budget across counterfactual experiments; unset = base 24 scaled to the priced modelled universe up to counterfactual_budget_ceiling, any explicit value is a hard cap"
+                },
+                "counterfactual_budget_ceiling": {
+                    "type": "integer",
+                    "default": 96,
+                    "description": "Hard ceiling for adaptive counterfactual budget scaling"
                 },
                 "counterfactual_severity_probe": {
                     "type": "boolean",
@@ -645,6 +650,8 @@ def _handle_scan(args: Dict[str, Any]) -> str:
             counterfactual_execute=counterfactual_execute,
             counterfactual_spec_json=json.dumps(cf_spec) if cf_spec else "",
             counterfactual_budget=max(1, int(args.get("counterfactual_budget") or 24)),
+            counterfactual_budget_ceiling=max(1, int(args.get("counterfactual_budget_ceiling") or 96)),
+            counterfactual_budget_explicit=args.get("counterfactual_budget") is not None,
             counterfactual_severity_probe=bool(args.get("counterfactual_severity_probe", True)),
             counterfactual_auto=bool(args.get("counterfactual_auto", True)),
             counterfactual_max_resources=max(1, int(args.get("counterfactual_max_resources") or 2)),

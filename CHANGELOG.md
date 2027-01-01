@@ -6,6 +6,43 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 42 (Juice counterfactual write cells + Feedbacks FP guard):
+anonymous-readability public-resource guard abstains on
+public-by-design resources (no declared-private signal) instead of
+confirming a private-object leak; write-operation cells are
+prioritised within the default 24-request budget via primary-object
+reuse and allocation ahead of lifecycle/collection, and the auto
+lane no longer runs the request-hungry multi-op engine except where
+its exact-REST client-id delete can rollback-recreate (operator
+specs still run it generally). Twin fixtures public vs private in
+tests/test_wave42_juice_cf.py. Live Juice Shop authorized
+(fresh DB, default 24 budget): 27/118 challenges held, Addresss
+read refuted and stranger+anon delete write cells refuted at
+23/24 requests (Wave 41: write cells abstained); wide run
+(budget 96, 7 resources): Addresss+Cards read/write/lifecycle/
+collection all refuted, Products public-resource guard abstained
+live with no false positive, Feedbacks manufacture abstains
+(HTTP 500, captcha-shaped create) before the guard.
+
+Wave 42 (counterfactual budget economy): experiment cells are
+priced and reserved before identity manufacture, manufacture
+reuses the learned session recipe (encoding, credential shape,
+hidden-field reuse, register-issued token) with retries priced
+against the reserve, write cells fund ahead of collection/
+lifecycle and later decisive reads are never starved, and the
+default base budget scales to the priced modelled universe up to
+the new `--counterfactual-budget-ceiling` (96) when the decisive
+bundle (mandatory cells + one prioritised write cell per resource)
+cannot fit the base -- a universe whose decisive bundle fits the
+default 24 stays at 24, with collection/lifecycle as leftovers;
+an operator-set `--counterfactual-budget` stays a hard cap.
+Fixes the Wave 41 WebGoat shape (whole budget burned
+manufacturing identities) and Juice write-cell abstention beside
+many modelled resources.
+
+Wave 42 (WebGoat XXE variance): content-fetch retry, orphan entry
+recovery, and prime/POST retry in the XXE lesson checks.
+
 Wave 41 (live-proof era): counterfactual auto-discovery now models
 fieldless JS-derived surfaces -- account-collection create beside a
 login is registration by shape, complete create/read/delete resources

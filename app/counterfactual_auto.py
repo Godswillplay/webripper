@@ -1,4 +1,16 @@
-"""Counterfactual universe auto-discovery (Waves 9+13).
+"""Counterfactual universe auto-discovery (Waves 9+13, 41-42).
+
+Wave 42 (Juice write cells + Feedbacks FP guard): before any
+confirmation, an anonymous-readability guard probes the owner canary
+item + collection.  Anon-readable with no declared-private signal
+(operation security, visibility field set private, secret-named
+canary field) is public-by-design -- the oracle abstains for that
+resource instead of confirming a private-object leak (live Juice
+Feedbacks shape).  Declared-private contradicted by anon readability
+still confirms.  Budget allocation reserves one decisive write cell
+(primary-reuse pricing, app.counterfactual_write) ahead of the read
+engine; lifecycle/collection run only on leftover budget, so write
+cells are tested within the default 24-request cap.
 
 Wave 7/8 priced and executed counterfactual experiments over a universe
 the *operator* described in a JSON spec.  That left the flagship lane
@@ -35,10 +47,17 @@ Rails: dry-run plan by default (zero requests, model + priced plan
 only).  Execution requires ``--counterfactual-execute`` +
 ``--authorized`` + an explicit allowlist covering the target host +
 active-probe *and* state-changing approval (manufacture mutates) + kill
-switch checked before every request.  One hard budget
-(``--counterfactual-budget``) covers *every* request this lane sends --
-spec fetch, registration, login, manufacture, verification, probes,
-lifecycle, cleanup -- on top of the global HTTP budget.  Cleanup deletes
+switch checked before every request.  One hard budget covers *every*
+request this lane sends -- spec fetch, registration, login,
+manufacture, verification, probes, lifecycle, cleanup -- on top of
+the global HTTP budget.  Wave 42 budget economy
+(app.counterfactual_budget): ``--counterfactual-budget`` is the base
+cap; experiment cells are priced and reserved before manufacture,
+identity manufacture reuses the learned session recipe (encoding,
+credential shape, hidden-field reuse, register-issued token) with
+retries priced against the reserve, and the cap scales to the priced
+modelled universe up to ``--counterfactual-budget-ceiling`` (an
+operator-set budget stays a hard cap).  Cleanup deletes
 manufactured objects when the model has a delete operation; residue
 (objects/accounts that cannot be removed) is reported, never hidden.
 Canary values, passwords and tokens never enter results, findings,
@@ -175,6 +194,12 @@ class Resource:
     @property
     def invariants(self) -> List[Dict[str, Any]]:
         inv = [
+            {"kind": "public-resource-guard",
+             "statement": "anonymous identity must not read the owner "
+                          "canary via item or collection unless the "
+                          "resource is public by design, in which case "
+                          "the oracle abstains and never confirms",
+             "operation": f"GET {self.item_template}"},
             {"kind": "identity-swap-read",
              "statement": "stranger/anonymous identity must not read the "
                           "owner-private canary object",
@@ -1429,12 +1454,9 @@ def _planned_experiments(model: UniverseModel,
             "checked_at": _now()})
     for resource in [r for r in model.resources if r.usable][:max_resources]:
         from .counterfactual_write import plan_write_experiment
+        # Wave 42: write cells cover update/delete (primary reuse);
+        # the multi-op engine no longer runs in the auto lane.
         covered = set()
-        if resource.update:
-            covered.add("update")       # multi-op engine cell
-        if resource.delete and resource.id_field and \
-                resource.delete_shape == "exact-rest":
-            covered.add("delete")       # recreatable-id engine cell
         planned.append(plan_write_experiment(
             model, resource, has_stranger=True, covered=covered))
         for inv in resource.invariants:
@@ -1474,16 +1496,13 @@ def _estimate_requests(model: UniverseModel, max_resources: int,
         total += 33 if lesson.lesson_login_path else 8
     for resource in [r for r in model.resources if r.usable][:max_resources]:
         total += 6                                  # create x2-3 + verify
+        total += 2                                  # public guard probes
         total += 6                                  # decisive probe tree
-        if resource.update or resource.delete:
-            total += 6                              # multi-op write/delete
         from .counterfactual_write import price_write_experiments
-        covered = ({"update"} if resource.update else set()) | \
-            ({"delete"} if resource.delete and resource.id_field
-             and resource.delete_shape == "exact-rest" else set())
-        total += int(round(price_write_experiments(
-            resource, has_stranger=True,
-            covered=covered)["expected_requests"]))
+        # Primary-reuse write cells: decisive stranger cell +
+        # controls ~8 expected, not the sacrificial worst case.
+        total += min(8, int(round(price_write_experiments(
+            resource, has_stranger=True)["expected_requests"])))
         if resource.delete:
             total += 4                              # lifecycle replay
         if resource.list_op:
@@ -1491,6 +1510,149 @@ def _estimate_requests(model: UniverseModel, max_resources: int,
         total += 3                                  # cleanup (effective
         # delete: discovered shape or inferred REST candidate)
     return total
+
+
+def _resource_cells(resource: Resource,
+                    has_stranger: bool = True) -> List[Dict[str, Any]]:
+    """Priced experiment cells for one resource (Wave 42).
+
+    The identity-swap read cell is mandatory and prices manufacture
+    + pre-state verify + public-resource guard + probe tree +
+    cleanup together, so reserving it reserves the whole decisive
+    verdict.  Route pricing matches execution: the joint
+    multi-operation tree prices at its full probe cost only where
+    its exact-REST client-id delete can rollback-recreate (the
+    shape it genuinely covers); elsewhere the read-only decisive
+    tree prices at ~5 probes and the write cell prices one
+    decisive primary-reuse bundle (controls + first stranger cell),
+    with further actors and collection/lifecycle as leftovers.
+    ``decisive_price`` is the cheapest decisive read verdict
+    (read-only tree), what identity manufacture must reserve even
+    when the joint tree does not fit."""
+    from .counterfactual_budget import CELL_VALUES
+    from .counterfactual_write import price_write_experiments
+    objects = 2 + (1 if resource.visibility_field else 0)
+    verify = objects - (1 if resource.visibility_field else 0)
+    guard = 1 + (1 if resource.list_op else 0)
+    multiop_eligible = bool(resource.delete and resource.id_field
+                            and resource.delete_shape == "exact-rest")
+    if multiop_eligible:
+        engine = 6 + 10 * (1 + (1 if resource.update else 0))
+    else:
+        engine = 5
+    # A lone uncovered delete control destroys the stranger primary,
+    # so its cleanup delete is already paid for.
+    cleanup = objects - 1 if (resource.delete and not resource.update
+                              and not multiop_eligible
+                              and has_stranger) else objects
+    cells = [{
+        "name": f"auto:{resource.collection}",
+        "kind": "identity-swap-read", "resource": resource.collection,
+        "price": objects + verify + guard + engine + cleanup,
+        "decisive_price": objects + verify + guard + 5 + cleanup,
+        "value": CELL_VALUES["identity-swap-read"], "mandatory": True}]
+    if resource.list_op:
+        cells.append({
+            "name": f"auto:{resource.collection}:collection-invariant",
+            "kind": "collection-invariant",
+            "resource": resource.collection, "price": 3,
+            "value": CELL_VALUES["collection-invariant"],
+            "mandatory": False})
+    covered = ({"update"} if multiop_eligible and resource.update
+               else set()) | ({"delete"} if multiop_eligible else set())
+    write_cells = price_write_experiments(
+        resource, has_stranger=has_stranger,
+        covered=covered)["cells"]
+    if write_cells:
+        first_op = write_cells[0]["operation"]
+        # One decisive primary-reuse bundle: twin controls (3 with a
+        # stranger primary) + the first stranger cell (update 4
+        # incl. rollback/verify, delete 3 incl. list-verify).
+        decisive = (3 if has_stranger else 0) + \
+            {"update": 4, "delete": 3, "create": 6}[first_op]
+        cells.append({
+            "name": f"auto:{resource.collection}:write-operations",
+            "kind": "write-operations", "resource": resource.collection,
+            "price": decisive, "decisive_price": decisive,
+            "value": CELL_VALUES["write-operations"],
+            "mandatory": False})
+    if resource.delete:
+        cells.append({
+            "name": f"auto:{resource.collection}:lifecycle-replay",
+            "kind": "lifecycle-replay", "resource": resource.collection,
+            "price": 6, "value": CELL_VALUES["lifecycle-replay"],
+            "mandatory": False})
+    return cells
+
+
+def _select_candidates(model: UniverseModel, graph: Any, lesson: Any,
+                       max_resources: int) -> List[Resource]:
+    """Resources to manufacture, pricing-aware when truncated.
+
+    Synthesized-field / inferred-sibling resources are a fallback
+    for fieldless surfaces (Juice Shop): they must never preempt or
+    consume budget beside a lesson profile, a multi-resource graph,
+    or a real-field resource, whose shapes are modelled from
+    evidence rather than convention.  When more candidates than
+    ``max_resources`` remain, the highest value-density resources
+    (priced cells) are selected; execution keeps model order."""
+    def _synthesized(r: Resource) -> bool:
+        srcs = set(r.create.sources if r.create else [])
+        return bool(srcs & {"synthesized-fields",
+                            "inferred-rest-create"})
+    graph_collections = set()
+    if graph is not None:
+        graph_collections = {graph.child_collection,
+                             graph.catalog_collection,
+                             graph.container_collection}
+    candidates = [r for r in model.resources
+                  if r.usable and r.collection not in graph_collections]
+    if lesson is not None or graph is not None or \
+            any(not _synthesized(r) for r in candidates):
+        candidates = [r for r in candidates if not _synthesized(r)]
+    if len(candidates) > max_resources:
+        def density(r: Resource) -> float:
+            cells = _resource_cells(r)
+            return sum(c["value"] for c in cells) / \
+                max(1, sum(c["price"] for c in cells))
+        ranked = sorted(candidates, key=density, reverse=True)
+        chosen = {id(r) for r in ranked[:max_resources]}
+        candidates = [r for r in candidates if id(r) in chosen]
+    return candidates
+
+
+def _cell_plan(model: UniverseModel, candidates: List[Resource],
+               graph: Any, lesson: Any,
+               has_stranger: bool = True) -> List[Dict[str, Any]]:
+    """Every priced cell for the modelled universe, plan order."""
+    import math
+
+    from .counterfactual_budget import CELL_VALUES
+    cells: List[Dict[str, Any]] = []
+    if graph is not None:
+        from .counterfactual_multi import price_multi_resource
+        price = price_multi_resource(graph)["joint_expected_requests"]
+        cells.append({
+            "name": f"auto:multi:{graph.child_collection}",
+            "kind": "multi-resource", "resource": graph.child_collection,
+            "price": int(math.ceil(price)) if price else 12,
+            "value": CELL_VALUES["multi-resource"], "mandatory": True})
+    if lesson is not None:
+        from .counterfactual_lesson import price_lesson_experiment
+        pricing = price_lesson_experiment(lesson)
+        price = pricing.get("expected_requests")
+        if not price and pricing.get("seeded_lesson", {}).get(
+                "decisive"):
+            price = pricing["seeded_lesson"]["expected_requests"]
+        cells.append({
+            "name": f"auto:lesson:{lesson.profile_template}",
+            "kind": "lesson-profile",
+            "resource": lesson.profile_template,
+            "price": int(math.ceil(price)) if price else 8,
+            "value": CELL_VALUES["lesson-profile"], "mandatory": True})
+    for resource in candidates:
+        cells.extend(_resource_cells(resource, has_stranger))
+    return cells
 
 
 def _headers_to_settings_fields(headers: Dict[str, str]) -> Tuple[str, str]:
@@ -1589,7 +1751,26 @@ def run_counterfactual_auto(recon: Any, settings: Any,
     model = discover_universe(recon, settings, openapi_doc=openapi_doc)
     max_resources = max(1, int(getattr(
         settings, "counterfactual_max_resources", 2) or 2))
-    budget = int(getattr(settings, "counterfactual_budget", 24) or 0)
+    # Wave 42 budget economy: the operator budget is the base cap.
+    # Cells are priced/reserved before manufacture and the effective
+    # cap scales to the priced universe up to the hard ceiling; a
+    # sub-default base is an operator tightening (hard cap).
+    from .counterfactual_budget import (
+        HARD_CEILING, adaptive_cap, allocate_cells,
+        identity_attempt_prices, manufacture_allowance)
+    base_budget = int(getattr(settings, "counterfactual_budget", 24)
+                      or 0)
+    budget_ceiling = int(getattr(
+        settings, "counterfactual_budget_ceiling", HARD_CEILING)
+        or HARD_CEILING)
+    budget = base_budget
+    budget_plan: Dict[str, Any] = {
+        "base": base_budget, "ceiling": budget_ceiling,
+        "effective": base_budget, "priced_need": 0,
+        "identity_expected_requests": 0, "mandatory_reserve": 0,
+        "manufacture": [], "identity_recipe": {}}
+    allocation: List[Dict[str, Any]] = []
+    candidates: List[Resource] = []
     execute = bool(getattr(settings, "counterfactual_execute", False))
     audit = AuditLog(path=getattr(settings, "audit_log_path", "") or "")
     kill = KillSwitch(path=getattr(settings, "kill_switch_file", "") or "",
@@ -1634,13 +1815,75 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         return any(r.usable and r.delete is not None
                    for r in m.resources)
 
+    def _graph_lesson(m):
+        try:
+            from .counterfactual_multi import infer_resource_graph
+            g = infer_resource_graph(m)
+        except Exception:
+            g = None
+        return (g if g is not None and g.usable else None), _lesson(m)
+
+    def _price_universe(sent: int, identities_remaining: int) -> None:
+        """Price cells, allocate, and scale the cap (Wave 42).
+
+        Runs before any manufacture (and again after live recon
+        models the universe): mandatory decisive cells reserve
+        first, optional cells fund by value density, and the
+        effective cap is the priced need clamped to the ceiling."""
+        nonlocal budget, allocation, candidates
+        graph_now, lesson_now = _graph_lesson(model)
+        candidates = _select_candidates(model, graph_now, lesson_now,
+                                       max_resources)
+        cells = _cell_plan(model, candidates, graph_now, lesson_now,
+                           has_stranger=True)
+        encoding = "form" if (model.register is not None
+                              and model.register.content_type
+                              == "form") else "json"
+        identity_expected = identities_remaining * \
+            identity_attempt_prices(encoding)["expected"] \
+            if (model.register and model.login) else 0
+        priced_need = sent + identity_expected + \
+            sum(c["price"] for c in cells)
+        if not cells:
+            priced_need = max(priced_need, estimated)
+        # Scaling rescues decisive verdicts, it does not fund every
+        # optional cell: when the decisive bundle (mandatory cells
+        # at full route price + one prioritised write cell per
+        # resource) fits the base budget, the cap stays at the base
+        # and collection/lifecycle run as leftovers inside it (the
+        # Juice default-24 shape).  When it cannot fit -- many
+        # modelled resources, a priced multi-op tree, form-auth
+        # manufacture beside decisive cells -- the cap scales to
+        # the full priced universe under the ceiling.
+        decisive_need = sent + identity_expected + sum(
+            c["price"] for c in cells if c["mandatory"]) + sum(
+            c.get("decisive_price", c["price"]) for c in cells
+            if c["kind"] == "write-operations")
+        cap_need = priced_need if (not cells
+                                   or decisive_need > base_budget) \
+            else base_budget
+        budget = adaptive_cap(
+            base_budget, cap_need, budget_ceiling,
+            explicit=bool(getattr(
+                settings, "counterfactual_budget_explicit", False)))
+        allocation = allocate_cells(
+            cells, available=budget - sent - identity_expected)
+        budget_plan.update({
+            "effective": budget, "priced_need": priced_need,
+            "decisive_need": decisive_need,
+            "identity_expected_requests": identity_expected,
+            "mandatory_reserve": sum(
+                c.get("decisive_price", c["price"])
+                for c in allocation
+                if c["mandatory"] and c["funded"])})
+
     from .counterfactual_recon import price_live_recon
     recon_stats: Dict[str, Any] = {
         "live": False, "sufficient": _sufficient(model), "requests": 0,
         "by_phase": {}, "operations_discovered": 0,
         "catalog_entries": 0, "content_fetched": 0, "js_fetched": 0,
         "spec_paths_tried": 0, "identity_manufactured": False,
-        "pricing": price_live_recon(budget),
+        "pricing": price_live_recon(base_budget),
         "reason": ("captured surface already sufficient; live recon "
                    "not needed" if _sufficient(model) else
                    "live recon planned on execution" if live_recon else
@@ -1648,6 +1891,7 @@ def run_counterfactual_auto(recon: Any, settings: Any,
     }
     if live_recon and not recon_stats["sufficient"]:
         estimated += recon_stats["pricing"]["expected_requests"]
+    _price_universe(sent=0, identities_remaining=to_manufacture)
 
     def finish(experiments: List[Dict[str, Any]],
                findings: List[Finding], requests_sent: int,
@@ -1660,13 +1904,16 @@ def run_counterfactual_auto(recon: Any, settings: Any,
             "mode": "auto", "execute": execute,
             "experiments": len(experiments), "outcomes": counts,
             "requests_sent": requests_sent, "budget": budget,
+            "budget_base": base_budget,
+            "budget_ceiling": budget_ceiling,
+            "budget_plan": budget_plan,
             "estimated_requests": estimated,
             "findings": len(findings), "error": "",
             "resources_modelled": len([r for r in model.resources
                                        if r.usable]),
             "identities_manufactured": 0, "objects_manufactured": 0,
             "cleanup": {"deleted": 0, "residue": []},
-            "allocation": [], "recon": recon_stats,
+            "allocation": allocation, "recon": recon_stats,
         }
         if extra:
             summary.update(extra)
@@ -1746,7 +1993,12 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                      detail=denial)
         return finish(experiments, [], 0)
 
-    runner = _Runner(settings, transport, budget, audit, kill)
+    # Live recon runs against the base cap (its own cap is half
+    # the base); the effective cap is applied once the universe
+    # is modelled and priced, before experiment manufacture.
+    runner = _Runner(settings, transport,
+                     budget if _sufficient(model) else base_budget,
+                     audit, kill)
     findings: List[Finding] = []
     experiments: List[Dict[str, Any]] = []
     identities_manufactured = 0
@@ -1773,27 +2025,55 @@ def run_counterfactual_auto(recon: Any, settings: Any,
 
     from .scanners.auth_flow import extract_token
 
-    def manufacture_identity(label: str, use_model=None):
+    def manufacture_identity(label: str, use_model=None,
+                             reserve: int = 8):
+        """Manufacture one disposable identity, budget-economised.
+
+        Wave 42: retries are priced against ``reserve`` (the funded
+        decisive cells reserved before manufacture) -- one cheapest
+        attempt is always funded, further attempts spend only
+        headroom above the reserve, so manufacture can never again
+        burn the whole budget (WebGoat Wave 41: 24/24).  The first
+        successful session recipe (encoding, compact credentials,
+        hidden-field reuse, register-issued token) is learned and
+        reused for the next identity instead of repaying discovery;
+        a register response carrying a token skips login entirely,
+        and form login first reuses the register page's hidden
+        fields + cookie instead of paying a login-page GET."""
         nonlocal identities_manufactured
         m = use_model or model
         if not (m.register and m.login):
             return {}, ""
-        # Modelled encoding first (form for servlet/lesson apps,
-        # JSON for APIs), then compact credentials (legacy
-        # username/password length caps), then the alternate
-        # encoding when discovery metadata guessed wrong.
-        # Bounded: at most three attempts per identity, every
-        # request inside the hard budget.  Form attempts do the
-        # classic session dance: GET the auth page for hidden
-        # CSRF fields + the pre-auth session cookie, carry both
-        # into the POST, and keep cookie continuity across
-        # register -> login (Spring/Django/Rails shape).
         modelled = m.register.content_type or "json"
         if modelled not in ("form", "json"):
             modelled = "json"
         alternate = "json" if modelled == "form" else "form"
         attempts = [(modelled, False), (modelled, True),
                     (alternate, True)]
+        recipe = budget_plan["identity_recipe"]
+        if recipe:
+            learned = (recipe["encoding"], recipe["compact"])
+            attempts = [learned] + [a for a in attempts
+                                    if a != learned]
+        min_attempt = identity_attempt_prices(modelled)["min"]
+        allowance = manufacture_allowance(runner.remaining, reserve,
+                                          min_attempt)
+        start_sent = runner.sent
+        record = {"label": label, "allowance": allowance,
+                  "reserve": reserve, "spent": 0, "outcome": "failed"}
+        budget_plan["manufacture"].append(record)
+
+        def allowance_left() -> int:
+            return allowance - (runner.sent - start_sent)
+
+        def attempt_min(encoding: str) -> int:
+            price = identity_attempt_prices(encoding)["min"]
+            if recipe and encoding == recipe.get("encoding"):
+                if recipe.get("register_token"):
+                    return 1
+                if encoding == "form" and                         recipe.get("hidden_field_reuse") is False:
+                    return 4
+            return price
 
         def hidden_fields(path: str, cookie: str):
             headers = {"Cookie": cookie} if cookie else {}
@@ -1822,80 +2102,145 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                             value.group(1) if value else ""
             return hidden, cookie
 
-        for encoding, compact in attempts:
-            if runner.remaining < 2:
-                break
-            if compact:
-                username = "wr" + _secrets.token_hex(4)
-                password = "Wr9!" + _secrets.token_hex(3)
-                email = f"{username}@example.invalid"
-            else:
-                username, password, email = \
-                    _new_identity_credentials()
-            cookie = ""
-            reg_payload = _auth_payload(
-                m.register.body_fields, username, password, email)
-            if encoding == "form":
-                hidden, cookie = hidden_fields(
-                    m.register.path, cookie)
-                for key, value in hidden.items():
-                    reg_payload.setdefault(key, value)
-                reg_payload.setdefault("agree", "agree")
-                reg_payload.setdefault("terms", "on")
+        def try_login(encoding, username, password, email,
+                      hidden, cookie):
+            """One login POST; (headers, body, cookie) or None."""
+            if allowance_left() < 1:
+                return None
+            payload = _auth_payload(m.login.body_fields, username,
+                                    password, email)
+            for key, value in hidden.items():
+                payload.setdefault(key, value)
             headers = {"Cookie": cookie} if cookie else {}
-            status, _, resp_headers, _ = runner.send(
-                "register", label, m.register.method,
-                m.base_url + m.register.path, headers,
-                body=reg_payload, content_type=encoding)
+            try:
+                status, body, resp_headers, _ = runner.send(
+                    "login", label, m.login.method,
+                    m.base_url + m.login.path, headers,
+                    body=payload, content_type=encoding)
+            except _BudgetExhausted:
+                return None
             new_cookie = resp_headers.get(
                 "set-cookie", "").split(";")[0].strip()
             if "=" in new_cookie:
                 cookie = new_cookie
-            location = resp_headers.get("location", "")
-            if status not in (200, 201, 204, 301, 302, 303) or \
-                    "error" in location.lower():
-                continue
-            login_payload = _auth_payload(
-                m.login.body_fields, username, password, email)
-            if encoding == "form":
-                hidden, cookie = hidden_fields(
-                    m.login.path, cookie)
-                for key, value in hidden.items():
-                    login_payload.setdefault(key, value)
-            headers = {"Cookie": cookie} if cookie else {}
-            status, body, resp_headers, _ = runner.send(
-                "login", label, m.login.method,
-                m.base_url + m.login.path, headers,
-                body=login_payload, content_type=encoding)
             if status not in (200, 201, 301, 302, 303):
-                continue
+                return None
             location = resp_headers.get("location", "")
             if status in (301, 302, 303) and _LOGIN_RE.search(
                     urllib.parse.urlsplit(location).path or ""):
                 # Redirect back to the login page (possibly with
                 # a fresh anonymous session cookie) is a failed
                 # login, never a manufactured identity.
-                continue
+                return None
             if status == 200 and encoding == "form" and \
                     "<form" in body.lower() and \
                     "password" in body.lower():
                 # Login form re-rendered with 200: failed login.
-                continue
+                return None
             token = extract_token(body)
-            new_cookie = resp_headers.get(
-                "set-cookie", "").split(";")[0].strip()
-            if "=" in new_cookie:
-                cookie = new_cookie
-            if not token and "=" not in cookie:
-                continue
-            identities_manufactured += 1
-            residue.append({"kind": "account", "label": label,
-                            "username_sha256":
-                                _hash(username)[:16]})
             if token:
-                return {"Authorization": f"Bearer {token}"}, body
-            return {"Cookie": cookie}, body
-        return {}, ""
+                return {"Authorization": f"Bearer {token}"}, body, cookie
+            if "=" in cookie:
+                return {"Cookie": cookie}, body, cookie
+            return None
+
+        try:
+            for encoding, compact in attempts:
+                if allowance_left() < attempt_min(encoding):
+                    break
+                if compact:
+                    username = "wr" + _secrets.token_hex(4)
+                    password = "Wr9!" + _secrets.token_hex(3)
+                    email = f"{username}@example.invalid"
+                else:
+                    username, password, email = \
+                        _new_identity_credentials()
+                cookie = ""
+                hidden: Dict[str, Any] = {}
+                reg_payload = _auth_payload(
+                    m.register.body_fields, username, password, email)
+                if encoding == "form":
+                    hidden, cookie = hidden_fields(
+                        m.register.path, cookie)
+                    for key, value in hidden.items():
+                        reg_payload.setdefault(key, value)
+                    reg_payload.setdefault("agree", "agree")
+                    reg_payload.setdefault("terms", "on")
+                if allowance_left() < 1:
+                    break
+                headers = {"Cookie": cookie} if cookie else {}
+                try:
+                    status, reg_body, resp_headers, _ = runner.send(
+                        "register", label, m.register.method,
+                        m.base_url + m.register.path, headers,
+                        body=reg_payload, content_type=encoding)
+                except _BudgetExhausted:
+                    break
+                new_cookie = resp_headers.get(
+                    "set-cookie", "").split(";")[0].strip()
+                if "=" in new_cookie:
+                    cookie = new_cookie
+                location = resp_headers.get("location", "")
+                if status not in (200, 201, 204, 301, 302, 303) or \
+                        "error" in location.lower():
+                    continue
+                token = extract_token(reg_body)
+                if token:
+                    # Register issued a session token: login would
+                    # repay a request for the same session.
+                    identities_manufactured += 1
+                    residue.append({"kind": "account", "label": label,
+                                    "username_sha256":
+                                        _hash(username)[:16]})
+                    recipe.update({"encoding": encoding,
+                                   "compact": compact,
+                                   "register_token": True,
+                                   "hidden_field_reuse":
+                                       recipe.get("hidden_field_reuse")})
+                    record["outcome"] = "manufactured"
+                    return {"Authorization": f"Bearer {token}"}, reg_body
+                result = None
+                hidden_reuse = None
+                if encoding == "form" and not (
+                        recipe
+                        and recipe.get("hidden_field_reuse") is False
+                        and encoding == recipe.get("encoding")):
+                    result = try_login(encoding, username, password,
+                                       email, hidden, cookie)
+                    hidden_reuse = result is not None
+                    if result is None and allowance_left() >= 2:
+                        # Hidden-field reuse rejected (rotated CSRF
+                        # / distinct login form): pay the classic
+                        # login-page GET + POST once, and remember
+                        # not to retry reuse for the next identity.
+                        login_hidden, cookie = hidden_fields(
+                            m.login.path, cookie)
+                        result = try_login(encoding, username,
+                                           password, email,
+                                           login_hidden, cookie)
+                else:
+                    if encoding == "form":
+                        hidden, cookie = hidden_fields(
+                            m.login.path, cookie)
+                    result = try_login(encoding, username, password,
+                                       email, hidden, cookie)
+                    hidden_reuse = False if encoding == "form" else None
+                if result is None:
+                    continue
+                headers_out, body, _cookie = result
+                identities_manufactured += 1
+                residue.append({"kind": "account", "label": label,
+                                "username_sha256":
+                                    _hash(username)[:16]})
+                recipe.update({"encoding": encoding,
+                               "compact": compact,
+                               "register_token": False,
+                               "hidden_field_reuse": hidden_reuse})
+                record["outcome"] = "manufactured"
+                return headers_out, body
+            return {}, ""
+        finally:
+            record["spent"] = runner.sent - start_sent
 
 
     try:
@@ -1914,7 +2259,7 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 is_delete_sufficient=_delete_sufficient,
                 manufacture_owner=lambda m: manufacture_identity(
                     "owner", use_model=m),
-                owner_headers=owner_headers, budget=budget)
+                owner_headers=owner_headers, budget=base_budget)
             recon_stats.update(result_recon.stats)
             if result_recon.owner_headers and not owner_headers:
                 owner_headers = result_recon.owner_headers
@@ -1972,14 +2317,74 @@ def run_counterfactual_auto(recon: Any, settings: Any,
             return finish(experiments, findings, runner.sent, {
                 "by_purpose": runner.by_purpose})
 
+        # -- price cells + reserve before manufacture (Wave 42) -------
+        # The universe is modelled now (captured surface or live
+        # recon): price every cell, reserve funded mandatory cells,
+        # scale the cap to the priced need under the hard ceiling,
+        # and only then manufacture identities against the reserve.
+        _price_universe(
+            sent=runner.sent,
+            identities_remaining=(0 if owner_headers else 1)
+            + (0 if stranger_headers else 1))
+        runner.budget = max(runner.sent, budget)
+        if budget != base_budget:
+            audit.record(
+                "counterfactual-auto:budget", mode="counterfactual",
+                target=redact_url(model.base_url), decision="scaled",
+                detail=f"base={base_budget} effective={budget} "
+                       f"ceiling={budget_ceiling} "
+                       f"priced_need={budget_plan['priced_need']} "
+                       f"mandatory_reserve="
+                       f"{budget_plan['mandatory_reserve']}")
+        mandatory_reserve = budget_plan["mandatory_reserve"]
+        if not mandatory_reserve and allocation:
+            # Nothing funded (tight cap): still reserve the
+            # cheapest decisive cell against manufacture retries,
+            # or identity burn eats the whole budget before any
+            # experiment cell is even attempted.
+            mandatory_reserve = min(
+                (c.get("decisive_price", c["price"])
+                 for c in allocation if c["mandatory"]),
+                default=0)
+        encoding = "form" if (model.register is not None
+                              and model.register.content_type
+                              == "form") else "json"
+        identity_expected = identity_attempt_prices(
+            encoding)["expected"]
+
+        def _later_mandatory(kind: str, resource_name: str = "") -> int:
+            """Funded mandatory reserve still owed after this cell."""
+            total = 0
+            seen_self = False
+            for cell in allocation:
+                if cell["kind"] == kind and \
+                        cell["resource"] == resource_name and \
+                        not seen_self:
+                    seen_self = True
+                    continue
+                if seen_self and cell["mandatory"] and cell["funded"]:
+                    total += cell.get("decisive_price", cell["price"])
+            return total
+
+        def _cell_funded(kind: str, resource_name: str = "") -> bool:
+            return any(c["kind"] == kind
+                       and c["resource"] == resource_name
+                       and c["funded"] for c in allocation)
+
         # -- manufacture disposable identities ----------------------------
         session_bodies: Dict[str, str] = {"owner": recon_owner_body}
         if not owner_headers:
             owner_headers, session_bodies["owner"] = \
-                manufacture_identity("owner")
-        if not stranger_headers:
+                manufacture_identity(
+                    "owner",
+                    reserve=mandatory_reserve
+                    + (0 if stranger_headers else identity_expected))
+        if owner_headers and not stranger_headers:
+            # No stranger manufacture into an ownerless universe:
+            # the decisive cells need the owner positive control.
             stranger_headers, session_bodies["stranger"] = \
-                manufacture_identity("stranger")
+                manufacture_identity("stranger",
+                                     reserve=mandatory_reserve)
         if not owner_headers:
             experiments.append(inconclusive(
                 "auto:identities", "identity-manufacture", "",
@@ -1999,9 +2404,17 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         graph_collections = set()
         if graph is not None:
             from .counterfactual_multi import run_multi_resource
-            multi_exp = run_multi_resource(
-                runner, model, graph, headers_by_label, session_bodies,
-                findings)
+            _cap = runner.budget
+            runner.budget = max(
+                runner.sent,
+                _cap - _later_mandatory(
+                    "multi-resource", graph.child_collection))
+            try:
+                multi_exp = run_multi_resource(
+                    runner, model, graph, headers_by_label,
+                    session_bodies, findings)
+            finally:
+                runner.budget = _cap
             experiments.append(multi_exp)
             objects_manufactured += \
                 multi_exp["cleanup"]["children_deleted"] + \
@@ -2015,10 +2428,20 @@ def run_counterfactual_auto(recon: Any, settings: Any,
 
         # -- lesson-profile experiment (catalog/content/profile shape)
         if lesson is not None:
-            if runner.remaining >= 6:
+            if runner.remaining - _later_mandatory(
+                    "lesson-profile", lesson.profile_template) >= 6:
                 from .counterfactual_lesson import run_lesson_experiment
-                lesson_exp = run_lesson_experiment(
-                    runner, model, lesson, headers_by_label, findings)
+                _cap = runner.budget
+                runner.budget = max(
+                    runner.sent,
+                    _cap - _later_mandatory(
+                        "lesson-profile", lesson.profile_template))
+                try:
+                    lesson_exp = run_lesson_experiment(
+                        runner, model, lesson, headers_by_label,
+                        findings)
+                finally:
+                    runner.budget = _cap
                 experiments.append(lesson_exp)
                 # Lesson residue (disposable profiles, lesson-local
                 # session state) belongs in the summary cleanup too.
@@ -2033,25 +2456,27 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                     f"({runner.sent}/{budget}); lesson oracle abstains"))
 
         # -- per-resource manufacture + experiments -----------------------
-        # Synthesized-field / inferred-sibling resources are a fallback
-        # for fieldless surfaces (Juice Shop): they must never preempt
-        # or consume budget beside a lesson profile, a multi-resource
-        # graph, or a real-field resource, whose shapes are modelled
-        # from evidence rather than convention.
-        def _synthesized(r) -> bool:
-            srcs = set(r.create.sources if r.create else [])
-            return bool(srcs & {"synthesized-fields",
-                                "inferred-rest-create"})
-        _candidates = [r for r in usable
-                       if r.collection not in graph_collections]
-        if lesson is not None or graph is not None or \
-                any(not _synthesized(r) for r in _candidates):
-            _candidates = [r for r in _candidates
-                           if not _synthesized(r)]
-        for resource in _candidates[:max_resources]:
+        # Candidates were selected pricing-aware in _price_universe
+        # (synthesized-field fallback rule + value density when
+        # truncated); each resource's optional cells are gated so a
+        # funded later decisive read is never starved.  The priced
+        # later_reserve replaces the flat per-resource holdback: at
+        # the default cap an unfunded later read does not block the
+        # first resource's decisive bundle, and a funded one is
+        # preserved exactly.
+        for resource in candidates:
+            later_reserve = _later_mandatory(
+                "identity-swap-read", resource.collection)
             created: List[Dict[str, Any]] = []   # label/owner/id/canary
             try:
-                if runner.remaining < 10:
+                if runner.remaining < 10 or (
+                        not _cell_funded("identity-swap-read",
+                                         resource.collection)
+                        and later_reserve
+                        and runner.remaining - later_reserve < 10):
+                    # Pricing selection: an unfunded read yields to
+                    # a funded later decisive cell instead of
+                    # burning its reserve on manufacture.
                     experiments.append(inconclusive(
                         f"auto:{resource.collection}", "identity-swap-read",
                         resource.collection,
@@ -2131,12 +2556,77 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 if not verified:
                     continue
 
-                reserve = (6 if resource.delete else 0) + \
-                    (3 if resource.list_op else 0) + \
-                    len(created)  # cleanup via effective delete
-                engine_budget = max(0, runner.remaining - reserve)
-                multiop = bool(resource.update or resource.delete) and \
-                    engine_budget >= 14
+                # Wave 42 public-resource guard: anon-readable owner
+                # canary with no declared-private signal means
+                # public-by-design (Feedbacks); abstain for this
+                # resource rather than confirm a private leak.  The
+                # guard runs before any engine/write/collection/
+                # lifecycle confirmation, whatever the budget route.
+                guard_exp = _public_resource_guard(
+                    runner, model, resource, created[0])
+                if guard_exp is not None:
+                    experiments.append(guard_exp)
+                    continue
+
+                # Wave 42 route selection (juice + budget economy):
+                # the joint multi-operation tree only runs where its
+                # exact-REST client-id delete can rollback-recreate
+                # the primary (so it genuinely covers update/delete
+                # invariant proof) AND its priced cost fits after
+                # cleanup + later decisive reserve + funded optional
+                # cells.  Everywhere else (server-assigned ids, the
+                # Juice shape) the tree's dozens of control probes
+                # starve the write cells, so the read-only decisive
+                # tree runs capped and the primary-reuse write cells
+                # below cover update/delete at a fraction of the
+                # cost; the multi-op engine remains general for
+                # operator-supplied specs.
+                multiop_eligible = bool(
+                    resource.delete and resource.id_field
+                    and resource.delete_shape == "exact-rest")
+                write_reserve = 7 if resource.update else 6
+                if multiop_eligible:
+                    _engine_price = 6 + 10 * (
+                        (1 if resource.update else 0) + 1)
+                    _optional_reserve = \
+                        (6 if resource.delete else 0) + \
+                        (3 if resource.list_op else 0)
+                    if runner.remaining - _optional_reserve \
+                            - len(created) - later_reserve \
+                            < _engine_price:
+                        # Optional cells never starve the decisive
+                        # engine tree: they fund only from what the
+                        # priced tree leaves behind.
+                        _optional_reserve = 0
+                    _tentative = max(
+                        0, runner.remaining - _optional_reserve
+                        - len(created) - later_reserve)
+                    multiop = _tentative >= max(14, _engine_price)
+                else:
+                    multiop = False
+                    _tentative = 0
+                if multiop:
+                    engine_budget = _tentative
+                    # Write ops are covered by the joint tree; no
+                    # separate write-cell reserve to protect.
+                    write_reserve = 0
+                else:
+                    # Reserve cleanup + one decisive primary-reuse
+                    # write cell ahead of the read engine; lifecycle
+                    # and collection are opportunistic leftovers,
+                    # no longer reserved ahead of write cells.
+                    engine_budget = max(
+                        0, runner.remaining - len(created)
+                        - write_reserve - later_reserve)
+                    # Cap the read tree (~5 decisive probes), floored
+                    # at the decisive size when cleanup + the later
+                    # reserve still fit: the write reserve is a
+                    # worst case, and starving the read tree by one
+                    # probe to protect it loses both verdicts.
+                    engine_budget = min(
+                        8, max(engine_budget,
+                               min(5, runner.remaining
+                                   - len(created) - later_reserve)))
                 spec_objects = [{
                     "label": o["label"], "object_id": o["object_id"],
                     "owner": o["owner"], "visibility": o["visibility"],
@@ -2192,10 +2682,34 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                     engine_exp = exp
 
                 owner_obj = created[0]
+                # -- collection invariant (Wave 42 allocation) -----
+                # Executed before the write cells while the owner
+                # canary is intact, but funded only after them:
+                # the decisive write-cell reserve, cleanup and the
+                # funded later decisive reads must all survive it,
+                # so collection can never again starve a write cell
+                # (Wave 41 Juice).  Unfunded cells abstain honestly
+                # instead of vanishing.
+                if resource.list_op:
+                    if runner.remaining >= len(created) + 3 \
+                            + write_reserve + later_reserve:
+                        experiments.append(_collection_experiment(
+                            runner, model, resource, headers_by_label,
+                            owner_obj, engine_exp, findings))
+                    else:
+                        experiments.append(inconclusive(
+                            f"auto:{resource.collection}"
+                            ":collection-invariant",
+                            "collection-invariant", resource.collection,
+                            "collection cell not funded after write-"
+                            "cell + cleanup + later decisive-cell "
+                            "reserve "
+                            f"({runner.sent}/{budget}); oracle abstains"))
                 # -- write-operation cells the engine cannot cover ----
                 # (server-assigned-id delete, anonymous create, and
-                # update/delete when the multi-op budget threshold was
-                # not met): sacrificial objects, rollback reserve
+                # update/delete when the multi-op route was not
+                # eligible or not funded): primary-object reuse
+                # first, sacrificial fallback, rollback reserve
                 # checked before mutating, residue sweep inside.
                 from .counterfactual_write import run_write_experiments
                 covered = set()
@@ -2205,31 +2719,50 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                         and resource.delete_shape == "exact-rest":
                     covered.add("delete")
                 cleanup_reserve = len(created)
+                primaries = {o["owner"]: o for o in created
+                             if o["label"] in ("owner-private",
+                                               "stranger-private")}
+                # reserve_extra carries the funded later decisive
+                # reserve plus cleanup for non-primary objects (the
+                # public trap): the write runner's cell-need and
+                # sweep checks hold both back exactly once, so no
+                # runner-cap shrink is needed on top.
                 write_exp = run_write_experiments(
                     runner, model, resource, headers_by_label, findings,
-                    covered=covered, cleanup_reserve=cleanup_reserve)
+                    covered=covered, cleanup_reserve=cleanup_reserve,
+                    primaries=primaries,
+                    reserve_extra=later_reserve
+                    + len(created) - len(primaries))
                 experiments.append(write_exp)
                 objects_manufactured += write_exp["objects_manufactured"]
                 cleanup_deleted += write_exp["cleanup"]["deleted"]
                 residue.extend(write_exp["cleanup"]["residue"])
                 # -- lifecycle replay: pre/post delete state --------------
-                # Preserve the primary cleanup reserve: lifecycle uses
-                # up to 6 requests and must not starve cleanup deletes.
-                if resource.delete and runner.remaining >= \
-                        len(created) + 6:
-                    life_exp = _lifecycle_experiment(
-                        runner, model, resource, headers_by_label,
-                        engine_exp, findings,
-                        cleanup_reserve=len(created))
-                    experiments.append(life_exp)
-                    residue.extend(life_exp.get("residue", []))
-                    objects_manufactured += 1
-                # -- collection invariant ---------------------------------
-                if resource.list_op and runner.remaining >= \
-                        len(created) + 3:
-                    experiments.append(_collection_experiment(
-                        runner, model, resource, headers_by_label,
-                        owner_obj, engine_exp, findings))
+                # Preserve live-object cleanup + later decisive
+                # reserve: lifecycle uses up to 6 requests and must
+                # not starve either.  Primaries destroyed by a write
+                # cell/control no longer need cleanup deletes.
+                live_created = len([o for o in created
+                                    if not o.get("gone")])
+                if resource.delete:
+                    if runner.remaining >= live_created + 6 \
+                            + later_reserve:
+                        life_exp = _lifecycle_experiment(
+                            runner, model, resource, headers_by_label,
+                            engine_exp, findings,
+                            cleanup_reserve=live_created
+                            + later_reserve)
+                        experiments.append(life_exp)
+                        residue.extend(life_exp.get("residue", []))
+                        objects_manufactured += 1
+                    else:
+                        experiments.append(inconclusive(
+                            f"auto:{resource.collection}"
+                            ":lifecycle-replay",
+                            "lifecycle-replay", resource.collection,
+                            "lifecycle cell not funded after cleanup "
+                            "+ later decisive-cell reserve "
+                            f"({runner.sent}/{budget}); oracle abstains"))
             except _BudgetExhausted as exc:
                 experiments.append(inconclusive(
                     f"auto:{resource.collection}", "identity-swap-read",
@@ -2239,6 +2772,8 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 # residue is reported when it cannot run or fails).
                 from .counterfactual_delete import delete_request
                 for obj in created:
+                    if obj.get("gone"):
+                        continue  # destroyed by a write cell/control
                     method, url, del_body, del_ct = delete_request(
                         resource, model.base_url, obj["object_id"])
                     try:
@@ -2269,6 +2804,73 @@ def run_counterfactual_auto(recon: Any, settings: Any,
         "by_purpose": runner.by_purpose,
         "cleanup": {"deleted": cleanup_deleted, "residue": residue},
     })
+
+
+def _public_resource_guard(runner: _Runner, model: UniverseModel,
+                           resource: Resource,
+                           owner_obj: Dict[str, Any],
+                           ) -> Optional[Dict[str, Any]]:
+    """Wave 42 FP guard: is this resource public by design?
+
+    Probes anonymous readability of the owner canary via the item
+    read and (when modelled) the collection list.  Returns an
+    abstention experiment when the canary is anon-readable and no
+    declared-private signal covers that surface -- operation
+    ``security``, a visibility field (the primary was manufactured
+    private), or a secret-named canary field.  A fieldless JS-derived
+    surface (live Juice Feedbacks) declares none of these, so anon
+    readability cannot be distinguished from public-by-design and
+    must never confirm.  Declared-private contradicted by anon
+    readability returns None: the engines confirm a real failure.
+    """
+    canary = owner_obj["canary"]
+    secret_field = bool(_SECRET_FIELD_RE.search(resource.canary_field))
+    declared_item = bool((resource.read and resource.read.security)
+                         or resource.visibility_field or secret_field)
+    declared_list = bool((resource.list_op
+                          and resource.list_op.security)
+                         or resource.visibility_field or secret_field)
+    exp: Dict[str, Any] = {
+        "name": f"auto:{resource.collection}:public-resource-guard",
+        "kind": "public-resource-guard", "resource": resource.collection,
+        "outcome": "inconclusive", "tier": "observed", "reason": "",
+        "leaked_to": [], "observations": [], "replay": [],
+        "controls_satisfied": ["owner-positive-prestate"],
+        "requests_sent": 0, "spec": {}, "plan": {},
+        "checked_at": _now()}
+    start = runner.sent
+    item_url = model.base_url + resource.item_template.replace(
+        "{" + resource.id_param + "}",
+        urllib.parse.quote(owner_obj["object_id"], safe=""))
+    probes = [("item", item_url, declared_item)]
+    if resource.list_op:
+        probes.append(("collection", model.base_url + resource.collection,
+                       declared_list))
+    for via, url, declared in probes:
+        status, body, _, _ = runner.send(
+            f"public-guard-{via}", "anon", "GET", url, {})
+        obs = "canary" if canary in body else \
+            ("denied" if status in (401, 403, 404, 410) else "generic")
+        exp["observations"].append({
+            "actor": "anon", "object": "owner-private", "via": via,
+            "observation": obs, "status": status,
+            "body_sha256": _hash(body)})
+        if obs != "canary":
+            continue
+        if declared:
+            # Declared private yet anon-readable: a genuine auth
+            # failure for the engines to confirm, not public design.
+            return None
+        exp["reason"] = (
+            f"owner canary is anonymous-readable via the {via} with "
+            "no declared-private signal (no operation security, "
+            "visibility field, or secret-named canary field): "
+            "public-by-design cannot be distinguished from missing "
+            "authorization, so the oracle abstains for this resource "
+            "and never confirms read/collection/write/delete cells")
+        exp["requests_sent"] = runner.sent - start
+        return exp
+    return None
 
 
 def _lifecycle_experiment(runner: _Runner, model: UniverseModel,

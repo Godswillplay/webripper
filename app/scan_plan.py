@@ -289,7 +289,14 @@ def _estimate_scanner_requests(
     if name == "counterfactual":
         if not getattr(settings, "counterfactual_execute", False):
             return 0  # dry-run pricing sends zero requests
-        return max(0, int(getattr(settings, "counterfactual_budget", 24) or 0))
+        base = max(0, int(getattr(settings, "counterfactual_budget",
+                                  24) or 0))
+        if getattr(settings, "counterfactual_budget_explicit", False) \
+                or base < 24:
+            return base  # operator-set hard cap
+        # Default base scales to the priced universe, ceiling-bound.
+        return max(base, int(getattr(
+            settings, "counterfactual_budget_ceiling", 96) or 96))
 
     if name == "bola":
         api_surface = max(1, surface["captured_requests"] + surface["parameterized_urls"])

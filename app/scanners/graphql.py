@@ -6,8 +6,13 @@ query batching, and object-level authorization auditor for WebRipper Recon.
 from __future__ import annotations
 
 import asyncio
+import base64
+import http.server
 import json
 import re
+import secrets
+import socket
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -396,6 +401,14 @@ class GraphQLScanner(BaseScanner):
         # Audit 4h: string-argument injection (introspection-driven, differential)
         await self._audit_argument_injection(session, endpoint, proxy, types_info)
 
+        # Audit 4i: deep argument injection (cmdi/SSRF/stored-XSS/file/JWT/
+        # weak creds). Active/state-changing: authorized-gated, disposable
+        # canary data with cleanup, VERIFIED only on executed proof.
+        if bool(getattr(self._settings, "authorized", False)):
+            await self._audit_deep_argument_injection(session, endpoint, proxy, types_info)
+        else:
+            self._log("GraphQL deep argument-injection audits skipped: authorized=False")
+
         # Audit 5: Object-level authorization validation
         await self._audit_object_authorization(session, endpoint, proxy, types_info, discovered_fields)
 
@@ -452,8 +465,12 @@ class GraphQLScanner(BaseScanner):
                         sensitive_schema_fields: List[str] = []
                         query_type_name = ((schema.get("queryType") or {}).get("name")
                                            if isinstance(schema.get("queryType"), dict) else None) or "Query"
+                        mutation_type_name = ((schema.get("mutationType") or {}).get("name")
+                                              if isinstance(schema.get("mutationType"), dict) else None)
                         type_scalar_fields: Dict[str, List[str]] = {}
                         query_field_details: List[Dict[str, Any]] = []
+                        mutation_field_details: List[Dict[str, Any]] = []
+                        type_fields: Dict[str, List[Dict[str, Any]]] = {}
 
                         def _unwrap(tref):
                             seen = 0
@@ -462,11 +479,27 @@ class GraphQLScanner(BaseScanner):
                                 seen += 1
                             return tref if isinstance(tref, dict) else {}
 
+                        def _detail(f):
+                            ftype = _unwrap(f.get("type"))
+                            args = []
+                            for a in f.get("args") or []:
+                                if isinstance(a, dict) and a.get("name"):
+                                    at = _unwrap(a.get("type"))
+                                    args.append({"name": a["name"],
+                                                 "type": at.get("name"),
+                                                 "kind": at.get("kind"),
+                                                 "required": (a.get("type") or {}).get("kind") == "NON_NULL"})
+                            return {"name": f["name"], "args": args,
+                                    "return_type": ftype.get("name"),
+                                    "return_kind": ftype.get("kind"),
+                                    "is_list": (f.get("type") or {}).get("kind") == "LIST"}
+
                         for t in raw_types:
                             if isinstance(t, dict):
                                 t_name = t.get("name") or ""
                                 fields = t.get("fields") or []
                                 scalars = []
+                                details = []
                                 for f in fields:
                                     if isinstance(f, dict) and f.get("name"):
                                         fname = f["name"]
@@ -475,20 +508,14 @@ class GraphQLScanner(BaseScanner):
                                         if ftype.get("kind") in ("SCALAR", "ENUM") or (
                                             ftype.get("name") in ("String", "ID", "Int", "Float", "Boolean")):
                                             scalars.append(fname)
+                                        details.append(_detail(f))
                                         if t_name == query_type_name:
                                             query_fields.append(fname)
-                                            args = []
-                                            for a in f.get("args") or []:
-                                                if isinstance(a, dict) and a.get("name"):
-                                                    at = _unwrap(a.get("type"))
-                                                    args.append({"name": a["name"],
-                                                                 "type": at.get("name"),
-                                                                 "kind": at.get("kind")})
-                                            query_field_details.append({
-                                                "name": fname, "args": args,
-                                                "return_type": ftype.get("name"),
-                                                "return_kind": ftype.get("kind"),
-                                            })
+                                            query_field_details.append(_detail(f))
+                                        if mutation_type_name and t_name == mutation_type_name:
+                                            mutation_field_details.append(_detail(f))
+                                if t_name and details:
+                                    type_fields[t_name] = details
                                 if t_name and scalars:
                                     type_scalar_fields[t_name] = scalars
                                 for f in fields:
@@ -570,7 +597,9 @@ class GraphQLScanner(BaseScanner):
                             "fields": list(all_fields),
                             "query_fields": query_fields,
                             "query_field_details": query_field_details,
+                            "mutation_field_details": mutation_field_details,
                             "type_scalar_fields": type_scalar_fields,
+                            "type_fields": type_fields,
                         }
             except Exception as exc:
                 self._log(f"Introspection probe error: {exc}")
@@ -1060,40 +1089,60 @@ class GraphQLScanner(BaseScanner):
                 "control 1x @include resolved; probe 20x @include resolved with no errors",
                 {"request": control, "status": cs})
 
+    @staticmethod
+    def _graphiql_candidates(endpoint: str) -> List[str]:
+        """Endpoint plus same-mount sibling IDE paths (/app/graphql ->
+        /app/graphiql). Never escapes the audited mount to the origin root."""
+        parsed = urlparse(endpoint)
+        directory = parsed.path.rsplit("/", 1)[0]
+        out = [endpoint]
+        for leaf in ("graphiql", "playground"):
+            cand = f"{parsed.scheme}://{parsed.netloc}{directory}/{leaf}"
+            if cand not in out:
+                out.append(cand)
+        return out
+
     async def _audit_stack_trace(self, session, endpoint, proxy) -> None:
+        # Some stacks only attach stack traces on the IDE endpoint's error
+        # formatter, so probe the endpoint and its same-mount IDE siblings.
         control = {"query": "{ __typename }"}
-        probe = {"query": "{ __typename @webripperUnknownDirective }"}
-        try:
-            cs, cd, ct = await self._gql_post(session, endpoint, proxy, control)
-            ps, pd, pt = await self._gql_post(session, endpoint, proxy, probe)
-        except Exception as exc:
-            self._log(f"Stack trace probe error: {exc}"); return
-        m = STACK_TRACE_PATTERN.search(pt or "")
-        if m and not STACK_TRACE_PATTERN.search(ct or ""):
-            self._add_finding(Finding(
-                severity=Severity.MEDIUM, category="graphql",
-                title="GraphQL Verbose Stack Trace Error Disclosure",
-                description=f"{endpoint} returned a server stack trace / internal file path "
-                            "in a GraphQL error response, disclosing implementation details.",
-                url=endpoint, confidence="VERIFIED",
-                remediation="Mask internal errors; return generic GraphQL errors without stack traces or paths.",
-                metadata={"cwe": "CWE-209", "proof": _build_proof(
-                    request_info={"method": "POST", "url": endpoint, "body": probe},
-                    response_info={"status": ps, "body": pt[:1000]},
-                    observed_delta=f"control clean (status {cs}); probe leaked: {m.group(0)[:120]}",
-                    extra={"negative_control": {"request": control, "status": cs}}),
-                    "proof_attached": True}))
+        probes = [{"query": "{ __typename @webripperUnknownDirective }"},
+                  {"query": "{ __typename "}]  # syntax error variant
+        for url in self._graphiql_candidates(endpoint):
+            try:
+                cs, cd, ct = await self._gql_post(session, url, proxy, control)
+                if STACK_TRACE_PATTERN.search(ct or ""):
+                    continue
+                for probe in probes:
+                    ps, pd, pt = await self._gql_post(session, url, proxy, probe)
+                    m = STACK_TRACE_PATTERN.search(pt or "")
+                    if m:
+                        self._add_finding(Finding(
+                            severity=Severity.MEDIUM, category="graphql",
+                            title="GraphQL Verbose Stack Trace Error Disclosure",
+                            description=f"{url} returned a server stack trace / internal file path "
+                                        "in a GraphQL error response, disclosing implementation details.",
+                            url=url, confidence="VERIFIED",
+                            remediation="Mask internal errors; return generic GraphQL errors without stack traces or paths.",
+                            metadata={"cwe": "CWE-209", "proof": _build_proof(
+                                request_info={"method": "POST", "url": url, "body": probe},
+                                response_info={"status": ps, "body": pt[:1000]},
+                                observed_delta=f"control clean (status {cs}); probe leaked: {m.group(0)[:120]}",
+                                extra={"negative_control": {"request": control, "status": cs}}),
+                                "proof_attached": True}))
+                        return
+            except Exception as exc:
+                self._log(f"Stack trace probe error ({url}): {exc}")
 
     async def _audit_graphiql(self, session, endpoint, proxy) -> None:
-        # Endpoint only: probing sibling paths would escape the audited
-        # application's mount point and attribute another app's IDE to it.
-        for url in [endpoint]:
+        for url in self._graphiql_candidates(endpoint):
             try:
                 await self._pace()
                 async with session.get(url, headers={"Accept": "text/html"}, proxy=proxy) as resp:
                     text = await resp.text()
-                    if resp.status == 200 and "graphiql" in text.lower() and \
-                            "text/html" in resp.headers.get("Content-Type", "").lower():
+                    low = text.lower()
+                    if resp.status == 200 and "text/html" in resp.headers.get("Content-Type", "").lower() and \
+                            ("graphiql" in low or "graphql playground" in low):
                         self._add_finding(Finding(
                             severity=Severity.LOW, category="graphql",
                             title="GraphQL GraphiQL Interface Exposed",
@@ -1110,38 +1159,31 @@ class GraphQLScanner(BaseScanner):
             except Exception as exc:
                 self._log(f"GraphiQL probe error: {exc}")
 
-    @staticmethod
-    def _selection(detail, types_info) -> str:
-        if detail.get("return_kind") in ("SCALAR", "ENUM") or \
-                detail.get("return_type") in ("String", "ID", "Int", "Float", "Boolean"):
-            return ""
-        scalars = (types_info.get("type_scalar_fields") or {}).get(detail.get("return_type") or "", [])
-        pref = [s for s in scalars if s in ("id", "name", "title", "email", "username")]
-        chosen = (pref + [s for s in scalars if s not in pref])[:6]
-        return " { " + " ".join(chosen or ["__typename"]) + " }"
+    def _selection(self, detail, types_info) -> str:
+        return self._deep_selection(detail, types_info)
 
     @staticmethod
     def _arg_literal(arg_type, value=None) -> Optional[str]:
         if arg_type in ("String", "ID"):
-            return json.dumps("1" if value is None else value)
+            return json.dumps("1" if value is None else str(value))
         if arg_type == "Int":
-            return "1"
+            try:
+                return str(int(value)) if value is not None else "1"
+            except (TypeError, ValueError):
+                return None
         if arg_type == "Float":
-            return "1.0"
+            try:
+                return str(float(value)) if value is not None else "1.0"
+            except (TypeError, ValueError):
+                return None
         if arg_type == "Boolean":
-            return "true"
+            if isinstance(value, bool):
+                return "true" if value else "false"
+            return "true" if value is None else str(value).lower()
         return None
 
     def _field_query(self, detail, types_info, overrides=None):
-        overrides = overrides or {}
-        parts = []
-        for a in detail.get("args") or []:
-            lit = self._arg_literal(a.get("type"), overrides.get(a["name"]))
-            if lit is None:
-                return None
-            parts.append(f"{a['name']}: {lit}")
-        argstr = f"({', '.join(parts)})" if parts else ""
-        return f"{{ {detail['name']}{argstr}{self._selection(detail, types_info)} }}"
+        return self._operation(detail, types_info, "query", overrides or {})
 
     async def _audit_argument_injection(self, session, endpoint, proxy, types_info) -> None:
         """Boolean/error differential SQLi on introspected String/ID query args (max 3)."""
@@ -1211,6 +1253,828 @@ class GraphQLScanner(BaseScanner):
                                           "status": results["false"][0]}}),
                                   "proof_attached": True}))
                     break
+
+    # -----------------------------------------------------------------------
+    # Audit 4i: Deep argument injection (authorized-gated)
+    # cmdi / SSRF-to-loopback-canary / stored-XSS / file-traversal /
+    # JWT forge / weak login credentials. Introspection-driven and generic:
+    # candidates are chosen by field/argument shape, never by target name.
+    # VERIFIED only on executed proof (arithmetic marker, canary hit,
+    # verbatim readback, file readback, forged-token identity, live token)
+    # with a negative control; disposable objects are cleaned up.
+    # -----------------------------------------------------------------------
+
+    _WEAK_CREDS = [("admin", "changeme"), ("admin", "admin"),
+                   ("admin", "password"), ("admin", "letmein"),
+                   ("operator", "operator"), ("test", "test")]
+    _SCALAR_TYPES = ("String", "ID", "Int", "Float", "Boolean")
+
+    @staticmethod
+    def _canary(prefix: str = "WR") -> str:
+        return prefix + secrets.token_hex(5)
+
+    @staticmethod
+    def _norm(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+    def _deep_selection(self, detail, types_info, depth: int = 0) -> str:
+        if detail.get("return_kind") in ("SCALAR", "ENUM") or \
+                detail.get("return_type") in self._SCALAR_TYPES:
+            return ""
+        fields = (types_info.get("type_fields") or {}).get(detail.get("return_type") or "", [])
+        pref_order = ["id", "title", "content", "name", "result", "username",
+                      "email", "accessToken", "refreshToken", "body", "text"]
+        scalars = [f["name"] for f in fields
+                   if (f.get("return_kind") in ("SCALAR", "ENUM")
+                       or f.get("return_type") in self._SCALAR_TYPES)
+                   and self._norm(f["name"]) not in
+                   ("password", "passwordhash", "secret", "salt")]
+        chosen = [s for s in pref_order if s in scalars]
+        chosen += [s for s in scalars if s not in chosen]
+        parts = chosen[:8]
+        if depth == 0:
+            for f in fields:
+                if len(parts) >= 10:
+                    break
+                if f.get("args"):
+                    continue
+                if f.get("return_kind") == "OBJECT" and \
+                        f.get("return_type") not in self._SCALAR_TYPES:
+                    sub = self._deep_selection(f, types_info, depth + 1)
+                    if sub:
+                        parts.append(f"{f['name']}{sub}")
+        return " { " + " ".join(parts or ["__typename"]) + " }"
+
+    def _default_arg(self, arg):
+        name, atype = self._norm(arg.get("name") or ""), arg.get("type")
+        if atype == "Int":
+            return {"limit": 50, "port": 80}.get(name, 1)
+        if atype == "Float":
+            return 1.0
+        if atype == "Boolean":
+            return name == "public"
+        defaults = {
+            "username": "admin", "user": "admin", "login": "admin",
+            "email": "wr@example.local", "password": "wr-probe-pass",
+            "passwd": "wr-probe-pass", "host": "example.com",
+            "hostname": "example.com", "path": "/", "scheme": "http",
+            "protocol": "http", "url": "http://example.com/",
+            "uri": "http://example.com/", "endpoint": "http://example.com/",
+            "callback": "http://example.com/", "webhook": "http://example.com/",
+            "filename": "wr-probe.txt", "title": "wr-probe",
+            "content": "wr-probe", "body": "wr-probe", "text": "wr-probe",
+            "message": "wr-probe", "comment": "wr-probe",
+            "description": "wr-probe", "name": "wr-probe",
+            "cmd": "whoami", "command": "whoami",
+            "token": "wr-invalid-token", "jwt": "wr-invalid-token",
+            "filter": "", "keyword": "", "search": "", "query": "", "q": "",
+            "id": "1",
+        }
+        return defaults.get(name, "1")
+
+    def _operation(self, detail, types_info, kind: str, overrides=None):
+        overrides = overrides or {}
+        parts = []
+        for a in detail.get("args") or []:
+            if a.get("type") not in self._SCALAR_TYPES:
+                return None  # input-object args are out of scope for probes
+            value = overrides.get(a["name"], self._default_arg(a))
+            if value == "" and not a.get("required"):
+                continue
+            lit = self._arg_literal(a.get("type"), value)
+            if lit is None:
+                return None
+            parts.append(f"{a['name']}: {lit}")
+        argstr = f"({', '.join(parts)})" if parts else ""
+        sel = self._deep_selection(detail, types_info)
+        prefix = "mutation " if kind == "mutation" else ""
+        return f"{prefix}{{ {detail['name']}{argstr}{sel} }}"
+
+    @staticmethod
+    def _field_value(data, name):
+        if isinstance(data, dict) and isinstance(data.get("data"), dict):
+            return data["data"].get(name)
+        return None
+
+    @classmethod
+    def _find_id(cls, obj, needle: str = ""):
+        if isinstance(obj, dict):
+            if "id" in obj and obj["id"] not in (None, "") and \
+                    (not needle or needle in json.dumps(obj)):
+                return obj["id"]
+            for v in obj.values():
+                found = cls._find_id(v, needle)
+                if found is not None:
+                    return found
+        elif isinstance(obj, list):
+            for v in obj:
+                found = cls._find_id(v, needle)
+                if found is not None:
+                    return found
+        return None
+
+    def _delete_mutation(self, types_info):
+        for d in types_info.get("mutation_field_details") or []:
+            n = self._norm(d["name"])
+            if any(k in n for k in ("delete", "remove", "destroy")) and \
+                    any(self._norm(a["name"]) == "id" for a in d.get("args") or []):
+                return d
+        return None
+
+    async def _delete_by_id(self, session, endpoint, proxy, types_info, obj_id) -> bool:
+        detail = self._delete_mutation(types_info)
+        if detail is None or obj_id is None:
+            return False
+        id_arg = next(a for a in detail["args"] if self._norm(a["name"]) == "id")
+        value = obj_id
+        if id_arg.get("type") == "Int":
+            try:
+                value = int(obj_id)
+            except (TypeError, ValueError):
+                return False
+        q = self._operation(detail, types_info, "mutation", {id_arg["name"]: value})
+        if not q:
+            return False
+        try:
+            await self._gql_post(session, endpoint, proxy, {"query": q})
+            return True
+        except Exception:
+            return False
+
+    async def _list_items(self, session, endpoint, proxy, types_info):
+        """(detail, items) for list-returning query fields (readback/cleanup)."""
+        out = []
+        for detail in (types_info.get("query_field_details") or [])[:12]:
+            if not detail.get("is_list") or detail.get("return_kind") != "OBJECT":
+                continue
+            if any(k in self._norm(detail["name"]) for k in ("delete", "remove", "destroy")):
+                continue
+            variants = [{}]
+            for a in detail.get("args") or []:
+                if self._norm(a["name"]) == "public" and a.get("type") == "Boolean":
+                    variants = [{a["name"]: True}, {a["name"]: False}]
+            items = []
+            for overrides in variants:
+                q = self._operation(detail, types_info, "query", overrides)
+                if not q:
+                    continue
+                try:
+                    _s, data, _t = await self._gql_post(
+                        session, endpoint, proxy, {"query": q})
+                except Exception:
+                    continue
+                val = self._field_value(data, detail["name"])
+                if isinstance(val, list):
+                    items.extend(v for v in val if isinstance(v, dict))
+            if items:
+                out.append((detail, items))
+            if len(out) >= 4:
+                break
+        return out
+
+    async def _snapshot_ids(self, session, endpoint, proxy, types_info):
+        snap = set()
+        for detail, items in await self._list_items(session, endpoint, proxy, types_info):
+            for item in items:
+                if item.get("id") is not None:
+                    snap.add((detail["name"], str(item["id"])))
+        return snap
+
+    async def _cleanup_canary(self, session, endpoint, proxy, types_info,
+                              canaries, snapshot=None) -> int:
+        """Delete disposable objects containing our canary, plus newly
+        created import-titled objects from the probe window (snapshot diff)."""
+        deleted = 0
+        try:
+            for detail, items in await self._list_items(session, endpoint, proxy, types_info):
+                for item in items:
+                    blob = json.dumps(item)
+                    mine = any(c and c in blob for c in canaries)
+                    imported = (snapshot is not None
+                                and (detail["name"], str(item.get("id"))) not in snapshot
+                                and "import" in blob.lower())
+                    if (mine or imported) and item.get("id") is not None:
+                        if await self._delete_by_id(session, endpoint, proxy,
+                                                    types_info, item["id"]):
+                            deleted += 1
+        except Exception as exc:
+            self._log(f"GraphQL disposable cleanup error: {exc}")
+        return deleted
+
+    def _deep_finding(self, endpoint, severity, title, desc, cwe, remediation,
+                      payload, status, text, delta, control, confidence="VERIFIED",
+                      extra_meta=None):
+        meta = {"cwe": cwe, "proof": _build_proof(
+            request_info={"method": "POST", "url": endpoint, "body": payload},
+            response_info={"status": status, "body": (text or "")[:1000]},
+            observed_delta=delta,
+            extra={"negative_control": control}),
+            "proof_attached": True}
+        if extra_meta:
+            meta.update(extra_meta)
+        self._add_finding(Finding(
+            severity=severity, category="graphql", title=title, description=desc,
+            url=endpoint, confidence=confidence, remediation=remediation,
+            metadata=meta))
+
+    async def _audit_deep_argument_injection(self, session, endpoint, proxy, types_info):
+        if not (types_info.get("query_field_details")
+                or types_info.get("mutation_field_details")):
+            self._log("GraphQL deep audits skipped: no introspected field details")
+            return
+        for audit in (self._audit_gql_cmdi, self._audit_gql_ssrf,
+                      self._audit_gql_stored_xss, self._audit_gql_file_args,
+                      self._audit_gql_jwt_forge, self._audit_gql_weak_creds):
+            try:
+                await audit(session, endpoint, proxy, types_info)
+            except Exception as exc:
+                self._log(f"GraphQL deep audit {audit.__name__} error: {exc}")
+
+    # --- OS command injection ---------------------------------------------
+    async def _audit_gql_cmdi(self, session, endpoint, proxy, types_info):
+        candidates = []  # (detail, kind, arg)
+        for detail in types_info.get("query_field_details") or []:
+            if any(k in self._norm(detail["name"])
+                   for k in ("delete", "remove", "destroy", "burn")):
+                continue
+            args = [a for a in detail.get("args") or []
+                    if a.get("type") in ("String", "ID")
+                    and self._norm(a["name"]) not in
+                    ("token", "jwt", "password", "passwd", "secret", "apikey")]
+            args.sort(key=lambda a: 0 if self._norm(a["name"]) in
+                      ("cmd", "command", "arg", "host") else 1)
+            for a in args[:2]:
+                candidates.append((detail, "query", a))
+        for detail in types_info.get("mutation_field_details") or []:
+            fname = self._norm(detail["name"])
+            for a in detail.get("args") or []:
+                if a.get("type") in ("String", "ID") and (
+                        self._norm(a["name"]) in ("cmd", "command", "host")
+                        or any(k in fname for k in
+                               ("exec", "shell", "system", "debug", "import", "fetch"))):
+                    if self._norm(a["name"]) in ("cmd", "command", "host", "url", "path"):
+                        candidates.append((detail, "mutation", a))
+                        break
+        for detail, kind, arg in candidates[:10]:
+            arg_names = {self._norm(a["name"]) for a in detail.get("args") or []}
+            cred_combos = [{}]
+            if "username" in arg_names and "password" in arg_names:
+                user_arg = next(a["name"] for a in detail["args"]
+                                if self._norm(a["name"]) == "username")
+                pass_arg = next(a["name"] for a in detail["args"]
+                                if self._norm(a["name"]) == "password")
+                cred_combos = [{user_arg: u, pass_arg: p}
+                               for u, p in self._WEAK_CREDS[:4]]
+            snapshot = None
+            if kind == "mutation":
+                snapshot = await self._snapshot_ids(session, endpoint, proxy, types_info)
+            # Negative control: benign value must not contain any marker.
+            base_q = self._operation(detail, types_info, kind,
+                                     {**cred_combos[0], arg["name"]: "whoami"
+                                      if self._norm(arg["name"]) in ("cmd", "command")
+                                      else "1"})
+            if not base_q:
+                continue
+            try:
+                bs, _bd, bt = await self._gql_post(session, endpoint, proxy,
+                                                   {"query": base_q})
+            except Exception:
+                continue
+            found = None
+            for creds in cred_combos:
+                if found:
+                    break
+                for template in range(3):
+                    a_num = 100 + secrets.randbelow(800)
+                    b_num = 100 + secrets.randbelow(800)
+                    expr = f"echo WR$(({a_num}*{b_num}))WR"
+                    marker = f"WR{a_num * b_num}WR"
+                    aname = self._norm(arg["name"])
+                    if aname in ("cmd", "command"):
+                        payload_val = [expr, f";{expr}", f"&& {expr}"][template]
+                    elif aname == "host":
+                        payload_val = [f"127.0.0.1;{expr} #",
+                                       f"127.0.0.1&&{expr} #",
+                                       f"$({expr})"][template]
+                    else:
+                        payload_val = [f";{expr}", f"$({expr})",
+                                       f"&& {expr}"][template]
+                    q = self._operation(detail, types_info, kind,
+                                        {**creds, arg["name"]: payload_val})
+                    if not q:
+                        continue
+                    try:
+                        ps, _pd, pt = await self._gql_post(
+                            session, endpoint, proxy, {"query": q})
+                    except Exception:
+                        continue
+                    if marker in (pt or "") and marker not in (bt or ""):
+                        found = (q, ps, pt, marker, payload_val)
+                        break
+            if found:
+                q, ps, pt, marker, payload_val = found
+                cleaned = await self._cleanup_canary(
+                    session, endpoint, proxy, types_info, [marker], snapshot)
+                self._deep_finding(
+                    endpoint, Severity.CRITICAL,
+                    f"GraphQL OS Command Injection via {detail['name']}.{arg['name']}",
+                    f"Argument '{arg['name']}' of GraphQL {kind} field '{detail['name']}' "
+                    f"on {endpoint} reaches a shell: an arithmetic echo payload executed "
+                    "and returned the computed marker, which the benign control did not.",
+                    "CWE-78",
+                    "Never pass GraphQL arguments to a shell; use exec APIs without a "
+                    "shell and allowlist any system operations.",
+                    {"query": q}, ps, pt,
+                    f"control (status {bs}) marker absent; probe payload "
+                    f"{payload_val!r} executed, marker {marker} in response; "
+                    f"disposable cleanup deleted={cleaned}",
+                    {"request": {"query": base_q}, "status": bs},
+                    extra_meta={"field": detail["name"], "argument": arg["name"]})
+
+    # --- SSRF to a loopback canary -----------------------------------------
+    async def _audit_gql_ssrf(self, session, endpoint, proxy, types_info):
+        url_args = ("url", "uri", "endpoint", "callback", "webhook", "link")
+        candidates = []
+        for kind, details in (("mutation", types_info.get("mutation_field_details")),
+                              ("query", types_info.get("query_field_details"))):
+            for detail in details or []:
+                names = {self._norm(a["name"]) for a in detail.get("args") or []}
+                if names & set(url_args) or "host" in names or (
+                        any(k in self._norm(detail["name"])
+                            for k in ("import", "fetch", "proxy", "webhook"))
+                        and names):
+                    if not any(k in self._norm(detail["name"])
+                               for k in ("delete", "remove", "destroy")):
+                        candidates.append((detail, kind))
+        if not candidates:
+            return
+        secret = self._canary("wr-ssrf-")
+        hits: List[str] = []
+
+        class _Canary(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                body = secret.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Canary)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        # A closed loopback port for the negative control.
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        try:
+            for detail, kind in candidates[:3]:
+                snapshot = await self._snapshot_ids(session, endpoint, proxy, types_info) \
+                    if kind == "mutation" else None
+
+                def overrides(target_port, path):
+                    ov = {}
+                    for a in detail.get("args") or []:
+                        n = self._norm(a["name"])
+                        if n in url_args:
+                            ov[a["name"]] = f"http://127.0.0.1:{target_port}{path}"
+                        elif n in ("host", "hostname"):
+                            ov[a["name"]] = "127.0.0.1"
+                        elif n == "port":
+                            ov[a["name"]] = target_port
+                        elif n == "path":
+                            ov[a["name"]] = path
+                        elif n in ("scheme", "protocol"):
+                            ov[a["name"]] = "http"
+                    return ov
+
+                control_q = self._operation(detail, types_info, kind,
+                                            overrides(closed_port, "/wr-control"))
+                probe_q = self._operation(detail, types_info, kind,
+                                          overrides(port, f"/{secret}"))
+                if not control_q or not probe_q:
+                    continue
+                cs, _cd, _ct = await self._gql_post(session, endpoint, proxy,
+                                                    {"query": control_q})
+                control_hits = len(hits)
+                ps, _pd, pt = await self._gql_post(session, endpoint, proxy,
+                                                   {"query": probe_q})
+                for _ in range(20):
+                    if any(secret in h for h in hits):
+                        break
+                    await asyncio.sleep(0.1)
+                hit = any(secret in h for h in hits[control_hits:])
+                if hit or secret in (pt or ""):
+                    cleaned = await self._cleanup_canary(
+                        session, endpoint, proxy, types_info, [secret], snapshot)
+                    self._deep_finding(
+                        endpoint, Severity.HIGH,
+                        f"GraphQL Server-Side Request Forgery via {detail['name']}",
+                        f"GraphQL {kind} field '{detail['name']}' on {endpoint} fetched an "
+                        "attacker-chosen loopback URL server-side: the local canary "
+                        "received the secret path (and/or its body was returned), while "
+                        "the closed-port control produced no canary hit.",
+                        "CWE-918",
+                        "Allowlist fetch destinations; block private/loopback addresses "
+                        "and resolve-then-validate before requesting.",
+                        {"query": probe_q}, ps, pt,
+                        f"control closed-port status {cs}, canary hits before probe="
+                        f"{control_hits}; probe canary hit={hit}, secret in response="
+                        f"{secret in (pt or '')}; disposable cleanup deleted={cleaned}",
+                        {"request": {"query": control_q}, "status": cs},
+                        extra_meta={"field": detail["name"]})
+                    break
+                await self._cleanup_canary(session, endpoint, proxy, types_info,
+                                           [secret], snapshot)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    # --- Stored XSS via mutation + separate readback ------------------------
+    async def _readback_text(self, session, endpoint, proxy, types_info,
+                             target_type, created_id):
+        texts, last_q = [], None
+        for detail in types_info.get("query_field_details") or []:
+            if target_type and detail.get("return_type") != target_type:
+                continue
+            if any(k in self._norm(detail["name"])
+                   for k in ("delete", "remove", "destroy", "burn")):
+                continue
+            id_args = [a for a in detail.get("args") or []
+                       if self._norm(a["name"]) == "id"]
+            variants = []
+            if id_args and created_id is not None and not detail.get("is_list"):
+                value = created_id
+                if id_args[0].get("type") == "Int":
+                    try:
+                        value = int(created_id)
+                    except (TypeError, ValueError):
+                        continue
+                variants = [{id_args[0]["name"]: value}]
+            elif detail.get("is_list"):
+                variants = [{}]
+                for a in detail.get("args") or []:
+                    if self._norm(a["name"]) == "public" and a.get("type") == "Boolean":
+                        variants = [{a["name"]: True}, {a["name"]: False}]
+            for overrides in variants:
+                q = self._operation(detail, types_info, "query", overrides)
+                if not q:
+                    continue
+                last_q = q
+                try:
+                    _s, _d, t = await self._gql_post(session, endpoint, proxy,
+                                                     {"query": q})
+                    texts.append(t or "")
+                except Exception:
+                    pass
+        return "\n".join(texts), last_q
+
+    async def _audit_gql_stored_xss(self, session, endpoint, proxy, types_info):
+        content_args = ("content", "body", "message", "comment", "description",
+                        "text", "title", "name")
+        candidates = []
+        for detail in types_info.get("mutation_field_details") or []:
+            fname = self._norm(detail["name"])
+            if not any(k in fname for k in ("create", "add", "new", "post", "insert")):
+                continue
+            args = [a for a in detail.get("args") or []
+                    if a.get("type") in ("String", "ID")
+                    and self._norm(a["name"]) in content_args]
+            args.sort(key=lambda a: content_args.index(self._norm(a["name"])))
+            if args:
+                candidates.append((detail, args[0]))
+        for detail, arg in candidates[:2]:
+            # Object type created by this mutation (payload subfield or itself).
+            target_type = detail.get("return_type")
+            for f in (types_info.get("type_fields") or {}).get(target_type or "", []):
+                if f.get("return_kind") == "OBJECT":
+                    target_type = f.get("return_type")
+                    break
+            canary = self._canary()
+            payload = f"<svg><animate onbegin=alert({canary})></svg>"
+            created_ids, results = [], {}
+            for label, value in (("control", f"wr-control-{canary}"),
+                                 ("probe", payload)):
+                overrides = {arg["name"]: value}
+                for a in detail.get("args") or []:
+                    n = self._norm(a["name"])
+                    if a["name"] not in overrides and n in ("title", "name"):
+                        overrides[a["name"]] = f"wr-{canary}-{label}"
+                    elif a["name"] not in overrides and n in content_args:
+                        overrides[a["name"]] = f"wr-{canary}-{label}"
+                    elif n == "public":
+                        overrides[a["name"]] = True
+                q = self._operation(detail, types_info, "mutation", overrides)
+                if not q:
+                    results = {}
+                    break
+                s, data, t = await self._gql_post(session, endpoint, proxy,
+                                                  {"query": q})
+                obj_id = self._find_id(self._field_value(data, detail["name"]),
+                                       canary)
+                if obj_id is None:
+                    obj_id = self._find_id(self._field_value(data, detail["name"]))
+                if obj_id is not None:
+                    created_ids.append(obj_id)
+                readback, read_q = await self._readback_text(
+                    session, endpoint, proxy, types_info, target_type, obj_id)
+                results[label] = (q, s, t, readback, read_q)
+            if not results:
+                continue
+            control_read = results["control"][3]
+            probe_q, ps, pt, probe_read, read_q = results["probe"]
+            cleaned = 0
+            for obj_id in created_ids:
+                if await self._delete_by_id(session, endpoint, proxy,
+                                            types_info, obj_id):
+                    cleaned += 1
+            cleaned += await self._cleanup_canary(
+                session, endpoint, proxy, types_info, [canary])
+            if payload in probe_read and "<svg" not in control_read:
+                self._deep_finding(
+                    endpoint, Severity.HIGH,
+                    f"GraphQL Stored Cross-Site Scripting via {detail['name']}.{arg['name']}",
+                    f"Markup stored through GraphQL mutation '{detail['name']}' argument "
+                    f"'{arg['name']}' on {endpoint} was returned unescaped by a separate "
+                    "readback query; the benign control object contained no markup.",
+                    "CWE-79",
+                    "Encode stored content on output in every rendering context and "
+                    "sanitize rich text with an allowlist sanitizer.",
+                    {"query": probe_q}, ps, probe_read[:1000],
+                    f"control readback markup absent; probe payload stored and read "
+                    f"back verbatim via {read_q!r}; disposable cleanup deleted={cleaned}",
+                    {"request": {"query": results['control'][0]},
+                     "status": results["control"][1]},
+                    extra_meta={"field": detail["name"], "argument": arg["name"]})
+            else:
+                self._log("GraphQL stored-XSS readback did not confirm "
+                          f"verbatim payload for {detail['name']}.{arg['name']}; "
+                          "mutation-response echo alone is not reported")
+
+    # --- File write / path traversal ----------------------------------------
+    async def _audit_gql_file_args(self, session, endpoint, proxy, types_info):
+        parsed = urlparse(endpoint)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        directory = parsed.path.rsplit("/", 1)[0]
+        for kind, details in (("mutation", types_info.get("mutation_field_details")),
+                              ("query", types_info.get("query_field_details"))):
+            for detail in details or []:
+                fname = self._norm(detail["name"])
+                file_args = [a for a in detail.get("args") or []
+                             if a.get("type") in ("String", "ID")
+                             and self._norm(a["name"]) in
+                             ("filename", "file", "path", "filepath")]
+                if not file_args:
+                    continue
+                arg = file_args[0]
+                is_write = kind == "mutation" and (
+                    self._norm(arg["name"]) == "filename"
+                    or any(k in fname for k in ("upload", "save", "write", "import", "file")))
+                is_read = kind == "query" and any(
+                    k in fname for k in ("download", "read", "file", "get", "load"))
+                if is_read:
+                    control_q = self._operation(
+                        detail, types_info, kind, {arg["name"]: "wr-nonexistent.txt"})
+                    if not control_q:
+                        continue
+                    cs, _cd, ct = await self._gql_post(session, endpoint, proxy,
+                                                       {"query": control_q})
+                    for probe_path in ("../../../../etc/passwd", "/etc/passwd"):
+                        q = self._operation(detail, types_info, kind,
+                                            {arg["name"]: probe_path})
+                        ps, _pd, pt = await self._gql_post(
+                            session, endpoint, proxy, {"query": q})
+                        if re.search(r"root:[^:]*:0:0:", pt or "") and \
+                                not re.search(r"root:[^:]*:0:0:", ct or ""):
+                            self._deep_finding(
+                                endpoint, Severity.HIGH,
+                                f"GraphQL Path Traversal via {detail['name']}.{arg['name']}",
+                                f"GraphQL field '{detail['name']}' argument '{arg['name']}' "
+                                f"on {endpoint} read a file outside its intended "
+                                "directory (/etc/passwd signature returned).",
+                                "CWE-22",
+                                "Confine file access to an allowlisted directory; reject "
+                                "traversal sequences and absolute paths.",
+                                {"query": q}, ps, pt,
+                                f"control clean (status {cs}); probe {probe_path!r} "
+                                "returned passwd signature",
+                                {"request": {"query": control_q}, "status": cs},
+                                extra_meta={"field": detail["name"],
+                                            "argument": arg["name"]})
+                            break
+                    continue
+                if not is_write:
+                    continue
+                canary = self._canary()
+                control_canary = self._canary()
+                basename = f"wr-{canary.lower()}.txt"
+                snapshot = await self._snapshot_ids(session, endpoint, proxy, types_info)
+                outcomes = {}
+                for label, filename, content in (
+                        ("control", f"wr-control-{control_canary.lower()}.txt",
+                         control_canary),
+                        ("probe", f"../{basename}", canary)):
+                    overrides = {arg["name"]: filename}
+                    for a in detail.get("args") or []:
+                        if self._norm(a["name"]) in ("content", "body", "text", "data"):
+                            overrides[a["name"]] = content
+                    q = self._operation(detail, types_info, kind, overrides)
+                    if not q:
+                        outcomes = {}
+                        break
+                    s, data, t = await self._gql_post(session, endpoint, proxy,
+                                                      {"query": q})
+                    errors = data.get("errors") if isinstance(data, dict) else None
+                    accepted = (not errors and content in (t or "")
+                                and not re.search(r"reject|denied|invalid|forbidden",
+                                                  t or "", re.IGNORECASE))
+                    outcomes[label] = (q, s, t, accepted, filename)
+                if not outcomes:
+                    continue
+                # HTTP readback of the traversed location (proof upgrade).
+                readback_url, readback_body = None, ""
+                if outcomes["probe"][3]:
+                    for url in (f"{origin}/{basename}",
+                                f"{origin}{directory}/{basename}"):
+                        try:
+                            await self._pace()
+                            async with session.get(url, proxy=proxy) as resp:
+                                body = await resp.text()
+                            if resp.status == 200 and canary in body:
+                                readback_url, readback_body = url, body
+                                break
+                        except Exception:
+                            pass
+                # Cleanup: empty both files via the same mutation, delete any
+                # disposable objects the upload created (canary content).
+                for label in ("control", "probe"):
+                    overrides = {arg["name"]: outcomes[label][4]}
+                    for a in detail.get("args") or []:
+                        if self._norm(a["name"]) in ("content", "body", "text", "data"):
+                            overrides[a["name"]] = ""
+                    q = self._operation(detail, types_info, kind, overrides)
+                    if q:
+                        try:
+                            await self._gql_post(session, endpoint, proxy,
+                                                 {"query": q})
+                        except Exception:
+                            pass
+                cleaned = await self._cleanup_canary(
+                    session, endpoint, proxy, types_info,
+                    [canary, control_canary], snapshot)
+                probe_q, ps, pt, probe_ok, _fn = outcomes["probe"]
+                control_ok = outcomes["control"][3]
+                if readback_url:
+                    self._deep_finding(
+                        endpoint, Severity.HIGH,
+                        f"GraphQL Path Traversal / Arbitrary File Write via "
+                        f"{detail['name']}.{arg['name']}",
+                        f"GraphQL mutation '{detail['name']}' argument '{arg['name']}' on "
+                        f"{endpoint} accepted a ../ filename and the canary content was "
+                        f"read back over HTTP from {readback_url}, outside the upload "
+                        "directory. The file was emptied during cleanup.",
+                        "CWE-22",
+                        "Strip directory components from filenames and confine writes "
+                        "to the upload directory (realpath prefix check).",
+                        {"query": probe_q}, ps, readback_body,
+                        f"control plain filename accepted={control_ok}; traversal "
+                        f"filename accepted and canary read back at {readback_url}; "
+                        f"cleanup emptied file, deleted objects={cleaned}",
+                        {"request": {"query": outcomes['control'][0]},
+                         "status": outcomes["control"][1]},
+                        extra_meta={"field": detail["name"], "argument": arg["name"]})
+                elif probe_ok and control_ok:
+                    self._deep_finding(
+                        endpoint, Severity.HIGH,
+                        f"GraphQL Path Traversal / Arbitrary File Write via "
+                        f"{detail['name']}.{arg['name']}",
+                        f"GraphQL mutation '{detail['name']}' argument '{arg['name']}' on "
+                        f"{endpoint} accepted a ../ traversal filename with the same "
+                        "success response as a plain filename; HTTP readback of the "
+                        "traversed location was not possible, so confinement failure "
+                        "is LIKELY, not VERIFIED. The file was emptied during cleanup.",
+                        "CWE-22",
+                        "Strip directory components from filenames and confine writes "
+                        "to the upload directory (realpath prefix check).",
+                        {"query": probe_q}, ps, pt,
+                        f"control plain filename accepted; traversal filename "
+                        f"accepted identically; readback unconfirmed; cleanup emptied "
+                        f"file, deleted objects={cleaned}",
+                        {"request": {"query": outcomes['control'][0]},
+                         "status": outcomes["control"][1]},
+                        confidence="LIKELY",
+                        extra_meta={"field": detail["name"], "argument": arg["name"]})
+                return  # one write candidate is enough
+
+    # --- JWT forgery ---------------------------------------------------------
+    async def _audit_gql_jwt_forge(self, session, endpoint, proxy, types_info):
+        def b64(obj):
+            raw = json.dumps(obj, separators=(",", ":")).encode()
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+        claims = {"identity": "admin", "username": "admin", "sub": "admin",
+                  "role": "admin", "id": 1}
+        forged = [f"{b64({'alg': 'none', 'typ': 'JWT'})}.{b64(claims)}.",
+                  f"{b64({'alg': 'HS256', 'typ': 'JWT'})}.{b64(claims)}."
+                  f"{b64({'sig': 'wr-forged'})}"]
+        for detail in types_info.get("query_field_details") or []:
+            token_args = [a for a in detail.get("args") or []
+                          if self._norm(a["name"]) in
+                          ("token", "jwt", "accesstoken", "authtoken")]
+            if not token_args or detail.get("return_kind") != "OBJECT":
+                continue
+            arg = token_args[0]
+            control_q = self._operation(detail, types_info, "query",
+                                        {arg["name"]: "wr-invalid-token"})
+            if not control_q:
+                continue
+            cs, cdata, _ct = await self._gql_post(session, endpoint, proxy,
+                                                  {"query": control_q})
+            if self._field_value(cdata, detail["name"]):
+                continue  # control already returns a record; cannot attribute
+            for token in forged:
+                q = self._operation(detail, types_info, "query",
+                                    {arg["name"]: token})
+                ps, pdata, pt = await self._gql_post(session, endpoint, proxy,
+                                                     {"query": q})
+                val = self._field_value(pdata, detail["name"])
+                if isinstance(val, dict) and val and (
+                        "admin" in json.dumps(val).lower()
+                        or val.get("id") is not None):
+                    self._deep_finding(
+                        endpoint, Severity.CRITICAL,
+                        f"GraphQL JWT Forgery / Authentication Bypass via "
+                        f"{detail['name']}.{arg['name']}",
+                        f"GraphQL field '{detail['name']}' on {endpoint} accepted a "
+                        "self-minted unsigned/forged JWT claiming the admin identity "
+                        "and returned that account record; a garbage token control "
+                        "returned nothing. Token signature is not verified.",
+                        "CWE-347",
+                        "Verify JWT signatures with a strong key, pin the algorithm, "
+                        "and validate expiry/issuer/audience.",
+                        {"query": q}, ps, pt,
+                        f"control garbage token status {cs} returned no record; "
+                        f"forged token returned {json.dumps(val)[:200]}",
+                        {"request": {"query": control_q}, "status": cs},
+                        extra_meta={"field": detail["name"], "argument": arg["name"]})
+                    break
+
+    # --- Weak / default login credentials ------------------------------------
+    async def _audit_gql_weak_creds(self, session, endpoint, proxy, types_info):
+        for detail in types_info.get("mutation_field_details") or []:
+            fname = self._norm(detail["name"])
+            if not any(k in fname for k in ("login", "signin", "auth", "token")):
+                continue
+            user_args = [a for a in detail.get("args") or []
+                         if self._norm(a["name"]) in ("username", "user", "login", "email")]
+            pass_args = [a for a in detail.get("args") or []
+                         if self._norm(a["name"]) in ("password", "passwd")]
+            if not user_args or not pass_args:
+                continue
+            user_arg, pass_arg = user_args[0]["name"], pass_args[0]["name"]
+
+            def has_token(data):
+                blob = json.dumps(data or {})
+                return bool(re.search(r'"[^"]*(?:token|jwt)[^"]*"\s*:\s*"[^"]{8,}"',
+                                      blob, re.IGNORECASE))
+
+            control_q = self._operation(
+                detail, types_info, "mutation",
+                {user_arg: "admin", pass_arg: f"wr-wrong-{self._canary()}"})
+            if not control_q:
+                continue
+            cs, cdata, _ct = await self._gql_post(session, endpoint, proxy,
+                                                  {"query": control_q})
+            if has_token(cdata):
+                continue
+            for username, password in self._WEAK_CREDS:
+                q = self._operation(detail, types_info, "mutation",
+                                    {user_arg: username, pass_arg: password})
+                ps, pdata, pt = await self._gql_post(session, endpoint, proxy,
+                                                     {"query": q})
+                if has_token(pdata):
+                    self._deep_finding(
+                        endpoint, Severity.HIGH,
+                        f"GraphQL Weak / Default Login Credentials via {detail['name']}",
+                        f"GraphQL login mutation '{detail['name']}' on {endpoint} "
+                        f"issued an access token for the weak/default credential "
+                        f"pair {username}/{password}; a wrong-password control was "
+                        "rejected.",
+                        "CWE-798",
+                        "Force strong unique passwords, remove default credentials, "
+                        "and rate-limit login attempts.",
+                        {"query": q}, ps, pt,
+                        f"control wrong password status {cs} issued no token; "
+                        f"{username}/{password} issued a token",
+                        {"request": {"query": control_q}, "status": cs},
+                        extra_meta={"field": detail["name"]})
+                    break
+
 
     # -----------------------------------------------------------------------
     # Audit 5: Object-Level Authorization Validation

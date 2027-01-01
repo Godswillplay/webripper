@@ -6,7 +6,20 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
-Wave 50: in progress.
+Wave 50: form-login auth-bypass differential + session capture
+in auth_flow. `_check_login_sqli` now speaks both JSON token
+APIs and classic form logins (uid/passw fields, redirect +
+session cookie) via `_login_full`; oracle is a captured session,
+true/false/baseline controls, and a proven-bypass session is
+handed to downstream authenticated lanes (`auth_cookie`/
+`auth_token`, empty slots only, value never in metadata).
+`_auth_payload` maps uid-style identity fields. Fixture-proven
+(concatenated-query form login VERIFIED + session captured,
+parameterized twin clean); live AltoroJ authorized rerun
+144 findings/7 VERIFIED (wave48 133/7V, JS-sink noise up,
+authenticated surface still unproven live -- no documented demo
+account, session establishment blocked). v6.5.0 cut below.
+Tests: tests/test_wave50_form_login_session.py.
 
 ## 6.5.0 — 2027-01-01
 

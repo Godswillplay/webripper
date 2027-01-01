@@ -914,6 +914,16 @@ class VulnScanner(BaseScanner):
 
     async def _run_tests(self, targets: List[Dict]) -> None:
         """Run all vulnerability tests against collected targets."""
+        # Sibling-target registry: form-level differentials (auth
+        # bypass) are owned by one field's target; siblings must
+        # know whether that owner exists in this run or they either
+        # duplicate it or sacrifice their own param probes to it.
+        self._sqli_target_params = {
+            (str(t.get("method", "GET")).upper(),
+             str(t.get("base_url", "")).rstrip("/"),
+             str(t.get("param", "")))
+            for t in targets
+        }
         timeout = aiohttp.ClientTimeout(total=min(self._settings.timeout, 10))
         # Lab-origin targets are *.localhost hostnames; pin to loopback.
         connector = lab_connector()
@@ -3626,12 +3636,32 @@ class VulnScanner(BaseScanner):
             )
             if auth_fields:
                 identity_field, password_field = auth_fields
+                # Ownership: the identity target drives the form's
+                # auth differential (same rule as _assignment_probe);
+                # sibling targets (password) run their own generic
+                # probes instead. Letting whichever sibling arrived
+                # first claim the per-form dedupe made param coverage
+                # scheduling-dependent: a password target that won
+                # emitted the username auth finding, returned, and
+                # never error-probed password, while username was
+                # then probed a second time (wave48 PyGoat). A lone
+                # sibling (identity target capped/filtered out, or
+                # no registry) still drives the differential.
+                registry = getattr(self, "_sqli_target_params", None)
+                identity_key = (
+                    str(target.get("method", "GET")).upper(),
+                    str(target["base_url"]).rstrip("/"),
+                    identity_field)
+                owns_auth = (
+                    target["param"] == identity_field
+                    or not registry
+                    or identity_key not in registry)
                 dedupe_key = (target.get("method", "GET"),
                               target["base_url"], identity_field)
                 done = getattr(self, "_auth_bypass_done", None)
                 if done is None:
                     done = self._auth_bypass_done = set()
-                if dedupe_key not in done:
+                if owns_auth and dedupe_key not in done:
                     done.add(dedupe_key)
                     probe_target = dict(target)
                     probe_target["param"] = identity_field
@@ -3671,6 +3701,7 @@ class VulnScanner(BaseScanner):
                         except (aiohttp.ClientError,
                                 asyncio.TimeoutError):
                             auth_baseline = None
+                    auth_confirmed = False
                     if auth_baseline is not None and \
                             auth_baseline.looks_denied():
                         for true_payload, false_payload in \
@@ -3705,9 +3736,15 @@ class VulnScanner(BaseScanner):
                                  "password_field": password_field,
                                  "parameter": identity_field},
                             ))
-                            await auth_session.close()
-                            return
+                            auth_confirmed = True
+                            break
                     await auth_session.close()
+                    if auth_confirmed and \
+                            target["param"] == identity_field:
+                        return
+                    # A lone sibling that drove the form's auth
+                    # differential falls through: its own param
+                    # still needs the generic probes below.
 
             # Test error-based SQLi (incl. UNION column-count oracle)
             status_oracle: Optional[Tuple[str, int, str]] = None

@@ -6,6 +6,17 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 45 (Juice challenge conversion): cross-owner object
+mutation (address/feedback update+delete, card correctly
+denied) and review-edit ownership proofs on disposable
+canaries with cleanup/residue ledger; encoded media-path
+follow-through with nested password-hash exposure counted
+(values redacted, never used); listed-file follow-through
+cap raised with signature-file ranking and one-level
+subdirectory downloads. Live Juice Shop authorized (fresh
+DB): 37/118 -> 40/118 challenges, 604 findings/51 VERIFIED
+-> 618/63. Tests: tests/test_wave45_juice_challenges.py.
+
 ## 6.4.0 — 2027-01-01
 
 Waves 41-44 since 6.3.0: the live-proof era. Counterfactual

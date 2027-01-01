@@ -138,7 +138,11 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         id="crypto_tls", title="Cryptography & TLS posture",
         module="app.crypto_tls", entry_point="CryptoTlsScanner",
         input_kind="certificate (PEM/DER), TLS posture JSON, config or source file/directory, "
-                   "or live TLS endpoint URL (authorized, dry-run default)",
+                   "or live TLS endpoint URL (authorized, dry-run default); "
+                   "Wave 25 D4: offline corpus discovery over TLS endpoint/cert "
+                   "snapshots + handshake-event aggregates + snapshot "
+                   "differential (app.crypto_diff, corpus-seeded, aggregates "
+                   "never VERIFIED, no probing beyond existing authorized live)",
         cli_flags=("--crypto-tls", "--crypto", "--live-crypto-tls-target"),
         settings_fields=("crypto_tls_paths", "live_crypto_tls_targets"),
         report_field="crypto_tls", scanner_names=("crypto_tls",),

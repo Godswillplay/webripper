@@ -2082,6 +2082,7 @@ CLEAN: List[CleanCase] = [
               _wave4_osint_live_clean()),
     CleanCase("privacy", "consent-flow-clean", _privacy_consent_clean()),
 ]
+
 MODULES = [c.module for c in PLANTED]
 
 # ------------------------------------------------------------------- traps
@@ -11826,6 +11827,473 @@ TRAPS.extend([
              note="fingerprint repeated inside one network and an "
                   "operator https flow are not shared-credential "
                   "or anonymous-admin findings"),
+])
+
+
+
+# ------------------------------------------------------- Wave 25 D4 push
+# crypto_tls was the fourteenth lane to D4 (26 planted; cert/posture/
+# source/batch-GCD/PQC/live checks already present, but no cross-
+# endpoint graph, snapshot differential or own EOL-protocol/weak-
+# cipher/weak-CA intel).  This block plants the new offline corpus-
+# discovery organ (TLS endpoint/cert snapshots + handshake-event
+# aggregates, real base posture/cert analyzers per export) and the
+# snapshot differential.  Fixture values differ from unit tests.
+# crypto_tls 26 -> 104 planted (+78), traps 5 -> 12.
+
+
+def _w25_discovery(corpus, events=()):
+    from app.crypto_tls import discover_crypto_tls_corpus
+    return lambda: discover_crypto_tls_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w25_diff(baseline, current):
+    from app.crypto_tls import analyze_crypto_tls_differential
+    return lambda: analyze_crypto_tls_differential(
+        baseline, current)[0]
+
+
+def _w25_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W25_FP = "fp-harbor-key-" + "7a" * 16
+
+
+def _w25_endpoint(name, **over):
+    endpoint = {
+        "endpoint": name, "endpoint_id": f"hb-{name}",
+        "environment": "standard", "criticality": "standard",
+        "status": "active", "owner": "harbor-tls",
+        "owner_status": "active", "scheme": "https",
+        "protocols": ["TLSv1.2", "TLSv1.3"],
+        "ciphers": ["ECDHE-ECDSA-AES256-GCM-SHA384"],
+        "forward_secrecy": True, "cleartext_http_enabled": False,
+        "days_to_expiry": 180, "self_signed": False,
+        "subject": f"CN={name}", "issuer": "CN=Harbor Public CA",
+        "signature_algorithm": "sha384WithRSAEncryption",
+        "key_algorithm": "RSA", "key_bits": 3072, "san": [name],
+        "chain_complete": True, "compression": False,
+        "secure_renegotiation": True, "dh_bits": 3072,
+        "hsts_enabled": True, "ocsp_stapling": True,
+        "last_cert_review_days_ago": 60,
+        "key_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    endpoint.update(over)
+    return endpoint
+
+
+def _w25_bad_corpus():
+    prod = {"environment": "production"}
+    endpoints = [
+        _w25_endpoint("hb-eol.example.org",
+                      protocols=["TLSv1.1", "TLSv1.2"], **prod),
+        _w25_endpoint("hb-cipher.example.org",
+                      ciphers=["DES-CBC3-SHA"], **prod),
+        _w25_endpoint("hb-static.example.org",
+                      static_rsa_enabled=True, **prod),
+        _w25_endpoint("hb-plain.example.org", https_enabled=False,
+                      **prod),
+        _w25_endpoint("hb-expired.example.org", cert_expired=True,
+                      **prod),
+        _w25_endpoint("hb-soon.example.org",
+                      criticality="critical", days_to_expiry=5),
+        _w25_endpoint("hb-self.example.org",
+                      subject="CN=hb-self.example.org",
+                      issuer="CN=hb-self.example.org", **prod),
+        _w25_endpoint("hb-sig.example.org",
+                      signature_algorithm="md5WithRSAEncryption",
+                      **prod),
+        _w25_endpoint("hb-key.example.org", key_algorithm="EC",
+                      key_bits=224, **prod),
+        _w25_endpoint("hb-san.example.org", san_mismatch=True,
+                      **prod),
+        _w25_endpoint("hb-wild.example.org", san=["*.org"], **prod),
+        _w25_endpoint("hb-ca.example.org",
+                      ca_trust_status="distrusted", **prod),
+        _w25_endpoint("hb-chain.example.org",
+                      chain_status="incomplete", **prod),
+        _w25_endpoint("hb-zip.example.org", export={
+            "protocols": ["TLSv1.2"], "compression": True}, **prod),
+        _w25_endpoint("hb-reneg.example.org",
+                      renegotiation="insecure", **prod),
+        _w25_endpoint("hb-dh.example.org", curve="secp224r1",
+                      **prod),
+        _w25_endpoint("hb-hsts.example.org",
+                      headers={"X-Frame-Options": "DENY"}, **prod),
+        _w25_endpoint("hb-ocsp.example.org",
+                      ocsp_stapling_enabled=False, **prod),
+        _w25_endpoint("hb-cred-prod.example.org",
+                      key_fingerprints=[_W25_FP], **prod),
+        _w25_endpoint("hb-cred-lab.example.org", environment="lab",
+                      keys=[{"fingerprint": _W25_FP}],
+                      key_fingerprints=[]),
+        _w25_endpoint("hb-ownerless.example.org", owner="", **prod),
+        _w25_endpoint("hb-legacy.example.org",
+                      owner_status="departed"),
+        _w25_endpoint("hb-retired.example.org", status="archived",
+                      enabled=True),
+        _w25_endpoint("hb-twin-a.example.org",
+                      endpoint_id="hb-duplicate"),
+        _w25_endpoint("hb-twin-b.example.org",
+                      endpoint_id="hb-duplicate"),
+        _w25_endpoint("hb-stale.example.org",
+                      criticality="critical",
+                      cert_review_days_ago=800),
+    ]
+    for i in range(4):
+        endpoints.append(_w25_endpoint(
+            f"hb-drift-{i}.example.org",
+            policy_group="hb-tls-policy",
+            min_protocol="TLS 1.0" if i == 0 else "TLS 1.2"))
+    events = [
+        {"endpoint": "hb-ghost.example.org", "status": "established",
+         "negotiated_protocol": "TLSv1.2"},
+        {"endpoint": "hb-eol.example.org", "status": "success",
+         "negotiated_cipher": "RC4-SHA"},
+    ]
+    return endpoints, events
+
+
+def _w25_variant():
+    prod = {"environment": "production"}
+    endpoints = [
+        _w25_endpoint("ew-eol.example.org",
+                      min_protocol="TLS 1.0", **prod),
+        _w25_endpoint("ew-cipher.example.org",
+                      ciphers=["EXP-RC4-MD5"], **prod),
+        _w25_endpoint("ew-static.example.org",
+                      forward_secrecy=False, **prod),
+        _w25_endpoint("ew-plain.example.org", scheme="http",
+                      **prod),
+        _w25_endpoint("ew-expired.example.org",
+                      days_to_expiry=-30, **prod),
+        _w25_endpoint("ew-self.example.org", self_signed=True,
+                      **prod),
+        _w25_endpoint("ew-sig.example.org",
+                      signature_algorithm="sha1WithRSAEncryption",
+                      **prod),
+        _w25_endpoint("ew-key.example.org", key_bits=1024, **prod),
+        _w25_endpoint("ew-san.example.org",
+                      san=["elsewhere.example.org"], **prod),
+        _w25_endpoint("ew-ca.example.org", issuer="CN=WoSign CA",
+                      **prod),
+        _w25_endpoint("ew-chain.example.org",
+                      chain_incomplete=True, **prod),
+        _w25_endpoint("ew-zip.example.org", tls_compression=True,
+                      **prod),
+        _w25_endpoint("ew-reneg.example.org",
+                      secure_renegotiation=False, **prod),
+        _w25_endpoint("ew-hsts.example.org", hsts_max_age=0,
+                      **prod),
+        _w25_endpoint("ew-ocsp.example.org", ocsp_stapling=False,
+                      **prod),
+    ]
+    return endpoints, []
+
+
+def _w25_by_name(endpoints, name):
+    return next(e for e in endpoints if e["endpoint"] == name)
+
+
+def _copy_w25(value):
+    import copy as _copy
+    return _copy.deepcopy(value)
+
+
+def _w25_diff_pair():
+    baseline_endpoints = [
+        _w25_endpoint("hb-wan.example.org",
+                      environment="production"),
+        _w25_endpoint("hb-controls.example.org",
+                      environment="production"),
+        _w25_endpoint("hb-cred-a.example.org",
+                      key_fingerprints=["fp-hb-a-" + "55" * 8]),
+        _w25_endpoint("hb-cred-b.example.org",
+                      key_fingerprints=["fp-hb-b-" + "66" * 8]),
+        _w25_endpoint("hb-owner.example.org"),
+        _w25_endpoint("hb-retired.example.org",
+                      status="decommissioned", enabled=False),
+        _w25_endpoint("hb-review.example.org",
+                      last_cert_review_days_ago=200),
+    ]
+    baseline = {"endpoints": baseline_endpoints,
+                "handshake_events": [{
+                    "endpoint": "hb-wan.example.org",
+                    "status": "success",
+                    "negotiated_protocol": "TLSv1.3"}]}
+    current = _copy_w25(baseline)
+    endpoints = current["endpoints"]
+    _w25_by_name(endpoints, "hb-wan.example.org")["protocols"] = [
+        "SSLv3", "TLSv1.2"]
+    _w25_by_name(endpoints, "hb-controls.example.org").update(
+        ciphers=["RC4-SHA", "TLS_RSA_WITH_AES_128_CBC_SHA"],
+        scheme="http", days_to_expiry=-1, self_signed=True,
+        signature_algorithm="sha1WithRSAEncryption", key_bits=1024,
+        san=["other.example.org"], issuer="CN=DigiNotar CA",
+        chain_complete=False, compression=True,
+        secure_renegotiation=False, hsts_enabled=False,
+        ocsp_stapling=False)
+    _w25_by_name(endpoints, "hb-cred-a.example.org")[
+        "key_fingerprints"] = [_W25_FP]
+    _w25_by_name(endpoints, "hb-cred-b.example.org")[
+        "key_fingerprints"] = [_W25_FP]
+    _w25_by_name(endpoints, "hb-owner.example.org")["owner"] = ""
+    _w25_by_name(endpoints, "hb-retired.example.org")[
+        "enabled"] = True
+    _w25_by_name(endpoints, "hb-review.example.org")[
+        "last_cert_review_days_ago"] = 700
+    current["handshake_events"].append(
+        {"endpoint": "hb-shadow.example.org", "status": "success",
+         "negotiated_protocol": "TLSv1.2"})
+    return baseline, current
+
+
+_W25_DIFF_BASE, _W25_DIFF_CURRENT = _w25_diff_pair()
+
+
+def _w25_diff_variant():
+    baseline_endpoints = [
+        _w25_endpoint("ew-wan.example.org",
+                      environment="production"),
+        _w25_endpoint("ew-controls.example.org",
+                      environment="production",
+                      days_to_expiry=5),
+        _w25_endpoint("ew-cred-a.example.org",
+                      key_fingerprints=["fp-ew-a-" + "77" * 8]),
+        _w25_endpoint("ew-cred-b.example.org",
+                      key_fingerprints=["fp-ew-b-" + "88" * 8]),
+        _w25_endpoint("ew-owner.example.org"),
+    ]
+    baseline = {"endpoints": baseline_endpoints,
+                "handshake_events": []}
+    current = _copy_w25(baseline)
+    endpoints = current["endpoints"]
+    _w25_by_name(endpoints, "ew-wan.example.org")[
+        "min_protocol"] = "TLS 1.1"
+    _w25_by_name(endpoints, "ew-controls.example.org").update(
+        ciphers=["EXP-DES-CBC-SHA"], forward_secrecy=False,
+        cleartext_http_enabled=True, days_to_expiry=-2,
+        self_signed=True,
+        signature_algorithm="md5WithRSAEncryption", key_bits=1024,
+        san=["elsewhere.example.org"], issuer="CN=StartCom CA",
+        chain_incomplete=True, compression=True, hsts_max_age=0)
+    _w25_by_name(endpoints, "ew-cred-a.example.org")[
+        "key_fingerprints"] = [_W25_FP]
+    _w25_by_name(endpoints, "ew-cred-b.example.org")[
+        "key_fingerprints"] = [_W25_FP]
+    _w25_by_name(endpoints, "ew-owner.example.org")[
+        "owner_status"] = "terminated"
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("crypto_tls", "wave25-discovery-corpus",
+                _w25_discovery(*_w25_bad_corpus()),
+                tuple(_w25_exp("crypto.discovery." + name)
+                      for name in (
+                          "eol_protocol_prod_endpoint",
+                          "weak_cipher_prod_endpoint",
+                          "no_forward_secrecy_prod_endpoint",
+                          "cleartext_http_prod_endpoint",
+                          "expired_cert_prod_endpoint",
+                          "expiring_soon_critical_endpoint",
+                          "self_signed_prod_endpoint",
+                          "weak_signature_prod_endpoint",
+                          "weak_key_prod_endpoint",
+                          "san_mismatch_prod_endpoint",
+                          "wildcard_too_broad_prod_endpoint",
+                          "weak_ca_issuer_prod_endpoint",
+                          "chain_incomplete_prod_endpoint",
+                          "compression_prod_endpoint",
+                          "insecure_renegotiation_prod_endpoint",
+                          "weak_dh_curve_prod_endpoint",
+                          "hsts_missing_prod_endpoint",
+                          "ocsp_stapling_missing_prod_endpoint",
+                          "key_fingerprint_shared_"
+                          "across_endpoints",
+                          "key_fingerprint_shared_prod_nonprod",
+                          "tls_policy_drift_outlier",
+                          "ownerless_prod_endpoint",
+                          "terminated_owner_active_endpoint",
+                          "decommissioned_endpoint_still_enabled",
+                          "duplicate_endpoint_identity",
+                          "stale_cert_review_critical_endpoint",
+                          "handshake_event_unknown_endpoint",
+                          "handshake_event_weak_negotiated",
+                      ))),
+    PlantedCase("crypto_tls", "wave25-discovery-variant",
+                _w25_discovery(*_w25_variant()),
+                tuple(_w25_exp("crypto.discovery." + name)
+                      for name in (
+                          "eol_protocol_prod_endpoint",
+                          "weak_cipher_prod_endpoint",
+                          "no_forward_secrecy_prod_endpoint",
+                          "cleartext_http_prod_endpoint",
+                          "expired_cert_prod_endpoint",
+                          "self_signed_prod_endpoint",
+                          "weak_signature_prod_endpoint",
+                          "weak_key_prod_endpoint",
+                          "san_mismatch_prod_endpoint",
+                          "weak_ca_issuer_prod_endpoint",
+                          "chain_incomplete_prod_endpoint",
+                          "compression_prod_endpoint",
+                          "insecure_renegotiation_prod_endpoint",
+                          "hsts_missing_prod_endpoint",
+                          "ocsp_stapling_missing_prod_endpoint",
+                      ))),
+    PlantedCase("crypto_tls", "wave25-differential-regressions",
+                _w25_diff(_W25_DIFF_BASE, _W25_DIFF_CURRENT),
+                tuple(_w25_exp("crypto.diff." + name)
+                      for name in (
+                          "eol_protocol_introduced_prod",
+                          "weak_cipher_introduced",
+                          "forward_secrecy_lost",
+                          "cleartext_http_introduced",
+                          "cert_expired_since_baseline",
+                          "self_signed_introduced",
+                          "weak_signature_introduced",
+                          "weak_key_introduced",
+                          "san_mismatch_introduced",
+                          "weak_ca_issuer_introduced",
+                          "chain_incomplete_introduced",
+                          "compression_introduced",
+                          "renegotiation_weakened",
+                          "hsts_removed",
+                          "ocsp_stapling_removed",
+                          "key_fingerprint_newly_shared",
+                          "endpoint_became_ownerless_or_terminated",
+                          "decommissioned_endpoint_newly_enabled",
+                          "cert_review_staleness_crossed_"
+                          "threshold",
+                          "new_shadow_handshake_event",
+                      ))),
+    PlantedCase("crypto_tls", "wave25-differential-variant",
+                _w25_diff(*_w25_diff_variant()),
+                tuple(_w25_exp("crypto.diff." + name)
+                      for name in (
+                          "eol_protocol_introduced_prod",
+                          "weak_cipher_introduced",
+                          "forward_secrecy_lost",
+                          "cleartext_http_introduced",
+                          "cert_expired_since_baseline",
+                          "self_signed_introduced",
+                          "weak_signature_introduced",
+                          "weak_key_introduced",
+                          "san_mismatch_introduced",
+                          "weak_ca_issuer_introduced",
+                          "chain_incomplete_introduced",
+                          "compression_introduced",
+                          "hsts_removed",
+                          "key_fingerprint_newly_shared",
+                          "endpoint_became_ownerless_or_terminated",
+                      ))),
+])
+
+CLEAN.extend([
+    CleanCase("crypto_tls", "wave25-discovery-clean-corpus",
+              _w25_discovery(
+                  [_w25_endpoint(
+                      f"hb-clean-{i}.example.org",
+                      environment="production" if i == 0
+                      else "standard",
+                      criticality="critical" if i == 1
+                      else "standard")
+                   for i in range(4)],
+                  events=[{"endpoint": "hb-clean-0.example.org",
+                           "status": "success",
+                           "negotiated_protocol": "TLSv1.3",
+                           "negotiated_cipher":
+                               "TLS_AES_256_GCM_SHA384"}])),
+    CleanCase("crypto_tls", "wave25-differential-identical",
+              _w25_diff(_W25_DIFF_BASE, _W25_DIFF_BASE)),
+])
+
+
+def _w25_trap_endpoints():
+    return [
+        _w25_endpoint("hb-trap-dev.example.org", environment="dev",
+                      protocols=["TLSv1.0"], ciphers=["RC4-SHA"],
+                      scheme="http", days_to_expiry=-5, owner="",
+                      hsts_enabled=False, self_signed=True),
+        _w25_endpoint("hb-trap-retired.example.org",
+                      status="decommissioned", enabled=False,
+                      owner_status="terminated"),
+        _w25_endpoint("hb-trap-ownerless.example.org", owner=""),
+    ]
+
+
+TRAPS.extend([
+    TrapCase("crypto_tls", "wave25-nonprod-decommissioned-scoped",
+             _w25_discovery(_w25_trap_endpoints()),
+             note="bad shapes on a dev endpoint, decommissioned "
+                  "disabled terminated-owner and ownerless standard "
+                  "endpoint are not prod findings"),
+    TrapCase("crypto_tls", "wave25-failed-and-system-events",
+             _w25_discovery(
+                 [_w25_endpoint("hb-trap-clean.example.org",
+                                environment="production")],
+                 events=[
+                     {"endpoint": "hb-ghost.example.org",
+                      "status": "failed",
+                      "negotiated_protocol": "TLSv1.0"},
+                     {"endpoint": "monitoring-1.example.org",
+                      "status": "success",
+                      "negotiated_protocol": "TLSv1.3"},
+                     {"endpoint": "hb-trap-clean.example.org",
+                      "status": "failed",
+                      "negotiated_protocol": "TLSv1.0"},
+                     {"endpoint": "hb-trap-clean.example.org",
+                      "status": "success",
+                      "negotiated_protocol": "TLSv1.3"},
+                 ]),
+             note="failed unknown/weak handshakes, a monitoring "
+                  "endpoint and a modern handshake are benign "
+                  "aggregates"),
+    TrapCase("crypto_tls", "wave25-partial-export-no-absence",
+             _w25_discovery([{
+                 "endpoint": "hb-partial.example.org",
+                 "environment": "production"}]),
+             note="missing protocol/cipher/cert/owner fields in a "
+                  "partial export invent no absence findings"),
+    TrapCase("crypto_tls", "wave25-differential-improvement",
+             _w25_diff(_W25_DIFF_CURRENT, _W25_DIFF_BASE),
+             note="posture strengthening between snapshots is not "
+                  "a regression"),
+    TrapCase("crypto_tls", "wave25-differential-benign-growth",
+             _w25_diff(
+                 {"endpoints": [_w25_endpoint(
+                     "hb-base.example.org",
+                     environment="production")]},
+                 {"endpoints": [
+                     _w25_endpoint("hb-base.example.org",
+                                   environment="production"),
+                     _w25_endpoint("hb-new.example.org",
+                                   environment="production")]}),
+             note="new clean prod endpoint is benign growth"),
+    TrapCase("crypto_tls", "wave25-policy-split-not-outlier",
+             _w25_discovery([
+                 _w25_endpoint(
+                     f"hb-split-{i}.example.org",
+                     policy_group="split-policy",
+                     protocols=["TLSv1.0"] if i < 2
+                     else ["TLSv1.2"])
+                 for i in range(4)]),
+             note="two of four policy peers on an EOL protocol is "
+                  "policy, not a single-endpoint drift outlier"),
+    TrapCase("crypto_tls", "wave25-same-endpoint-fingerprint",
+             _w25_discovery([
+                 _w25_endpoint("hb-same-a.example.org",
+                               key_fingerprints=[_W25_FP, _W25_FP]),
+                 _w25_endpoint("hb-same-b.example.org"),
+             ], events=[{"endpoint": "hb-same-a.example.org",
+                         "status": "success",
+                         "negotiated_protocol": "TLSv1.3"}]),
+             note="fingerprint repeated inside one endpoint and a "
+                  "modern handshake are not shared-key or weak-"
+                  "negotiation findings"),
 ])
 
 

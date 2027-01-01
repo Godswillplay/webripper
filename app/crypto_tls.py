@@ -13,6 +13,12 @@ ever ``VERIFIED`` -- that tier stays reserved for proof-gated dynamic checks.
 Context matters: MD5 used as a file checksum / ETag (or with
 ``usedforsecurity=False``) is not reported as a security failure.
 
+Wave 25 adds offline corpus discovery + snapshot differential over
+TLS endpoint/certificate snapshots and handshake-event aggregates
+(``app.crypto_diff``); handshake aggregates are provided data, never
+VERIFIED, and discovery is corpus-seeded offline.  The authorized
+live lane below keeps its own rails; nothing here probes beyond it.
+
 No third-party dependency is used.  ``cryptography`` is not a project
 dependency, so PEM/DER certificates are decoded with a small, bounds-checked
 ASN.1 reader below (only the fields this analysis needs).
@@ -2386,22 +2392,119 @@ def analyze_crypto_tls_live(
 # Aggregate entry point
 # ---------------------------------------------------------------------------
 
+def _catalog_total() -> int:
+    from .check_catalog import list_checks
+    return len(list_checks("crypto_tls"))
+
+
+def discover_crypto_tls_corpus(corpus, *, events=()):
+    """Corpus discovery over TLS endpoint/cert snapshots + handshake-
+    event aggregates (app.crypto_diff, corpus-seeded offline, nothing
+    contacted or probed)."""
+    from .crypto_diff import discover_crypto_tls_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_crypto_tls_differential(baseline, current):
+    """Snapshot differential between two TLS endpoint corpora
+    (app.crypto_diff)."""
+    from .crypto_diff import analyze_crypto_tls_differential as _diff
+    return _diff(baseline, current)
+
+
+_CORPUS_KEYS = ("crypto_corpus", "tls_corpus", "endpoint_snapshots",
+                "tls_snapshots", "cert_snapshots")
+_EVENT_KEYS = ("handshake_events", "handshake_aggregates",
+               "tls_events", "event_aggregates")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _EVENT_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from posture data.
+
+    Returns (discovery, differential, extra_findings, rest).
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    events = []
+    for key in _EVENT_KEYS:
+        if bundle.get(key):
+            events = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or events:
+        found, discovery = discover_crypto_tls_corpus(
+            corpus if corpus is not None else [],
+            events=events if isinstance(events, list) else [events])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_crypto_tls_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
+
+
 def analyze_crypto_tls(certificates: Optional[Sequence[Any]] = None,
                        hostname: str = "", now: Optional[datetime] = None,
                        tls: Optional[Dict[str, Any]] = None,
                        sources: Optional[Dict[str, str]] = None,
-                       exclude_kinds: Optional[Iterable[str]] = None
+                       exclude_kinds: Optional[Iterable[str]] = None,
+                       corpus: Any = None,
+                       events: Sequence[Any] = (),
+                       baseline: Any = None,
+                       current: Any = None
                        ) -> List[Finding]:
-    """Run every provided-data lane and return deduped findings."""
+    """Run every provided-data lane and return deduped findings.
+
+    ``corpus``/``events`` run Wave 25 corpus discovery and
+    ``baseline``/``current`` the snapshot differential
+    (app.crypto_diff); a ``tls`` dict may instead carry the bundle
+    keys (``crypto_corpus``/``endpoint_snapshots`` +
+    ``handshake_events``, ``baseline_snapshot`` +
+    ``current_snapshot``), which are analysed there and excluded
+    from the posture analysis.
+    """
     out: List[Finding] = []
     if certificates:
         out.extend(analyze_certificate_chain(certificates, hostname=hostname,
                                              now=now, exclude_kinds=exclude_kinds))
         out.extend(analyze_rsa_batch_gcd(certificates))
+    if tls and any(k in tls for k in _BUNDLE_KEYS):
+        _disc, _diff, _extra, tls = _split_bundle(tls)
+        out.extend(_extra)
     if tls:
         out.extend(analyze_tls_posture(tls))
     for filename, text in list((sources or {}).items())[:200]:
         out.extend(analyze_source_crypto(text, filename=filename))
+    if corpus is not None or events:
+        out.extend(discover_crypto_tls_corpus(
+            corpus if corpus is not None else [],
+            events=list(events))[0])
+    if baseline is not None and current is not None:
+        out.extend(analyze_crypto_tls_differential(
+            baseline, current)[0])
     excluded = set(exclude_kinds or ())
     return _dedupe(f for f in out if f.metadata["crypto_kind"] not in excluded)
 
@@ -2508,11 +2611,18 @@ class CryptoTlsScanner:
                 errors.append(f"{f}: {exc}")
                 continue
             examined.append(str(f))
+        discovery: Dict[str, Any] = {}
+        differential: Dict[str, Any] = {}
+        extra_findings: List[Finding] = []
+        if tls and any(k in tls for k in _BUNDLE_KEYS):
+            discovery, differential, extra_findings, tls = \
+                _split_bundle(tls)
         findings = analyze_crypto_tls(
             certificates=certificates or None,
             tls=tls or None,
             sources=sources or None,
         )
+        findings.extend(extra_findings)
         pqc_inventory = build_pqc_inventory(
             certificates=certificates or None,
             tls=tls or None,
@@ -2553,8 +2663,11 @@ class CryptoTlsScanner:
                 "enabled": True, "tier": "observed",
                 "summary": {"files": len(examined),
                             "certificates": len(certificates),
-                            "findings": len(findings)},
+                            "findings": len(findings),
+                            "checks_total": _catalog_total()},
                 "sources": examined, "errors": errors,
+                "discovery": discovery,
+                "differential": differential,
                 "pqc_inventory": pqc_inventory,
                 "batch_gcd": batch_gcd_meta,
                 "live": live_meta,

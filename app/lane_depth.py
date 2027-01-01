@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Thirteen lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Fourteen lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -55,7 +55,12 @@ community/known-device intel, snapshot differential proof, and
 and network_infra (Wave 24) -- own offline corpus discovery over
 network snapshots + flow-event aggregates, own EOL/default-
 community/known-network intel, snapshot differential proof, and
-104 planted GT cases (no scanning or live network probing).
+104 planted GT cases (no scanning or live network probing); and
+crypto_tls (Wave 25) -- own offline corpus discovery over TLS
+endpoint/certificate snapshots + handshake-event aggregates, own
+EOL-protocol/weak-cipher/weak-CA intel, snapshot differential
+proof, authorized live TLS probing, and 104 planted GT cases (no
+probing beyond the existing authorized live lane).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -110,9 +115,35 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
     _d("container_k8s", "D3", 22, 1, ("live", "graph"),
        "Manifest/RBAC/NetworkPolicy audit, image config/SBOM lane and "
        "live Docker/kubelet/registry/K8s anonymous-exposure checks."),
-    _d("crypto_tls", "D3", 26, 5, ("live",),
-       "Cert-chain/weak-alg analysis plus authorized live TLS probing; "
-       "no PQC-readiness or HSM depth."),
+    _d("crypto_tls", "D4", 104, 12,
+       ("live", "discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (TLS endpoint/certificate "
+       "snapshots + handshake-event aggregates -> endpoint/key "
+       "graph, real base posture/cert analyzers per export: "
+       "end-of-life protocol, weak cipher, no forward secrecy, "
+       "cleartext HTTP, expired/self-signed/weak-signature/"
+       "weak-key/SAN-mismatch/broad-wildcard/weak-CA/incomplete-"
+       "chain certificates, compression, insecure renegotiation, "
+       "weak DH/curve, missing HSTS/OCSP stapling in prod "
+       "endpoints, expiring-soon critical certificates, key "
+       "fingerprints shared across endpoints or prod/non-prod, "
+       "TLS-policy drift outliers, ownerless/terminated-owner/"
+       "decommissioned-but-enabled endpoints, duplicate "
+       "identities, stale certificate reviews, unknown-endpoint "
+       "and weak-negotiated handshake events) with EOL-protocol/"
+       "weak-cipher/weak-CA intel, snapshot differential proof "
+       "(EOL-protocol/weak-cipher/cleartext/self-signed/weak-"
+       "signature/weak-key/SAN/weak-CA/chain/compression/"
+       "renegotiation introduction, forward-secrecy/HSTS/OCSP "
+       "loss, certificate expiry, key newly shared, owner/"
+       "decommissioned/review regressions, new shadow handshake "
+       "events), cert-chain/weak-alg/batch-GCD/PQC analysis plus "
+       "authorized live TLS probing; discovery is corpus-seeded "
+       "offline, not a DNS/CT/internet crawl, handshake aggregates "
+       "are provided data (never VERIFIED), endpoints absent from "
+       "supplied snapshots are invisible, and there is no probing "
+       "beyond the existing authorized live lane and no HSM depth."),
     _d("forensics", "D2.5", 28, 5, ("correlation",),
        "EVTX/binary-artifact parsers, Sigma-rule subset and cross-"
        "source correlation; no memory/disk forensics."),

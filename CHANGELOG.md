@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 25 (2027-01-01): Fourteenth D4 lane: crypto_tls GT 26 -> 104
+  (offline corpus discovery over TLS endpoint/certificate snapshots +
+  handshake-event aggregates in app/crypto_diff.py -- endpoint/key
+  graph with the real base posture/cert analyzers run per export:
+  end-of-life protocol, weak cipher, no forward secrecy, cleartext
+  HTTP, expired/self-signed/weak-signature/weak-key/SAN-mismatch/
+  broad-wildcard/weak-CA/incomplete-chain certificates, compression,
+  insecure renegotiation, weak DH/curve, missing HSTS/OCSP stapling
+  in prod endpoints, expiring-soon critical certificates, key
+  fingerprints shared across endpoints or prod/non-prod, TLS-policy
+  drift outliers, ownerless/terminated-owner/decommissioned-but-
+  enabled endpoints, duplicate identities, stale certificate
+  reviews, unknown-endpoint and weak-negotiated handshake events --
+  EOL-protocol/weak-cipher/weak-CA intel, snapshot differential;
+  discovery corpus-seeded offline, handshake aggregates are provided
+  data and never VERIFIED, POSSIBLE ceiling holds, no probing beyond
+  the existing authorized live lane). Catalog 2094 -> 2142
+  (crypto_tls +48), GT 1719 -> 1797/1797, 0 clean/trap FP.
+
 - Wave 24 (2027-01-01): Thirteenth D4 lane: network_infra GT 32 -> 104
   (offline corpus discovery over network snapshots + flow-event
   aggregates in app/network_diff.py -- network/credential graph with

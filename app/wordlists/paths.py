@@ -229,6 +229,11 @@ BUILTIN_PATHS: List[str] = [
     "/Dockerfile",
     "/docker-compose.yml",
     "/docker-compose.yaml",
+    # Misplaced infrastructure-as-code / advisory metadata
+    "/main.tf",
+    "/terraform.tfstate",
+    "/.terraform/terraform.tfstate",
+    "/.well-known/csaf/provider-metadata.json",
     "/.dockerignore",
     "/Makefile",
     "/Rakefile",

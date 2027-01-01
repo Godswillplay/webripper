@@ -99,6 +99,11 @@ class SQLiValidator(BaseValidator):
         if meta.get("assignment_proof") and \
                 _proof.get("validator") == "assignment_proof":
             return False
+        # Completed differential proofs (identity/captcha-primed,
+        # controls included) are authoritative; unprimed generic
+        # replay cannot reproduce them and must not downgrade.
+        if meta.get("differential_proof") and _proof.get("validator"):
+            return False
         title = (finding.title or "").lower()
         desc = (finding.description or "").lower()
         cat = (finding.category or "").lower()

@@ -67,6 +67,8 @@ _MEDIUM_PATHS = {
     "requirements.txt", "gemfile", "gemfile.lock",
     "config.json", "config.yml", "config.yaml",
     "docker-compose.yml", "docker-compose.yaml", "dockerfile",
+    "main.tf", "terraform.tfstate", ".terraform/terraform.tfstate",
+    ".well-known/csaf/provider-metadata.json",
     "wp-json/wp/v2/users",
     "elmah.axd", "trace.axd",
     "web.config", "appsettings.json",

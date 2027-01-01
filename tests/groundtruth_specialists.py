@@ -13038,6 +13038,391 @@ TRAPS.extend([
 ])
 
 
+
+# ------------------------------------------------------- Wave 28 D4 push
+# detection_soc was the seventeenth lane to D4 (28 planted;
+# ATT&CK/rule-quality/alert-tuning checks already present, but
+# no cross-system graph, snapshot differential or own
+# known-system/sensor intel).  This block plants the new
+# offline corpus-discovery organ (detection rule/sensor
+# snapshots + alert aggregates, real base analyzer per export)
+# and the snapshot differential.
+# Fixture values differ from unit tests.
+# detection_soc 28 -> 104 planted (+76), traps 4 -> 12.
+
+
+def _w28_discovery(corpus, events=()):
+    from app.detection_soc import discover_detection_corpus
+    return lambda: discover_detection_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w28_diff(baseline, current):
+    from app.detection_soc import analyze_detection_differential
+    return lambda: analyze_detection_differential(
+        baseline, current)[0]
+
+
+def _w28_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W28_FP = "fp-harbor-sensor-" + "7a" * 16
+_W28_RULE = "rule-harbor-" + "8b" * 16
+
+
+def _w28_system(name, **over):
+    system = {
+        "system": name, "system_id": f"hb-{name}",
+        "environment": "standard", "criticality": "standard",
+        "status": "active", "owner": "harbor-detection",
+        "owner_status": "active", "enabled": True,
+        "detection_engine_enabled": True,
+        "alert_routing_enabled": True, "heartbeat_enabled": True,
+        "tamper_protection": True,
+        "telemetry_ingestion_enabled": True,
+        "correlation_enabled": True, "rule_testing_enabled": True,
+        "retention_days": 730, "ingest_lag_minutes": 3,
+        "drop_rate_percent": 0.2, "sensor_status": "supported",
+        "last_review_days_ago": 45, "last_alert_days_ago": 0,
+        "credential_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    system.update(over)
+    return system
+
+
+def _w28_bad_corpus():
+    prod = {"environment": "production"}
+    broad_export = {"rules": [{
+        "id": "hb-broad", "title": "Everything Wildcard",
+        "query": "index=* | search *", "level": "critical",
+        "enabled": True}]}
+    systems = [
+        _w28_system("hb-engine", rule_engine_enabled=False, **prod),
+        _w28_system("hb-routing", alert_forwarding=False, **prod),
+        _w28_system("hb-heartbeat", heartbeat_monitoring=False,
+                    **prod),
+        _w28_system("hb-tamper", tamper_protection=False, **prod),
+        _w28_system("hb-telemetry", ingestion_enabled=False, **prod),
+        _w28_system("hb-correlation",
+                    correlation_engine_enabled=False, **prod),
+        _w28_system("hb-testing", ci_validation=False, **prod),
+        _w28_system("hb-retention", log_retention_days=30, **prod),
+        _w28_system("hb-lag", ingestion_lag_minutes=180, **prod),
+        _w28_system("hb-drop", drop_rate=0.14, **prod),
+        _w28_system("hb-broad", export=broad_export, **prod),
+        _w28_system("hb-disabled", critical_rule_disabled=True,
+                    **prod),
+        _w28_system("hb-noisy", high_false_positive_indicator=True,
+                    **prod),
+        _w28_system("hb-autoclose", auto_close_high_alerts=True,
+                    **prod),
+        _w28_system("hb-suppression", overbroad_suppression=True,
+                    **prod),
+        _w28_system("hb-eol", criticality="critical",
+                    support_days_remaining=-60),
+        _w28_system("hb-cred-prod",
+                    credential_fingerprints=[_W28_FP], **prod),
+        _w28_system("hb-cred-lab", environment="staging",
+                    credential_fingerprints=[_W28_FP]),
+        _w28_system("hb-rule-a", rule_logic_fingerprints=[_W28_RULE],
+                    **prod),
+        _w28_system("hb-rule-b", rule_logic_fingerprints=[_W28_RULE]),
+        _w28_system("hb-ownerless", owner="", **prod),
+        _w28_system("hb-terminated", owner_status="departed"),
+        _w28_system("hb-retired", status="retired", enabled=True),
+        _w28_system("hb-dup-a", system_id="hb-duplicate"),
+        _w28_system("hb-dup-b", system_id="hb-duplicate"),
+        _w28_system("hb-stale", criticality="high",
+                    last_detection_review_days_ago=640),
+        _w28_system("hb-silent", criticality="critical",
+                    silent_days=30),
+    ]
+    for i in range(4):
+        systems.append(_w28_system(
+            f"hb-drift-{i}", detection_policy="harbor-detection",
+            alert_routing_enabled=(i != 0)))
+    events = [
+        {"system": "hb-ghost", "status": "recorded",
+         "kind": "alert_fired"},
+        {"system": "hb-engine", "status": "detected",
+         "kind": "critical_unactioned"},
+    ]
+    return systems, events
+
+
+_W28_DISCOVERY = (
+    "detection_engine_disabled_prod_system",
+    "alert_routing_disabled_prod_system",
+    "heartbeat_disabled_prod_system",
+    "tamper_protection_disabled_prod_system",
+    "telemetry_ingestion_disabled_prod_system",
+    "correlation_disabled_prod_system",
+    "rule_testing_disabled_prod_system",
+    "short_retention_prod_system", "ingest_lag_prod_system",
+    "high_drop_rate_prod_system",
+    "broad_rule_indicator_prod_system",
+    "disabled_critical_coverage_indicator_prod_system",
+    "high_fp_indicator_prod_system",
+    "auto_close_indicator_prod_system",
+    "overbroad_suppression_indicator_prod_system",
+    "sensor_eol_critical_system",
+    "credential_fingerprint_shared_across_systems",
+    "credential_fingerprint_shared_prod_nonprod",
+    "rule_fingerprint_shared_across_systems",
+    "policy_drift_outlier", "ownerless_prod_system",
+    "terminated_owner_active_system",
+    "decommissioned_system_still_enabled",
+    "duplicate_system_identity", "stale_review_critical_system",
+    "silent_critical_system", "alert_unknown_system",
+    "alert_critical_unactioned_aggregate",
+)
+
+
+def _w28_variant_corpus():
+    prod = {"environment": "prod"}
+    systems = [
+        _w28_system("hv-engine", detection_disabled=True, **prod),
+        _w28_system("hv-routing", routing_disabled=True, **prod),
+        _w28_system("hv-heartbeat", heartbeat_disabled=True, **prod),
+        _w28_system("hv-tamper", tamper_protection_disabled=True,
+                    **prod),
+        _w28_system("hv-telemetry", telemetry_disabled=True, **prod),
+        _w28_system("hv-correlation", correlation_disabled=True,
+                    **prod),
+        _w28_system("hv-testing", rule_testing_disabled=True, **prod),
+        _w28_system("hv-retention", alert_retention_days=10, **prod),
+        _w28_system("hv-lag", ingest_lag_hours=3, **prod),
+        _w28_system("hv-drop", event_drop_rate_percent=9.5, **prod),
+        _w28_system("hv-ownerless", owner="", **prod),
+        _w28_system("hv-stale", criticality="critical",
+                    review_days_ago=900),
+        _w28_system("hv-silent", criticality="critical",
+                    days_since_last_alert=21),
+    ]
+    events = [{"system": "hv-shadow", "status": "observed",
+               "kind": "alert_fired"}]
+    return systems, events
+
+
+_W28_VARIANT = (
+    "detection_engine_disabled_prod_system",
+    "alert_routing_disabled_prod_system",
+    "heartbeat_disabled_prod_system",
+    "tamper_protection_disabled_prod_system",
+    "telemetry_ingestion_disabled_prod_system",
+    "correlation_disabled_prod_system",
+    "rule_testing_disabled_prod_system",
+    "short_retention_prod_system", "ingest_lag_prod_system",
+    "high_drop_rate_prod_system", "ownerless_prod_system",
+    "stale_review_critical_system", "silent_critical_system",
+    "alert_unknown_system",
+)
+
+
+def _w28_diff_pair():
+    baseline_systems = [
+        _w28_system("hb-controls", environment="production"),
+        _w28_system("hb-cred-a",
+                    credential_fingerprints=["fp-a-" + "78" * 8]),
+        _w28_system("hb-cred-b",
+                    credential_fingerprints=["fp-b-" + "9a" * 8]),
+        _w28_system("hb-owner"),
+        _w28_system("hb-retired", status="archived", enabled=False),
+        _w28_system("hb-review", last_review_days_ago=180),
+    ]
+    baseline = {"systems": baseline_systems,
+                "alert_aggregates": [{
+                    "system": "hb-controls", "status": "observed",
+                    "kind": "alert_fired"}]}
+    current = {
+        "systems": [dict(s) for s in baseline_systems],
+        "alert_aggregates": list(baseline["alert_aggregates"])}
+    by_name = {s["system"]: s for s in current["systems"]}
+    by_name["hb-controls"].update(
+        detection_engine_enabled=False,
+        alert_routing_enabled=False, heartbeat_enabled=False,
+        tamper_protection=False, telemetry_ingestion_enabled=False,
+        correlation_enabled=False, rule_testing_enabled=False,
+        retention_days=3, ingest_lag_minutes=600,
+        drop_rate_percent=25.0, broad_rule_indicator=True,
+        disabled_critical_coverage_indicator=True,
+        high_fp_indicator=True, auto_close_indicator=True,
+        sensor_status="eol")
+    by_name["hb-cred-a"]["credential_fingerprints"] = [_W28_FP]
+    by_name["hb-cred-b"]["credential_fingerprints"] = [_W28_FP]
+    by_name["hb-owner"]["owner_status"] = "terminated"
+    by_name["hb-retired"]["enabled"] = True
+    by_name["hb-review"]["last_review_days_ago"] = 800
+    current["alert_aggregates"].append(
+        {"system": "hb-shadow", "status": "observed",
+         "kind": "alert_fired"})
+    return baseline, current
+
+
+_W28_DIFF = (
+    "detection_engine_disabled", "alert_routing_lost",
+    "heartbeat_disabled", "tamper_protection_disabled",
+    "telemetry_ingestion_disabled", "correlation_disabled",
+    "rule_testing_disabled", "retention_crossed_threshold",
+    "ingest_lag_crossed_threshold",
+    "drop_rate_crossed_threshold",
+    "broad_rule_indicator_appeared",
+    "disabled_critical_coverage_appeared",
+    "high_fp_indicator_appeared", "auto_close_indicator_appeared",
+    "sensor_support_ended",
+    "credential_fingerprint_newly_shared",
+    "system_became_ownerless_or_terminated",
+    "decommissioned_system_newly_enabled",
+    "review_staleness_crossed_threshold",
+    "new_shadow_alert_source",
+)
+
+
+def _w28_diff_variant():
+    baseline_systems = [
+        _w28_system("hv-controls", environment="prod"),
+        _w28_system("hv-owner"),
+        _w28_system("hv-review", last_review_days_ago=300),
+    ]
+    baseline = {"systems": baseline_systems, "alert_aggregates": []}
+    current = {"systems": [dict(s) for s in baseline_systems],
+               "alert_aggregates": [
+                   {"system": "hv-ghost", "status": "recorded",
+                    "kind": "alert_fired"}]}
+    by_name = {s["system"]: s for s in current["systems"]}
+    by_name["hv-controls"].update(
+        detection_disabled=True, routing_disabled=True,
+        heartbeat_disabled=True, tamper_protection=False,
+        telemetry_disabled=True, correlation_disabled=True,
+        rule_testing_disabled=True, retention_days=45,
+        ingest_lag_hours=2,
+        broad_rule_indicator=True, support_days_remaining=-1)
+    by_name["hv-owner"]["owner"] = ""
+    by_name["hv-review"]["last_review_days_ago"] = 500
+    return baseline, current
+
+
+_W28_DIFF_VARIANT = (
+    "detection_engine_disabled", "alert_routing_lost",
+    "heartbeat_disabled", "tamper_protection_disabled",
+    "telemetry_ingestion_disabled", "correlation_disabled",
+    "rule_testing_disabled", "retention_crossed_threshold",
+    "ingest_lag_crossed_threshold",
+    "broad_rule_indicator_appeared", "sensor_support_ended",
+    "system_became_ownerless_or_terminated",
+    "review_staleness_crossed_threshold",
+    "new_shadow_alert_source",
+)
+
+
+PLANTED.extend([
+    PlantedCase("detection_soc", "wave28-discovery-corpus",
+                _w28_discovery(*_w28_bad_corpus()),
+                tuple(_w28_exp("detection_soc.discovery." + name)
+                      for name in _W28_DISCOVERY)),
+    PlantedCase("detection_soc", "wave28-discovery-variant",
+                _w28_discovery(*_w28_variant_corpus()),
+                tuple(_w28_exp("detection_soc.discovery." + name)
+                      for name in _W28_VARIANT)),
+    PlantedCase("detection_soc", "wave28-differential-regressions",
+                _w28_diff(*_w28_diff_pair()),
+                tuple(_w28_exp("detection_soc.diff." + name)
+                      for name in _W28_DIFF)),
+    PlantedCase("detection_soc", "wave28-differential-variant",
+                _w28_diff(*_w28_diff_variant()),
+                tuple(_w28_exp("detection_soc.diff." + name)
+                      for name in _W28_DIFF_VARIANT)),
+])
+
+CLEAN.extend([
+    CleanCase("detection_soc", "wave28-discovery-clean-corpus",
+              _w28_discovery(
+                  [_w28_system(f"hb-clean-{i}",
+                               environment="production"
+                               if i == 0 else "standard",
+                               criticality="critical"
+                               if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"system": "hb-clean-0",
+                           "status": "observed",
+                           "kind": "alert_fired"}])),
+    CleanCase("detection_soc", "wave28-differential-identical",
+              _w28_diff(_w28_diff_pair()[0], _w28_diff_pair()[0])),
+])
+
+TRAPS.extend([
+    TrapCase("detection_soc", "wave28-nonprod-decommissioned-scoped",
+             _w28_discovery([
+                 _w28_system("hb-trap-dev", environment="dev",
+                             detection_engine_enabled=False,
+                             alert_routing_enabled=False, owner="",
+                             tamper_protection=False,
+                             retention_days=1),
+                 _w28_system("hb-trap-retired",
+                             status="decommissioned",
+                             enabled=False,
+                             owner_status="terminated")]),
+             "non-prod/decommissioned posture is out of prod scope"),
+    TrapCase("detection_soc", "wave28-failed-and-known-system-alerts",
+             _w28_discovery(
+                 [_w28_system("hb-trap-main",
+                              environment="production")],
+                 events=[
+                     {"system": "hb-trap-ghost", "status": "failed",
+                      "kind": "critical_alert"},
+                     {"system": "siem-harbor",
+                      "status": "observed", "kind": "alert_fired"},
+                     {"system": "hb-trap-main", "status": "closed",
+                      "kind": "critical_alert"}]),
+             "failed/closed alerts and known systems are not shadow"),
+    TrapCase("detection_soc", "wave28-partial-export-no-absence",
+             _w28_discovery([
+                 {"system": "hb-trap-partial",
+                  "environment": "production"}]),
+             "omitted fields invent no absence findings"),
+    TrapCase("detection_soc", "wave28-differential-improvement",
+             _w28_diff(_w28_diff_pair()[1], _w28_diff_pair()[0]),
+             "improvements are not regressions"),
+    TrapCase("detection_soc", "wave28-policy-split-not-outlier",
+             _w28_discovery([
+                 _w28_system(f"hb-split-{i}",
+                             policy_group="harbor-split",
+                             detection_engine_enabled=(i >= 2))
+                 for i in range(4)]),
+             "a 2/2 policy split has no single drift outlier"),
+    TrapCase("detection_soc", "wave28-same-system-fingerprints",
+             _w28_discovery([
+                 _w28_system("hb-solo", environment="production",
+                             credential_fingerprints=[_W28_FP,
+                                                      _W28_FP],
+                             rule_fingerprints=[_W28_RULE,
+                                                _W28_RULE])]),
+             "one system holding its own fingerprints is not "
+             "sharing"),
+    TrapCase("detection_soc", "wave28-thresholds-at-boundary",
+             _w28_discovery([
+                 _w28_system("hb-boundary",
+                             environment="production",
+                             criticality="critical",
+                             retention_days=90,
+                             ingest_lag_minutes=60,
+                             drop_rate_percent=5,
+                             last_review_days_ago=365,
+                             last_alert_days_ago=14)]),
+             "values exactly at threshold are not breaches"),
+    TrapCase("detection_soc", "wave28-nonprod-rule-fingerprint",
+             _w28_discovery([
+                 _w28_system("hb-rule-lab-a", environment="lab",
+                             rule_fingerprints=[_W28_RULE]),
+                 _w28_system("hb-rule-lab-b", environment="dev",
+                             rule_fingerprints=[_W28_RULE])]),
+             "rule fingerprints shared only outside prod are "
+             "not flagged"),
+])
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

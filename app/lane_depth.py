@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Sixteen lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Seventeen lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -68,7 +68,11 @@ GT cases (passive only, no live capture or probing); and
 forensics (Wave 27) -- own offline corpus discovery over
 evidence-source snapshots + event aggregates, own known-source/
 collector intel, snapshot differential proof, and 104 planted
-GT cases (no memory/disk forensics, no live collection).
+GT cases (no memory/disk forensics, no live collection); and
+detection_soc (Wave 28) -- own offline corpus discovery over
+detection rule/sensor snapshots + alert aggregates, own
+known-system/sensor intel, snapshot differential proof, and
+104 planted GT cases (no live SIEM/SOAR/EDR collection).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -497,9 +501,37 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "flow-event aggregates are provided data (never "
        "VERIFIED), networks absent from supplied snapshots are "
        "invisible, and there is no live network probing."),
-    _d("detection_soc", "D2.5", 28, 4, ("correlation",),
-       "ATT&CK coverage mapping, rule-quality and alert-tuning "
-       "analysis; no live SIEM collection."),
+    _d("detection_soc", "D4", 104, 12,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (detection rule/sensor "
+       "snapshots + alert aggregates -> system/credential/rule "
+       "graph, real base analyzer per export: detection engine, "
+       "alert routing, heartbeat monitoring, tamper protection, "
+       "telemetry ingestion, correlation and rule-testing/CI "
+       "off, short retention, high ingest lag and high drop "
+       "rate in prod systems, overly-broad-rule/disabled-"
+       "critical-coverage/high-false-positive/auto-close/"
+       "overbroad-suppression indicators in prod systems, "
+       "end-of-life sensors and silent or stale-reviewed "
+       "critical systems, credential fingerprints shared "
+       "across systems or prod/non-prod, rule fingerprints "
+       "shared across systems, detection-policy drift "
+       "outliers, ownerless/terminated-owner/decommissioned-"
+       "but-enabled systems, duplicate identities, unknown-"
+       "system and critical-unactioned alert aggregates) with "
+       "known-system/sensor intel, snapshot differential proof "
+       "(detection/routing/heartbeat/tamper/telemetry/"
+       "correlation/rule-testing regressions, retention/lag/"
+       "drop-rate threshold crossings, rule/alert indicators "
+       "appearing, sensor support ending, credential newly "
+       "shared, owner/decommissioned/review regressions, new "
+       "shadow alert sources), ATT&CK coverage mapping, "
+       "rule-quality and alert-tuning analysis; discovery is "
+       "corpus-seeded offline, not a SIEM/sensor-fleet crawl, "
+       "alert aggregates are provided data (never VERIFIED), "
+       "systems absent from supplied snapshots are invisible, "
+       "and there is no live SIEM/SOAR/EDR collection."),
     _d("binary_malware", "D2.5", 31, 4, (),
        "PE/ELF static triage with YARA-like rule evaluation; no "
        "unpacking, emulation or detonation."),

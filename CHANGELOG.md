@@ -6,6 +6,29 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 28 (2027-01-01): Seventeenth D4 lane: detection_soc GT
+  28 -> 104 (offline corpus discovery over detection rule/sensor
+  snapshots + alert aggregates in app/detection_diff.py --
+  system/credential/rule graph with the real base analyzer run
+  per export: detection engine, alert routing, heartbeat
+  monitoring, tamper protection, telemetry ingestion,
+  correlation and rule-testing/CI off, short retention, high
+  ingest lag and high drop rate in prod systems, overly-broad-
+  rule/disabled-critical-coverage/high-false-positive/auto-
+  close/overbroad-suppression indicators in prod systems,
+  end-of-life sensors and silent or stale-reviewed critical
+  systems, credential fingerprints shared across systems or
+  prod/non-prod, rule fingerprints shared across systems,
+  detection-policy drift outliers, ownerless/terminated-owner/
+  decommissioned-but-enabled systems, duplicate identities,
+  unknown-system and critical-unactioned alert aggregates --
+  known-system/sensor intel, snapshot differential; discovery
+  corpus-seeded offline, aggregates are provided data and
+  never VERIFIED, POSSIBLE ceiling holds, no live SIEM/SOAR/
+  EDR collection).
+  Catalog 2238 -> 2286 (detection_soc +48), GT 1950 ->
+  2026/2026, 0 clean/trap FP.
+
 - Wave 27 (2027-01-01): Sixteenth D4 lane: forensics GT 28 -> 104
   (offline corpus discovery over evidence-source snapshots +
   event aggregates in app/forensics_diff.py -- source/credential/

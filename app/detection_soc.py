@@ -24,6 +24,12 @@ provided data is ever ``VERIFIED``.  Absence checks require explicit
 completeness signals (or sufficient inventory) and cap at ``POSSIBLE``.
 Secret-looking values and email local parts are redacted before reaching
 evidence or metadata.
+
+Wave 28 adds offline corpus discovery + snapshot differential over
+detection rule/sensor snapshots and alert aggregates
+(``app.detection_diff``); aggregates are provided data, never
+VERIFIED, discovery is corpus-seeded offline and nothing is
+connected to, fetched or probed.
 """
 
 from __future__ import annotations
@@ -450,6 +456,8 @@ class DetectionSocAnalysis:
     suppressions: Dict[str, Any] = field(default_factory=dict)
     summary: Dict[str, Any] = field(default_factory=dict)
     truncated: bool = False
+    discovery: Dict[str, Any] = field(default_factory=dict)
+    differential: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -463,6 +471,8 @@ class DetectionSocAnalysis:
             "suppressions": dict(self.suppressions),
             "summary": dict(self.summary),
             "truncated": self.truncated,
+            "discovery": dict(self.discovery),
+            "differential": dict(self.differential),
         }
 
     def to_scan_result(self) -> ScanResult:
@@ -484,6 +494,8 @@ class DetectionSocAnalysis:
                 "suppressions": dict(self.suppressions),
                 "summary": dict(self.summary),
                 "truncated": self.truncated,
+                "discovery": dict(self.discovery),
+                "differential": dict(self.differential),
             },
         )
 
@@ -1021,7 +1033,7 @@ def _extract_tactics_and_techniques(rule: Dict[str, Any]) -> Tuple[Set[str], Set
     return tactics, techniques
 
 
-def analyze_detection_soc(
+def _analyze_detection_soc_inner(
     data: Union[str, bytes, Dict[str, Any], List[Any]],
     *,
     source: str = "<memory>",
@@ -1689,6 +1701,7 @@ def analyze_detection_soc(
         "by_check": dict(sorted(by_check.items())),
         "errors": len(errors),
         "truncated": truncated,
+        "checks_total": _catalog_total(),
     }
     return DetectionSocAnalysis(
         findings=findings,
@@ -1702,6 +1715,133 @@ def analyze_detection_soc(
         summary=summary,
         truncated=truncated,
     )
+
+
+def _catalog_total() -> int:
+    from .check_catalog import list_checks
+    return len(list_checks("detection_soc"))
+
+
+def discover_detection_corpus(corpus, *, events=()):
+    """Corpus discovery over detection system snapshots + alert
+    aggregates (app.detection_diff, corpus-seeded offline,
+    provided data only, nothing connected to or probed)."""
+    from .detection_diff import discover_detection_corpus as _discover
+    return _discover(corpus, events=events)
+
+
+def analyze_detection_differential(baseline, current):
+    """Snapshot differential between two detection-system corpora
+    (app.detection_diff)."""
+    from .detection_diff import (
+        analyze_detection_differential as _diff)
+    return _diff(baseline, current)
+
+
+_CORPUS_KEYS = ("detection_corpus", "system_snapshots",
+                "sensor_snapshots", "detection_systems")
+_AGGREGATE_KEYS = ("alert_aggregates",
+                   "detection_alert_aggregates", "sensor_events")
+_BASELINE_KEYS = ("baseline_snapshot", "snapshot_baseline")
+_CURRENT_KEYS = ("current_snapshot", "snapshot_current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _AGGREGATE_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict from rule/alert data.
+
+    Returns (discovery, differential, extra_findings, rest).
+    """
+    bundle = dict(data)
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    aggregates = []
+    for key in _AGGREGATE_KEYS:
+        if bundle.get(key):
+            aggregates = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus is not None or aggregates:
+        found, discovery = discover_detection_corpus(
+            corpus if corpus is not None else [],
+            events=aggregates if isinstance(aggregates, list)
+            else [aggregates])
+        extra.extend(found)
+    if baseline is not None and current is not None:
+        found, differential = analyze_detection_differential(
+            baseline, current)
+        extra.extend(found)
+    return discovery, differential, extra, bundle
+
+
+def analyze_detection_soc(
+    data: Union[str, bytes, Dict[str, Any], List[Any]],
+    *,
+    source: str = "<memory>",
+    reference_date: Optional[date] = None,
+) -> DetectionSocAnalysis:
+    """Analyze provided detection rules, alerts, telemetry & SOC config.
+
+    A dict may instead/additionally carry the Wave 28 bundle keys
+    (``detection_corpus``/``system_snapshots`` + ``alert_aggregates``,
+    ``baseline_snapshot`` + ``current_snapshot``), analysed by
+    app.detection_diff and excluded from the rule/alert analysis.
+    Aggregates are provided data, never VERIFIED.
+    """
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    bundle_findings: List[Finding] = []
+    if isinstance(data, (str, bytes)):
+        text = data.decode("utf-8", "ignore") \
+            if isinstance(data, bytes) else data
+        if text.lstrip().startswith("{"):
+            try:
+                parsed_json = json.loads(text)
+            except (ValueError, RecursionError):
+                parsed_json = None
+            if isinstance(parsed_json, dict) and any(
+                    k in parsed_json for k in _BUNDLE_KEYS):
+                data = parsed_json
+    if isinstance(data, dict) and any(k in data for k in _BUNDLE_KEYS):
+        discovery, differential, bundle_findings, data = \
+            _split_bundle(data)
+    result = _analyze_detection_soc_inner(
+        data, source=source, reference_date=reference_date)
+    if bundle_findings:
+        result.findings = (bundle_findings + result.findings)[
+            :MAX_FINDINGS]
+        by_sev = Counter(f.severity.name for f in result.findings)
+        by_check = Counter(
+            f.metadata.get("check_id", "")
+            for f in result.findings
+            if isinstance(f.metadata, dict)
+            and f.metadata.get("check_id"))
+        result.summary["findings"] = len(result.findings)
+        result.summary["by_severity"] = dict(sorted(by_sev.items()))
+        result.summary["by_check"] = dict(sorted(by_check.items()))
+    result.summary["checks_total"] = _catalog_total()
+    result.discovery = discovery
+    result.differential = differential
+    return result
 
 
 def analyze_detection_soc_paths(paths: Sequence[str]) -> DetectionSocAnalysis:
@@ -1744,6 +1884,8 @@ def analyze_detection_soc_paths(paths: Sequence[str]) -> DetectionSocAnalysis:
     merged_sup: Dict[str, Any] = {}
     total_rules = total_alerts = total_ls = total_sup = 0
     truncated = False
+    merged_discovery: Dict[str, Any] = {}
+    merged_differential: Dict[str, Any] = {}
 
     for path in files[:MAX_FILES]:
         res = read_file_bounded(path, max_bytes=MAX_FILE_BYTES)
@@ -1765,6 +1907,10 @@ def analyze_detection_soc_paths(paths: Sequence[str]) -> DetectionSocAnalysis:
         total_ls += int(sub.summary.get("log_sources", 0))
         total_sup += int(sub.summary.get("suppressions", 0))
         truncated = truncated or sub.truncated
+        if sub.discovery and not merged_discovery:
+            merged_discovery = sub.discovery
+        if sub.differential and not merged_differential:
+            merged_differential = sub.differential
 
     by_sev = Counter(f.severity.name for f in all_findings)
     by_check = Counter(
@@ -1783,6 +1929,7 @@ def analyze_detection_soc_paths(paths: Sequence[str]) -> DetectionSocAnalysis:
         "by_check": dict(sorted(by_check.items())),
         "errors": len(errors),
         "truncated": truncated,
+        "checks_total": _catalog_total(),
     }
     return DetectionSocAnalysis(
         findings=all_findings[:MAX_FINDINGS],
@@ -1795,6 +1942,8 @@ def analyze_detection_soc_paths(paths: Sequence[str]) -> DetectionSocAnalysis:
         suppressions=merged_sup,
         summary=summary,
         truncated=truncated,
+        discovery=merged_discovery,
+        differential=merged_differential,
     )
 
 

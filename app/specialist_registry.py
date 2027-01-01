@@ -407,7 +407,11 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         module="app.detection_soc", entry_point="DetectionSocScanner",
         input_kind="Sigma/YARA/SPL/KQL/JSON/YAML detection rules, alert/disposition "
                    "exports, log-source inventories, suppression lists and SOC "
-                   "pipeline configs (offline; never connects)",
+                   "pipeline configs (offline; never connects); "
+                   "Wave 28 D4: offline corpus discovery over detection "
+                   "rule/sensor snapshots + alert aggregates + snapshot "
+                   "differential (app.detection_diff, corpus-seeded, "
+                   "aggregates never VERIFIED, no live SIEM collection)",
         cli_flags=("--detection-soc", "--soc"),
         settings_fields=("detection_soc_paths",),
         report_field="detection_soc", scanner_names=("detection_soc",),

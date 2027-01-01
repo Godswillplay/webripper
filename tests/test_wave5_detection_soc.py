@@ -659,11 +659,14 @@ def test_detection_soc_parity_registry_cli_catalog_mcp_universal(tmp_path):
 
     ids = {c.id for c in list_checks()}
     assert set(CHECK_IDS) <= ids
-    assert len(list_checks("detection_soc")) == len(CHECK_IDS) == 28
+    from app.detection_diff import CHECK_IDS as DIFF_CHECK_IDS
+    assert len(CHECK_IDS) == 28
+    assert len(list_checks("detection_soc")) == 76
+    assert set(DIFF_CHECK_IDS) <= {c.id for c in list_checks("detection_soc")}
 
     mcp_text = _handle_list_specialist_lanes({})
     assert "detection_soc" in mcp_text
-    assert "28" in mcp_text
+    assert "76" in mcp_text
 
     src = tmp_path / "soc.json"
     src.write_text(json.dumps(_planted_structured()), encoding="utf-8")
@@ -677,7 +680,7 @@ def test_detection_soc_parity_registry_cli_catalog_mcp_universal(tmp_path):
     assert "alert_tuning" in report["detection_soc"]
     cov = {r["id"]: r for r in report["specialist_coverage"]["modules"]}
     assert cov["detection_soc"]["status"] == "ran"
-    assert cov["detection_soc"]["checks_total"] == 28
+    assert cov["detection_soc"]["checks_total"] == 76
     assert cov["detection_soc"]["checks_fired"] == 28
     assert report["specialist_coverage"]["summary"]["total"] == 29
 

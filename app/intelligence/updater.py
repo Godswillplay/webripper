@@ -17,12 +17,14 @@ Implements the logic behind `webripper intel update`:
 from __future__ import annotations
 
 import inspect
+import io
 import json
 import os
 import re
 import sqlite3
 import sys
 import urllib.request
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -64,10 +66,45 @@ except ImportError:
 _DEFAULT_INTEL_DB = Path(__file__).resolve().parent / "intel.db"
 
 CISA_KEV_FEED_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
-HACKERONE_FEED_URL = "https://raw.githubusercontent.com/webripper/intel-feed/main/h1_disclosures.json"
-NUCLEI_FEED_URL = "https://raw.githubusercontent.com/webripper/intel-feed/main/nuclei_templates.json"
+# HackerOne public hacktivity GraphQL (unauthenticated, read-only POST;
+# newest disclosed reports first). The previous raw.githubusercontent.com
+# "webripper/intel-feed" URLs pointed at a repository that does not exist
+# (404), so those sources could never refresh.
+HACKERONE_FEED_URL = "https://hackerone.com/graphql"
+# ProjectDiscovery's official nuclei-templates archive (full snapshot of
+# YAML templates, parsed locally into the bundled catalog schema).
+NUCLEI_FEED_URL = ("https://codeload.github.com/projectdiscovery/"
+                   "nuclei-templates/zip/refs/heads/main")
 # FIRST EPSS API (refresh-time only; scans/reports never fetch it).
-EPSS_FEED_URL = "https://api.first.org/data/v1/epss?limit=100000"
+# The API caps `limit` at 10,000 and defaults to CVE-ID order, so an
+# unsorted oversized limit silently stored an arbitrary first page
+# (min EPSS ~0.0005). Sort descending so the stored page is the
+# highest-EPSS 10,000 scores, which is what prioritization needs.
+EPSS_FEED_URL = "https://api.first.org/data/v1/epss?limit=10000&sort=-epss"
+
+# Per-source fetch timeouts (seconds) when the caller does not pin one.
+# The old flat 5s default timed out on multi-MB feeds (KEV catalog,
+# nuclei archive) on slow links and masked real errors as fallbacks.
+_SOURCE_TIMEOUTS = {
+    "cisa_kev": 30.0,
+    "hackerone": 20.0,   # per hacktivity page
+    "nuclei": 90.0,      # full template archive download
+    "epss": 30.0,
+}
+# Download caps: a feed larger than this is treated as a fetch failure
+# (offline fallback), never partially ingested.
+_MAX_JSON_FEED_BYTES = 32 * 1024 * 1024
+_MAX_NUCLEI_ARCHIVE_BYTES = 96 * 1024 * 1024
+_MAX_NUCLEI_TEMPLATE_BYTES = 1024 * 1024
+_MAX_NUCLEI_TOTAL_BYTES = 256 * 1024 * 1024
+_MAX_NUCLEI_ENTRIES = 30000
+# A nuclei archive with at least this many parsed templates and zero
+# parse failures is a full snapshot: templates upstream removed are
+# pruned. Smaller/partial payloads are deltas and never prune.
+_NUCLEI_FULL_SNAPSHOT_MIN_ROWS = 1000
+# Hacktivity delta window: newest disclosed reports per refresh.
+_H1_PAGE_SIZE = 100
+_H1_MAX_PAGES = 20
 
 CORE_TABLES = [
     "scenarios",
@@ -755,6 +792,41 @@ def _clean_date(value: Any) -> str:
     return text
 
 
+def _fts_delete_many(conn: sqlite3.Connection, source: str,
+                     ref_ids: List[str]) -> None:
+    """Delete intel_fts rows for many refs in chunked scans.
+
+    ``source``/``ref_id`` are UNINDEXED FTS5 columns, so a per-row
+    DELETE scans the whole index; ingesting a full nuclei archive
+    (12k templates) that way took minutes. Chunked IN deletes scan
+    once per chunk instead. Missing FTS table is tolerated (legacy DB).
+    """
+    ids = [ref_id for ref_id in dict.fromkeys(ref_ids) if ref_id]
+    try:
+        for start in range(0, len(ids), 400):
+            chunk = ids[start:start + 400]
+            placeholders = ",".join("?" * len(chunk))
+            conn.execute(
+                f"DELETE FROM intel_fts WHERE source = ? "
+                f"AND ref_id IN ({placeholders})", (source, *chunk))
+    except sqlite3.OperationalError:
+        pass
+
+
+def _scenarios_fts_delete_many(conn: sqlite3.Connection,
+                               canary_ids: List[str]) -> None:
+    ids = [cid for cid in dict.fromkeys(canary_ids) if cid]
+    try:
+        for start in range(0, len(ids), 400):
+            chunk = ids[start:start + 400]
+            placeholders = ",".join("?" * len(chunk))
+            conn.execute(
+                f"DELETE FROM scenarios_fts WHERE id IN ({placeholders})",
+                tuple(chunk))
+    except sqlite3.OperationalError:
+        pass
+
+
 def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[str, Any]]) -> int:
     """Ingest CISA KEV entries into cisa_kev and FTS index.
 
@@ -763,6 +835,9 @@ def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[s
     ``dueDate`` / ``knownRansomwareCampaignUse`` are preserved.
     """
     ensure_intel_schema(conn)
+    _fts_delete_many(conn, "cisa_kev", [
+        str(v.get("cveID") or v.get("cve_id") or "").strip().upper()
+        for v in vulnerabilities or [] if isinstance(v, dict)])
     cur = conn.cursor()
     count = 0
     seen = set()
@@ -804,7 +879,6 @@ def ingest_cisa_kev_delta(conn: sqlite3.Connection, vulnerabilities: List[Dict[s
         """, (cve_id, vendor, product, vuln_name, short_desc, action, notes, cwes, date_added, json.dumps(tech_stack), due_date, ransomware))
 
         try:
-            cur.execute("DELETE FROM intel_fts WHERE source = ? AND ref_id = ?", ("cisa_kev", cve_id))
             cur.execute("""
                 INSERT INTO intel_fts (source, ref_id, title, content, tech_stack, vuln_type, cwe)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -882,26 +956,33 @@ def _parse_epss_payload(raw: Any) -> List[Dict[str, Any]]:
 
 def ingest_h1_delta(conn: sqlite3.Connection, reports: List[Dict[str, Any]]) -> int:
     """Ingest new or updated HackerOne disclosures into h1_disclosures and FTS search index."""
+    _fts_delete_many(conn, "hackerone", [
+        str(r.get("id") or "").strip()
+        for r in reports or [] if isinstance(r, dict)])
     cur = conn.cursor()
     count = 0
-    for r in reports:
-        report_id = str(r.get("id") or "").strip()
-        if not report_id:
+    seen = set()
+    for r in reports or []:
+        if not isinstance(r, dict):
             continue
+        report_id = str(r.get("id") or "").strip()
+        if not report_id or report_id in seen:
+            continue
+        seen.add(report_id)
 
-        program = (r.get("program") or "").strip()
-        title = (r.get("title") or "").strip()
-        link = (r.get("link") or "").strip()
+        program = str(r.get("program") or "").strip()
+        title = str(r.get("title") or "").strip()
+        link = str(r.get("link") or "").strip()
         try:
             upvotes = int(float(r.get("upvotes") or 0))
         except (ValueError, TypeError):
             upvotes = 0
         try:
-            bounty = float(r.get("bounty") or 0.0)
+            bounty = float(str(r.get("bounty") or 0.0).replace("$", "").replace(",", ""))
         except (ValueError, TypeError):
             bounty = 0.0
-        vuln_type = (r.get("vuln_type") or "").strip()
-        cwe = (r.get("cwe") or _classify_cwe(vuln_type, title)).strip()
+        vuln_type = str(r.get("vuln_type") or "").strip()
+        cwe = str(r.get("cwe") or _classify_cwe(vuln_type, title)).strip()
 
         tech_stack_raw = r.get("tech_stack", [])
         if isinstance(tech_stack_raw, str):
@@ -919,7 +1000,6 @@ def ingest_h1_delta(conn: sqlite3.Connection, reports: List[Dict[str, Any]]) -> 
         """, (report_id, program, title, link, upvotes, bounty, vuln_type, cwe, json.dumps(tech_stack)))
 
         try:
-            cur.execute("DELETE FROM intel_fts WHERE source = ? AND ref_id = ?", ("hackerone", report_id))
             cur.execute("""
                 INSERT INTO intel_fts (source, ref_id, title, content, tech_stack, vuln_type, cwe)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -938,29 +1018,63 @@ def ingest_h1_delta(conn: sqlite3.Connection, reports: List[Dict[str, Any]]) -> 
     return count
 
 
+def _nuclei_canary_eligible(template: Dict[str, Any]) -> bool:
+    """Whether a catalog template becomes a scenario canary probe.
+
+    GET with a clean {{BaseURL}} path and a non-trivial literal matcher,
+    medium severity or above (same gate the bundled builder used).
+    """
+    path = str(template.get("path") or "")
+    matcher = str(template.get("matcher") or "")
+    return (
+        str(template.get("method") or "GET").upper() == "GET"
+        and path.startswith("{{BaseURL}}/")
+        and len(matcher) >= 4 and "{" not in matcher
+        and "{" not in path[len("{{BaseURL}}"):]
+        and str(template.get("severity") or "").lower()
+        in ("critical", "high", "medium"))
+
+
 def ingest_nuclei_delta(conn: sqlite3.Connection, templates: List[Dict[str, Any]]) -> int:
     """Ingest new or updated Nuclei templates into nuclei_templates and FTS search index."""
+    _fts_delete_many(conn, "nuclei", [
+        str(t.get("id") or "").strip()
+        for t in templates or [] if isinstance(t, dict)])
+    # Only canaries that will be re-inserted below: deleting FTS rows
+    # for now-ineligible templates would orphan their scenario rows
+    # (scenarios/scenarios_fts drift, caught by intel verify --deep).
+    _scenarios_fts_delete_many(conn, [
+        f"NUC-{str(t.get('id') or '').strip()}"
+        for t in templates or []
+        if isinstance(t, dict) and _nuclei_canary_eligible(t)])
     cur = conn.cursor()
     count = 0
-    for t in templates:
-        t_id = (t.get("id") or "").strip()
-        if not t_id:
+    seen = set()
+    for t in templates or []:
+        if not isinstance(t, dict):
             continue
+        t_id = str(t.get("id") or "").strip()
+        if not t_id or t_id in seen:
+            continue
+        seen.add(t_id)
 
-        name = (t.get("name") or "").strip()
-        severity = (t.get("severity") or "info").strip().lower()
-        description = (t.get("description") or "").strip()
-        tags = (t.get("tags") or "").strip()
-        cwe = (t.get("cwe") or "CWE-200").strip()
-        cvss = (t.get("cvss") or "").strip()
-        method = (t.get("method") or "GET").strip().upper()
-        path = (t.get("path") or "").strip()
-        matcher = (t.get("matcher") or "").strip()
+        name = str(t.get("name") or "").strip()
+        severity = str(t.get("severity") or "info").strip().lower()
+        description = str(t.get("description") or "").strip()
+        tags_raw = t.get("tags") or ""
+        tags = (",".join(str(x).strip() for x in tags_raw if str(x).strip())
+                if isinstance(tags_raw, (list, tuple))
+                else str(tags_raw).strip())
+        cwe = str(t.get("cwe") or "CWE-200").strip()
+        cvss = str(t.get("cvss") or "").strip()
+        method = str(t.get("method") or "GET").strip().upper()
+        path = str(t.get("path") or "").strip()
+        matcher = str(t.get("matcher") or "").strip()
         try:
             status = int(t.get("status") or 200)
         except (ValueError, TypeError):
             status = 200
-        file_path = (t.get("file_path") or "").strip()
+        file_path = str(t.get("file_path") or "").strip()
 
         tech_stack_raw = t.get("tech_stack", [])
         if isinstance(tech_stack_raw, str):
@@ -978,7 +1092,6 @@ def ingest_nuclei_delta(conn: sqlite3.Connection, templates: List[Dict[str, Any]
         """, (t_id, name, severity, description, tags, cwe, cvss, method, path, matcher, status, file_path, json.dumps(tech_stack)))
 
         try:
-            cur.execute("DELETE FROM intel_fts WHERE source = ? AND ref_id = ?", ("nuclei", t_id))
             cur.execute("""
                 INSERT INTO intel_fts (source, ref_id, title, content, tech_stack, vuln_type, cwe)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -994,9 +1107,7 @@ def ingest_nuclei_delta(conn: sqlite3.Connection, templates: List[Dict[str, Any]
         except sqlite3.OperationalError:
             pass
 
-        if (method == "GET" and path.startswith("{{BaseURL}}/")
-                and matcher and len(matcher) >= 4 and "{" not in matcher
-                and severity in ("critical", "high", "medium")):
+        if _nuclei_canary_eligible(t):
             clean_path = path.replace("{{BaseURL}}", "").strip()
             if clean_path and "{" not in clean_path:
                 canary_id = f"NUC-{t_id}"
@@ -1030,7 +1141,6 @@ def ingest_nuclei_delta(conn: sqlite3.Connection, templates: List[Dict[str, Any]
                     remed_text,
                 ))
                 try:
-                    cur.execute("DELETE FROM scenarios_fts WHERE id = ?", (canary_id,))
                     cur.execute("""
                         INSERT INTO scenarios_fts (id, title, tech_stack, bounty_reference, author_insight, remediation, cwe)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1049,15 +1159,425 @@ def ingest_nuclei_delta(conn: sqlite3.Connection, templates: List[Dict[str, Any]
     return count
 
 
-def _default_http_fetch(url: str, timeout: float = 5.0) -> Any:
-    """Safely fetch and parse remote JSON payload with strict timeout."""
+def _read_capped(resp: Any, max_bytes: int, url: str) -> bytes:
+    body = resp.read(max_bytes + 1)
+    if len(body) > max_bytes:
+        raise ValueError(f"feed exceeds {max_bytes} byte cap: {url}")
+    return body
+
+
+def _default_http_fetch(url: str, timeout: float = 30.0) -> Any:
+    """Fetch and parse a remote JSON payload with timeout and size cap."""
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "WebRipper-IntelUpdate/6.0"},
+        headers={"User-Agent": "WebRipper-IntelUpdate/6.0",
+                 "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        content = resp.read().decode("utf-8", errors="ignore")
-        return json.loads(content)
+        content = _read_capped(resp, _MAX_JSON_FEED_BYTES, url)
+        return json.loads(content.decode("utf-8", errors="ignore"))
+
+
+def _default_http_fetch_bytes(url: str, timeout: float,
+                              max_bytes: int) -> bytes:
+    """Fetch a binary feed (nuclei archive) with timeout and size cap."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "WebRipper-IntelUpdate/6.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return _read_capped(resp, max_bytes, url)
+
+
+def _default_http_post_json(url: str, payload: Dict[str, Any],
+                            timeout: float) -> Any:
+    """POST a JSON body and parse the JSON response (H1 GraphQL)."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"User-Agent": "WebRipper-IntelUpdate/6.0",
+                 "Content-Type": "application/json",
+                 "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        content = _read_capped(resp, _MAX_JSON_FEED_BYTES, url)
+        return json.loads(content.decode("utf-8", errors="ignore"))
+
+
+def _as_text(value: Any) -> str:
+    return str(value).strip() if value is not None else ""
+
+
+def _first_text(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            text = _as_text(item)
+            if text:
+                return text
+        return ""
+    return _as_text(value)
+
+
+# --- HackerOne hacktivity feed -------------------------------------------
+# Public, unauthenticated, read-only GraphQL search behind
+# hackerone.com/hacktivity. Only disclosed-report metadata is requested
+# (title/program/weakness/votes/bounty); no credentials are ever sent.
+_H1_HACKTIVITY_QUERY = """
+query HacktivitySearchQuery($queryString: String!, $from: Int, $size: Int,
+                            $sort: SortInput!) {
+  search(index: CompleteHacktivityReportIndex, query_string: $queryString,
+         from: $from, size: $size, sort: $sort) {
+    total_count
+    nodes {
+      ... on HacktivityDocument {
+        cwe
+        votes
+        total_awarded_amount
+        team { handle name }
+        report { title url disclosed_at }
+      }
+    }
+  }
+}
+"""
+
+
+def _h1_node_to_report(node: Any) -> Optional[Dict[str, Any]]:
+    """Map one hacktivity GraphQL node to the h1_disclosures schema.
+
+    IDs use the bundled ``H1-<report id>`` form so refreshed rows replace
+    bundled rows instead of duplicating them.
+    """
+    if not isinstance(node, dict):
+        return None
+    report = node.get("report") or {}
+    if not isinstance(report, dict):
+        return None
+    url = _as_text(report.get("url"))
+    title = _as_text(report.get("title"))
+    match = re.search(r"/reports/(\d+)", url)
+    if not match or not title:
+        return None
+    team = node.get("team") or {}
+    if not isinstance(team, dict):
+        team = {}
+    cwe_raw = _as_text(node.get("cwe"))
+    cwe_match = re.search(r"CWE-\d+", cwe_raw, re.IGNORECASE)
+    vuln_type = re.sub(r"^CWE-\d+\s*[:\-]?\s*", "", cwe_raw,
+                       flags=re.IGNORECASE).strip() or "Generic"
+    return {
+        "id": f"H1-{match.group(1)}",
+        "program": _as_text(team.get("name")) or _as_text(team.get("handle")),
+        "title": title,
+        "link": url,
+        "upvotes": node.get("votes") or 0,
+        "bounty": node.get("total_awarded_amount") or 0,
+        "vuln_type": vuln_type,
+        "cwe": cwe_match.group(0).upper() if cwe_match else "",
+    }
+
+
+def _parse_h1_payload(raw: Any) -> List[Dict[str, Any]]:
+    """Normalize H1 payloads: GraphQL response, or legacy report lists."""
+    nodes: Any = None
+    if isinstance(raw, dict):
+        if isinstance(raw.get("reports"), list):
+            return [r for r in raw["reports"] if isinstance(r, dict)]
+        search = ((raw.get("data") or {}).get("search")
+                  if isinstance(raw.get("data"), dict) else None)
+        if isinstance(search, dict):
+            nodes = search.get("nodes")
+        elif isinstance(raw.get("search"), dict):
+            nodes = raw["search"].get("nodes")
+        elif isinstance(raw.get("nodes"), list):
+            nodes = raw["nodes"]
+    elif isinstance(raw, list):
+        nodes = raw
+    if not isinstance(nodes, list):
+        return []
+    reports = []
+    for node in nodes:
+        if isinstance(node, dict) and isinstance(node.get("report"), dict):
+            mapped = _h1_node_to_report(node)
+            if mapped:
+                reports.append(mapped)
+        elif isinstance(node, dict):
+            reports.append(node)  # legacy flat report row
+    return reports
+
+
+def _fetch_h1_reports(timeout: float) -> List[Dict[str, Any]]:
+    """Fetch the newest disclosed H1 reports, page by page (delta)."""
+    reports: List[Dict[str, Any]] = []
+    seen = set()
+    for page in range(_H1_MAX_PAGES):
+        payload = {
+            "operationName": "HacktivitySearchQuery",
+            "query": _H1_HACKTIVITY_QUERY,
+            "variables": {
+                "queryString": "disclosed:true",
+                "from": page * _H1_PAGE_SIZE,
+                "size": _H1_PAGE_SIZE,
+                "sort": {"field": "latest_disclosable_activity_at",
+                         "direction": "DESC"},
+            },
+        }
+        raw = _default_http_post_json(HACKERONE_FEED_URL, payload,
+                                      timeout=timeout)
+        if isinstance(raw, dict) and raw.get("errors") and not raw.get("data"):
+            raise ValueError(
+                f"HackerOne GraphQL errors: {str(raw['errors'])[:200]}")
+        batch = _parse_h1_payload(raw)
+        if not batch:
+            if page == 0:
+                raise ValueError("empty HackerOne hacktivity payload")
+            break
+        new = [r for r in batch
+               if _as_text(r.get("id")) not in seen]
+        for report in new:
+            seen.add(_as_text(report.get("id")))
+        reports.extend(new)
+        if len(batch) < _H1_PAGE_SIZE or not new:
+            break
+    return reports
+
+
+# --- Nuclei templates archive --------------------------------------------
+
+def _nuclei_template_from_yaml(doc: Any,
+                               file_path: str) -> Optional[Dict[str, Any]]:
+    """Map one parsed nuclei YAML template to the catalog schema."""
+    if not isinstance(doc, dict):
+        return None
+    template_id = _as_text(doc.get("id"))
+    info = doc.get("info") or {}
+    if not template_id or not isinstance(info, dict):
+        return None
+    name = _as_text(info.get("name"))
+    if not name:
+        return None
+    classification = info.get("classification") or {}
+    if not isinstance(classification, dict):
+        classification = {}
+    cwe_raw = _first_text(classification.get("cwe-id")
+                          or classification.get("cwe_id"))
+    cwe_match = re.search(r"CWE-\d+", cwe_raw, re.IGNORECASE)
+    if cwe_match:
+        cwe = cwe_match.group(0).upper()
+    elif cwe_raw.isdigit():
+        cwe = f"CWE-{cwe_raw}"
+    else:
+        cwe = ""
+    cvss = (_as_text(classification.get("cvss-metrics"))
+            or _as_text(classification.get("cvss-score")))
+
+    method, path, matcher, status = "GET", "", "", 200
+    requests = doc.get("http") or doc.get("requests") or []
+    if isinstance(requests, dict):
+        requests = [requests]
+    if isinstance(requests, list):
+        for request in requests:
+            if not isinstance(request, dict):
+                continue
+            raw_request = _first_text(request.get("raw"))
+            if raw_request:
+                first_line = raw_request.splitlines()[0].split()
+                if len(first_line) >= 2:
+                    method = first_line[0].upper()
+                    path = first_line[1]
+            else:
+                method = (_as_text(request.get("method")) or "GET").upper()
+                path = _first_text(request.get("path"))
+            matchers = request.get("matchers") or []
+            if isinstance(matchers, list):
+                for entry in matchers:
+                    if not isinstance(entry, dict):
+                        continue
+                    matcher_type = _as_text(entry.get("type")).lower()
+                    if matcher_type == "word" and not matcher:
+                        matcher = _first_text(entry.get("words"))
+                    elif matcher_type == "regex" and not matcher:
+                        matcher = _first_text(entry.get("regex"))
+                    elif matcher_type == "status":
+                        status_text = _first_text(entry.get("status"))
+                        if status_text.isdigit():
+                            status = int(status_text)
+            break  # first request defines the catalog probe shape
+    if path.startswith("/"):
+        path = "{{BaseURL}}" + path
+    tags_raw = info.get("tags") or ""
+    tags = (",".join(_as_text(t) for t in tags_raw if _as_text(t))
+            if isinstance(tags_raw, (list, tuple)) else _as_text(tags_raw))
+    return {
+        "id": template_id,
+        "name": name,
+        "severity": (_as_text(info.get("severity")) or "info").lower(),
+        "description": _as_text(info.get("description"))[:2000],
+        "tags": tags,
+        "cwe": cwe,
+        "cvss": cvss,
+        "method": method,
+        "path": path,
+        "matcher": matcher,
+        "status": status,
+        "file_path": file_path,
+    }
+
+
+def _nuclei_template_fallback(text: str,
+                              file_path: str) -> Optional[Dict[str, Any]]:
+    """Catalog row from a template header when full YAML parsing fails.
+
+    The safe YAML subset parser rejects a handful of upstream templates
+    (deep sequence indentation, >2MB files, ...). Their id/info header
+    is still plain ``key: value`` lines, enough for search intel; with
+    no path/matcher they never become canary probes. Returns None when
+    the file has no template header (non-template YAML).
+    """
+    head = text[:65536].lstrip("\ufeff")
+    id_match = re.search(r"^id:\s*(\S+)\s*$", head, re.MULTILINE)
+    if not id_match:
+        return None
+    info_match = re.search(r"^info:\s*$", head, re.MULTILINE)
+    scope = head[info_match.end():] if info_match else head
+
+    def _field(name: str) -> str:
+        match = re.search(rf"^\s{{2}}{name}:\s*(.+?)\s*$", scope,
+                          re.MULTILINE)
+        if not match:
+            return ""
+        value = match.group(1).strip().strip("'\"")
+        return "" if value in ("|", ">", "|-", ">-") else value
+
+    name = _field("name")
+    if not name:
+        return None
+    severity = _field("severity").lower()
+    if severity not in ("critical", "high", "medium", "low", "info",
+                        "unknown"):
+        severity = "info"
+    cwe_match = re.search(r"cwe-id:\s*(CWE-\d+)", scope, re.IGNORECASE)
+    cvss_match = re.search(r"cvss-score:\s*([0-9.]+)", scope)
+    return {
+        "id": id_match.group(1).strip("'\""),
+        "name": name[:300],
+        "severity": severity,
+        "description": _field("description")[:2000],
+        "tags": _field("tags"),
+        "cwe": cwe_match.group(1).upper() if cwe_match else "",
+        "cvss": cvss_match.group(1) if cvss_match else "",
+        "method": "GET", "path": "", "matcher": "", "status": 200,
+        "file_path": file_path,
+    }
+
+
+def _templates_from_nuclei_archive(raw: bytes) -> Tuple[List[Dict[str, Any]],
+                                                        Dict[str, Any]]:
+    """Parse the nuclei-templates zip archive into catalog rows.
+
+    Skips repo plumbing (``.github``/``helpers``/``profiles``), caps
+    entry/file/total sizes against zip bombs, and counts YAML parse
+    failures instead of failing the whole refresh on one bad template.
+    """
+    from ..templates.yaml_loader import load_yaml
+
+    stats: Dict[str, Any] = {"full_snapshot": True, "parse_failures": 0,
+                             "parse_failure_paths": [],
+                             "fallback_parsed": 0,
+                             "skipped_non_template": 0,
+                             "duplicates": 0, "entries": 0}
+    if len(raw) > _MAX_NUCLEI_ARCHIVE_BYTES:
+        raise ValueError(
+            f"nuclei archive exceeds {_MAX_NUCLEI_ARCHIVE_BYTES} byte cap")
+    templates: List[Dict[str, Any]] = []
+    seen = set()
+    total_bytes = 0
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        infos = [i for i in archive.infolist() if not i.is_dir()]
+        if len(infos) > _MAX_NUCLEI_ENTRIES:
+            raise ValueError(
+                f"nuclei archive has {len(infos)} entries "
+                f"(cap {_MAX_NUCLEI_ENTRIES})")
+        for info in infos:
+            parts = [p for p in info.filename.split("/") if p]
+            if not parts or not parts[-1].lower().endswith((".yaml", ".yml")):
+                continue
+            # Strip the archive top folder (nuclei-templates-main/).
+            rel_parts = parts[1:] if len(parts) > 1 else parts
+            if (not rel_parts or rel_parts[0] in (".github", "helpers",
+                                                  "profiles")
+                    or rel_parts[0].startswith(".")):
+                continue
+            rel_path = "/".join(rel_parts)
+            if ".." in rel_parts:
+                stats["parse_failures"] += 1
+                if len(stats["parse_failure_paths"]) < 10:
+                    stats["parse_failure_paths"].append(rel_path)
+                continue
+            total_bytes += info.file_size
+            if total_bytes > _MAX_NUCLEI_TOTAL_BYTES:
+                raise ValueError("nuclei archive uncompressed size cap exceeded")
+            stats["entries"] += 1
+            template = None
+            if info.file_size <= _MAX_NUCLEI_TEMPLATE_BYTES:
+                text = archive.read(info).decode("utf-8-sig",
+                                                  errors="ignore")
+                try:
+                    template = _nuclei_template_from_yaml(
+                        load_yaml(text), rel_path)
+                except Exception:
+                    template = None
+                if template is None:
+                    # YAML-subset rejection or missing id/info: try the
+                    # plain header; no header means non-template YAML
+                    # (mapping/config files), which is skipped, not a
+                    # parse failure.
+                    template = _nuclei_template_fallback(text, rel_path)
+                    if template is not None:
+                        stats["fallback_parsed"] += 1
+                    elif re.search(r"^id:\s*\S+", text[:65536],
+                                   re.MULTILINE):
+                        stats["parse_failures"] += 1
+                        if len(stats["parse_failure_paths"]) < 10:
+                            stats["parse_failure_paths"].append(rel_path)
+                        continue
+                    else:
+                        stats["skipped_non_template"] += 1
+                        continue
+            else:
+                # Oversized template (e.g. wordpress-plugin-detect):
+                # header-only catalog row from the first chunk.
+                with archive.open(info) as fh:
+                    head = fh.read(65536).decode("utf-8-sig",
+                                                  errors="ignore")
+                template = _nuclei_template_fallback(head, rel_path)
+                if template is None:
+                    stats["parse_failures"] += 1
+                    if len(stats["parse_failure_paths"]) < 10:
+                        stats["parse_failure_paths"].append(rel_path)
+                    continue
+                stats["fallback_parsed"] += 1
+            if template["id"] in seen:
+                stats["duplicates"] += 1
+                continue
+            seen.add(template["id"])
+            templates.append(template)
+    return templates, stats
+
+
+def _parse_nuclei_payload(raw: Any) -> Tuple[List[Dict[str, Any]],
+                                              Dict[str, Any]]:
+    """Normalize nuclei payloads: archive bytes, or legacy template lists."""
+    if isinstance(raw, (bytes, bytearray)):
+        return _templates_from_nuclei_archive(bytes(raw))
+    if isinstance(raw, dict) and isinstance(raw.get("templates"), list):
+        raw = raw["templates"]
+    if isinstance(raw, list):
+        return [t for t in raw if isinstance(t, dict)], {
+            "full_snapshot": False, "parse_failures": 0,
+            "duplicates": 0, "entries": len(raw)}
+    return [], {"full_snapshot": False, "parse_failures": 0,
+                "duplicates": 0, "entries": 0}
+
 
 
 def update_intel(
@@ -1066,7 +1586,7 @@ def update_intel(
     version: Optional[str] = None,
     custom_fetcher: Optional[Callable[[str], Any]] = None,
     sources: Optional[List[str]] = None,
-    timeout: float = 5.0,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Execute intelligence database update.
@@ -1074,9 +1594,12 @@ def update_intel(
     - If offline=True:
       Safely updates metadata, counts rows in all tables, and stamps database version.
     - If offline=False:
-      Fetches delta updates for CISA KEV, HackerOne disclosures, and Nuclei templates
-      using custom_fetcher (if provided) or HTTP fetch with safe offline fallback.
-      Stamps updated version and per-table counts.
+      Fetches CISA KEV, HackerOne hacktivity disclosures, the Nuclei
+      templates archive, and FIRST EPSS top scores using custom_fetcher
+      (if provided) or HTTP fetch with safe offline fallback per source.
+      Stamps updated version and per-table counts. ``timeout=None``
+      uses per-source timeouts (see _SOURCE_TIMEOUTS); an explicit
+      timeout is applied to every source fetch.
     """
     target_db = resolve_intel_db_path(db_path)
     target_db.parent.mkdir(parents=True, exist_ok=True)
@@ -1091,15 +1614,19 @@ def update_intel(
         if not offline:
             selected_sources = sources or ["cisa_kev", "hackerone", "nuclei", "epss"]
 
-            def _invoke_fetch(url: str) -> Any:
+            def _source_timeout(source: str) -> float:
+                return timeout if timeout else _SOURCE_TIMEOUTS[source]
+
+            def _invoke_fetch(url: str, source: str) -> Any:
+                fetch_timeout = _source_timeout(source)
                 if custom_fetcher is None:
-                    return _default_http_fetch(url, timeout=timeout)
+                    return _default_http_fetch(url, timeout=fetch_timeout)
                 try:
                     sig = inspect.signature(custom_fetcher)
                     if "timeout" in sig.parameters or any(
                         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                     ):
-                        return custom_fetcher(url, timeout=timeout)
+                        return custom_fetcher(url, timeout=fetch_timeout)
                 except (TypeError, ValueError):
                     pass
                 return custom_fetcher(url)
@@ -1107,7 +1634,7 @@ def update_intel(
             # 1. Update CISA KEV
             if "cisa_kev" in selected_sources:
                 try:
-                    raw_data = _invoke_fetch(CISA_KEV_FEED_URL)
+                    raw_data = _invoke_fetch(CISA_KEV_FEED_URL, "cisa_kev")
                     if isinstance(raw_data, dict):
                         vulns = raw_data.get("vulnerabilities", [])
                     elif isinstance(raw_data, list):
@@ -1134,12 +1661,7 @@ def update_intel(
                                 conn.execute(
                                     "DELETE FROM cisa_kev WHERE cve_id = ?",
                                     (cve_id,))
-                                try:
-                                    conn.execute(
-                                        "DELETE FROM intel_fts WHERE source = ? "
-                                        "AND ref_id = ?", ("cisa_kev", cve_id))
-                                except sqlite3.OperationalError:
-                                    pass
+                            _fts_delete_many(conn, "cisa_kev", stale_ids)
                             removed = len(stale_ids)
                     delta_counts["cisa_kev"] = added
                     source_report["cisa_kev"] = {
@@ -1158,65 +1680,128 @@ def update_intel(
                 except Exception as e:
                     source_report["cisa_kev"] = {"status": "offline_fallback", "error": str(e), "records_processed": 0}
 
-            # 2. Update HackerOne Disclosures
+            # 2. Update HackerOne Disclosures (hacktivity delta)
             if "hackerone" in selected_sources:
                 try:
-                    raw_data = _invoke_fetch(HACKERONE_FEED_URL)
-                    if isinstance(raw_data, dict):
-                        reports = raw_data.get("reports", [])
-                    elif isinstance(raw_data, list):
-                        reports = raw_data
+                    if custom_fetcher is None:
+                        reports = _fetch_h1_reports(
+                            timeout=_source_timeout("hackerone"))
                     else:
-                        reports = []
-
+                        reports = _parse_h1_payload(
+                            _invoke_fetch(HACKERONE_FEED_URL, "hackerone"))
+                    if not reports:
+                        raise ValueError("empty HackerOne payload")
                     with conn:
                         added = ingest_h1_delta(conn, reports)
+                    if not added:
+                        raise ValueError("no valid HackerOne reports in payload")
                     delta_counts["h1_disclosures"] = added
                     source_report["hackerone"] = {"status": "updated", "records_processed": added}
                 except Exception as e:
                     source_report["hackerone"] = {"status": "offline_fallback", "error": str(e), "records_processed": 0}
 
-            # 3. Update Nuclei Community Templates
+            # 3. Update Nuclei Community Templates (upstream archive)
             if "nuclei" in selected_sources:
                 try:
-                    raw_data = _invoke_fetch(NUCLEI_FEED_URL)
-                    if isinstance(raw_data, dict):
-                        templates = raw_data.get("templates", [])
-                    elif isinstance(raw_data, list):
-                        templates = raw_data
+                    if custom_fetcher is None:
+                        raw_data = _default_http_fetch_bytes(
+                            NUCLEI_FEED_URL,
+                            timeout=_source_timeout("nuclei"),
+                            max_bytes=_MAX_NUCLEI_ARCHIVE_BYTES)
                     else:
-                        templates = []
-
+                        raw_data = _invoke_fetch(NUCLEI_FEED_URL, "nuclei")
+                    templates, feed_stats = _parse_nuclei_payload(raw_data)
+                    if not templates:
+                        raise ValueError("empty Nuclei templates payload")
+                    removed = 0
                     with conn:
                         added = ingest_nuclei_delta(conn, templates)
+                        if (feed_stats.get("full_snapshot")
+                                and not feed_stats.get("parse_failures")
+                                and len(templates)
+                                >= _NUCLEI_FULL_SNAPSHOT_MIN_ROWS):
+                            # Full archive snapshot with every template
+                            # parsed: upstream-removed templates (and
+                            # their canaries) must not linger. Any parse
+                            # failure disables pruning so a parser gap
+                            # cannot delete known intel.
+                            keep = {str(t.get("id") or "").strip()
+                                    for t in templates}
+                            stale_ids = [r[0] for r in conn.execute(
+                                "SELECT id FROM nuclei_templates")
+                                if r[0] not in keep]
+                            for template_id in stale_ids:
+                                conn.execute(
+                                    "DELETE FROM nuclei_templates "
+                                    "WHERE id = ?", (template_id,))
+                            _fts_delete_many(conn, "nuclei", stale_ids)
+                            # Canaries for removed or no-longer-eligible
+                            # templates are stale probes.
+                            eligible = {
+                                f"NUC-{str(t.get('id') or '').strip()}"
+                                for t in templates
+                                if _nuclei_canary_eligible(t)}
+                            stale_canaries = [r[0] for r in conn.execute(
+                                "SELECT id FROM scenarios "
+                                "WHERE id LIKE 'NUC-%'")
+                                if r[0] not in eligible]
+                            for canary_id in stale_canaries:
+                                conn.execute(
+                                    "DELETE FROM scenarios WHERE id = ?",
+                                    (canary_id,))
+                            _scenarios_fts_delete_many(
+                                conn, stale_canaries)
+                            removed = len(stale_ids)
+                    if not added:
+                        raise ValueError(
+                            "no valid Nuclei templates in payload")
                     delta_counts["nuclei_templates"] = added
-                    source_report["nuclei"] = {"status": "updated", "records_processed": added}
+                    source_report["nuclei"] = {
+                        "status": "updated", "records_processed": added,
+                        "removed_stale": removed,
+                        "parse_failures": feed_stats.get("parse_failures", 0),
+                        "parse_failure_paths": feed_stats.get(
+                            "parse_failure_paths", []),
+                        "fallback_parsed": feed_stats.get(
+                            "fallback_parsed", 0),
+                        "duplicates": feed_stats.get("duplicates", 0)}
                 except Exception as e:
                     source_report["nuclei"] = {"status": "offline_fallback", "error": str(e), "records_processed": 0}
 
             # 4. Update FIRST EPSS scores (prioritization enrichment)
             if "epss" in selected_sources:
                 try:
-                    rows = _parse_epss_payload(_invoke_fetch(EPSS_FEED_URL))
+                    rows = _parse_epss_payload(_invoke_fetch(EPSS_FEED_URL, "epss"))
                     if not rows:
                         raise ValueError("empty EPSS payload")
                     pruned = 0
                     with conn:
                         added = ingest_epss_delta(conn, rows)
-                        if len(rows) >= _FULL_SNAPSHOT_MIN_ROWS:
-                            # Full daily snapshot: scores dated before the
-                            # feed's latest date belong to CVEs that fell
-                            # out of the feed; keeping them lets stale
-                            # scores accumulate behind a fresh MAX(date).
-                            feed_dates = sorted(
-                                d for d in (_clean_date(
-                                    r.get("date") or r.get("score_date"))
-                                    for r in rows if isinstance(r, dict)) if d)
-                            if feed_dates:
-                                pruned = conn.execute(
+                        if not added:
+                            raise ValueError(
+                                "no valid EPSS scores in payload")
+                        if added >= _FULL_SNAPSHOT_MIN_ROWS:
+                            # Snapshot page (top-10,000 by EPSS): scores
+                            # for CVEs no longer in the page are stale,
+                            # including same-date rows from an earlier
+                            # unsorted page; prune to the keep set so
+                            # stale scores cannot accumulate behind a
+                            # fresh MAX(date). Small deltas never prune.
+                            keep = {
+                                str(r.get("cve") or r.get("cve_id")
+                                    or r.get("cveID") or "")
+                                .strip().upper()
+                                for r in rows if isinstance(r, dict)}
+                            keep = {c for c in keep
+                                    if _CVE_ID_RE.fullmatch(c)}
+                            stale_ids = [r[0] for r in conn.execute(
+                                "SELECT cve_id FROM epss_scores")
+                                if r[0] not in keep]
+                            for cve_id in stale_ids:
+                                conn.execute(
                                     "DELETE FROM epss_scores "
-                                    "WHERE score_date < ?",
-                                    (feed_dates[-1],)).rowcount
+                                    "WHERE cve_id = ?", (cve_id,))
+                            pruned = len(stale_ids)
                     delta_counts["epss_scores"] = added
                     source_report["epss"] = {
                         "status": "updated", "records_processed": added,
@@ -1464,7 +2049,7 @@ def run_intel_update(
     version: Optional[str] = None,
     custom_fetcher: Optional[Callable[[str], Any]] = None,
     sources: Optional[List[str]] = None,
-    timeout: float = 5.0,
+    timeout: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Alias wrapper for update_intel() invoked by CLI `intel update`."""
     return update_intel(
@@ -1483,7 +2068,7 @@ def main_update_cli(argv: Optional[List[str]] = None) -> int:
 
     parser = argparse.ArgumentParser(
         prog="webripper intel update",
-        description="Update WebRipper security intelligence database (CISA KEV, HackerOne, Nuclei).",
+        description="Update WebRipper security intelligence database (CISA KEV, HackerOne hacktivity, Nuclei templates, FIRST EPSS).",
     )
     parser.add_argument(
         "--offline",
@@ -1502,13 +2087,36 @@ def main_update_cli(argv: Optional[List[str]] = None) -> int:
         default=None,
         help="Custom version tag to stamp into database",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-source fetch timeout in seconds (default: per-source "
+             "timeouts, 20-90s depending on feed size)",
+    )
+    parser.add_argument(
+        "--sources",
+        type=str,
+        default=None,
+        help="Comma-separated sources to refresh "
+             "(cisa_kev,hackerone,nuclei,epss; default: all)",
+    )
     args = parser.parse_args(argv)
+    sources = None
+    if args.sources:
+        sources = [part.strip() for part in args.sources.split(",")
+                   if part.strip()]
+        unknown = [src for src in sources if src not in _SOURCE_TIMEOUTS]
+        if unknown:
+            parser.error(f"unknown intel source(s): {', '.join(unknown)}")
 
     print(f"[*] Executing WebRipper intelligence update (mode: {'offline' if args.offline else 'live'})...")
     result = update_intel(
         db_path=args.db,
         offline=args.offline,
         version=args.version_tag,
+        sources=sources,
+        timeout=args.timeout,
     )
 
     print(f"[+] Intelligence Database Updated: Version {result['version']}")
@@ -1518,6 +2126,9 @@ def main_update_cli(argv: Optional[List[str]] = None) -> int:
                 f"({report.get('records_processed', 0):,} records)")
         if report.get("error"):
             line += f" — {report['error']}"
+        for extra in ("removed_stale", "pruned_stale", "parse_failures"):
+            if report.get(extra):
+                line += f"; {extra}={report[extra]:,}"
         snapshot = report.get("snapshot") or {}
         if snapshot.get("status") == "written":
             line += (f"; cisa_kev.json snapshot synced "

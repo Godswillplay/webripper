@@ -25,6 +25,30 @@ All notable changes to WebRipper are recorded here. The version below is
   network or device). Catalog 2047 -> 2094 (network_infra +47), GT
   1647 -> 1719/1719, 0 clean/trap FP.
 
+- Wave 24 intel feeds (2027-01-01): fixed the HackerOne/Nuclei intel
+  feeds, which pointed at a nonexistent `webripper/intel-feed`
+  repository (404) and could never refresh. HackerOne now reads the
+  public hacktivity GraphQL delta (unauthenticated, newest disclosed
+  first, bundled `H1-<id>` form); Nuclei now downloads the official
+  ProjectDiscovery nuclei-templates archive and parses it locally
+  (BOM handling, header fallback for YAML the subset parser rejects,
+  non-template YAML skipped, upstream-removed templates/canaries
+  pruned only on a clean full-archive parse). Per-source fetch
+  timeouts (20-90s) replace the flat 5s that timed out on multi-MB
+  feeds, downloads are size-capped, empty payloads fall back instead
+  of reporting success, `intel update` gained `--sources`/`--timeout`,
+  and FTS deletes are batched (full-archive ingest was quadratic).
+  EPSS now requests `limit=10000&sort=-epss` (the API caps limit at
+  10,000 and defaults to CVE-ID order, so the old page was arbitrary
+  low scores; stored min EPSS 0.00051 -> 0.21029) and prunes to the
+  snapshot keep-set. Live refresh: KEV unchanged 1,883 (catalog
+  2026.12.31), EPSS 10,000 dated 2026-12-31 (9,985 stale pruned),
+  Nuclei 11,835 -> 14,941 templates (14,941 parsed, 0 parse failures,
+  5 stale pruned), scenarios 1,362 -> 2,692, FTS-indexed records
+  30,389 -> 34,825, total 40,389 -> 44,825, `intel verify --deep`
+  clean. HackerOne still read-times-out from this VM's egress (also
+  at 60s; cisa.gov/first.org/codeload.github.com work), so H1 counts
+  are unchanged at 15,219 via offline fallback.
 - Wave 23 (2027-01-01): Twelfth D4 lane: iot_ot GT 34 -> 104
   (offline corpus discovery over device snapshots + device-event
   aggregates in app/iot_diff.py -- device/credential graph with the

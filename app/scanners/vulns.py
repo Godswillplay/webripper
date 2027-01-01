@@ -3481,6 +3481,21 @@ class VulnScanner(BaseScanner):
                 urlparse(target["base_url"]).path)
             if auth_fields and not getattr(
                     self._settings, "authorized", False):
+                # Visible skip: a silent return reads as "tested,
+                # clean" (wave47 PyGoat lab class looked lost vs a
+                # pre-gate run). Log once per form, like the other
+                # authorized-gated scanners log their skips.
+                logged = getattr(self, "_auth_sqli_gate_logged", None)
+                if logged is None:
+                    logged = self._auth_sqli_gate_logged = set()
+                gate_key = (target.get("method", "GET"),
+                            target["base_url"])
+                if gate_key not in logged:
+                    logged.add(gate_key)
+                    self._log(
+                        "auth-form SQLi skipped for "
+                        f"{urlparse(target['base_url']).path}: credential "
+                        "attempts require --authorized")
                 return
             orig_val = target.get("original", "") or "1"
             # Placeholder originals ("test") poison numeric contexts:

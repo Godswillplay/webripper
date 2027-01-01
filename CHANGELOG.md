@@ -6,6 +6,36 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 33 (2027-01-01): Twenty-second D4 lane: privacy GT
+  22 -> 104 (offline corpus discovery over processing-system
+  snapshots + data-activity aggregates in
+  app/privacy_diff.py -- system/subject/policy graph with
+  the real base analyzer run per export: consent
+  default/auto-granted, pre-consent and post-reject/
+  withdrawal tracking, GPC not honoured, consent dark
+  patterns, indefinite/excessive retention, absent
+  deletion/DSR mechanisms, sale/share without opt-out,
+  sensitive/children's data without limit-use/parental
+  consent, biometric/emotion/inferred-sensitive
+  processing, session replay/fingerprinting, tracker
+  sprawl/ungated SDKs, international transfer without
+  safeguard, personal-data egress/bulk-dataset,
+  re-identification, overdue DSAR and precise-geolocation/
+  advertising-ID indicators in prod systems, silent or
+  stale-reviewed critical systems, subject-identifier
+  fingerprints shared across systems or prod/non-prod,
+  posture-policy drift outliers, ownerless/terminated-
+  owner/decommissioned-but-active systems, duplicate
+  identities, unknown-system and sensitive-export activity
+  aggregates -- sensitive-category/children's/sensitive-
+  export/known-source intel, snapshot differential;
+  discovery corpus-seeded offline, aggregates are provided
+  data and never VERIFIED, POSSIBLE ceiling holds, raw
+  personal data masked only and never shown, no
+  consent-flow crawl or third-party contact).
+  Catalog 2478 -> 2526 (privacy +48), GT 2364 ->
+  2446/2446, 0 clean/trap FP.
+
 - Wave 32 (2027-01-01): Twenty-first D4 lane: network_ad GT
   24 -> 104 (offline corpus discovery over directory/domain/DC
   snapshots + auth/directory-event aggregates in

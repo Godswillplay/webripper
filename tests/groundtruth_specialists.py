@@ -15272,6 +15272,454 @@ TRAPS.extend([
 
 
 
+# ------------------------------------------------------- Wave 33 D4 push
+# privacy was the twenty-second lane to D4 (22 planted;
+# checksum-validated PII, tracker/consent differential and
+# retention checks already present, but no cross-system
+# graph, snapshot differential or own sensitive-category/
+# children's/sensitive-export/known-source intel).  This
+# block plants the new offline corpus-discovery organ
+# (processing-system snapshots + data-activity aggregates,
+# real base analyzer per export) and the snapshot
+# differential.  Fixture values differ from unit tests.
+# privacy 22 -> 104 planted (+82), traps 3 -> 12.
+
+
+def _w33_discovery(corpus, events=()):
+    from app.privacy import discover_privacy_corpus
+    return lambda: discover_privacy_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w33_diff(baseline, current):
+    from app.privacy import analyze_privacy_differential
+    return lambda: analyze_privacy_differential(
+        baseline, current)[0]
+
+
+def _w33_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W33_FP = "fp-harbor-subject-" + "9b" * 16
+
+
+def _w33_system(name, **over):
+    system = {
+        "system": name, "system_id": f"hb-{name}",
+        "environment": "standard", "criticality": "standard",
+        "status": "active", "owner": "harbor-privacy",
+        "owner_status": "active", "enabled": True,
+        "consent_default": "denied",
+        "pre_consent_tracking": False,
+        "post_reject_tracking": False,
+        "gpc_honored": True,
+        "reject_option_available": True,
+        "retention_days": 730, "retention_indefinite": False,
+        "deletion_mechanism": True, "dsr_mechanism": True,
+        "sale_share": False, "opt_out_available": True,
+        "data_categories": ["email", "account"],
+        "limit_use_available": True,
+        "parental_consent": True,
+        "tracker_count": 2, "sdk_consent_gate": True,
+        "international_transfer": False,
+        "transfer_safeguard": True,
+        "dsar_response_days": 15,
+        "last_review_days_ago": 45, "last_activity_days_ago": 0,
+        "subject_fingerprints": [f"fp-hb-{name}-" + "56" * 8],
+    }
+    system.update(over)
+    return system
+
+
+def _w33_bad_corpus():
+    prod = {"environment": "production"}
+    systems = [
+        _w33_system("hb-consent", consent_auto_granted=True,
+                    **prod),
+        _w33_system("hb-pre", tracking_before_consent=True,
+                    **prod),
+        _w33_system("hb-post",
+                    consent_withdrawal_ineffective=True, **prod),
+        _w33_system("hb-gpc", gpc_ignored=True, **prod),
+        _w33_system("hb-dark", prechecked_consent=True, **prod),
+        _w33_system("hb-retention", retention_days=4000, **prod),
+        _w33_system("hb-rights", dsr_disabled=True, **prod),
+        _w33_system("hb-sale",
+                    sale_share_without_opt_out=True, **prod),
+        _w33_system("hb-children", childrens_data=True,
+                    parental_consent=False, **prod),
+        _w33_system("hb-biometric",
+                    biometric_identification=True, **prod),
+        # Base-analyzer driven: nested export carries replay.
+        _w33_system("hb-replay", export=(
+            "session_replay = enabled (record all keystrokes "
+            "and form input)"), **prod),
+        _w33_system("hb-trackers", sdks=[
+            {"name": "hb-ad-sdk", "consent_gate": False}],
+            **prod),
+        _w33_system("hb-transfer",
+                    transfer_without_safeguard=True, **prod),
+        _w33_system("hb-egress", bulk_dataset=True, **prod),
+        _w33_system("hb-reid",
+                    anonymisation_ineffective=True, **prod),
+        _w33_system("hb-dsar", dsar_overdue_count=7, **prod),
+        _w33_system("hb-geo", location_precision="precise",
+                    **prod),
+        _w33_system("hb-subject-prod",
+                    subject_fingerprints=[_W33_FP], **prod),
+        _w33_system("hb-subject-lab", environment="staging",
+                    subject_fingerprints=[_W33_FP]),
+        _w33_system("hb-ownerless", owner="", **prod),
+        _w33_system("hb-terminated", owner_status="departed"),
+        _w33_system("hb-retired", status="retired",
+                    enabled=True),
+        _w33_system("hb-dup-a", system_id="hb-duplicate"),
+        _w33_system("hb-dup-b", system_id="hb-duplicate"),
+        _w33_system("hb-stale-review", criticality="high",
+                    last_privacy_review_days_ago=640),
+        _w33_system("hb-silent", criticality="critical",
+                    silent_days=30),
+    ]
+    for i in range(4):
+        systems.append(_w33_system(
+            f"hb-drift-{i}", posture_policy="harbor-privacy",
+            gpc_honored=(i != 0)))
+    events = [
+        {"system": "hb-ghost-collector", "status": "recorded",
+         "kind": "collection"},
+        {"system": "hb-egress", "status": "success",
+         "action": "sell_personal_data"},
+    ]
+    return systems, events
+
+
+_W33_DISCOVERY = (
+    "consent_default_granted_prod_system",
+    "pre_consent_tracking_indicator_prod_system",
+    "post_reject_tracking_indicator_prod_system",
+    "gpc_not_honored_prod_system",
+    "consent_dark_pattern_prod_system",
+    "indefinite_or_excessive_retention_prod_system",
+    "deletion_or_dsr_mechanism_absent_prod_system",
+    "sale_share_without_opt_out_prod_system",
+    "sensitive_or_childrens_data_unprotected_prod_system",
+    "biometric_emotion_or_inferred_sensitive_prod_system",
+    "session_replay_or_fingerprinting_prod_system",
+    "tracker_sprawl_or_ungated_sdk_prod_system",
+    "international_transfer_without_safeguard_prod_system",
+    "pii_egress_or_bulk_dataset_prod_system",
+    "reidentification_risk_prod_system",
+    "dsar_response_overdue_prod_system",
+    "precise_geolocation_or_ad_id_prod_system",
+    "subject_fingerprint_shared_across_systems",
+    "subject_fingerprint_shared_prod_nonprod",
+    "policy_drift_outlier", "ownerless_prod_system",
+    "terminated_owner_active_system",
+    "decommissioned_system_still_active",
+    "duplicate_system_identity",
+    "stale_review_critical_system", "silent_critical_system",
+    "activity_unknown_system",
+    "activity_sensitive_export_aggregate",
+)
+
+
+def _w33_variant_corpus():
+    prod = {"environment": "prod"}
+    systems = [
+        _w33_system("hv-consent", default_opted_in=True, **prod),
+        _w33_system("hv-pre", pre_consent_trackers=["hv-ad"],
+                    **prod),
+        _w33_system("hv-post", tracking_after_reject=True,
+                    **prod),
+        _w33_system("hv-gpc",
+                    global_privacy_control_ignored=True, **prod),
+        _w33_system("hv-dark", cookie_wall=True, **prod),
+        _w33_system("hv-retention",
+                    log_retention_indefinite=True, **prod),
+        _w33_system("hv-rights", deletion_disabled=True, **prod),
+        _w33_system("hv-sale", sells_personal_data=True,
+                    opt_out_disabled=True, **prod),
+        _w33_system("hv-sensitive",
+                    data_categories=["genetic"],
+                    no_limit_use=True, **prod),
+        _w33_system("hv-biometric", sensitive_inference=True,
+                    **prod),
+        _w33_system("hv-fingerprint",
+                    browser_fingerprinting=True, **prod),
+        _w33_system("hv-trackers", tracker_count=80, **prod),
+        _w33_system("hv-transfer", cross_border_transfer=True,
+                    no_transfer_safeguard=True, **prod),
+        _w33_system("hv-egress",
+                    hashed_identifier_shared=True, **prod),
+    ]
+    return systems, []
+
+
+_W33_VARIANT = (
+    "consent_default_granted_prod_system",
+    "pre_consent_tracking_indicator_prod_system",
+    "post_reject_tracking_indicator_prod_system",
+    "gpc_not_honored_prod_system",
+    "consent_dark_pattern_prod_system",
+    "indefinite_or_excessive_retention_prod_system",
+    "deletion_or_dsr_mechanism_absent_prod_system",
+    "sale_share_without_opt_out_prod_system",
+    "sensitive_or_childrens_data_unprotected_prod_system",
+    "biometric_emotion_or_inferred_sensitive_prod_system",
+    "session_replay_or_fingerprinting_prod_system",
+    "tracker_sprawl_or_ungated_sdk_prod_system",
+    "international_transfer_without_safeguard_prod_system",
+    "pii_egress_or_bulk_dataset_prod_system",
+)
+
+
+def _w33_diff_pair():
+    baseline_systems = [
+        _w33_system("hb-controls", environment="production"),
+        _w33_system("hb-subject-a",
+                    subject_fingerprints=["fp-a-" + "12" * 8]),
+        _w33_system("hb-subject-b",
+                    subject_fingerprints=["fp-b-" + "34" * 8]),
+        _w33_system("hb-owner"),
+        _w33_system("hb-retired", status="archived",
+                    enabled=False),
+        _w33_system("hb-review", last_review_days_ago=180),
+    ]
+    baseline = {"systems": baseline_systems,
+                "activity_aggregates": [{
+                    "system": "hb-controls",
+                    "status": "success", "kind": "collection"}]}
+    current = {"systems": [dict(s) for s in baseline_systems],
+               "activity_aggregates": list(
+                   baseline["activity_aggregates"])}
+    by_name = {s["system"]: s for s in current["systems"]}
+    by_name["hb-controls"].update(
+        consent_default="granted",
+        pre_consent_tracking=True,
+        post_reject_tracking=True,
+        gpc_honored=False,
+        bundled_consent=True,
+        retention_indefinite=True,
+        dsr_mechanism=False,
+        sale_share=True, opt_out_available=False,
+        childrens_data=True, parental_consent=False,
+        emotion_recognition=True,
+        browser_fingerprinting=True,
+        tracker_count=55,
+        international_transfer=True,
+        transfer_safeguard=False,
+        bulk_dataset=True,
+        k_anonymity=1)
+    by_name["hb-subject-a"]["subject_fingerprints"] = [_W33_FP]
+    by_name["hb-subject-b"]["subject_fingerprints"] = [_W33_FP]
+    by_name["hb-owner"]["owner_status"] = "terminated"
+    by_name["hb-retired"]["enabled"] = True
+    by_name["hb-review"]["last_review_days_ago"] = 800
+    current["activity_aggregates"].append(
+        {"system": "hb-shadow-collector", "status": "success",
+         "kind": "collection"})
+    return baseline, current
+
+
+_W33_DIFF = (
+    "consent_default_granted",
+    "pre_consent_tracking_appeared",
+    "post_reject_tracking_appeared",
+    "gpc_honoring_lost",
+    "consent_dark_pattern_appeared",
+    "retention_crossed_threshold",
+    "rights_mechanism_removed",
+    "sale_share_without_opt_out_appeared",
+    "sensitive_childrens_unprotected_appeared",
+    "biometric_emotion_appeared",
+    "session_replay_fingerprinting_appeared",
+    "tracker_sprawl_appeared",
+    "transfer_safeguard_lost",
+    "pii_egress_bulk_appeared",
+    "reidentification_appeared",
+    "subject_fingerprint_newly_shared",
+    "system_became_ownerless_or_terminated",
+    "decommissioned_system_newly_active",
+    "review_staleness_crossed_threshold",
+    "new_shadow_activity_source",
+)
+
+
+def _w33_diff_variant():
+    baseline_systems = [
+        _w33_system("hv-controls", environment="prod"),
+        _w33_system("hv-subject-a",
+                    subject_fingerprints=["fp-a-" + "78" * 8]),
+        _w33_system("hv-subject-b",
+                    subject_fingerprints=["fp-b-" + "9a" * 8]),
+        _w33_system("hv-owner"),
+        _w33_system("hv-retired", status="decommissioned",
+                    enabled=False),
+        _w33_system("hv-review", last_review_days_ago=300),
+    ]
+    baseline = {"systems": baseline_systems,
+                "activity_aggregates": []}
+    current = {"systems": [dict(s) for s in baseline_systems],
+               "activity_aggregates": [
+                   {"system": "hv-ghost-collector",
+                    "status": "recorded", "kind": "collection"}]}
+    by_name = {s["system"]: s for s in current["systems"]}
+    by_name["hv-controls"].update(
+        consent_auto_granted=True,
+        tracking_before_consent=True,
+        consent_withdrawal_ineffective=True,
+        gpc_ignored=True,
+        no_reject_option=True,
+        retention_days=3000,
+        dsar_response_days=120,
+        sale_share_without_opt_out=True,
+        precise_geolocation=True,
+        biometric_identification=True,
+        session_replay=True,
+        sdks=[{"name": "hv-ad-sdk", "consent_gate": False}],
+        transfer_without_safeguard=True,
+        pii_egress_third_party=True,
+        anonymisation_ineffective=True)
+    by_name["hv-subject-a"]["subject_fingerprints"] = [_W33_FP]
+    by_name["hv-subject-b"]["subject_fingerprints"] = [_W33_FP]
+    by_name["hv-owner"]["owner"] = ""
+    by_name["hv-retired"]["enabled"] = True
+    by_name["hv-review"]["last_review_days_ago"] = 500
+    return baseline, current
+
+
+PLANTED.extend([
+    PlantedCase("privacy", "wave33-discovery-corpus",
+                _w33_discovery(*_w33_bad_corpus()),
+                tuple(_w33_exp("privacy.discovery." + name)
+                      for name in _W33_DISCOVERY)),
+    PlantedCase("privacy", "wave33-discovery-variant",
+                _w33_discovery(*_w33_variant_corpus()),
+                tuple(_w33_exp("privacy.discovery." + name)
+                      for name in _W33_VARIANT)),
+    PlantedCase("privacy", "wave33-differential-regressions",
+                _w33_diff(*_w33_diff_pair()),
+                tuple(_w33_exp("privacy.diff." + name)
+                      for name in _W33_DIFF)),
+    PlantedCase("privacy", "wave33-differential-variant",
+                _w33_diff(*_w33_diff_variant()),
+                tuple(_w33_exp("privacy.diff." + name)
+                      for name in _W33_DIFF)),
+])
+
+CLEAN.extend([
+    CleanCase("privacy", "wave33-discovery-clean-corpus",
+              _w33_discovery(
+                  [_w33_system(f"hb-clean-{i}",
+                               environment="production"
+                               if i == 0 else "standard",
+                               criticality="critical"
+                               if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"system": "hb-clean-0",
+                           "status": "success",
+                           "kind": "collection"}])),
+    CleanCase("privacy", "wave33-differential-identical",
+              _w33_diff(_w33_diff_pair()[0], _w33_diff_pair()[0])),
+])
+
+TRAPS.extend([
+    TrapCase("privacy", "wave33-nonprod-decommissioned-scoped",
+             _w33_discovery([
+                 _w33_system(
+                     "hb-trap-dev", environment="dev",
+                     consent_default="granted",
+                     pre_consent_tracking=True, owner="",
+                     gpc_honored=False,
+                     retention_indefinite=True,
+                     tracker_count=99),
+                 _w33_system("hb-trap-retired",
+                             status="decommissioned",
+                             enabled=False,
+                             owner_status="terminated")]),
+             "non-prod/decommissioned posture is out of prod "
+             "scope"),
+    TrapCase("privacy", "wave33-failed-and-known-system-activity",
+             _w33_discovery(
+                 [_w33_system("hb-trap-main",
+                              environment="production")],
+                 events=[
+                     {"system": "hb-trap-ghost",
+                      "status": "failed",
+                      "action": "bulk_export"},
+                     {"system": "cmp-harbor",
+                      "status": "success",
+                      "kind": "collection"},
+                     {"system": "hb-trap-main",
+                      "status": "denied",
+                      "action": "sell_personal_data"}]),
+             "failed/denied activity and known sources are "
+             "not shadow"),
+    TrapCase("privacy", "wave33-partial-export-no-absence",
+             _w33_discovery([
+                 {"system": "hb-trap-partial",
+                  "environment": "production"}]),
+             "omitted fields invent no absence findings"),
+    TrapCase("privacy", "wave33-differential-improvement",
+             _w33_diff(_w33_diff_pair()[1], _w33_diff_pair()[0]),
+             "improvements are not regressions"),
+    TrapCase("privacy", "wave33-policy-split-not-outlier",
+             _w33_discovery([
+                 _w33_system(f"hb-split-{i}",
+                             policy_group="harbor-split",
+                             gpc_honored=(i >= 2))
+                 for i in range(4)]),
+             "a 2/2 policy split has no single drift outlier"),
+    TrapCase("privacy", "wave33-same-system-fingerprints",
+             _w33_discovery([
+                 _w33_system(
+                     "hb-solo", environment="production",
+                     subject_fingerprints=[_W33_FP, _W33_FP])]),
+             "one system holding its own fingerprint is not "
+             "sharing"),
+    TrapCase("privacy", "wave33-thresholds-at-boundary",
+             _w33_discovery([
+                 _w33_system("hb-boundary",
+                             environment="production",
+                             criticality="critical",
+                             retention_days=1825,
+                             tracker_count=20,
+                             dsar_response_days=45,
+                             k_anonymity=5,
+                             last_review_days_ago=365,
+                             last_activity_days_ago=14)]),
+             "values exactly at threshold are not breaches"),
+    TrapCase("privacy", "wave33-expected-safeguards",
+             _w33_discovery([
+                 _w33_system(
+                     "hb-expected", environment="production",
+                     data_categories=["health", "children"],
+                     limit_use_available=True,
+                     parental_consent=True,
+                     sale_share=True,
+                     opt_out_available=True,
+                     international_transfer=True,
+                     transfer_safeguards=["SCCs"],
+                     sdks=[{"name": "hb-analytics",
+                            "consent_gate": True}])]),
+             "limit-use/parental-consent/opt-out/safeguard/"
+             "gated-SDK shapes are expected"),
+    TrapCase("privacy", "wave33-subject-same-system-records",
+             _w33_discovery([
+                 _w33_system("hb-same",
+                             environment="production",
+                             subject_fingerprints=[_W33_FP]),
+                 _w33_system("hb-same",
+                             system_id="hb-hb-same",
+                             subject_fingerprints=[_W33_FP])]),
+             "the same system record twice is not "
+             "cross-system sharing"),
+])
+
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

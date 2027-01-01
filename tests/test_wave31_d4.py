@@ -349,7 +349,7 @@ def test_catalog_and_depth_parity():
     catalog = {c.id for c in list_checks("container_k8s")}
     assert set(DIFF_IDS) <= catalog
     assert len(catalog) == 151
-    assert len(list_checks()) == 2478  # Wave32 network_ad D4 (+48)
+    assert len(list_checks()) == 2526  # Wave33 privacy D4 (+48)
     entry = LANE_DEPTH["container_k8s"]
     assert entry.rating == "D4"
     assert entry.gt_planted == 104

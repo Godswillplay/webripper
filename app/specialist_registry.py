@@ -244,7 +244,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
     SpecialistModule(
         id="privacy", title="Privacy / compliance surface",
         module="app.privacy", entry_point="PrivacyScanner",
-        input_kind="dataset/page/cookie/retention/policy/HAR/SDK-manifest/DSAR-export file or directory",
+        input_kind="dataset/page/cookie/retention/policy/HAR/SDK-manifest/DSAR-export file or directory; "
+                   "Wave 33 D4: offline corpus discovery over "
+                   "processing-system snapshots + data-activity "
+                   "aggregates + snapshot differential "
+                   "(app.privacy_diff, corpus-seeded, aggregates "
+                   "never VERIFIED, PII masked only, no "
+                   "consent-flow crawl or third-party contact)",
         cli_flags=("--privacy",),
         settings_fields=("privacy_paths",),
         report_field="privacy", scanner_names=("privacy",),

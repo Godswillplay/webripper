@@ -85,7 +85,7 @@ def test_catalog_covers_wave3():
     assert len(list_checks("sast_whitebox")) == len(SAST)
     assert len(list_checks("mobile")) == len(MOBILE)
     assert len(list_checks("web3")) == len(WEB3)
-    assert len(list_checks()) == 2478  # Wave32 network_ad D4 (+48)
+    assert len(list_checks()) == 2526  # Wave33 privacy D4 (+48)
 
 
 def test_sast_specialist_only_cli_run(tmp_path):
@@ -217,7 +217,7 @@ def test_groundtruth_wave3_ratchet():
     total_f = sum(s.found for s in scores.values())
     total_fp = sum(s.clean_findings for s in scores.values())
     total_trap_fp = sum(s.trap_findings for s in scores.values())
-    assert total_p == 2364  # Wave32 network_ad D4 (+80)
+    assert total_p == 2446  # Wave33 privacy D4 (+82)
     assert total_f == total_p, {
         m: s.missed for m, s in scores.items() if s.missed}
     assert total_fp == 0

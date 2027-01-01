@@ -25,6 +25,13 @@ government IDs, IBANs, dates of birth, addresses, names, precise
 coordinates and cookie values are masked/redacted in evidence,
 metadata and summaries; only the type, count, source/line and a
 masked shape (e.g. card last-4) are reported.
+
+Wave 33 D4 adds offline corpus discovery over processing-system
+snapshots plus data-activity aggregates and a snapshot
+differential (``app.privacy_diff``); aggregates are provided
+data, never VERIFIED, discovery crawls no consent flow and
+contacts no third party, and subject identifiers match only as
+fingerprints that are never echoed.
 """
 
 from __future__ import annotations
@@ -2791,11 +2798,21 @@ class PrivacyResult:
                         "retention schedules, egress/data-flow, tracker "
                         "SDKs, DSAR exports, re-identification risk and "
                         "GDPR/CCPA surface (observed tier, offline, "
-                        "PII masked)",
+                        "PII masked); Wave 33 D4 corpus discovery "
+                        "over processing-system snapshots + "
+                        "data-activity aggregates and snapshot "
+                        "differential in app.privacy_diff "
+                        "(corpus-seeded offline, aggregates "
+                        "provided data never VERIFIED, no "
+                        "consent-flow crawl)",
             findings=list(self.findings),
             metadata={"summary": self.summary,
                       "sources": list(self.sources),
-                      "errors": list(self.errors)})
+                      "errors": list(self.errors),
+                      "discovery": self.summary.get(
+                          "discovery", {}),
+                      "differential": self.summary.get(
+                          "differential", {})})
 
 
 _SEV_ORDER = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
@@ -2853,7 +2870,135 @@ def _analyze_lines(lines: List[Line], sources: List[str],
                      consent_flow_summary=consent_flow_summary)
 
 
-def analyze_privacy(data: Any) -> PrivacyResult:
+# ---------------------------------------------------------------------------
+# Wave 33 D4 bundle routing (app.privacy_diff)
+# ---------------------------------------------------------------------------
+
+_CORPUS_KEYS = ("privacy_corpus", "processing_corpus",
+                "system_snapshots", "processing_snapshots",
+                "privacy_snapshots", "corpus")
+_AGGREGATE_KEYS = ("privacy_activity_aggregates",
+                   "data_activity_aggregates",
+                   "activity_aggregates", "events")
+_BASELINE_KEYS = ("privacy_baseline_snapshot",
+                  "baseline_snapshot", "snapshot_baseline",
+                  "baseline")
+_CURRENT_KEYS = ("privacy_current_snapshot",
+                 "current_snapshot", "snapshot_current",
+                 "current")
+_BUNDLE_KEYS = _CORPUS_KEYS + _AGGREGATE_KEYS + _BASELINE_KEYS + \
+    _CURRENT_KEYS
+_SYSTEM_HINT_KEYS = {"system", "system_id", "system_name",
+                     "processing_system", "environment", "owner",
+                     "consent_default", "retention_days",
+                     "subject_fingerprints", "policy_group"}
+
+
+def discover_privacy_corpus(corpus, *, events=()):
+    """Corpus discovery over processing-system snapshots +
+    data-activity aggregates (app.privacy_diff, corpus-seeded
+    offline, provided data only, PII masked, no consent-flow
+    crawl)."""
+    from .privacy_diff import discover_privacy_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_privacy_differential(baseline, current):
+    """Snapshot differential between two processing-system
+    corpora (app.privacy_diff)."""
+    from .privacy_diff import \
+        analyze_privacy_differential as _d
+    return _d(baseline, current)
+
+
+# Lane-name aliases.
+discover_processing_corpus = discover_privacy_corpus
+analyze_processing_differential = analyze_privacy_differential
+
+
+def _looks_like_systems(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(value.get(k) for k in (
+            "systems", "processing_systems", "privacy_corpus",
+            "corpus", "system_snapshots"))
+    if isinstance(value, (list, tuple)):
+        dicts = [v for v in value if isinstance(v, dict)]
+        return bool(dicts) and any(
+            _SYSTEM_HINT_KEYS & set(d) for d in dicts)
+    return False
+
+
+def _has_bundle(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if any(k in data for k in _BUNDLE_KEYS[:5]
+           + _AGGREGATE_KEYS[:3] + _BASELINE_KEYS[:3]
+           + _CURRENT_KEYS[:3]):
+        return True
+    # Generic keys only route when the shape is recognisably a
+    # system corpus / snapshot pair, so an ordinary capture
+    # bundle carrying its own "events"/"current" keys is left
+    # to the base analyzers untouched.
+    return (_looks_like_systems(data.get("corpus"))
+            or _looks_like_systems(data.get("baseline"))
+            or _looks_like_systems(data.get("current")))
+
+
+def _split_bundle(data):
+    """Split a corpus/differential bundle dict.
+
+    Returns (discovery, differential, extra_findings,
+    remaining).  Bundle keys are consumed here only; base
+    analysis of the surrounding payload is untouched, and the
+    corpus itself is never flattened into base lines (which
+    would re-report snapshot fields as surface findings).
+    """
+    bundle = dict(data) if isinstance(data, dict) else {}
+    if not _has_bundle(bundle):
+        return {}, {}, [], data
+    corpus = None
+    for key in _CORPUS_KEYS:
+        if bundle.get(key):
+            corpus = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    aggregates = []
+    for key in _AGGREGATE_KEYS:
+        if bundle.get(key):
+            aggregates = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    baseline = current = None
+    for key in _BASELINE_KEYS:
+        if bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if bundle.get(key) is not None:
+            current = bundle.pop(key)
+            break
+        bundle.pop(key, None)
+    discovery: Dict[str, Any] = {}
+    differential: Dict[str, Any] = {}
+    extra: List[Finding] = []
+    if corpus:
+        findings, discovery = discover_privacy_corpus(
+            corpus, events=aggregates or ())
+        extra.extend(findings)
+    if baseline is not None and current is not None:
+        findings, differential = \
+            analyze_privacy_differential(baseline, current)
+        extra.extend(findings)
+    return discovery, differential, extra, bundle
+
+
+def analyze_privacy(data: Any, *,
+                    privacy_corpus: Any = None,
+                    privacy_activity_aggregates: Any = None,
+                    privacy_baseline_snapshot: Any = None,
+                    privacy_current_snapshot: Any = None
+                    ) -> PrivacyResult:
     """Analyse a provided bundle.
 
     Accepted shapes: raw text (dataset dump, saved HTML, policy text,
@@ -2865,15 +3010,45 @@ def analyze_privacy(data: Any) -> PrivacyResult:
     content.  Multi-state capture bundles (``pre_consent``,
     ``post_reject``, ``post_accept``, ``withdrawn``, ``gpc``,
     ``revisit``, ``post_customize``) trigger pre-consent differential
-    and consent-flow analysis.  Raw personal data is never stored in
-    the result.
+    and consent-flow analysis.  Wave 33 bundle keys
+    (``privacy_corpus``/``corpus``,
+    ``privacy_activity_aggregates``/``events``,
+    ``privacy_baseline_snapshot``/``baseline``,
+    ``privacy_current_snapshot``/``current``, or the matching
+    keyword arguments) route to corpus discovery/differential
+    additively.  Raw personal data is never stored in the result.
     """
-    lines, errors = _to_lines(data, "provided")
+    discovery, differential, bundle_findings, remaining = \
+        _split_bundle(data)
+    kw_bundle: Dict[str, Any] = {}
+    if privacy_corpus is not None:
+        kw_bundle["privacy_corpus"] = privacy_corpus
+    if privacy_activity_aggregates is not None:
+        kw_bundle["privacy_activity_aggregates"] = \
+            privacy_activity_aggregates
+    if privacy_baseline_snapshot is not None:
+        kw_bundle["privacy_baseline_snapshot"] = \
+            privacy_baseline_snapshot
+    if privacy_current_snapshot is not None:
+        kw_bundle["privacy_current_snapshot"] = \
+            privacy_current_snapshot
+    if kw_bundle:
+        d2, diff2, extra2, _ = _split_bundle(kw_bundle)
+        discovery = d2 or discovery
+        differential = diff2 or differential
+        bundle_findings = bundle_findings + extra2
+    lines, errors = _to_lines(remaining, "provided")
     cf_findings, cf_summary = analyze_consent_flow_with_summary(
-        data, source="provided")
-    return _analyze_lines(lines, ["provided"], errors,
-                          extra_findings=cf_findings,
-                          consent_flow_summary=cf_summary)
+        remaining, source="provided")
+    result = _analyze_lines(
+        lines, ["provided"], errors,
+        extra_findings=list(cf_findings) + bundle_findings,
+        consent_flow_summary=cf_summary)
+    if discovery:
+        result.summary["discovery"] = discovery
+    if differential:
+        result.summary["differential"] = differential
+    return result
 
 
 # --------------------------------------------------------------------------
@@ -3128,6 +3303,9 @@ def analyze_privacy_paths(paths: Sequence[str],
     json_docs: List[Tuple[str, str]] = []
     self_reference_suppressed = 0
     truncated = False
+    bundle_findings: List[Finding] = []
+    discovery_inv: Dict[str, Any] = {}
+    differential_inv: Dict[str, Any] = {}
     for path, display in files[:MAX_FILES]:
         try:
             if os.path.getsize(path) > MAX_FILE_BYTES:
@@ -3143,6 +3321,38 @@ def analyze_privacy_paths(paths: Sequence[str],
             continue
         text = raw_bytes.decode("utf-8", errors="ignore")
         sources.append(display)
+        # Wave 33 bundle files: corpus/baseline/current keys
+        # route to discovery/differential and are stripped
+        # before base line analysis, exactly as in
+        # analyze_privacy.
+        bundle_doc = None
+        if text.lstrip()[:1] == "{":
+            try:
+                parsed = json.loads(text)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict) and _has_bundle(parsed):
+                bundle_doc = parsed
+        if bundle_doc is not None:
+            d_inv, diff_inv, extra, remaining = _split_bundle(
+                bundle_doc)
+            bundle_findings.extend(extra)
+            if d_inv:
+                discovery_inv = d_inv
+            if diff_inv:
+                differential_inv = diff_inv
+            if remaining:
+                json_docs.append(
+                    (display, json.dumps(remaining)))
+                file_lines, _ = _to_lines(remaining, display)
+            else:
+                file_lines = []
+            lines.extend(file_lines)
+            if len(lines) > MAX_LINES:
+                lines = lines[:MAX_LINES]
+                truncated = True
+                break
+            continue
         if text.lstrip()[:1] == "{":
             json_docs.append((display, text))
         file_lines, _ = _to_lines(text, display)
@@ -3158,9 +3368,14 @@ def analyze_privacy_paths(paths: Sequence[str],
             truncated = True
             break
     cf_findings, cf_summary = analyze_consent_flow_from_files(json_docs)
-    result = _analyze_lines(lines, sources, errors,
-                            extra_findings=cf_findings,
-                            consent_flow_summary=cf_summary)
+    result = _analyze_lines(
+        lines, sources, errors,
+        extra_findings=list(cf_findings) + bundle_findings,
+        consent_flow_summary=cf_summary)
+    if discovery_inv:
+        result.summary["discovery"] = discovery_inv
+    if differential_inv:
+        result.summary["differential"] = differential_inv
     for finding in result.findings:
         if is_fixture_path(finding.file_path):
             finding.metadata["fixture"] = True
@@ -3214,7 +3429,13 @@ class PrivacyScanner:
                 "pages, cookies/consent signals, retention schedules, "
                 "egress/data-flow, tracker SDKs, DSAR exports, "
                 "re-identification risk and GDPR/CCPA surface "
-                "(observed tier, offline, PII masked)")
+                "(observed tier, offline, PII masked); "
+                "Wave 33 D4 corpus discovery over "
+                "processing-system snapshots + data-activity "
+                "aggregates and snapshot differential in "
+                "app.privacy_diff (corpus-seeded offline, "
+                "aggregates provided data never VERIFIED, "
+                "no consent-flow crawl)")
 
     def scan(self) -> ScanResult:
         start = time.time()

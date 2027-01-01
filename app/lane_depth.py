@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty-one lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-two lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -98,7 +98,13 @@ aggregates, own weak-Kerberos/delegation/roastable/DCSync/
 ADCS-ESC/legacy-auth/privileged-action intel, snapshot
 differential proof, and 104 planted GT cases (no live
 directory collection, binds or credentials in
-discovery/differential).
+discovery/differential); and privacy (Wave 33) -- own
+offline corpus discovery over processing-system snapshots +
+data-activity aggregates, own sensitive-category/children's/
+sensitive-export/known-source intel, snapshot differential
+proof, and 104 planted GT cases (no live consent-flow
+crawling or third-party contact in discovery/differential,
+raw personal data never shown).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -446,9 +452,43 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "doors/badges/controllers absent from supplied snapshots "
        "are invisible, and there are no live controller or site "
        "checks."),
-    _d("privacy", "D2.5", 22, 3, ("differential",),
-       "Checksum-validated PII, tracker/consent differential analysis "
-       "and retention checks; no live consent-flow crawling."),
+    _d("privacy", "D4", 104, 12,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (processing-system snapshots "
+       "+ data-activity aggregates -> system/subject/policy graph, "
+       "real base analyzer per export: consent default/auto-"
+       "granted, pre-consent and post-reject/withdrawal tracking, "
+       "GPC not honoured, consent dark patterns, "
+       "indefinite/excessive retention, absent deletion/DSR "
+       "mechanisms, sale/share without opt-out, "
+       "sensitive/children's data without limit-use/parental "
+       "consent, biometric/emotion/inferred-sensitive processing, "
+       "session replay/fingerprinting, tracker sprawl/ungated "
+       "SDKs, international transfer without safeguard, personal-"
+       "data egress/bulk-dataset, re-identification risk, overdue "
+       "DSAR response and precise-geolocation/advertising-ID "
+       "indicators in prod systems, silent or stale-reviewed "
+       "critical systems, subject-identifier fingerprints shared "
+       "across systems or prod/non-prod, posture-policy drift "
+       "outliers, ownerless/terminated-owner/decommissioned-but-"
+       "active systems, duplicate identities, unknown-system and "
+       "sensitive-export activity aggregates) with sensitive-"
+       "category/children's/sensitive-export/known-source intel, "
+       "snapshot differential proof (consent/tracking/GPC/dark-"
+       "pattern regressions, retention/tracker threshold "
+       "crossings, rights-mechanism/DSAR, sale-share, "
+       "sensitive/children's, biometric, replay, transfer, egress "
+       "and re-identification indicators appearing, subject "
+       "fingerprint newly shared, owner/decommissioned/review "
+       "regressions, new shadow activity sources), checksum-"
+       "validated PII, tracker/consent differential analysis and "
+       "retention checks; discovery is corpus-seeded offline, not "
+       "live consent-flow crawling, activity aggregates are "
+       "provided data (never VERIFIED), systems absent from "
+       "supplied snapshots are invisible, raw personal data is "
+       "masked only and never shown, and discovery/differential "
+       "contact no third party."),
     _d("web3", "D2.5", 21, 7, ("taint", "sim"),
        "Solidity AST checks plus local fork-simulation tier and key/"
        "RPC exposure; no DeFi protocol depth."),

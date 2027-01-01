@@ -103,6 +103,13 @@ _LITERAL_SEGMENTS = {"register", "login", "signup", "signin", "me",
                      "profile", "whoami", "_debug", "debug", "admin",
                      "health", "docs", "openapi.json", "swagger.json"}
 _MAX_BODY = 512 * 1024
+# Conventional string carriers tried (all at once) when a complete
+# create/read/delete resource was discovered without any body fields.
+_SYNTH_CANARY_FIELDS = ("comment", "message", "name", "title",
+                        "description", "content", "text", "note",
+                        "caption", "fullName", "streetAddress",
+                        "city", "state", "country", "address")
+_SYNTH_FILLER_FIELDS = ("zipCode", "mobileNum", "phone")
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +354,40 @@ def _build_model(base_url: str, ops: Sequence[Operation],
     operations = _merge_operations(list(ops) + inferred)
     if inferred and "inferred-sibling" not in sources:
         sources = list(sources) + ["inferred-sibling"]
+    # REST sibling inference: bundle/crawl discovery is lossy per run
+    # (live Juice Shop run 3 lost POST /api/Addresss and
+    # POST /api/Feedbacks while keeping list/item/delete).  A
+    # collection with item operations but no create, or a create +
+    # item delete but no item read, gets the missing REST sibling as
+    # a labelled hypothesis; manufacture/positive-control calibration
+    # abstains if it does not exist.
+    _keys = {op.key for op in operations}
+    _siblings: List[Operation] = []
+    for op in list(operations):
+        m = re.fullmatch(r"(.+)/\{([^{}]+)\}", op.path)
+        if not m or _DANGEROUS_RE.search(op.path):
+            continue
+        collection, param = m.group(1), m.group(2)
+        seg = [s for s in collection.split("/") if s]
+        if not seg or seg[-1].lower() in _ACCOUNT_SEGMENTS:
+            continue
+        if op.method in ("GET", "PUT", "PATCH", "DELETE") and \
+                ("POST", collection) not in _keys and \
+                ("GET", collection) in _keys:
+            _siblings.append(Operation(
+                method="POST", path=collection,
+                sources=["inferred-rest-create"]))
+            _keys.add(("POST", collection))
+        if op.method == "DELETE" and \
+                ("GET", op.path) not in _keys and \
+                ("POST", collection) in _keys:
+            _siblings.append(Operation(
+                method="GET", path=op.path,
+                sources=["inferred-rest-read"]))
+            _keys.add(("GET", op.path))
+    if _siblings:
+        operations = _merge_operations(operations + _siblings)
+        sources = list(sources) + ["inferred-rest"]
     model = UniverseModel(base_url=(base_url or "").rstrip("/"),
                           operations=operations,
                           sources=sorted(set(sources)))
@@ -393,6 +434,24 @@ def _build_model(base_url: str, ops: Sequence[Operation],
                     and any("pass" in n for n in names) \
                     and names & {"email", "username", "user", "login",
                                  "name"}:
+                model.register = op
+                break
+    if model.register is None and model.login is not None:
+        # JS-bundle-derived operations carry no body fields at all
+        # (live Juice Shop: POST /api/Users + POST /rest/user/login,
+        # both fieldless), so the credential-field test above can
+        # never fire and the universe abstains.  An account-collection
+        # create beside a modelled login is registration by shape;
+        # the auth payload builder already defaults email/username/
+        # password, and a wrong guess simply fails manufacture --
+        # the twin oracle abstains, never confirms.
+        for op in operations:
+            if op.method != "POST" or op.path_params or op.body_fields:
+                continue
+            segments = [seg for seg in op.path.split("/") if seg]
+            if segments and segments[-1].lower() in _ACCOUNT_SEGMENTS:
+                op.sources = sorted(set(op.sources)
+                                    | {"synthesized-register"})
                 model.register = op
                 break
     model.resources = _build_resources(operations)
@@ -442,12 +501,38 @@ def _build_resources(operations: List[Operation]) -> List[Resource]:
             operations, collection, id_param)
         list_op = by_key.get(("GET", collection))
         fields = create.body_fields
+        synthesized = False
+        if not fields and (delete or list_op):
+            # Fieldless JS-derived create (live Juice Shop
+            # /api/Addresss, /api/BasketItems): no discovered string
+            # field can carry the canary, so every resource was
+            # unusable and the oracle abstained despite a complete
+            # create/read/delete shape.  Synthesize conventional
+            # carrier + filler fields; unknown fields are ignored by
+            # typical CRUD APIs, every candidate carries the canary,
+            # and the positive control (owner read-back must contain
+            # it) abstains if the guess is wrong.
+            fields = [Field(name=n, format="canary-candidate")
+                      for n in _SYNTH_CANARY_FIELDS] + \
+                     [Field(name=n, type="integer", required=True)
+                      for n in _SYNTH_FILLER_FIELDS] + \
+                     [Field(name="rating", type="integer",
+                            required=True)]
+            create.body_fields = fields
+            create.sources = sorted(set(create.sources)
+                                    | {"synthesized-fields"})
+            synthesized = True
         canary_field = _pick_canary_field(fields)
         id_field = _pick_id_field(fields, id_param)
         visibility_field = next(
             (f.name for f in fields if _VISIBILITY_RE.match(f.name)), "")
         score, reasons = 0.0, []
-        if canary_field:
+        if canary_field and synthesized:
+            score += 1.0
+            reasons.append("synthesized canary carrier candidates "
+                           "(fieldless create; positive control "
+                           "calibrates or abstains)")
+        elif canary_field:
             score += 3.0
             reasons.append(f"canary carrier field {canary_field!r}")
             if _SECRET_FIELD_RE.search(canary_field):
@@ -1183,7 +1268,9 @@ def _default_transport(settings: Any) -> Callable:
 def _fill_value(fld: Field, slug: str, canary: str) -> Any:
     low = fld.name.lower()
     if fld.type == "integer":
-        return 1
+        # Phone/mobile validators commonly enforce a minimum length
+        # (live Juice Shop Addresss: mobileNum min failed on 1).
+        return 1234567890 if ("mobile" in low or "phone" in low) else 1
     if fld.type == "number":
         return 1.0
     if fld.type == "boolean":
@@ -1211,7 +1298,8 @@ def _object_payload(resource: Resource, slug: str, canary: str,
                     visibility: str = "private") -> Dict[str, Any]:
     payload: Dict[str, Any] = {}
     for fld in (resource.create.body_fields if resource.create else []):
-        if fld.name == resource.canary_field:
+        if fld.name == resource.canary_field \
+                or fld.format == "canary-candidate":
             payload[fld.name] = canary
         elif fld.name == resource.id_field:
             payload[fld.name] = slug
@@ -1438,7 +1526,8 @@ def _spec_dict(model: UniverseModel, resource: Resource,
             or (resource.create.body_fields if resource.create else [])
         payload: Dict[str, Any] = {}
         for fld in fields:
-            if fld.name == resource.canary_field:
+            if fld.name == resource.canary_field \
+                    or fld.format == "canary-candidate":
                 payload[fld.name] = marker
             elif fld.name == resource.id_field:
                 payload[fld.name] = "{object_id}"
@@ -1944,9 +2033,22 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                     f"({runner.sent}/{budget}); lesson oracle abstains"))
 
         # -- per-resource manufacture + experiments -----------------------
-        for resource in [r for r in usable
-                         if r.collection not in graph_collections
-                         ][:max_resources]:
+        # Synthesized-field / inferred-sibling resources are a fallback
+        # for fieldless surfaces (Juice Shop): they must never preempt
+        # or consume budget beside a lesson profile, a multi-resource
+        # graph, or a real-field resource, whose shapes are modelled
+        # from evidence rather than convention.
+        def _synthesized(r) -> bool:
+            srcs = set(r.create.sources if r.create else [])
+            return bool(srcs & {"synthesized-fields",
+                                "inferred-rest-create"})
+        _candidates = [r for r in usable
+                       if r.collection not in graph_collections]
+        if lesson is not None or graph is not None or \
+                any(not _synthesized(r) for r in _candidates):
+            _candidates = [r for r in _candidates
+                           if not _synthesized(r)]
+        for resource in _candidates[:max_resources]:
             created: List[Dict[str, Any]] = []   # label/owner/id/canary
             try:
                 if runner.remaining < 10:

@@ -6,6 +6,18 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 41 (live-proof era): counterfactual auto-discovery now models
+fieldless JS-derived surfaces -- account-collection create beside a
+login is registration by shape, complete create/read/delete resources
+without body fields get synthesized canary-carrier candidates, and
+missing REST create/read siblings are inferred as labelled
+hypotheses. Twin calibration still abstains on a wrong guess.
+Live reruns (local): Juice Shop authorized 27/118 challenges,
+34 VERIFIED, counterfactual Addresss calibrated/refuted;
+VAmPI cold authorized 13 VERIFIED incl. counterfactual confirmed;
+WebGoat authorized 30 VERIFIED (27 lesson); VulnerableApp cold
+145/145 GT endpoints, 40 VERIFIED, 0 secure-variant VERIFIED/LIKELY.
+
 ## 6.3.0 — 2027-01-01
 
 Waves 28-40 since 6.2.0. Thirteen more D4 lanes

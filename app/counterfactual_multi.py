@@ -190,6 +190,7 @@ def infer_resource_graph(model: Any) -> Optional[ResourceGraph]:
         if len(fks) < 2 or not marker:
             continue
         catalog = container = None
+        containers = []
         for fk_name, fk_stem in fks:
             for kind, path in node_for_fk(fk_stem, child_path):
                 if kind == "collection" and "GET" in collections[path] \
@@ -203,9 +204,16 @@ def infer_resource_graph(model: Any) -> Optional[ResourceGraph]:
                             and "GET" in collections[path]
                             and "POST" not in collections[path]):
                     # A listable collection with an item route is the
-                    # catalog, not the session-owned container.
-                    if container is None:
-                        container = (fk_name, path)
+                    # catalog, not the session-owned container.  An
+                    # inferred POST create on the catalog (REST
+                    # sibling inference) must not promote it to
+                    # container either: collect candidates and pick
+                    # one that is not the catalog below.
+                    containers.append((fk_name, path))
+        container = next(
+            (c for c in containers
+             if catalog is None or (c[0] != catalog[0]
+                                    and c[1] != catalog[1])), None)
         if not catalog or not container or catalog[0] == container[0] \
                 or catalog[1] == container[1]:
             continue

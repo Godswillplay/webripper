@@ -1574,10 +1574,16 @@ def _resource_cells(resource: Resource,
         "decisive_price": objects + verify + guard + 5 + cleanup,
         "value": CELL_VALUES["identity-swap-read"], "mandatory": True}]
     if resource.list_op:
+        # Stranger list + owner positive control.  The anonymous
+        # list is not repaid here: the public-resource guard already
+        # listed the collection anonymously against the same intact
+        # owner canary, and the collection cell reuses that
+        # observation (Wave 43: paying it twice per resource was
+        # half of why the last lifecycle cell starved at 53/58).
         cells.append({
             "name": f"auto:{resource.collection}:collection-invariant",
             "kind": "collection-invariant",
-            "resource": resource.collection, "price": 3,
+            "resource": resource.collection, "price": 2,
             "value": CELL_VALUES["collection-invariant"],
             "mandatory": False})
     covered = ({"update"} if multiop_eligible and resource.update
@@ -1587,11 +1593,18 @@ def _resource_cells(resource: Resource,
         covered=covered)["cells"]
     if write_cells:
         first_op = write_cells[0]["operation"]
-        # One decisive primary-reuse bundle: twin controls (3 with a
-        # stranger primary) + the first stranger cell (update 4
-        # incl. rollback/verify, delete 3 incl. list-verify).
+        # Primary-reuse bundle as executed: twin controls (3 with a
+        # stranger primary) + BOTH actor cells (stranger and anon,
+        # 2 each: mutation attempt + owner read-back).  Pricing
+        # only the first actor cell underfunded the universe by 1
+        # per resource -- live Juice write bundles spent 7 against
+        # a price of 6, and the unpriced anon cell ate the funded
+        # Cards lifecycle cell (Wave 42: 53/58, abstained).  A
+        # confirmed delete pays list-verify instead of the owner
+        # cleanup already priced in the read cell, so 7 is also
+        # the branch-worst total beside that cleanup.
         decisive = (3 if has_stranger else 0) + \
-            {"update": 4, "delete": 3, "create": 6}[first_op]
+            {"update": 4, "delete": 4, "create": 6}[first_op]
         cells.append({
             "name": f"auto:{resource.collection}:write-operations",
             "kind": "write-operations", "resource": resource.collection,
@@ -2424,6 +2437,29 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                        and c["resource"] == resource_name
                        and c["funded"] for c in allocation)
 
+        def _funded_after(kind: str, resource_name: str = "") -> int:
+            """Priced total of funded cells after this one, plan order.
+
+            Allocation is only real if execution reserves it: the
+            write runner and lifecycle gate hold back every funded
+            cell still owed (this resource's lifecycle, later
+            resources' whole bundles), not just later mandatory
+            reads -- otherwise an unpriced extra probe in an early
+            cell silently spends a funded later cell (Wave 42
+            Cards lifecycle).  Unfunded cells reserve nothing, so
+            opportunistic leftovers still run when headroom exists."""
+            total = 0
+            seen_self = False
+            for cell in allocation:
+                if cell["kind"] == kind and \
+                        cell["resource"] == resource_name and \
+                        not seen_self:
+                    seen_self = True
+                    continue
+                if seen_self and cell["funded"]:
+                    total += cell["price"]
+            return total
+
         # -- manufacture disposable identities ----------------------------
         session_bodies: Dict[str, str] = {"owner": recon_owner_body}
         if not owner_headers:
@@ -2615,8 +2651,10 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 # resource rather than confirm a private leak.  The
                 # guard runs before any engine/write/collection/
                 # lifecycle confirmation, whatever the budget route.
+                guard_observations: List[Dict[str, Any]] = []
                 guard_exp = _public_resource_guard(
-                    runner, model, resource, created[0])
+                    runner, model, resource, created[0],
+                    observations_out=guard_observations)
                 if guard_exp is not None:
                     experiments.append(guard_exp)
                     continue
@@ -2637,13 +2675,15 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 multiop_eligible = bool(
                     resource.delete and resource.id_field
                     and resource.delete_shape == "exact-rest")
-                write_reserve = 7 if resource.update else 6
+                # True executed bundle: controls 3 + both actor
+                # cells 2+2 (see _resource_cells pricing).
+                write_reserve = 7
                 if multiop_eligible:
                     _engine_price = 6 + 10 * (
                         (1 if resource.update else 0) + 1)
                     _optional_reserve = \
                         (6 if resource.delete else 0) + \
-                        (3 if resource.list_op else 0)
+                        (2 if resource.list_op else 0)
                     if runner.remaining - _optional_reserve \
                             - len(created) - later_reserve \
                             < _engine_price:
@@ -2744,11 +2784,15 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 # (Wave 41 Juice).  Unfunded cells abstain honestly
                 # instead of vanishing.
                 if resource.list_op:
-                    if runner.remaining >= len(created) + 3 \
+                    if runner.remaining >= len(created) + 2 \
                             + write_reserve + later_reserve:
+                        guard_anon = next(
+                            (o for o in guard_observations
+                             if o.get("via") == "collection"), None)
                         experiments.append(_collection_experiment(
                             runner, model, resource, headers_by_label,
-                            owner_obj, engine_exp, findings))
+                            owner_obj, engine_exp, findings,
+                            guard_anon=guard_anon))
                     else:
                         experiments.append(inconclusive(
                             f"auto:{resource.collection}"
@@ -2775,36 +2819,46 @@ def run_counterfactual_auto(recon: Any, settings: Any,
                 primaries = {o["owner"]: o for o in created
                              if o["label"] in ("owner-private",
                                                "stranger-private")}
-                # reserve_extra carries the funded later decisive
-                # reserve plus cleanup for non-primary objects (the
-                # public trap): the write runner's cell-need and
-                # sweep checks hold both back exactly once, so no
-                # runner-cap shrink is needed on top.
+                # reserve_extra carries every funded cell still
+                # owed after the write bundle (this resource's
+                # lifecycle + later resources) plus cleanup for
+                # non-primary objects (the public trap): the write
+                # runner's cell-need and sweep checks hold both
+                # back exactly once, so no runner-cap shrink is
+                # needed on top.  Reserving only later mandatory
+                # reads let the anon write cell spend the funded
+                # lifecycle cell (Wave 42 Cards, 53/58).
                 write_exp = run_write_experiments(
                     runner, model, resource, headers_by_label, findings,
                     covered=covered, cleanup_reserve=cleanup_reserve,
                     primaries=primaries,
-                    reserve_extra=later_reserve
+                    reserve_extra=_funded_after(
+                        "write-operations", resource.collection)
                     + len(created) - len(primaries))
                 experiments.append(write_exp)
                 objects_manufactured += write_exp["objects_manufactured"]
                 cleanup_deleted += write_exp["cleanup"]["deleted"]
                 residue.extend(write_exp["cleanup"]["residue"])
                 # -- lifecycle replay: pre/post delete state --------------
-                # Preserve live-object cleanup + later decisive
-                # reserve: lifecycle uses up to 6 requests and must
-                # not starve either.  Primaries destroyed by a write
-                # cell/control no longer need cleanup deletes.
+                # Preserve live-object cleanup + every funded cell
+                # still owed after this one: lifecycle uses up to 6
+                # requests and must not starve either (an unfunded
+                # lifecycle yields to funded later cells; a funded
+                # one was already protected by the write reserve).
+                # Primaries destroyed by a write cell/control no
+                # longer need cleanup deletes.
                 live_created = len([o for o in created
                                     if not o.get("gone")])
                 if resource.delete:
+                    funded_later = _funded_after(
+                        "lifecycle-replay", resource.collection)
                     if runner.remaining >= live_created + 6 \
-                            + later_reserve:
+                            + funded_later:
                         life_exp = _lifecycle_experiment(
                             runner, model, resource, headers_by_label,
                             engine_exp, findings,
                             cleanup_reserve=live_created
-                            + later_reserve)
+                            + funded_later)
                         experiments.append(life_exp)
                         residue.extend(life_exp.get("residue", []))
                         objects_manufactured += 1
@@ -2862,6 +2916,8 @@ def run_counterfactual_auto(recon: Any, settings: Any,
 def _public_resource_guard(runner: _Runner, model: UniverseModel,
                            resource: Resource,
                            owner_obj: Dict[str, Any],
+                           observations_out: Optional[
+                               List[Dict[str, Any]]] = None,
                            ) -> Optional[Dict[str, Any]]:
     """Wave 42 FP guard: is this resource public by design?
 
@@ -2909,10 +2965,16 @@ def _public_resource_guard(runner: _Runner, model: UniverseModel,
             f"public-guard-{via}", "anon", "GET", url, {})
         obs = "canary" if canary in body else \
             ("denied" if status in (401, 403, 404, 410) else "generic")
-        exp["observations"].append({
+        observation = {
             "actor": "anon", "object": "owner-private", "via": via,
             "observation": obs, "status": status,
-            "body_sha256": _hash(body)})
+            "body_sha256": _hash(body)}
+        exp["observations"].append(observation)
+        if observations_out is not None:
+            # The collection cell reuses the anon collection
+            # observation instead of repaying the identical list
+            # probe against the same intact owner canary.
+            observations_out.append(observation)
         if obs != "canary":
             continue
         if declared:
@@ -3098,7 +3160,9 @@ def _collection_experiment(runner: _Runner, model: UniverseModel,
                            headers_by_label: Dict[str, Dict[str, str]],
                            owner_obj: Dict[str, Any],
                            engine_exp: Dict[str, Any],
-                           findings: List[Finding]) -> Dict[str, Any]:
+                           findings: List[Finding],
+                           guard_anon: Optional[Dict[str, Any]] = None,
+                           ) -> Dict[str, Any]:
     canary = owner_obj["canary"]
     exp: Dict[str, Any] = {
         "name": f"auto:{resource.collection}:collection-invariant",
@@ -3116,6 +3180,21 @@ def _collection_experiment(runner: _Runner, model: UniverseModel,
         leaked = []
         for actor in ("stranger", "anon"):
             if actor == "stranger" and not headers_by_label.get("stranger"):
+                continue
+            if actor == "anon" and guard_anon is not None:
+                # Reuse the public-guard anon list: same URL, same
+                # intact owner canary, nothing mutated in between
+                # (read engine probes are reads).  A canary there
+                # only reaches this cell when private was declared,
+                # so it confirms exactly as a fresh probe would.
+                exp["observations"].append({
+                    "actor": "anon", "object": "owner-private",
+                    "observation": guard_anon["observation"],
+                    "status": guard_anon["status"],
+                    "body_sha256": guard_anon["body_sha256"],
+                    "reused_from": "public-resource-guard"})
+                if guard_anon["observation"] == "canary":
+                    leaked.append("anon")
                 continue
             status, body, _, _ = runner.send(
                 "collection-list", actor, "GET", url,

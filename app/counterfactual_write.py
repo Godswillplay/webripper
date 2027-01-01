@@ -836,6 +836,24 @@ def run_write_experiments(runner: Any, model: Any, resource: Any,
             need = worker.cell_cost(operation) + worker.cleanup_need() \
                 + pending_sweep + worker.control_cost(operation,
                                                       has_stranger)
+            if operation == "delete":
+                # Branch-aware cleanup: worst cases that cannot
+                # co-occur must not both reserve.  A confirmed
+                # delete pays the list-verify inside cell_cost and
+                # the owner primary is gone (no cleanup delete); a
+                # refuted delete skips list-verify and pays cleanup
+                # instead -- either branch totals cell_cost beside
+                # the other reserves, not cell_cost + 1.  Likewise
+                # the stranger-positive delete control destroys the
+                # stranger primary cleanup_need still counts.
+                # Summing both over-reserved by 2 and starved the
+                # funded lifecycle cell behind this bundle (Wave 42
+                # Juice Cards: 53/58) even at a truthful price.
+                if worker._primary("owner") is not None:
+                    need -= 1
+                if worker.control_cost(operation, has_stranger) \
+                        and worker._primary("stranger") is not None:
+                    need -= 1
             if runner.remaining < need:
                 # Never start a mutation whose rollback/cleanup/sweep
                 # reserve does not fit inside the hard budget.

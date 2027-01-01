@@ -12661,6 +12661,383 @@ TRAPS.extend([
 
 
 
+# ------------------------------------------------------- Wave 27 D4 push
+# forensics was the sixteenth lane to D4 (28 planted; log/EVTX/
+# Sigma/artifact checks already present, but no cross-source
+# graph, snapshot differential or own known-source/collector
+# intel).  This block plants the new offline corpus-discovery
+# organ (evidence-source snapshots + event aggregates, real base
+# analyzer per export) and the snapshot differential.
+# Fixture values differ from unit tests.
+# forensics 28 -> 104 planted (+76), traps 5 -> 12.
+
+
+def _w27_discovery(corpus, events=()):
+    from app.forensics import discover_forensics_corpus
+    return lambda: discover_forensics_corpus(
+        corpus, events=list(events))[0]
+
+
+def _w27_diff(baseline, current):
+    from app.forensics import analyze_forensics_differential
+    return lambda: analyze_forensics_differential(
+        baseline, current)[0]
+
+
+def _w27_exp(cid):
+    return ExpectedIssue(cid, check_ids=(cid,),
+                         tier_ceiling="observed")
+
+
+_W27_FP = "fp-harbor-collector-" + "7a" * 16
+_W27_IOC = "ioc-harbor-" + "8b" * 16
+
+
+def _w27_source(name, **over):
+    source = {
+        "source": name, "source_id": f"hb-{name}",
+        "environment": "standard", "criticality": "standard",
+        "status": "active", "owner": "harbor-dfir",
+        "owner_status": "active", "enabled": True,
+        "audit_logging": True, "log_forwarding": True,
+        "retention_days": 730, "clock_skew_seconds": 2,
+        "integrity_chain": True, "encryption_at_rest": True,
+        "tamper_protection": True, "process_logging": True,
+        "command_line_logging": True, "scriptblock_logging": True,
+        "collector_status": "supported",
+        "last_review_days_ago": 45, "last_event_days_ago": 0,
+        "credential_fingerprints": [f"fp-hb-{name}-" + "34" * 8],
+    }
+    source.update(over)
+    return source
+
+
+def _w27_bad_corpus():
+    prod = {"environment": "production"}
+    auth_export = {"logs": {"auth.log": "\n".join(
+        [f"2026-11-02T09:{i:02d}:00Z sshd Failed password for root "
+         f"from 198.51.100.7 port 22" for i in range(15)]
+        + ["2026-11-02T09:20:00Z sshd Accepted password for root "
+           "from 198.51.100.7 port 22"])}}
+    sources = [
+        _w27_source("hb-audit", audit_enabled=False, **prod),
+        _w27_source("hb-forward", siem_forwarding=False, **prod),
+        _w27_source("hb-retention", log_retention_days=30, **prod),
+        _w27_source("hb-skew", time_skew_seconds=-5400, **prod),
+        _w27_source("hb-integrity", hash_chain_enabled=False, **prod),
+        _w27_source("hb-encryption", evidence_encryption=False,
+                    **prod),
+        _w27_source("hb-tamper", tamper_protection=False, **prod),
+        _w27_source("hb-process", process_creation_logging=False,
+                    **prod),
+        _w27_source("hb-cmdline", commandline_included=False,
+                    **prod),
+        _w27_source("hb-scriptblock",
+                    powershell_scriptblock_logging=False, **prod),
+        _w27_source("hb-cleared", audit_log_cleared=True, **prod),
+        _w27_source("hb-compromised", export=auth_export, **prod),
+        _w27_source("hb-persistent", persistence_detected=True,
+                    **prod),
+        _w27_source("hb-lsass", lsass_access=True, **prod),
+        _w27_source("hb-timestomp", timestomp_indicator=True,
+                    **prod),
+        _w27_source("hb-eol", criticality="critical",
+                    support_days_remaining=-60),
+        _w27_source("hb-cred-prod",
+                    credential_fingerprints=[_W27_FP], **prod),
+        _w27_source("hb-cred-lab", environment="staging",
+                    credential_fingerprints=[_W27_FP]),
+        _w27_source("hb-ioc-a", ioc_fingerprints=[_W27_IOC], **prod),
+        _w27_source("hb-ioc-b", ioc_fingerprints=[_W27_IOC]),
+        _w27_source("hb-ownerless", owner="", **prod),
+        _w27_source("hb-terminated", owner_status="departed"),
+        _w27_source("hb-retired", status="retired", enabled=True),
+        _w27_source("hb-dup-a", source_id="hb-duplicate"),
+        _w27_source("hb-dup-b", source_id="hb-duplicate"),
+        _w27_source("hb-stale", criticality="high",
+                    last_forensics_review_days_ago=640),
+        _w27_source("hb-silent", criticality="critical",
+                    silent_days=30),
+    ]
+    for i in range(4):
+        sources.append(_w27_source(
+            f"hb-drift-{i}", collection_policy="harbor-collection",
+            log_forwarding=(i != 0)))
+    events = [
+        {"source": "hb-ghost", "status": "recorded",
+         "kind": "auth_success"},
+        {"source": "hb-audit", "status": "detected",
+         "kind": "audit_log_cleared"},
+    ]
+    return sources, events
+
+
+_W27_DISCOVERY = (
+    "audit_logging_disabled_prod_source",
+    "log_forwarding_disabled_prod_source",
+    "short_retention_prod_source", "clock_skew_prod_source",
+    "integrity_chain_disabled_prod_source",
+    "evidence_encryption_disabled_prod_source",
+    "tamper_protection_disabled_prod_source",
+    "process_logging_disabled_prod_source",
+    "commandline_logging_disabled_prod_source",
+    "scriptblock_logging_disabled_prod_source",
+    "log_cleared_prod_source",
+    "auth_compromise_indicator_prod_source",
+    "persistence_indicator_prod_source",
+    "credential_access_indicator_prod_source",
+    "artifact_tampering_indicator_prod_source",
+    "collector_eol_critical_source",
+    "credential_fingerprint_shared_across_sources",
+    "credential_fingerprint_shared_prod_nonprod",
+    "indicator_fingerprint_shared_across_sources",
+    "policy_drift_outlier", "ownerless_prod_source",
+    "terminated_owner_active_source",
+    "decommissioned_source_still_enabled",
+    "duplicate_source_identity", "stale_review_critical_source",
+    "silent_critical_source", "event_unknown_source",
+    "event_log_cleared_aggregate",
+)
+
+
+def _w27_variant_corpus():
+    prod = {"environment": "prod"}
+    sources = [
+        _w27_source("hv-audit", audit_logging_disabled=True, **prod),
+        _w27_source("hv-forward", forwarding_disabled=True, **prod),
+        _w27_source("hv-retention", evidence_retention_days=10,
+                    **prod),
+        _w27_source("hv-skew", clock_skew_minutes=90, **prod),
+        _w27_source("hv-integrity", integrity_disabled=True, **prod),
+        _w27_source("hv-encryption", evidence_unencrypted=True,
+                    **prod),
+        _w27_source("hv-tamper", tamper_protection_disabled=True,
+                    **prod),
+        _w27_source("hv-process", process_logging_disabled=True,
+                    **prod),
+        _w27_source("hv-cmdline",
+                    command_line_logging_disabled=True, **prod),
+        _w27_source("hv-scriptblock",
+                    script_block_logging_disabled=True, **prod),
+        _w27_source("hv-ownerless", owner="", **prod),
+        _w27_source("hv-stale", criticality="critical",
+                    review_days_ago=900),
+        _w27_source("hv-silent", criticality="critical",
+                    days_since_last_event=21),
+    ]
+    events = [{"source": "hv-shadow", "status": "observed",
+               "kind": "process_exec"}]
+    return sources, events
+
+
+_W27_VARIANT = (
+    "audit_logging_disabled_prod_source",
+    "log_forwarding_disabled_prod_source",
+    "short_retention_prod_source", "clock_skew_prod_source",
+    "integrity_chain_disabled_prod_source",
+    "evidence_encryption_disabled_prod_source",
+    "tamper_protection_disabled_prod_source",
+    "process_logging_disabled_prod_source",
+    "commandline_logging_disabled_prod_source",
+    "scriptblock_logging_disabled_prod_source",
+    "ownerless_prod_source", "stale_review_critical_source",
+    "silent_critical_source", "event_unknown_source",
+)
+
+
+def _w27_diff_pair():
+    baseline_sources = [
+        _w27_source("hb-controls", environment="production"),
+        _w27_source("hb-cred-a",
+                    credential_fingerprints=["fp-a-" + "78" * 8]),
+        _w27_source("hb-cred-b",
+                    credential_fingerprints=["fp-b-" + "9a" * 8]),
+        _w27_source("hb-owner"),
+        _w27_source("hb-retired", status="archived", enabled=False),
+        _w27_source("hb-review", last_review_days_ago=180),
+    ]
+    baseline = {"sources": baseline_sources,
+                "event_aggregates": [{
+                    "source": "hb-controls", "status": "observed",
+                    "kind": "auth_success"}]}
+    current = {
+        "sources": [dict(s) for s in baseline_sources],
+        "event_aggregates": list(baseline["event_aggregates"])}
+    by_name = {s["source"]: s for s in current["sources"]}
+    by_name["hb-controls"].update(
+        audit_logging=False, log_forwarding=False,
+        retention_days=3, clock_skew_seconds=-9000,
+        integrity_chain=False, encryption_at_rest=False,
+        tamper_protection=False, process_logging=False,
+        command_line_logging=False, scriptblock_logging=False,
+        log_cleared=True, compromise_indicator=True,
+        persistence_indicator=True,
+        credential_access_indicator=True,
+        collector_status="eol")
+    by_name["hb-cred-a"]["credential_fingerprints"] = [_W27_FP]
+    by_name["hb-cred-b"]["credential_fingerprints"] = [_W27_FP]
+    by_name["hb-owner"]["owner_status"] = "terminated"
+    by_name["hb-retired"]["enabled"] = True
+    by_name["hb-review"]["last_review_days_ago"] = 800
+    current["event_aggregates"].append(
+        {"source": "hb-shadow", "status": "observed",
+         "kind": "auth_success"})
+    return baseline, current
+
+
+_W27_DIFF = (
+    "audit_logging_disabled", "log_forwarding_lost",
+    "retention_crossed_threshold", "clock_skew_introduced",
+    "integrity_chain_disabled", "evidence_encryption_disabled",
+    "tamper_protection_disabled", "process_logging_disabled",
+    "commandline_logging_disabled", "scriptblock_logging_disabled",
+    "log_cleared_appeared_prod",
+    "auth_compromise_indicator_appeared",
+    "persistence_indicator_appeared",
+    "credential_access_indicator_appeared",
+    "collector_support_ended",
+    "credential_fingerprint_newly_shared",
+    "source_became_ownerless_or_terminated",
+    "decommissioned_source_newly_enabled",
+    "review_staleness_crossed_threshold",
+    "new_shadow_event_source",
+)
+
+
+def _w27_diff_variant():
+    baseline_sources = [
+        _w27_source("hv-controls", environment="prod"),
+        _w27_source("hv-owner"),
+        _w27_source("hv-review", last_review_days_ago=300),
+    ]
+    baseline = {"sources": baseline_sources, "event_aggregates": []}
+    current = {"sources": [dict(s) for s in baseline_sources],
+               "event_aggregates": [
+                   {"source": "hv-ghost", "status": "recorded",
+                    "kind": "auth_success"}]}
+    by_name = {s["source"]: s for s in current["sources"]}
+    by_name["hv-controls"].update(
+        audit_logging_disabled=True, forwarding_disabled=True,
+        retention_days=45, clock_skew_minutes=30,
+        integrity_disabled=True, tamper_protection=False,
+        process_logging=False, scriptblock_logging=False,
+        log_cleared=True, persistence_indicator=True,
+        support_days_remaining=-1)
+    by_name["hv-owner"]["owner"] = ""
+    by_name["hv-review"]["last_review_days_ago"] = 500
+    return baseline, current
+
+
+_W27_DIFF_VARIANT = (
+    "audit_logging_disabled", "log_forwarding_lost",
+    "retention_crossed_threshold", "clock_skew_introduced",
+    "integrity_chain_disabled", "tamper_protection_disabled",
+    "process_logging_disabled", "scriptblock_logging_disabled",
+    "log_cleared_appeared_prod", "persistence_indicator_appeared",
+    "collector_support_ended",
+    "source_became_ownerless_or_terminated",
+    "review_staleness_crossed_threshold",
+    "new_shadow_event_source",
+)
+
+
+PLANTED.extend([
+    PlantedCase("forensics", "wave27-discovery-corpus",
+                _w27_discovery(*_w27_bad_corpus()),
+                tuple(_w27_exp("forensics.discovery." + name)
+                      for name in _W27_DISCOVERY)),
+    PlantedCase("forensics", "wave27-discovery-variant",
+                _w27_discovery(*_w27_variant_corpus()),
+                tuple(_w27_exp("forensics.discovery." + name)
+                      for name in _W27_VARIANT)),
+    PlantedCase("forensics", "wave27-differential-regressions",
+                _w27_diff(*_w27_diff_pair()),
+                tuple(_w27_exp("forensics.diff." + name)
+                      for name in _W27_DIFF)),
+    PlantedCase("forensics", "wave27-differential-variant",
+                _w27_diff(*_w27_diff_variant()),
+                tuple(_w27_exp("forensics.diff." + name)
+                      for name in _W27_DIFF_VARIANT)),
+])
+
+CLEAN.extend([
+    CleanCase("forensics", "wave27-discovery-clean-corpus",
+              _w27_discovery(
+                  [_w27_source(f"hb-clean-{i}",
+                               environment="production"
+                               if i == 0 else "standard",
+                               criticality="critical"
+                               if i == 1 else "standard")
+                   for i in range(4)],
+                  events=[{"source": "hb-clean-0",
+                           "status": "observed",
+                           "kind": "auth_success"}])),
+    CleanCase("forensics", "wave27-differential-identical",
+              _w27_diff(_w27_diff_pair()[0], _w27_diff_pair()[0])),
+])
+
+TRAPS.extend([
+    TrapCase("forensics", "wave27-nonprod-decommissioned-scoped",
+             _w27_discovery([
+                 _w27_source("hb-trap-dev", environment="dev",
+                             audit_logging=False,
+                             log_forwarding=False, owner="",
+                             tamper_protection=False,
+                             retention_days=1),
+                 _w27_source("hb-trap-retired",
+                             status="decommissioned",
+                             enabled=False,
+                             owner_status="terminated")]),
+             "non-prod/decommissioned posture is out of prod scope"),
+    TrapCase("forensics", "wave27-failed-and-collector-events",
+             _w27_discovery(
+                 [_w27_source("hb-trap-main",
+                              environment="production")],
+                 events=[
+                     {"source": "hb-trap-ghost", "status": "failed",
+                      "kind": "log_cleared"},
+                     {"source": "collector-harbor",
+                      "status": "observed", "kind": "auth_success"},
+                     {"source": "hb-trap-main", "status": "failed",
+                      "kind": "log_cleared"}]),
+             "failed events and known collectors are not shadow"),
+    TrapCase("forensics", "wave27-partial-export-no-absence",
+             _w27_discovery([
+                 {"source": "hb-trap-partial",
+                  "environment": "production"}]),
+             "omitted fields invent no absence findings"),
+    TrapCase("forensics", "wave27-differential-improvement",
+             _w27_diff(_w27_diff_pair()[1], _w27_diff_pair()[0]),
+             "improvements are not regressions"),
+    TrapCase("forensics", "wave27-policy-split-not-outlier",
+             _w27_discovery([
+                 _w27_source(f"hb-split-{i}",
+                             policy_group="harbor-split",
+                             audit_logging=(i >= 2))
+                 for i in range(4)]),
+             "a 2/2 policy split has no single drift outlier"),
+    TrapCase("forensics", "wave27-same-source-fingerprints",
+             _w27_discovery([
+                 _w27_source("hb-solo", environment="production",
+                             credential_fingerprints=[_W27_FP,
+                                                      _W27_FP],
+                             indicator_fingerprints=[_W27_IOC,
+                                                     _W27_IOC])]),
+             "one source holding its own fingerprints is not "
+             "sharing"),
+    TrapCase("forensics", "wave27-thresholds-at-boundary",
+             _w27_discovery([
+                 _w27_source("hb-boundary",
+                             environment="production",
+                             criticality="critical",
+                             retention_days=90,
+                             clock_skew_seconds=300,
+                             last_review_days_ago=365,
+                             last_event_days_ago=14)]),
+             "values exactly at threshold are not breaches"),
+])
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

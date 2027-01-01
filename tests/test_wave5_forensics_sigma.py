@@ -701,7 +701,7 @@ def test_wave5_catalog_and_specialist_registry_alignment():
     assert set(BINARY_CHECK_IDS) <= forensics_ids
     assert SIGMA_CHECK_ID in forensics_ids
     assert corr_ids <= forensics_ids
-    assert len(forensics_ids) == 55
+    assert len(forensics_ids) == 103  # Wave27 forensics D4 (+48)
 
     spec = get_specialist("forensics")
     assert spec is not None
@@ -712,5 +712,5 @@ def test_wave5_catalog_and_specialist_registry_alignment():
     )
     row = {r["id"]: r for r in cov["modules"]}["forensics"]
     assert row["status"] == "ran"
-    assert row["checks_total"] == 55
+    assert row["checks_total"] == 103  # Wave27 forensics D4 (+48)
 

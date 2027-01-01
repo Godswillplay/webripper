@@ -156,7 +156,11 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         input_kind="log/event/artifact-listing file or directory; "
                    "Wave 5 depth: Windows EVTX/XML, binary artifacts "
                    "(PE/ELF/LNK/Prefetch), Sigma YAML rules, cross-source "
-                   "correlation (offline, observed tier)",
+                   "correlation (offline, observed tier); "
+                   "Wave 27 D4: offline corpus discovery over evidence-"
+                   "source snapshots + event aggregates + snapshot "
+                   "differential (app.forensics_diff, corpus-seeded, "
+                   "aggregates never VERIFIED, no live collection)",
         cli_flags=("--forensics",),
         settings_fields=("forensics_paths",),
         report_field="forensics", scanner_names=("forensics",),

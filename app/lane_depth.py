@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Fifteen lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Sixteen lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -64,7 +64,11 @@ probing beyond the existing authorized live lane); and wireless
 (Wave 26) -- own offline corpus discovery over wireless system/AP
 snapshots + client-event aggregates, own weak-EAP/default-SSID/
 known-system intel, snapshot differential proof, and 104 planted
-GT cases (passive only, no live capture or probing).
+GT cases (passive only, no live capture or probing); and
+forensics (Wave 27) -- own offline corpus discovery over
+evidence-source snapshots + event aggregates, own known-source/
+collector intel, snapshot differential proof, and 104 planted
+GT cases (no memory/disk forensics, no live collection).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -148,9 +152,37 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "are provided data (never VERIFIED), endpoints absent from "
        "supplied snapshots are invisible, and there is no probing "
        "beyond the existing authorized live lane and no HSM depth."),
-    _d("forensics", "D2.5", 28, 5, ("correlation",),
-       "EVTX/binary-artifact parsers, Sigma-rule subset and cross-"
-       "source correlation; no memory/disk forensics."),
+    _d("forensics", "D4", 104, 12,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (evidence-source snapshots "
+       "+ event aggregates -> source/credential/indicator graph, "
+       "real base analyzer per export: audit logging, central "
+       "forwarding, integrity chaining, evidence encryption, "
+       "tamper protection and process/command-line/script-block "
+       "logging off, short retention and large clock skew in "
+       "prod sources, log-cleared/auth-compromise/persistence/"
+       "credential-access/artifact-tampering indicators in prod "
+       "sources, end-of-life collectors and silent or stale-"
+       "reviewed critical sources, credential fingerprints "
+       "shared across sources or prod/non-prod, indicator "
+       "fingerprints shared across sources, collection-policy "
+       "drift outliers, ownerless/terminated-owner/"
+       "decommissioned-but-enabled sources, duplicate "
+       "identities, unknown-source and log-cleared event "
+       "aggregates) with known-source/collector intel, snapshot "
+       "differential proof (audit/forwarding/integrity/"
+       "encryption/tamper/process/command-line/script-block "
+       "regressions, retention/clock-skew threshold crossings, "
+       "compromise indicators appearing, collector support "
+       "ending, credential newly shared, owner/decommissioned/"
+       "review regressions, new shadow event sources), "
+       "EVTX/binary-artifact parsers, Sigma-rule subset and "
+       "cross-source correlation; discovery is corpus-seeded "
+       "offline, not a host/SIEM crawl, event aggregates are "
+       "provided data (never VERIFIED), sources absent from "
+       "supplied snapshots are invisible, and there is no "
+       "memory/disk forensics or live collection."),
     _d("iot_ot", "D4", 104, 11,
        ("discovery", "differential", "intel", "graph",
         "correlation"),

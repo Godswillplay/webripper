@@ -6,6 +6,25 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 53: authenticated root-seed discovery. Crawler auth merge
+now falls back to identity A cookie/token when no operator
+cookie/token is set (identity-only scans previously crawled
+anonymous), and authenticated crawls get a depth floor of 3 at
+the standard depth 2 (root seed previously stopped at the
+post-login landing page, recording its links without visiting
+the authenticated area). Live AltoroJ root-seeded, identity-A
+cookie only: 99 findings/3 VERIFIED (pages 31, forms 34) ->
+123/7 (pages 54, forms 60), bank surface incl. transfer
+reached, session alive after scan. Tests:
+tests/test_wave53_root_seed_auth.py.
+
+Wave 52: destructive/session-ending path guards now treat
+server-page extensions as terminators (logout.jsp etc.),
+so the crawler no longer kills the operator session.
+Live AltoroJ authenticated seeded scan 136/3V session-dead ->
+157/6V session-alive. Tests:
+tests/test_wave52_destructive_ext.py.
+
 Wave 51: JS-sink noise cut. Vendored third-party code
 (source-map-reconstructed `node_modules`, swagger-ui bundles)
 no longer emits first-party sink/dangerous-pattern findings

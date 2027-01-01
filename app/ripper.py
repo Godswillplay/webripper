@@ -531,8 +531,8 @@ class WebRipper:
                     sitemap_seeds = await self._ingest_sitemaps(session)
 
                     # Phase 2b: Recursive crawling
-                    if self._settings.depth > 1:
-                        self._emit_phase(f"Recursive crawling (depth {self._settings.depth})")
+                    if self._effective_depth() > 1:
+                        self._emit_phase(f"Recursive crawling (depth {self._effective_depth()})")
                         await self._recursive_crawl(session, seed_urls=sitemap_seeds)
 
                     # Release root HTML once parsing and link extraction are complete
@@ -1305,7 +1305,7 @@ class WebRipper:
         max_per_pattern = int(getattr(self._settings, "max_pages_per_pattern", 0) or 0)
         suppress_dups = bool(getattr(self._settings, "suppress_duplicate_content", False))
 
-        for depth in range(2, self._settings.depth + 1):
+        for depth in range(2, self._effective_depth() + 1):
             if self._is_cancelled():
                 return
 
@@ -1430,7 +1430,7 @@ class WebRipper:
                 # Parse for assets and deeper links
                 self._parse_html_content(page_html, final_url)
                 extracted = self._extract_page_links(page_html, final_url)
-                if depth < self._settings.depth:
+                if depth < self._effective_depth():
                     next_urls.update(extracted)
                 else:
                     unseen_deeper = extracted - self._visited_pages
@@ -2374,13 +2374,42 @@ class WebRipper:
         except Exception:
             pass
 
+    def _has_auth_session(self) -> bool:
+        s = self._settings
+        return bool(
+            getattr(s, "auth_cookie", "") or getattr(s, "custom_cookies", "")
+            or getattr(s, "auth_token", "")
+            or getattr(s, "identity_a_cookie", "")
+            or getattr(s, "identity_a_token", ""))
+
+    def _effective_depth(self) -> int:
+        """Crawl depth, with an authenticated floor of 3.
+
+        Root-seeded authenticated scans otherwise stop at the
+        post-login landing page (depth 2): its links are recorded
+        as known endpoints but never visited, so their forms and
+        parameters never reach the scanner surface. One extra
+        level visits the authenticated area itself. Explicit
+        depth 1 (single page) and depth >= 3 are unchanged;
+        pattern/max-files anti-loop budgets still bound the crawl.
+        """
+        try:
+            depth = int(self._settings.depth or 1)
+        except (TypeError, ValueError):
+            depth = 1
+        if depth == 2 and self._has_auth_session():
+            return 3
+        return depth
+
     def _merge_auth_headers(self, headers: Dict[str, str]) -> Dict[str, str]:
         """Merge custom/auth cookies and bearer token into headers case-insensitively."""
         cookie_parts: List[str] = []
         existing_cookie_key = next((k for k in headers if k.lower() == "cookie"), None)
         if existing_cookie_key and headers[existing_cookie_key]:
             cookie_parts.append(headers[existing_cookie_key].strip().rstrip(";"))
-        for raw_c in (self._settings.custom_cookies, self._settings.auth_cookie):
+        auth_cookie = self._settings.auth_cookie or getattr(
+            self._settings, "identity_a_cookie", "")
+        for raw_c in (self._settings.custom_cookies, auth_cookie):
             if raw_c:
                 cleaned = raw_c.strip()
                 if cleaned.lower().startswith("cookie:"):
@@ -2393,8 +2422,10 @@ class WebRipper:
                 del headers[existing_cookie_key]
             headers["Cookie"] = "; ".join(cookie_parts)
 
-        if self._settings.auth_token and not any(k.lower() == "authorization" for k in headers):
-            tok = self._settings.auth_token.strip()
+        auth_token = self._settings.auth_token or getattr(
+            self._settings, "identity_a_token", "")
+        if auth_token and not any(k.lower() == "authorization" for k in headers):
+            tok = auth_token.strip()
             headers["Authorization"] = tok if tok.lower().startswith("bearer ") else f"Bearer {tok}"
         return headers
 
@@ -2457,7 +2488,9 @@ class WebRipper:
         domain = urlparse(self._base_url).hostname or ""
         all_cookie_str = "; ".join(
             p.strip().rstrip(";")
-            for p in (self._settings.custom_cookies, self._settings.auth_cookie)
+            for p in (self._settings.custom_cookies,
+                      self._settings.auth_cookie or getattr(
+                          self._settings, "identity_a_cookie", ""))
             if p and p.strip()
         )
         if not all_cookie_str or not domain:

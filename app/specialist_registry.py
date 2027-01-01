@@ -509,7 +509,13 @@ SPECIALIST_MODULES: Tuple[SpecialistModule, ...] = (
         input_kind="MCP server/tool JSON, LLM app/agent/RAG config, system "
                    "prompt, guardrail policy, or AI/SSE transcript file or "
                    "directory (provided data; offline, never VERIFIED; "
-                   "live probing stays in llmapp/mcptarget)",
+                   "live probing stays in llmapp/mcptarget); Wave 39 D4: "
+                   "offline corpus discovery over agent/model/MCP/RAG/"
+                   "guardrail deployment snapshots + activity aggregates "
+                   "+ snapshot differential (app.ai_llm_mcp_diff, "
+                   "corpus-seeded, aggregates never VERIFIED, secret/"
+                   "tool-policy fingerprints hashed only, no LLM/MCP/"
+                   "network contact)",
         cli_flags=("--ai-llm-mcp", "--ai-security", "--mcp-config"),
         settings_fields=("ai_llm_mcp_paths",),
         report_field="ai_llm_mcp", scanner_names=("ai_llm_mcp",),

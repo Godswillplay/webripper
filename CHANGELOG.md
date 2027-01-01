@@ -6,6 +6,34 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+- Wave 39 (2027-01-01): Twenty-eighth D4 lane:
+  ai_llm_mcp GT 27 -> 104 (offline corpus discovery
+  over agent/model/MCP/RAG/guardrail deployment
+  snapshots + activity aggregates in
+  app/ai_llm_mcp_diff.py -- deployment/tool/credential
+  graph with the real base analyzer run per export:
+  guardrails/moderation/injection-defense off, auth
+  off, auto-approve, tool allowlist off, tenant
+  isolation off, raw prompt logging, training on user
+  data, rate/token budgets off, trust_remote_code/
+  pickle loading, stale model/prompt versions,
+  privileged-tool sprawl, dangerous tools, unpinned
+  MCP launchers, plaintext remote MCP, weak retention
+  and config indicators in prod, secret/tool-policy
+  fingerprints shared across deployments or prod/
+  non-prod, policy drift outliers, ownerless/
+  terminated-owner/decommissioned-but-active
+  deployments, duplicate identities, stale/silent
+  critical deployments, unknown-agent and privileged
+  tool-call activity aggregates -- privileged-action/
+  dangerous-tool/known-source intel, snapshot
+  differential; discovery corpus-seeded offline,
+  aggregates are provided data and never VERIFIED,
+  POSSIBLE ceiling holds, secret/tool-policy
+  fingerprints hashed only, no LLM, MCP or network
+  contact). Catalog 2766 -> 2814 (ai_llm_mcp +48),
+  GT 2850 -> 2927/2927, 0 clean/trap FP.
+
 - Wave 38 (2027-01-01): Twenty-seventh D4 lane:
   backup_resilience GT 26 -> 104 (offline corpus discovery
   over backup/vault/repository/job snapshots +

@@ -302,7 +302,8 @@ def test_cli_ai_llm_mcp_specialist_only(tmp_path):
     assert data["ai_llm_mcp"]
     cov = {r["id"]: r for r in data["specialist_coverage"]["modules"]}
     assert cov["ai_llm_mcp"]["status"] == "ran"
-    assert cov["ai_llm_mcp"]["checks_total"] == len(CHECK_IDS)
+    from app.ai_llm_mcp_diff import CHECK_IDS as AI_DIFF_IDS
+    assert cov["ai_llm_mcp"]["checks_total"] == len(CHECK_IDS) + len(AI_DIFF_IDS)  # Wave39 D4
     assert cov["ai_llm_mcp"]["checks_fired"] >= 1
     assert all(f["confidence"] != "VERIFIED" for f in data["scans"][0]["findings"])
 

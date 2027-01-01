@@ -19,6 +19,15 @@ active probing stays in ``app.scanners.llmapp`` / ``app.scanners.mcptarget``
 Tiering: every finding from provided data carries ``tier="observed"`` and
 NEVER ``VERIFIED`` -- confidence is capped at ``LIKELY`` (direct facts) or
 ``POSSIBLE`` (heuristics/absences).  All secret values are redacted.
+
+Wave 39 D4: ``ai_llm_mcp_corpus`` / ``ai_llm_mcp_activity_aggregates`` /
+``ai_llm_mcp_baseline_snapshot`` / ``ai_llm_mcp_current_snapshot`` bundle
+keys (or matching kwargs) route additively to corpus discovery and
+snapshot differential in ``app.ai_llm_mcp_diff`` (corpus-seeded offline
+over agent/model/MCP/RAG/guardrail deployment snapshots + activity
+aggregates, POSSIBLE ceiling, secret/tool-policy fingerprints hashed
+only); base findings are untouched and bundle keys are consumed, never
+analysed as AI configuration.
 """
 
 from __future__ import annotations
@@ -689,12 +698,104 @@ def _walk_paths(paths: Sequence[str]) -> Tuple[List[str], List[str]]:
     return files, errors
 
 
-def analyze_ai_llm_mcp(data: Any, *, source: str = "") -> ScanResult:
-    """Run offline AI/LLM/MCP analysis on provided data (dict, list, or text/SSE)."""
+def discover_ai_llm_mcp_corpus(corpus, *, events=()):
+    """Corpus discovery over agent/model/MCP/RAG/guardrail
+    deployment snapshots + activity aggregates
+    (app.ai_llm_mcp_diff, corpus-seeded offline, provided
+    data only, no LLM/MCP/network contact)."""
+    from .ai_llm_mcp_diff import discover_ai_llm_mcp_corpus as _d
+    return _d(corpus, events=events)
+
+
+def analyze_ai_llm_mcp_differential(baseline, current):
+    """Snapshot differential between two deployment corpora
+    (app.ai_llm_mcp_diff)."""
+    from .ai_llm_mcp_diff import analyze_ai_llm_mcp_differential as _d
+    return _d(baseline, current)
+
+
+discover_ai_corpus = discover_ai_llm_mcp_corpus
+analyze_ai_differential = analyze_ai_llm_mcp_differential
+
+_CORPUS_KEYS = ("ai_llm_mcp_corpus", "ai_corpus",
+                "deployment_snapshots", "agent_snapshots")
+_AGGREGATE_KEYS = ("ai_llm_mcp_activity_aggregates",
+                   "ai_activity_aggregates",
+                   "activity_aggregates")
+_BASELINE_KEYS = ("ai_llm_mcp_baseline_snapshot",
+                  "ai_baseline_snapshot",
+                  "baseline_snapshot")
+_CURRENT_KEYS = ("ai_llm_mcp_current_snapshot",
+                 "ai_current_snapshot",
+                 "current_snapshot")
+
+
+def _checks_total() -> int:
+    from .ai_llm_mcp_diff import CHECK_IDS as _DIFF_IDS
+    return len(CHECK_IDS) + len(_DIFF_IDS)
+
+
+def analyze_ai_llm_mcp(
+    data: Any, *, source: str = "",
+    ai_llm_mcp_corpus: Any = None,
+    ai_llm_mcp_activity_aggregates: Any = None,
+    ai_llm_mcp_baseline_snapshot: Any = None,
+    ai_llm_mcp_current_snapshot: Any = None,
+) -> ScanResult:
+    """Run offline AI/LLM/MCP analysis on provided data (dict, list, or text/SSE).
+
+    Wave 39 bundle keys (``ai_llm_mcp_corpus``,
+    ``ai_llm_mcp_activity_aggregates``,
+    ``ai_llm_mcp_baseline_snapshot``/``ai_llm_mcp_current_snapshot``,
+    or matching kwargs) route to corpus discovery/differential
+    additively; bundle keys are consumed, never analysed as
+    AI configuration, and base findings are untouched.
+    """
     started = time.time()
     collector = _Collector()
     errors: List[str] = []
     state = {"nodes": 0}
+    corpus = ai_llm_mcp_corpus
+    aggregates = ai_llm_mcp_activity_aggregates
+    baseline = ai_llm_mcp_baseline_snapshot
+    current = ai_llm_mcp_current_snapshot
+    # A JSON text export may carry the bundle keys too (scanner
+    # file path); parse it once here so routing still applies.
+    if isinstance(data, str) and (
+            source.lower().endswith(".json")
+            or data.lstrip().startswith(("{", "["))):
+        try:
+            parsed_bundle = json.loads(data)
+        except (json.JSONDecodeError, RecursionError):
+            parsed_bundle = None
+        if isinstance(parsed_bundle, dict) and any(
+                k in parsed_bundle for k in
+                _CORPUS_KEYS + _AGGREGATE_KEYS
+                + _BASELINE_KEYS + _CURRENT_KEYS):
+            data = parsed_bundle
+    bundle = dict(data) if isinstance(data, dict) else {}
+    for key in _CORPUS_KEYS:
+        if corpus is None and bundle.get(key):
+            corpus = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _AGGREGATE_KEYS:
+        if aggregates is None and bundle.get(key):
+            aggregates = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _BASELINE_KEYS:
+        if baseline is None and bundle.get(key) is not None:
+            baseline = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    for key in _CURRENT_KEYS:
+        if current is None and bundle.get(key) is not None:
+            current = bundle.pop(key)
+        else:
+            bundle.pop(key, None)
+    if isinstance(data, dict):
+        data = bundle
 
     if isinstance(data, dict):
         _analyze_dict(data, collector, source, state)
@@ -730,13 +831,40 @@ def analyze_ai_llm_mcp(data: Any, *, source: str = "") -> ScanResult:
                         source,
                     )
 
+    extra: List[Finding] = []
+    discovery = differential = None
+    if corpus:
+        findings, discovery = discover_ai_llm_mcp_corpus(
+            corpus, events=aggregates or ())
+        extra.extend(findings)
+    if baseline is not None and current is not None:
+        findings, differential = analyze_ai_llm_mcp_differential(
+            baseline, current)
+        extra.extend(findings)
+    if extra:
+        seen = {(str(f.metadata.get("check_id")),
+                 str(f.metadata.get("subject")
+                     or f.file_path or f.title))
+                for f in collector.findings}
+        for finding in extra:
+            key = (str(finding.metadata.get("check_id")),
+                   str(finding.metadata.get("subject")
+                       or finding.file_path or finding.title))
+            if key not in seen:
+                seen.add(key)
+                collector.findings.append(finding)
+
     summary = {
         "findings": len(collector.findings),
         "checks_fired": len({f.metadata["check_id"] for f in collector.findings}),
-        "checks_total": len(CHECK_IDS),
+        "checks_total": _checks_total(),
         "truncated": collector.truncated,
         "tier": TIER,
     }
+    if discovery is not None:
+        summary["discovery"] = discovery
+    if differential is not None:
+        summary["differential"] = differential
     return ScanResult(
         scanner_name=CATEGORY,
         description="AI / LLM / MCP security audit (offline, provided data; reuses llmapp/mcptarget)",
@@ -787,7 +915,7 @@ class AiLlmMcpScanner:
             "files_scanned": files_scanned,
             "findings": len(all_findings),
             "checks_fired": len({f.metadata["check_id"] for f in all_findings}),
-            "checks_total": len(CHECK_IDS),
+            "checks_total": _checks_total(),
             "tier": TIER,
         }
         return ScanResult(

@@ -272,7 +272,7 @@ def test_bundle_routing_and_scanner():
 
 
 def test_catalog_and_depth():
-    assert len(list_checks()) == 2766
+    assert len(list_checks()) == 2814  # Wave39 ai_llm_mcp D4 (+48)
     lane = LANE_DEPTH["backup_resilience"]
     assert lane.rating == "D4"
     assert lane.gt_planted == 104

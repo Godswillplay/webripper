@@ -56,8 +56,11 @@ def test_wave5_catalog_coverage():
     assert set(AI_CHECKS) <= ids
     assert len(list_checks("backup_resilience")) == \
         len(BACKUP_CHECKS) + len(BACKUP_DIFF_CHECKS)  # Wave38 D4
-    assert len(list_checks("ai_llm_mcp")) == len(AI_CHECKS)
-    assert len(list_checks()) == 2766  # Wave38 backup_resilience D4 (+48)
+    from app.ai_llm_mcp_diff import CHECK_IDS as AI_DIFF_CHECKS
+    assert set(AI_DIFF_CHECKS) <= ids
+    assert len(list_checks("ai_llm_mcp")) == \
+        len(AI_CHECKS) + len(AI_DIFF_CHECKS)  # Wave39 D4
+    assert len(list_checks()) == 2814  # Wave39 ai_llm_mcp D4 (+48)
 
 
 def test_wave5_combined_specialists_cli(tmp_path):

@@ -6,7 +6,7 @@ correlation; D3 = D2 + graph/path analysis, live checks, or
 differential proof; D4 = dedicated-tool parity (own discovery, own
 intel, own ground truth >= 100 planted cases); D5 = measurably better
 than the reference tool.  Half steps mark lanes part-way to the next
-rung.  Twenty-seven lanes are D4 today: osint_defense (Wave 12) -- own
+rung.  Twenty-eight lanes are D4 today: osint_defense (Wave 12) -- own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, authorized live
 DNS/CT checks, and 104 planted GT cases; mobile (Wave 13) -- own
@@ -128,14 +128,21 @@ aggregates, own privileged-action/import-risk/packer/
 known-source intel, snapshot differential proof, and 104
 planted GT cases (no execution, detonation or network
 contact in discovery/differential, signer/cert/hash
-fingerprints hashed only); and backup_resilience
+fingerprints hashed only); backup_resilience
 (Wave 38) -- own offline corpus discovery over
 backup/vault/repository/job snapshots + backup/restore/
 delete activity aggregates, own privileged-action/
 known-source intel, snapshot differential proof, and 104
 planted GT cases (no backup, restore, delete or network
 contact in discovery/differential, credential
-fingerprints hashed only).
+fingerprints hashed only); and ai_llm_mcp (Wave 39) --
+own offline corpus discovery over agent/model/MCP/RAG/
+guardrail deployment snapshots + activity aggregates, own
+privileged-action/dangerous-tool/known-source intel,
+snapshot differential proof, and 104 planted GT cases
+(no LLM, MCP or network contact in
+discovery/differential, secret/tool-policy fingerprints
+hashed only).
 Every other lane remains
 below 100 planted
 cases and mostly analyses provided data.  All D4 discoveries are
@@ -886,9 +893,35 @@ LANE_DEPTH: Dict[str, LaneDepth] = {entry.lane: entry for entry in [
        "snapshots are invisible, credential fingerprints are "
        "hashed only, and nothing is backed up, restored, "
        "deleted or contacted over the network."),
-    _d("ai_llm_mcp", "D2.5", 27, 3, (),
-       "MCP tool/server config, RAG, prompt-injection and guardrail "
-       "posture; live probing stays in the llm/mcp-target lanes."),
+    _d("ai_llm_mcp", "D4", 104, 15,
+       ("discovery", "differential", "intel", "graph",
+        "correlation"),
+       "Own offline corpus discovery (agent/model/MCP/RAG/"
+       "guardrail deployment snapshots + activity aggregates "
+       "-> deployment/tool/credential graph, real base "
+       "analyzer per export: guardrails/moderation/injection-"
+       "defense off, auth off, auto-approve, tool allowlist "
+       "off, tenant isolation off, raw prompt logging, "
+       "training on user data, rate/token budgets off, "
+       "trust_remote_code/pickle loading, stale model/prompt "
+       "versions, privileged-tool sprawl, dangerous tools, "
+       "unpinned MCP launchers, plaintext remote MCP, weak "
+       "retention and config indicators in prod, secret/"
+       "tool-policy fingerprints shared across deployments "
+       "or prod/non-prod, policy drift outliers, ownerless/"
+       "terminated-owner/decommissioned-but-active "
+       "deployments, duplicate identities, stale/silent "
+       "critical deployments, unknown-agent and privileged "
+       "tool-call activity aggregates) with privileged-"
+       "action/dangerous-tool/known-source intel, snapshot "
+       "differential proof, MCP tool/server config, RAG, "
+       "prompt-injection and guardrail posture; discovery is "
+       "corpus-seeded offline, aggregates are provided data "
+       "(never VERIFIED), deployments absent from supplied "
+       "snapshots are invisible, secret/tool-policy "
+       "fingerprints are hashed only, no LLM, MCP server or "
+       "network is contacted, and live probing stays in the "
+       "llm/mcp-target lanes."),
     _d("voip_uc", "D4", 104, 10,
        ("discovery", "differential", "intel", "graph",
         "correlation"),

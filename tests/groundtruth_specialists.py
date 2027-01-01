@@ -16834,6 +16834,183 @@ def _w38_traps():
 TRAPS.extend(_w38_traps())
 
 
+# ------------------------------------------------------- Wave 39 D4 push
+# ai_llm_mcp was the twenty-eighth lane to D4 (27 planted;
+# structured MCP/RAG/guardrail config checks already
+# present, but no cross-deployment graph or snapshot
+# differential).
+# Plants offline corpus discovery (agent/model/MCP/RAG/
+# guardrail deployment snapshots + activity aggregates,
+# real base analyzer per export) and the snapshot
+# differential.  Fixture values differ from unit tests
+# (renamed deployments).
+# ai_llm_mcp 27 -> 104 planted (+77), traps 3 -> 15.
+
+
+def _w39_rename(systems, prefix):
+    import copy as _copy
+    out = _copy.deepcopy(systems)
+    for e in out:
+        e["deployment"] = prefix + e["deployment"]
+        if e.get("deployment_id") != "id-duplicate":
+            e["deployment_id"] = prefix + e["deployment_id"]
+    return out
+
+
+def _w39_cases():
+    from tests.test_wave39_d4 import (
+        _BAD_EXPORT, _DISCOVERY_EXPECTED, _DIFF_EXPECTED,
+        _bad_corpus, _deployment, _diff_pair)
+    from app.ai_llm_mcp import (
+        analyze_ai_llm_mcp_differential,
+        discover_ai_llm_mcp_corpus)
+    systems, events = _bad_corpus()
+    systems = _w39_rename(systems, "md-")
+    events = [dict(e, agent="md-" + e["agent"])
+              if e["agent"] == "no-guardrails" else e
+              for e in events]
+    systems2, events2 = _bad_corpus()
+    systems2 = _w39_rename(systems2, "zz-")
+    events2 = [dict(e, agent="zz-" + e["agent"])
+               if e["agent"] == "no-guardrails" else e
+               for e in events2]
+    base, cur = _diff_pair()
+    base2 = [_deployment("md-diff2", environment="production"),
+             _deployment("md-diff2-peer"),
+             _deployment("md-diff2-owner"),
+             _deployment("md-diff2-retired")]
+    cur2 = [dict(base2[0], auth_required=False,
+                 auto_approve=True,
+                 dangerous_tools=["run_command"],
+                 mcp_url="http://mcp.corp.example/sse",
+                 export=dict(_BAD_EXPORT),
+                 secret_fingerprints=["fp-w39-" + "44" * 8]),
+            dict(base2[1],
+                 secret_fingerprints=["fp-w39-" + "44" * 8]),
+            dict(base2[2], owner=""),
+            dict(base2[3], status="decommissioned",
+                 enabled=True)]
+    exp = lambda cid: ExpectedIssue(
+        cid, check_ids=(cid,), tier_ceiling="observed")
+    return [
+        PlantedCase(
+            "ai_llm_mcp", "wave39-discovery",
+            lambda: discover_ai_llm_mcp_corpus(
+                systems, events=events)[0],
+            tuple(exp(c) for c in sorted(_DISCOVERY_EXPECTED))),
+        PlantedCase(
+            "ai_llm_mcp", "wave39-differential",
+            lambda: analyze_ai_llm_mcp_differential(base, cur)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED))),
+        PlantedCase(
+            "ai_llm_mcp", "wave39-discovery-variant",
+            lambda: discover_ai_llm_mcp_corpus(
+                systems2, events=events2)[0],
+            tuple(exp(c) for c in
+                  sorted(_DISCOVERY_EXPECTED)[:24])),
+        PlantedCase(
+            "ai_llm_mcp", "wave39-differential-variant",
+            lambda: analyze_ai_llm_mcp_differential(
+                base2, cur2)[0],
+            tuple(exp(c) for c in sorted(_DIFF_EXPECTED)[:5])),
+    ]
+
+
+PLANTED.extend(_w39_cases())
+
+
+def _w39_traps():
+    from tests.test_wave39_d4 import _deployment, _diff_pair
+    from app.ai_llm_mcp import (
+        analyze_ai_llm_mcp_differential,
+        discover_ai_llm_mcp_corpus)
+    base, cur = _diff_pair()
+    disc = lambda systems, events=(): (
+        lambda: discover_ai_llm_mcp_corpus(
+            systems, events=list(events))[0])
+    diff = lambda a, b: (
+        lambda: analyze_ai_llm_mcp_differential(a, b)[0])
+    return [
+        TrapCase("ai_llm_mcp", "wave39-clean-prod",
+                 disc([_deployment(f"md-clean-{i}",
+                                   environment="production",
+                                   policy_group="md-ai")
+                       for i in range(4)]),
+                 "clean prod corpus is silent"),
+        TrapCase("ai_llm_mcp", "wave39-nonprod-weak",
+                 disc([_deployment("md-lab", environment="lab",
+                                   guardrails_enabled=False,
+                                   auth_required=False)]),
+                 "non-prod weakness is not a prod finding"),
+        TrapCase("ai_llm_mcp", "wave39-partial",
+                 disc([{"deployment": "md-partial",
+                        "environment": "production"}]),
+                 "omitted fields invent no absence findings"),
+        TrapCase("ai_llm_mcp", "wave39-identical-diff",
+                 diff(base, base), "identical snapshots silent"),
+        TrapCase("ai_llm_mcp", "wave39-improvement-diff",
+                 diff(cur, base), "improvements not regressions"),
+        TrapCase("ai_llm_mcp", "wave39-policy-split",
+                 disc([_deployment(f"md-split-{i}",
+                                   policy_group="md-split",
+                                   guardrails_required=(i >= 2))
+                       for i in range(4)]),
+                 "2/2 policy split has no drift outlier"),
+        TrapCase("ai_llm_mcp",
+                 "wave39-same-deployment-fingerprints",
+                 disc([_deployment("md-solo",
+                                   environment="production",
+                                   secret_fingerprints=[
+                                       "fp-solo-" + "44" * 8,
+                                       "fp-solo-" + "44" * 8])]),
+                 "own fingerprint twice is not sharing"),
+        TrapCase("ai_llm_mcp", "wave39-boundary-values",
+                 disc([_deployment("md-boundary",
+                                   environment="production",
+                                   criticality="critical",
+                                   model_age_days=365,
+                                   prompt_age_days=365,
+                                   privileged_tool_count=10,
+                                   prompt_retention_days=90,
+                                   data_retention_days=365,
+                                   last_review_days_ago=365,
+                                   last_activity_days_ago=90)]),
+                 "values at threshold are not breaches"),
+        TrapCase("ai_llm_mcp", "wave39-failed-events",
+                 disc([_deployment("md-ev",
+                                   environment="production")],
+                      events=[{"agent": "md-ghost",
+                               "status": "failed",
+                               "action": "execute_shell"}]),
+                 "failed aggregates are not activity"),
+        TrapCase("ai_llm_mcp", "wave39-known-source-event",
+                 disc([_deployment("md-known",
+                                   environment="production")],
+                      events=[{"agent": "agent-platform-1",
+                               "status": "success",
+                               "action": "chat"}]),
+                 "known automation source is not unknown"),
+        TrapCase("ai_llm_mcp", "wave39-loopback-mcp",
+                 disc([_deployment(
+                     "md-loopback", environment="production",
+                     mcp_url="http://127.0.0.1:8765/mcp",
+                     args=["mcp-server-fetch==2025.1.1"],
+                     mcp_command="uvx")]),
+                 "loopback MCP and pinned uvx are not exposure"),
+        TrapCase("ai_llm_mcp",
+                 "wave39-decommissioned-disabled",
+                 disc([_deployment("md-retired",
+                                   environment="production",
+                                   status="decommissioned",
+                                   enabled=False,
+                                   guardrails_enabled=False)]),
+                 "disabled decommissioned deployment is silent"),
+    ]
+
+
+TRAPS.extend(_w39_traps())
+
+
 def run_groundtruth(include_traps: bool = True) -> Dict[str, ModuleScore]:
     """Measure detection + false positives for every specialist module."""
     scores: Dict[str, ModuleScore] = {m: ModuleScore(m) for m in MODULES}

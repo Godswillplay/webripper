@@ -285,7 +285,7 @@ def test_catalog_and_depth_parity():
     catalog = {c.id for c in list_checks("forensics")}
     assert set(DIFF_IDS) <= catalog
     assert len(catalog) == 103
-    assert len(list_checks()) == 2766  # Wave38 backup_resilience D4 (+48)
+    assert len(list_checks()) == 2814  # Wave39 ai_llm_mcp D4 (+48)
     entry = LANE_DEPTH["forensics"]
     assert entry.rating == "D4"
     assert entry.gt_planted == 104

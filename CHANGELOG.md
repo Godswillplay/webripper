@@ -6,6 +6,18 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 49 lane B (PyGoat password param): auth-form SQLi bypass
+differential is now owned by the identity field's target (sibling
+registry in `_run_tests`, same rule as the assignment probe); a lone
+sibling still drives it and then falls through to its own generic
+probes. Previously whichever sibling claimed the per-form dedupe
+first returned on auth success, so a password target winning the
+race emitted the username finding and never error-probed password
+(username duplicated raw instead). Live PyGoat manager seeded
+authorized: SQLi username (auth-bypass) + password (error-based)
+both VERIFIED, 91 uniq/11 VERIFIED (wave48 90/10), 4/4 classes.
+Tests: tests/test_wave49_pygoat_password_param.py.
+
 Wave 48 (Altoro depth): base-path scope containment
 (`app/scope_path.py`, `--no-scope-path` opt-out) -- a
 single-segment directory target (`http://host/app/`) scopes

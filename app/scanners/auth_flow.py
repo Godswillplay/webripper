@@ -3711,15 +3711,60 @@ class AuthFlowScanner(BaseScanner):
             return
 
     # -- Forwarding-header stored reflection -------------------------------
+    # Generic markup families, canary-parameterised. A single shape
+    # is defeated by a sanitizer that strips that one tag, and
+    # quoted shapes are invisible to a raw substring check when the
+    # stored value returns inside JSON (quotes transport-escaped,
+    # value verbatim once decoded). Sweep families, match decoded
+    # JSON string values as well as raw bodies, attribute which
+    # forwarding header is actually trusted, and verify cleanup by
+    # re-reading after the clean overwrite (Wave55).
+    _HEADER_FAMILIES = (
+        ("svg-onload", "<svg/onload=alert({c})>"),
+        ("img-onerror", "<img src=x onerror=alert({c})>"),
+        ("iframe-javascript",
+         '<iframe src="javascript:alert({c})"></iframe>'),
+        ("details-ontoggle",
+         "<details open ontoggle=alert({c})>x</details>"),
+        ("math-script",
+         "<math><mtext><script>alert({c})</script></mtext></math>"),
+        ("input-autofocus", "<input autofocus onfocus=alert({c})>"),
+    )
+    _FORWARDING_HEADERS = ("True-Client-IP", "X-Forwarded-For",
+                           "X-Real-IP", "Client-IP")
+
+    @staticmethod
+    def _payload_reflected(body: str, payload: str):
+        """(reflected, raw, field): raw substring, or exact payload
+        inside a decoded JSON string value (field = its key). An
+        HTML-escaped stored value matches neither, correctly."""
+        if payload and payload in (body or ""):
+            return True, True, ""
+        try:
+            doc = json.loads(body or "")
+        except (ValueError, TypeError):
+            return False, False, ""
+        stack = [(doc, "")]
+        while stack:
+            cur, field = stack.pop()
+            if isinstance(cur, dict):
+                stack.extend((v, str(k)) for k, v in cur.items())
+            elif isinstance(cur, list):
+                stack.extend((v, field) for v in cur)
+            elif isinstance(cur, str) and payload in cur:
+                return True, False, field
+        return False, False, ""
+
     async def _check_header_reflection(self, session, endpoints, login,
                                        ident_a) -> None:
         """Client-IP forwarding headers carrying script markup, sent
         on the disposable account's own login, must not be stored
         and reflected unescaped by identity endpoints (the classic
-        last-login-IP stored-XSS shape). Control reads first (canary
-        absent), one poisoned login, read-back, then a clean login
-        overwrites the stored value. Own account only; no other
-        user's record is read or written."""
+        last-login-IP stored-XSS shape). Control reads first, then
+        one poisoned login per generic markup family (writer
+        endpoints included where the app stores login IP through
+        them), read-back, clean overwrite, and a verification
+        re-read that the canary is absent. Own account only."""
         if not ident_a.get("password"):
             return
         auth = self._auth_headers(ident_a)
@@ -3753,11 +3798,9 @@ class AuthFlowScanner(BaseScanner):
         wseen = set()
 
         def add_writer(url: str, methods=("GET", "POST")) -> None:
-            # Writer method varies (Juice: GET /rest/saveLoginIp);
-            # discovered method wins, synthesized try both.
             if url and url not in wseen and "{" not in url:
                 wseen.add(url)
-                writers.append((url, methods))
+                writers.append([url, tuple(methods)])
 
         for ep in endpoints:
             if re.search(
@@ -3773,127 +3816,236 @@ class AuthFlowScanner(BaseScanner):
                          "record-login-ip"):
                 add_writer(origin + base + "/" + name)
         writers = writers[:6]
-        canary = "wrhdr" + _secrets.token_hex(5)
-        payload = f"<svg/onload=alert({canary})>"
-        for url in candidates:
-            _, _, body = await self._req(
-                session, "GET", url, headers=auth)
-            if payload in body:
-                return  # pre-existing; not our differential
         creds = _auth_payload(login.params, ident_a.get("username", ""),
                               ident_a["password"],
                               ident_a.get("email", ""))
-        poison = {**self._anon_headers(),
-                  "True-Client-IP": payload,
-                  "X-Forwarded-For": payload,
-                  "X-Real-IP": payload,
-                  "Client-IP": payload}
-        status, _, login_body = await self._req(
-            session, "POST", login.url, headers=poison, json_body=creds)
-        hit_url, hit_ctype, hit_status = "", "", 0
-        try:
-            if status in (200, 201, 302, 303):
-                writer_bodies = []
-                for wurl, wmethods in writers:
-                    for wmethod in wmethods:
-                        w_status, w_headers, w_body = await self._req(
-                            session, wmethod, wurl,
-                            headers={**auth, **poison},
-                            json_body={} if wmethod != "GET" else None)
-                        writer_bodies.append(
-                            (wurl, w_status, w_headers, w_body))
-                for url in candidates:
-                    r_status, r_headers, body = await self._req(
-                        session, "GET", url, headers=auth)
-                    if payload in body:
-                        hit_url, hit_status = url, r_status
-                        hit_ctype = r_headers.get("content-type", "")
-                        break
-                if not hit_url:
-                    # Identity endpoints may serve login metadata
-                    # from the token cached at login, not the DB
-                    # (Wave54c Juice): re-login clean so the fresh
-                    # token carries the stored value, then re-read.
-                    _, _, relogin_body = await self._req(
-                        session, "POST", login.url,
-                        headers=self._anon_headers(), json_body=creds)
-                    token = ""
-                    try:
-                        parsed = json.loads(relogin_body)
-                        token = str(
-                            (parsed.get("authentication") or {})
-                            .get("token") or parsed.get("token")
-                            or "")
-                    except Exception:
-                        token = ""
-                    if token:
-                        fresh = {**self._anon_headers(),
-                                 **self._bearer(token)}
-                        for url in candidates:
+
+        def token_of(body: str) -> str:
+            try:
+                parsed = json.loads(body or "")
+                return str((parsed.get("authentication") or {})
+                           .get("token") or parsed.get("token") or "")
+            except Exception:
+                return ""
+
+        # Control reads: identity surface as-is, prune dead routes.
+        live_candidates = []
+        for url in candidates:
+            status, _, _ = await self._req(
+                session, "GET", url, headers=auth)
+            if status not in (404, 405, 501):
+                live_candidates.append(url)
+        candidates = live_candidates or candidates
+
+        async def attempt(family: str, template: str,
+                          headers_to_poison) -> Dict[str, Any]:
+            canary = "wrhdr" + _secrets.token_hex(5)
+            payload = template.format(c=canary)
+            poison = {**self._anon_headers(),
+                      **{h: payload for h in headers_to_poison}}
+            status, _, login_body = await self._req(
+                session, "POST", login.url, headers=poison,
+                json_body=creds)
+            hit: Dict[str, Any] = {}
+            writer_bodies = []
+            cleanup_verified = True
+            try:
+                if status in (200, 201, 302, 303):
+                    dead = set()
+                    for wurl, wmethods in writers:
+                        for wmethod in wmethods:
+                            w_status, w_headers, w_body = \
+                                await self._req(
+                                    session, wmethod, wurl,
+                                    headers={**auth, **poison},
+                                    json_body={} if wmethod != "GET"
+                                    else None)
+                            writer_bodies.append(
+                                (wurl, w_status, w_headers, w_body))
+                            if w_status in (404, 405, 501):
+                                dead.add((wurl, wmethod))
+                    # Prune routes that do not exist so later
+                    # families/attribution stay cheap; a 404 writer
+                    # stored nothing.
+                    writers[:] = [
+                        [u, tuple(m for m in ms
+                                  if (u, m) not in dead)]
+                        for u, ms in writers]
+                    writers[:] = [w for w in writers if w[1]]
+                    reads = [(url, auth) for url in candidates]
+                    token = token_of(login_body)
+                    for round_no in range(2):
+                        for url, hdrs in reads:
                             r_status, r_headers, body = \
                                 await self._req(
-                                    session, "GET", url,
-                                    headers=fresh)
-                            if payload in body:
-                                hit_url, hit_status = url, r_status
-                                hit_ctype = r_headers.get(
-                                    "content-type", "")
+                                    session, "GET", url, headers=hdrs)
+                            found, raw, field = \
+                                self._payload_reflected(body, payload)
+                            if found:
+                                hit = {"url": url, "status": r_status,
+                                       "ctype": r_headers.get(
+                                           "content-type", ""),
+                                       "raw": raw, "field": field,
+                                       "via": "identity"}
                                 break
-                if not hit_url:
-                    for wurl, w_status, w_headers, w_body in \
-                            writer_bodies:
-                        if payload in w_body:
-                            hit_url, hit_status = wurl, w_status
-                            hit_ctype = w_headers.get(
-                                "content-type", "")
+                        if hit or round_no:
                             break
-                if not hit_url and payload in login_body:
-                    hit_url, hit_status = login.url, status
-        finally:
-            # Overwrite any stored value with a clean login.
-            clean_status, _, _ = await self._req(
-                session, "POST", login.url,
-                headers=self._anon_headers(), json_body=creds)
-            for wurl, wmethods in writers:
-                for wmethod in wmethods:
-                    await self._req(
-                        session, wmethod, wurl, headers=auth,
-                        json_body={} if wmethod != "GET" else None)
-            if status in (200, 201, 302, 303) and clean_status not in (
-                    200, 201, 302, 303):
+                        # Identity endpoints may serve login
+                        # metadata from the token cached at login,
+                        # not the DB (Wave54 Juice): re-login clean
+                        # so the fresh token carries the stored
+                        # value, then re-read.
+                        _, _, relogin_body = await self._req(
+                            session, "POST", login.url,
+                            headers=self._anon_headers(),
+                            json_body=creds)
+                        token = token_of(relogin_body) or token
+                        if not token:
+                            break
+                        fresh = {**self._anon_headers(),
+                                 **self._bearer(token)}
+                        reads = [(url, fresh) for url in candidates]
+                    if not hit:
+                        for wurl, w_status, w_headers, w_body in \
+                                writer_bodies:
+                            found, raw, field = \
+                                self._payload_reflected(w_body, payload)
+                            if found:
+                                hit = {"url": wurl, "status": w_status,
+                                       "ctype": w_headers.get(
+                                           "content-type", ""),
+                                       "raw": raw, "field": field,
+                                       "via": "writer"}
+                                break
+                    if not hit:
+                        found, raw, field = self._payload_reflected(
+                            login_body, payload)
+                        if found:
+                            hit = {"url": login.url, "status": status,
+                                   "ctype": "", "raw": raw,
+                                   "field": field, "via": "login"}
+            finally:
+                # Clean overwrite (writers first, then a clean
+                # login so any token-cached copy is refreshed),
+                # then verify the canary is absent on re-read.
+                clean_bodies = []
+                for wurl, wmethods in writers:
+                    for wmethod in wmethods:
+                        _, _, w_body = await self._req(
+                            session, wmethod, wurl, headers=auth,
+                            json_body={} if wmethod != "GET"
+                            else None)
+                        clean_bodies.append(w_body)
+                clean_status, _, clean_body = await self._req(
+                    session, "POST", login.url,
+                    headers=self._anon_headers(), json_body=creds)
+                verify_headers = auth
+                clean_token = token_of(clean_body)
+                if clean_token:
+                    verify_headers = {**self._anon_headers(),
+                                      **self._bearer(clean_token)}
+                for url in candidates:
+                    _, _, body = await self._req(
+                        session, "GET", url, headers=verify_headers)
+                    clean_bodies.append(body)
+                cleanup_verified = all(
+                    canary not in (b or "") for b in clean_bodies)
+                if status in (200, 201, 302, 303) and clean_status \
+                        not in (200, 201, 302, 303):
+                    cleanup_verified = False
+            return {"family": family, "login_status": status,
+                    "hit": hit, "cleanup_verified": cleanup_verified}
+
+        survived: List[str] = []
+        templates = dict(self._HEADER_FAMILIES)
+        primary: Dict[str, Any] = {}
+        primary_login_status = 0
+        cleanup_verified = True
+        for family, template in self._HEADER_FAMILIES:
+            result = await attempt(family, template,
+                                   self._FORWARDING_HEADERS)
+            cleanup_verified = cleanup_verified and \
+                result["cleanup_verified"]
+            if result["hit"]:
+                survived.append(family)
+                hit = result["hit"]
+                html_raw = hit["raw"] and "html" in hit["ctype"]
+                if not primary or (html_raw and not (
+                        primary["raw"]
+                        and "html" in primary["ctype"])):
+                    primary = hit
+                    primary_login_status = result["login_status"]
+            if result["login_status"] == 0:
+                break  # target unreachable; more families won't help
+        if not survived:
+            if not cleanup_verified:
                 self._residue_ledger.append({
                     "kind": "header_reflection_stored_value",
                     "object_id": ident_a.get("user_id"),
-                    "outcome": "clean_relogin_failed_value_may_persist",
-                    "attempts": [{"status": clean_status}],
+                    "outcome": "cleanup_unverified_canary_may_persist",
+                    "attempts": [],
                     "verified": False})
-        if not hit_url:
             return
-        html = "html" in hit_ctype
+        # Attribute: which forwarding header(s) are actually
+        # trusted, using a family already proven to survive.
+        trusted: List[str] = []
+        for header in self._FORWARDING_HEADERS:
+            result = await attempt(survived[0],
+                                   templates[survived[0]], (header,))
+            cleanup_verified = cleanup_verified and \
+                result["cleanup_verified"]
+            if result["hit"]:
+                trusted.append(header)
+        if not cleanup_verified:
+            self._residue_ledger.append({
+                "kind": "header_reflection_stored_value",
+                "object_id": ident_a.get("user_id"),
+                "outcome": "cleanup_unverified_canary_may_persist",
+                "attempts": [],
+                "verified": False})
+        html = primary["raw"] and "html" in primary["ctype"]
         self._proof_finding(
             title=("Forwarding-header markup stored and reflected "
-                   f"unescaped: {urlparse(hit_url).path}"),
+                   f"unescaped: {urlparse(primary['url']).path}"),
             description=(
-                "A login for the scanner's disposable account "
+                "Logins for the scanner's disposable account "
                 "carried script markup in client-IP forwarding "
-                "headers (True-Client-IP / X-Forwarded-For / "
-                "X-Real-IP / Client-IP); the value was then "
-                "reflected unescaped by an identity endpoint "
-                f"(HTTP {hit_status}, Content-Type: "
-                f"{hit_ctype or 'n/a'}), absent in the pre-login "
-                "control read. Forwarding headers are "
-                "attacker-controlled unless a trusted proxy strips "
-                "them; storing/rendering them unescaped is stored "
-                "XSS in any view that displays login metadata. A "
-                "clean re-login overwrote the stored value."),
+                "headers; the value was stored and reflected "
+                "unescaped by "
+                f"{urlparse(primary['url']).path} (HTTP "
+                f"{primary['status']}, Content-Type: "
+                f"{primary['ctype'] or 'n/a'}"
+                + (f", field {primary['field']}"
+                   if primary["field"] else "")
+                + f"), absent in the pre-login control read. "
+                f"Markup families surviving verbatim: "
+                f"{', '.join(survived)}. Trusted forwarding "
+                f"header(s): {', '.join(trusted) or 'unattributed'}"
+                ". Forwarding headers are attacker-controlled "
+                "unless a trusted proxy strips them; storing/"
+                "rendering them unescaped is stored XSS in any "
+                "view that displays login metadata. "
+                + ("A clean overwrite was issued and the canary "
+                   "verified absent on re-read."
+                   if cleanup_verified else
+                   "A clean overwrite was issued but the canary "
+                   "could NOT be verified absent on re-read; see "
+                   "residue ledger.")),
             evidence=(
-                f"control GET identity endpoints -> canary absent\n"
+                "control GET identity endpoints -> canary absent\n"
                 f"POST {login.path} with forwarding-header markup "
-                f"-> HTTP {status}\n"
-                f"GET {urlparse(hit_url).path} -> HTTP {hit_status}, "
-                "markup reflected unescaped\n"
-                "clean re-login issued to overwrite stored value"),
-            url=hit_url,
+                f"-> HTTP {primary_login_status}\n"
+                f"families survived verbatim: {', '.join(survived)}\n"
+                f"trusted header(s): "
+                f"{', '.join(trusted) or 'unattributed'}\n"
+                f"GET {urlparse(primary['url']).path} -> HTTP "
+                f"{primary['status']}, markup reflected unescaped"
+                f" via {primary['via']}\n"
+                + ("clean overwrite issued; canary absent on "
+                   "verification re-read" if cleanup_verified else
+                   "clean overwrite issued; canary NOT verified "
+                   "absent (residue ledger)")),
+            url=primary["url"],
             remediation="Validate forwarding-header values as IP "
                         "addresses before storing, only trust them "
                         "from known proxies, and escape login "
@@ -3901,12 +4053,17 @@ class AuthFlowScanner(BaseScanner):
             cwe="CWE-79", check_id="header_reflection_stored_xss",
             validator="header_reflection_differential",
             request={"method": "POST", "url": login.url,
-                     "headers": ["True-Client-IP", "X-Forwarded-For",
-                                 "X-Real-IP", "Client-IP"],
-                     "payload_shape": "<svg/onload=alert(<canary>)>"},
-            response={"login_status": status,
-                      "reflect_status": hit_status,
-                      "reflect_content_type": hit_ctype},
+                     "headers": list(self._FORWARDING_HEADERS),
+                     "families_tested": [f for f, _ in
+                                         self._HEADER_FAMILIES]},
+            response={"login_status": primary_login_status,
+                      "reflect_status": primary["status"],
+                      "reflect_content_type": primary["ctype"],
+                      "reflect_via": primary["via"],
+                      "reflect_field": primary["field"],
+                      "families_survived": survived,
+                      "trusted_headers": trusted,
+                      "cleanup_verified": cleanup_verified},
             delta="forwarding-header canary stored/reflected unescaped",
             confidence="VERIFIED" if html else "LIKELY")
 
@@ -3939,19 +4096,85 @@ class AuthFlowScanner(BaseScanner):
         boundary = "----wr" + _secrets.token_hex(8)
 
         def multipart(filename: str, content: bytes,
-                      field: str = "file") -> bytes:
+                      field: str = "file",
+                      part_ctype: str = "application/octet-stream"
+                      ) -> bytes:
             head = (f"--{boundary}\r\n"
                     f'Content-Disposition: form-data; name="{field}"; '
                     f'filename="{filename}"\r\n'
-                    "Content-Type: application/octet-stream\r\n\r\n")
+                    f"Content-Type: {part_ctype}\r\n\r\n")
             return (head.encode() + content
                     + f"\r\n--{boundary}--\r\n".encode())
 
-        async def upload(url: str, filename: str, content: bytes):
+        async def upload(url: str, filename: str, content: bytes,
+                         part_ctype: str = "application/octet-stream"):
             return await self._req_raw(
                 session, "POST", url, headers=auth,
-                data=multipart(filename, content),
+                data=multipart(filename, content,
+                               part_ctype=part_ctype),
                 content_type=f"multipart/form-data; boundary={boundary}")
+
+        def upload_locations(body: str, headers: Dict[str, str],
+                             filename: str) -> List[str]:
+            """Retrieval candidates: response-declared locations
+            (Location header, any JSON string naming the file or a
+            path), then generic upload-serving prefixes. SPA
+            fallbacks cannot false-positive: retrieval requires the
+            canary (and active markers) in the body."""
+            locations: List[str] = []
+            loc = (headers or {}).get("location", "")
+            if loc:
+                locations.append(loc)
+            try:
+                stack = [json.loads(body or "{}")]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, dict):
+                        stack.extend(cur.values())
+                    elif isinstance(cur, list):
+                        stack.extend(cur)
+                    elif isinstance(cur, str) and (
+                            filename in cur or cur.startswith("/")
+                            or "://" in cur):
+                        locations.append(cur)
+            except ValueError:
+                pass
+            parent = urlparse(upload_url).path.rsplit("/", 1)[0]
+            for prefix in ("/uploads", "/uploads/complaints",
+                           "/upload", "/files", "/complaints",
+                           "/media", "/images/uploads",
+                           "/static/uploads",
+                           "/assets/public/images/uploads",
+                           parent + "/uploads"):
+                locations.append(f"{prefix}/{filename}")
+            seen_loc, out = set(), []
+            for item in locations:
+                if item not in seen_loc:
+                    seen_loc.add(item)
+                    out.append(item)
+            return out[:14]
+
+        async def retrieve(locations, markers):
+            """GET candidates anon first, then authenticated --
+            auth-only retrieval is still stored active content for
+            a logged-in victim. Returns dict or {}."""
+            for use_auth in (False, True):
+                hdrs = auth if use_auth else self._anon_headers()
+                for loc in locations:
+                    url = urljoin(origin + "/", loc)
+                    if urlparse(url).netloc != urlparse(origin).netloc:
+                        continue
+                    r_status, r_headers, r_body = await self._req(
+                        session, "GET", url, headers=hdrs)
+                    if r_status == 200 and canary in r_body and any(
+                            m in r_body.lower() for m in markers):
+                        return {"url": url, "status": r_status,
+                                "ctype": r_headers.get(
+                                    "content-type", ""),
+                                "disp": r_headers.get(
+                                    "content-disposition", ""),
+                                "auth": use_auth}
+            return {}
 
         upload_url = None
         benign_status = 0
@@ -3971,40 +4194,18 @@ class AuthFlowScanner(BaseScanner):
         path = urlparse(upload_url).path
         # Dangerous type: HTML canary, then retrieval.
         html_name = f"{canary}.html"
-        html_status, _, html_body = await upload(
+        html_status, html_headers, html_body = await upload(
             upload_url, html_name,
             f"<html><body>{canary}</body></html>".encode())
         retrieved_url, retrieved_status, retrieved_ctype = "", 0, ""
+        retrieved_auth = False
         if html_status in (200, 201, 204):
-            locations = []
-            try:
-                data = json.loads(html_body or "{}")
-                stack = [data]
-                while stack:
-                    cur = stack.pop()
-                    if isinstance(cur, dict):
-                        for k, v in cur.items():
-                            if isinstance(v, str) and (
-                                    v.startswith("/") or "://" in v):
-                                locations.append(v)
-                            elif isinstance(v, (dict, list)):
-                                stack.append(v)
-                    elif isinstance(cur, list):
-                        stack.extend(cur)
-            except ValueError:
-                pass
-            locations += [f"/uploads/{html_name}", f"/upload/{html_name}",
-                          f"/files/{html_name}"]
-            for loc in locations[:6]:
-                url = urljoin(origin + "/", loc)
-                if urlparse(url).netloc != urlparse(origin).netloc:
-                    continue
-                r_status, r_headers, r_body = await self._req(
-                    session, "GET", url, headers=self._anon_headers())
-                if r_status == 200 and canary in r_body:
-                    retrieved_url, retrieved_status = url, r_status
-                    retrieved_ctype = r_headers.get("content-type", "")
-                    break
+            got = await retrieve(
+                upload_locations(html_body, html_headers, html_name),
+                ("<html", "<body"))
+            if got:
+                retrieved_url, retrieved_status = got["url"], got["status"]
+                retrieved_ctype, retrieved_auth = got["ctype"], got["auth"]
             if retrieved_url:
                 self._proof_finding(
                     title=f"Unrestricted file upload (HTML retrievable): {path}",
@@ -4033,7 +4234,8 @@ class AuthFlowScanner(BaseScanner):
                     response={"benign_status": benign_status,
                               "html_status": html_status,
                               "retrieved_status": retrieved_status,
-                              "retrieved_content_type": retrieved_ctype},
+                              "retrieved_content_type": retrieved_ctype,
+                              "retrieval_auth": retrieved_auth},
                     delta="HTML canary accepted and retrievable")
             else:
                 self._proof_finding(
@@ -4060,46 +4262,31 @@ class AuthFlowScanner(BaseScanner):
         # intact as image/svg+xml is stored XSS even when .html is
         # rejected. Retrieval + content-type decide the tier.
         svg_name = f"{canary}.svg"
-        svg_status, _, svg_body = await upload(
-            upload_url, svg_name,
-            (f'<?xml version="1.0" encoding="UTF-8"?>'
-             f'<svg xmlns="http://www.w3.org/2000/svg" width="1" '
-             f'height="1"><script>alert("{canary}")</script>'
-             f"</svg>").encode())
+        # Script + event-handler markers: a sanitizer may strip
+        # one and keep the other; either intact is active content.
+        svg_content = (
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="1" '
+            f'height="1" onload="alert(\'{canary}\')">'
+            f'<script>alert("{canary}")</script></svg>').encode()
+        svg_status, svg_headers, svg_body = await upload(
+            upload_url, svg_name, svg_content)
+        if svg_status not in (200, 201, 204):
+            # Part Content-Type validation is common for image
+            # uploads: octet-stream SVG rejected, image/svg+xml
+            # accepted (Wave55 twin). Retry once, correctly typed.
+            svg_status, svg_headers, svg_body = await upload(
+                upload_url, svg_name, svg_content,
+                part_ctype="image/svg+xml")
         if svg_status in (200, 201, 204):
-            locations = []
-            try:
-                data = json.loads(svg_body or "{}")
-                stack = [data]
-                while stack:
-                    cur = stack.pop()
-                    if isinstance(cur, dict):
-                        for v in cur.values():
-                            if isinstance(v, str) and (
-                                    v.startswith("/") or "://" in v):
-                                locations.append(v)
-                            elif isinstance(v, (dict, list)):
-                                stack.append(v)
-                    elif isinstance(cur, list):
-                        stack.extend(cur)
-            except ValueError:
-                pass
-            locations += [f"/uploads/{svg_name}", f"/upload/{svg_name}",
-                          f"/files/{svg_name}",
-                          f"/uploads/complaints/{svg_name}"]
-            svg_url, svg_rstatus, svg_ctype, svg_disp = "", 0, "", ""
-            for loc in locations[:7]:
-                url = urljoin(origin + "/", loc)
-                if urlparse(url).netloc != urlparse(origin).netloc:
-                    continue
-                r_status, r_headers, r_body = await self._req(
-                    session, "GET", url, headers=self._anon_headers())
-                if (r_status == 200 and canary in r_body
-                        and "<script" in r_body.lower()):
-                    svg_url, svg_rstatus = url, r_status
-                    svg_ctype = r_headers.get("content-type", "")
-                    svg_disp = r_headers.get("content-disposition", "")
-                    break
+            got = await retrieve(
+                upload_locations(svg_body, svg_headers, svg_name),
+                ("<script", "onload"))
+            svg_url = got.get("url", "")
+            svg_rstatus = got.get("status", 0)
+            svg_ctype = got.get("ctype", "")
+            svg_disp = got.get("disp", "")
+            svg_auth = got.get("auth", False)
             active = (svg_url and "attachment" not in svg_disp.lower()
                       and any(t in svg_ctype for t in
                               ("svg", "xml", "html")))
@@ -4129,7 +4316,9 @@ class AuthFlowScanner(BaseScanner):
                              "filename": "<canary>.svg"},
                     response={"svg_status": svg_status,
                               "retrieved_status": svg_rstatus,
-                              "retrieved_content_type": svg_ctype},
+                              "retrieved_content_type": svg_ctype,
+                              "retrieval_auth": svg_auth,
+                              "retrieved_path": urlparse(svg_url).path},
                     delta="SVG script canary accepted and retrievable "
                           "as active content")
             else:
@@ -4151,7 +4340,8 @@ class AuthFlowScanner(BaseScanner):
                              "filename": "<canary>.svg"},
                     response={"svg_status": svg_status,
                               "retrieved": bool(svg_url),
-                              "retrieved_content_type": svg_ctype},
+                              "retrieved_content_type": svg_ctype,
+                              "retrieval_auth": svg_auth},
                     delta="SVG script accepted, active retrieval "
                           "unconfirmed",
                     confidence="LIKELY", severity=Severity.MEDIUM)

@@ -40,7 +40,10 @@ class ClientDiscoveryScanner(BaseScanner):
         if self._report:
             files = (getattr(self._report, "files", None)
                      or getattr(self._report, "downloaded_files", None) or [])
+        _bytes = 0
         for f in files:
+            if _bytes >= 20_000_000:
+                break
             local = getattr(f, "local_path", "") or ""
             if getattr(f, "error", "") or not local:
                 continue
@@ -56,6 +59,7 @@ class ClientDiscoveryScanner(BaseScanner):
                     content = fh.read(_MAX_FILE_BYTES)
             except OSError:
                 continue
+            _bytes += len(content)
             source = os.path.basename(local)
             if is_map:
                 surface.merge(analyze_source_map(content, source=source))

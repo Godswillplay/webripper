@@ -145,6 +145,7 @@ _MAX_DISCOVERED_URLS = 10000
 _MAX_PATTERN_KEYS = 5000
 _MAX_DOMAIN_ENTRIES = 5000
 _MAX_SOURCEMAP_ENTRY_BYTES = 10 * 1024 * 1024  # 10MB safety cap per source map entry
+_MAX_TOTAL_DOWNLOAD_BYTES = 30 * 1024 * 1024  # total mirror budget; unbounded mirrors fill disks (KAYAK 2027: 512MB tmpfs)
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
 _TRANSIENT_NETWORK_ERRORS = (
     aiohttp.ServerDisconnectedError,
@@ -397,6 +398,8 @@ class WebRipper:
         self._settings = settings
         self._callback = progress_callback
         self._cancel_event = asyncio.Event()
+        self._deadline = None
+        self._deadline_logged = False
 
         self._discovered: Set[str] = set()
         self._downloaded_count = 0
@@ -460,6 +463,8 @@ class WebRipper:
     async def run(self) -> RipReport:
         """Execute the full extraction pipeline and return a ``RipReport``."""
         start = datetime.now(timezone.utc)
+        _budget = float(getattr(self._settings, "hypothesis_time_budget_seconds", 0) or 0)
+        self._deadline = (time.monotonic() + _budget) if _budget > 0 else None
         cancelled = False
         self._loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
@@ -2165,6 +2170,12 @@ class WebRipper:
                             break
                     self._domain_last_request[domain] = time.time()
 
+                if self._total_bytes >= _MAX_TOTAL_DOWNLOAD_BYTES:
+                    if not getattr(self, "_download_budget_logged", False):
+                        self._download_budget_logged = True
+                        self._emit_log("Download mirror budget reached — skipping remaining downloads")
+                    queue.task_done()
+                    continue
                 # Perform actual network download OUTSIDE lock for true worker concurrency
                 result = await self._download_one(session, url)
 
@@ -2586,6 +2597,11 @@ class WebRipper:
     def _prepare_stream_target(self, local_path: str) -> Tuple[str, str]:
         """Prepare parent directories and return (final_path, unique_temp_path)."""
         import uuid
+        # Total mirror budget across every persist path (deep-scan assets
+        # bypassed _download_all and wrote 200MB on KAYAK).
+        if getattr(self, "_persisted_bytes", 0) + len(data) > _MAX_TOTAL_DOWNLOAD_BYTES:
+            raise OSError("download mirror budget reached")
+        self._persisted_bytes = getattr(self, "_persisted_bytes", 0) + len(data)
         with self._fs_lock:
             resolved = self._ensure_parent_dirs(local_path)
             tmp_path = f"{resolved}.__wr_tmp__.{uuid.uuid4().hex[:8]}"
@@ -2604,6 +2620,11 @@ class WebRipper:
     def _safe_write_bytes(self, local_path: str, data: bytes) -> str:
         """Atomically write file safely under lock, resolving file/directory path collisions."""
         import uuid
+        # Total mirror budget across every persist path (deep-scan assets
+        # bypassed _download_all and wrote 200MB on KAYAK).
+        if getattr(self, "_persisted_bytes", 0) + len(data) > _MAX_TOTAL_DOWNLOAD_BYTES:
+            raise OSError("download mirror budget reached")
+        self._persisted_bytes = getattr(self, "_persisted_bytes", 0) + len(data)
         with self._fs_lock:
             local_path = self._ensure_parent_dirs(local_path)
             tmp_path = f"{local_path}.__wr_tmp__.{uuid.uuid4().hex[:8]}"
@@ -2689,7 +2710,14 @@ class WebRipper:
             self._discovered.add(normalized)
 
     def _is_cancelled(self) -> bool:
-        return self._cancel_event.is_set()
+        if self._cancel_event.is_set():
+            return True
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            if not self._deadline_logged:
+                self._deadline_logged = True
+                self._emit_log("Time budget reached — stopping crawl/download, keeping findings so far")
+            return True
+        return False
 
     def _emit_phase(self, phase: str) -> None:
         self._callback(

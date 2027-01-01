@@ -81,7 +81,7 @@ def _build_patterns() -> List[Tuple[str, re.Pattern, Severity, str]]:
         ("AWS Temporary Access Key", re.compile(r"\bASIA[0-9A-Z]{16}\b"), Severity.HIGH, _rotate),
         ("AWS Secret Key", re.compile(r"(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY|aws_secret)\s*[:=]\s*['\"]?([A-Za-z0-9/+=]{40})", re.IGNORECASE), Severity.CRITICAL, _rotate),
         ("Google API Key", re.compile(r"AIza[0-9A-Za-z\-_]{35}"), Severity.CRITICAL, _rotate),
-        ("Google OAuth Client", re.compile(r"[0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com"), Severity.HIGH, _rotate),
+        ("Google OAuth Client", re.compile(r"[0-9]+-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com"), Severity.INFO, _rotate),
         ("Firebase URL", re.compile(r"[a-z0-9-]+\.firebaseio\.com"), Severity.MEDIUM, "Verify Firebase security rules are properly configured."),
         ("Stripe Live Secret Key", re.compile(r"sk_live_[0-9a-zA-Z]{24,}"), Severity.CRITICAL, _rotate),
         ("Stripe Live Publishable Key", re.compile(r"pk_live_[0-9a-zA-Z]{24,}"), Severity.LOW, "Publishable key is intended to be public, but verify it's expected here."),
@@ -299,6 +299,11 @@ def _is_password_false_positive(
 
     if _PASSWORD_FP_CONTEXT.search(context_window):
         return True
+    _val = match_text.split(":", 1)[-1].strip().strip("'\"") if match_text else ""
+    if _val.endswith("?") and " " in _val:
+        return True
+    if len(_val.split()) >= 4:
+        return True
 
     return False
 
@@ -324,6 +329,7 @@ _NON_SECRET_PATTERNS = frozenset({
     "GCP Storage Bucket",
     "Authorization Header",
     "Stripe Live Publishable Key",
+    "Google OAuth Client",
 })
 _NON_EMAIL_EXTS = (
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".ico",

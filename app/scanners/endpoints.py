@@ -4422,7 +4422,11 @@ class EndpointScanner(BaseScanner):
                 except (OSError, IOError):
                     continue
 
+        _scan_bytes = 0
         for file_result in all_files:
+            if _scan_bytes >= 20_000_000:
+                self._log("Endpoint scan byte budget reached — skipping remaining files")
+                break
             kind = self._classify_file_kind(file_result)
             try:
                 with open(file_result.local_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -4434,6 +4438,7 @@ class EndpointScanner(BaseScanner):
             except (OSError, IOError):
                 continue
 
+            _scan_bytes += len(content)
             source = os.path.basename(file_result.local_path)
             file_url = getattr(file_result, "url", "") or ""
 
@@ -4789,6 +4794,24 @@ class EndpointScanner(BaseScanner):
                         candidate_urls.append(full_u)
                     continue
                 candidate_urls.append(full_u)
+            # Bound fetch candidates: sitemap-heavy sites yield thousands of
+            # slug variants of one pattern; fetching each at rate-limit delay
+            # never terminates (KAYAK 2027). Cap per normalized pattern + total.
+            _pat_counts = {}
+            _bounded = []
+            for _cu in candidate_urls:
+                _pp = urlparse(_cu).path or "/"
+                _pat = re.sub(r"[^/]*\d[^/]*", "*", _pp)
+                _pat = re.sub(r"/[A-Za-z0-9_-]{24,}(?=/|$)", "/*", _pat)
+                if _pat_counts.get(_pat, 0) >= 3:
+                    continue
+                _pat_counts[_pat] = _pat_counts.get(_pat, 0) + 1
+                _bounded.append(_cu)
+                if len(_bounded) >= 60:
+                    break
+            if len(_bounded) < len(candidate_urls):
+                self._log(f"Endpoint fetch candidates bounded {len(candidate_urls)} -> {len(_bounded)} (pattern cap)")
+            candidate_urls = _bounded
             fetched_map = (
                 self.fetch_and_parse_endpoints(candidate_urls, options_only_urls=options_only_urls)
                 if candidate_urls

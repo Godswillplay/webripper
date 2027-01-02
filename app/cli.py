@@ -1805,6 +1805,124 @@ def _handle_checks_subcommand(subargs: List[str]) -> int:
     print(format_checks_list(lane or None))
     return 0
 
+def _handle_opplan_subcommand(subargs: List[str]) -> int:
+    """Handle `webripper opplan validate|run PLAN.json [--execute]`.
+
+    Plan file: {"name", "budget", "fail_fast", "sandbox": {allowlist,
+    jail_root, timeout_seconds, ...}, "tasks": [{id, deps, priority,
+    cost, command: [argv...]}]}.  Dry-run is the default: validate and
+    print the deterministic order.  --execute runs command tasks
+    through the execution sandbox (allowlist from the plan file; an
+    empty allowlist denies everything).  Tasks without a command
+    cannot execute from the CLI and fail closed.
+    """
+    import argparse as _argparse
+    import json as _json
+
+    class _OpplanParser(_argparse.ArgumentParser):
+        def error(self, message: str):  # CLI convention: errors exit 1
+            self.print_usage(sys.stderr)
+            sys.stderr.write(f"{self.prog}: error: {message}\n")
+            sys.exit(1)
+
+    parser = _OpplanParser(prog="webripper opplan")
+    subs = parser.add_subparsers(dest="opplan_command",
+                                 parser_class=_OpplanParser)
+    for name, help_text in (
+            ("validate", "Validate a plan file and print execution order"),
+            ("run", "Run a plan file (dry-run unless --execute)")):
+        sub = subs.add_parser(name, help=help_text)
+        sub.add_argument("plan_file", help="Path to OPPLAN JSON file")
+        sub.add_argument("--json", action="store_true",
+                         help="Emit machine-readable JSON")
+        if name == "run":
+            sub.add_argument("--execute", action="store_true",
+                             help="Actually execute command tasks through "
+                                  "the sandbox (default: dry-run)")
+            sub.add_argument("--ledger-out", default="",
+                             help="Write the hash-chained ledger JSONL here")
+            sub.add_argument("--audit-out", default="",
+                             help="Append sandbox audit JSONL here")
+    try:
+        opts = parser.parse_args(subargs)
+    except SystemExit as exc:
+        return int(exc.code or 0)
+    if opts.opplan_command not in ("validate", "run"):
+        parser.print_help(sys.stderr)
+        return 1
+    try:
+        with open(opts.plan_file, "r", encoding="utf-8") as fh:
+            data = _json.load(fh)
+    except (OSError, ValueError) as exc:
+        print(_red(f"Error: cannot read plan file: {exc}"), file=sys.stderr)
+        return 1
+    if not isinstance(data, dict):
+        print(_red("Error: plan file must contain a JSON object"),
+              file=sys.stderr)
+        return 1
+
+    from .opplan import OpPlan, OpPlanError, sandbox_command_handler
+    from .sandbox import Sandbox, SandboxPolicy
+    from .universal import KillSwitch
+
+    try:
+        plan = OpPlan.from_dict(data, kill_switch=KillSwitch())
+    except (OpPlanError, ValueError, TypeError) as exc:
+        print(_red(f"Error: invalid plan: {exc}"), file=sys.stderr)
+        return 1
+    errors = plan.validate()
+    if errors:
+        if opts.json:
+            print(_json.dumps({"valid": False, "errors": errors}, indent=2))
+        else:
+            for err in errors:
+                print(_red(f"Error: {err}"), file=sys.stderr)
+        return 1
+    order = plan.order()
+    if opts.opplan_command == "validate":
+        if opts.json:
+            print(_json.dumps({"valid": True, "plan": plan.name,
+                               "order": order,
+                               "budget": plan.budget.to_dict()}, indent=2))
+        else:
+            print(f"OPPLAN '{plan.name}' valid: {len(order)} task(s)")
+            for i, tid in enumerate(order, 1):
+                task = plan.tasks[tid]
+                deps = f" (after {', '.join(task.deps)})" if task.deps else ""
+                print(f"  {i}. {tid}{deps}")
+        return 0
+
+    execute = bool(opts.execute)
+    if execute:
+        no_command = [tid for tid in order if not plan.tasks[tid].command]
+        if no_command:
+            print(_red("Error: --execute needs a command argv on every "
+                       f"task; missing on: {', '.join(no_command)}"),
+                  file=sys.stderr)
+            return 1
+    policy = SandboxPolicy.from_dict(data.get("sandbox") or {})
+    sandbox = Sandbox(policy, dry_run=not execute,
+                      audit_path=opts.audit_out,
+                      kill_switch=KillSwitch())
+    result = plan.run(sandbox_command_handler(sandbox),
+                      dry_run=not execute)
+    if opts.ledger_out:
+        with open(opts.ledger_out, "w", encoding="utf-8") as fh:
+            fh.write(plan.export_ledger_jsonl())
+    if opts.json:
+        print(_json.dumps(result.to_dict(), indent=2, default=str))
+    else:
+        mode = "EXECUTED" if execute else "DRY-RUN (nothing ran; --execute to run)"
+        print(f"OPPLAN '{plan.name}' {mode}")
+        for tid in order:
+            print(f"  {tid}: {result.states.get(tid, 'pending')}")
+        if result.halted_reason:
+            print(_red(f"  halted: {result.halted_reason}"))
+    if not execute:
+        return 0
+    return 0 if result.ok else 1
+
+
 def run_cli(args: Optional[List[str]] = None) -> int:
     """
     Run CLI scan. Returns semantic exit code:
@@ -1827,6 +1945,7 @@ def run_cli(args: Optional[List[str]] = None) -> int:
         "import": _execute_import,
         "proxy": _execute_proxy,
         "checks": _handle_checks_subcommand,
+        "opplan": _handle_opplan_subcommand,
     }
     if raw_args and raw_args[0] == "watch":
         from .watch.engine import run_watch_cli

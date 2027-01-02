@@ -657,10 +657,20 @@ class LocalSession(BaseSession):
     transport = "local"
 
     def __init__(self, ctx: LiveContext, *, cwd: str = "",
-                 shell: str = "", **kw: Any) -> None:
+                 shell: str = "", sandbox: Any = None,
+                 **kw: Any) -> None:
         super().__init__(ctx, cwd or "localhost", **kw)
         self.target_kind = "path" if cwd else "host"
         self.cwd = cwd
+        # Opt-in execution sandbox (app.sandbox.Sandbox).  When set:
+        # every command's programs must be allowlisted (redirection /
+        # substitution denied), the shell spawns with a scrubbed env,
+        # a jailed cwd, and POSIX rlimits.  Default None = legacy path,
+        # byte-for-byte unchanged.
+        self.sandbox = sandbox
+        if sandbox is not None:
+            # Fail fast if the session cwd escapes the sandbox jail.
+            sandbox.popen_kwargs(cwd or "")
         if shell:
             self.shell, self.shell_kind = shell, _shell_kind(shell)
         else:
@@ -704,17 +714,28 @@ class LocalSession(BaseSession):
             self._proc = None
         if self._proc is None:
             env = None
-            if self.shell_kind == "cmd":
-                env = {**os.environ, "PROMPT": _CMD_PROMPT}
             kwargs: Dict[str, Any] = {}
+            if self.sandbox is not None:
+                extra = ({"PROMPT": _CMD_PROMPT}
+                         if self.shell_kind == "cmd" else None)
+                # PROMPT is not in the default env allowlist; declare it
+                # via extra_env only for this spawn by merging after.
+                kwargs = self.sandbox.popen_kwargs(self.cwd or "")
+                env = kwargs.pop("env", None)
+                if extra and env is not None:
+                    env = {**env, **extra}
+                kwargs["cwd"] = kwargs.get("cwd") or (self.cwd or None)
+            elif self.shell_kind == "cmd":
+                env = {**os.environ, "PROMPT": _CMD_PROMPT}
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(
                     subprocess, "CREATE_NO_WINDOW", 0)
+            cwd = kwargs.pop("cwd", self.cwd or None)
             self._proc = subprocess.Popen(
                 _shell_argv(self.shell, self.shell_kind),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                errors="replace", bufsize=1, cwd=self.cwd or None,
+                errors="replace", bufsize=1, cwd=cwd,
                 env=env, **kwargs)
         return self._proc
 
@@ -727,6 +748,16 @@ class LocalSession(BaseSession):
         return f"{command}\n echo {marker}:$?\n"
 
     def _run(self, command: str, timeout: float) -> CommandResult:
+        if self.sandbox is not None:
+            ok, reason = self.sandbox.check_shell_command(command)
+            if not ok:
+                self.ctx.audit.record(
+                    "live_session_local", mode="redteam", target=self.target,
+                    decision="denied", detail=f"sandbox: {reason}",
+                    decider=self.ctx.decider)
+                return CommandResult(
+                    command=command, exit_code=None,
+                    stderr=f"sandbox denied: {reason}")
         with self._lock:
             marker = f"__WR_DONE_{uuid.uuid4().hex}__"
             proc: Optional[subprocess.Popen] = None

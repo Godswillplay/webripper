@@ -900,7 +900,7 @@ When changes are detected, a concise Markdown briefing is generated:
 
 ### 5.5 Model Context Protocol (MCP) Tool Exposure
 
-`app/mcp/server.py` exposes **17 MCP tools** in total (5 core recon/intel tools, 2 watch & diff tools, 2 false-positive feedback tools, `list_specialist_lanes`, and 7 agent steering tools: `get_planner_state`, `get_counterfactual_experiments`, `get_task_leases`, `steer_task_lease`, `retest_findings`, `get_approval_gates`, `steer_scan`), plus 2 read-only resources (`recon://intelligence/stats` and `recon://history/recent`):
+`app/mcp/server.py` exposes **19 MCP tools** in total (5 core recon/intel tools, 2 watch & diff tools, 2 false-positive feedback tools, `list_specialist_lanes`, and 7 agent steering tools: `get_planner_state`, `get_counterfactual_experiments`, `get_task_leases`, `steer_task_lease`, `retest_findings`, `get_approval_gates`, `steer_scan`), plus 2 read-only resources (`recon://intelligence/stats` and `recon://history/recent`):
 
 #### 5.5.1 Tool: `webripper_watch_poll`
 
@@ -1014,7 +1014,7 @@ $$\begin{array}{|l|l|l|l|}
 \text{Correlator} & \text{AttackChain} & \text{chain.confidence = min(step.confidence)} & \text{AttackChain schema preserved; metadata added} \\
 \text{History} & \text{history.py: diff\_scans} & \text{SimHash matching + briefing generator} & \text{Returns existing ScanDiff + helper methods} \\
 \text{CLI Engine} & \text{app/cli.py} & \text{watch subcommand & dual-identity flags} & \text{Existing positional target URL syntax untouched} \\
-\text{MCP Server} & \text{5 core tools} & \text{+5 watch, diff, feedback & specialist-lane tools (17 total)} & \text{Existing 5 tools maintain identical schemas} \\
+\text{MCP Server} & \text{5 core tools} & \text{+5 watch, diff, feedback & specialist-lane tools (19 total)} & \text{Existing 5 tools maintain identical schemas} \\
 \hline
 \end{array}$$
 
@@ -1041,7 +1041,7 @@ $$\begin{array}{|c|l|l|l|}
 \textbf{Phase 8} & \text{app/history.py} & \text{Add briefing generator (MD & JSON)} & \text{Low} \\
                  & \text{app/watch/* (new)} & \text{Implement watch loop, config parser, timer} & \text{Low (New Module)} \\
                  & \text{app/cli.py} & \text{Add watch command dispatcher} & \text{Low} \\
-                 & \text{app/mcp/server.py} & \text{Expose watch, diff, feedback & specialist-lane MCP tools (17 total)} & \text{Low} \\
+                 & \text{app/mcp/server.py} & \text{Expose watch, diff, feedback & specialist-lane MCP tools (19 total)} & \text{Low} \\
 \hline
 \end{array}$$
 

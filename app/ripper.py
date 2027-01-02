@@ -2311,6 +2311,7 @@ class WebRipper:
                             local_path = os.path.join(local_path, "index.html")
                         os.replace(tmp_path, local_path)
                         tmp_path = None
+                        self._persisted_bytes = getattr(self, "_persisted_bytes", 0) + size
 
                     return FileResult(
                         url=url,
@@ -2597,11 +2598,10 @@ class WebRipper:
     def _prepare_stream_target(self, local_path: str) -> Tuple[str, str]:
         """Prepare parent directories and return (final_path, unique_temp_path)."""
         import uuid
-        # Total mirror budget across every persist path (deep-scan assets
-        # bypassed _download_all and wrote 200MB on KAYAK).
-        if getattr(self, "_persisted_bytes", 0) + len(data) > _MAX_TOTAL_DOWNLOAD_BYTES:
+        # Mirror budget gate for streamed downloads: no byte count yet,
+        # refuse new streams once persisted total already hit the cap.
+        if getattr(self, "_persisted_bytes", 0) >= _MAX_TOTAL_DOWNLOAD_BYTES:
             raise OSError("download mirror budget reached")
-        self._persisted_bytes = getattr(self, "_persisted_bytes", 0) + len(data)
         with self._fs_lock:
             resolved = self._ensure_parent_dirs(local_path)
             tmp_path = f"{resolved}.__wr_tmp__.{uuid.uuid4().hex[:8]}"

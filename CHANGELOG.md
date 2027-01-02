@@ -6,6 +6,19 @@ All notable changes to WebRipper are recorded here. The version below is
 
 ## Unreleased
 
+Wave 57 lane B (exchange-bound evidence): proof-gated VERIFIED HTTP
+findings must now bind to real traffic-ledger exchange IDs -- receipt
+quote verbatim in a bound exchange's snippet/headers, captured-response
+hash identical to a bound exchange, or an explicitly claimed exchange
+corroborating host/status (deep-quote and differential proofs). A
+same-URL exchange alone no longer binds; unbound/forged claims
+downgrade to POSSIBLE at ledger finalization and in any report
+(HTML/JSON/SARIF/renderers) carrying the exchange ledger, with
+`exchange_bound`/`exchange_binding` flags and summary counts. Reports
+without a ledger flag `unverified_no_ledger`; non-HTTP and
+non-proof-tier VERIFIED findings are exempt. Tests:
+tests/test_wave57_exchange_evidence.py.
+
 Wave 55 lane B (Juice header/SVG): forwarding-header stored
 reflection now sweeps six generic canary markup families
 (svg/img/iframe-javascript/details/math/input) instead of one

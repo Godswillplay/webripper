@@ -240,8 +240,9 @@ def _tag(value: Any) -> str:
 
 def build_sarif_dict(report: ReconReport, include_all: bool = False) -> Dict[str, Any]:
     """Build a SARIF 2.1.0 document dict from a :class:`ReconReport`."""
-    from .report import _confidence_cache
-    with _confidence_cache():
+    from .report import _confidence_cache, _exchange_context
+    with _exchange_context(getattr(report, "exchange_ledger", None)), \
+            _confidence_cache():
         return _build_sarif_dict(report, include_all=include_all)
 
 
@@ -324,6 +325,13 @@ def _build_sarif_dict(report: ReconReport, include_all: bool = False) -> Dict[st
         }
         if "receipt_verified" in meta:
             res_props["receiptVerified"] = bool(meta["receipt_verified"])
+        if norm.get("exchange_bound") is not None:
+            res_props["exchangeBound"] = bool(norm["exchange_bound"])
+            res_props["exchangeBinding"] = _clean(
+                norm.get("exchange_binding"))
+        if norm.get("exchange_ids"):
+            res_props["exchangeIds"] = [
+                _clean(x) for x in norm["exchange_ids"]]
         if norm.get("downgraded_from"):
             res_props["downgradedFrom"] = norm["downgraded_from"]
             res_props["downgradeReason"] = _clean(norm.get("downgrade_reason"))

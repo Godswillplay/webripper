@@ -284,6 +284,14 @@ class TrafficLedger:
         with self._lock:
             return list(self._rows)
 
+    def get(self, row_id: str) -> Optional[TrafficRow]:
+        with self._lock:
+            return self._row_index.get(str(row_id or ""))
+
+    def __contains__(self, row_id: object) -> bool:
+        with self._lock:
+            return str(row_id or "") in self._row_index
+
     def ids_for_url(self, url: str, *, source: str = "", limit: int = 5) -> List[str]:
         """Most recent row ids whose URL matches ``url`` (fragment-insensitive)."""
         wanted = redact_url(url)
@@ -649,19 +657,63 @@ def aiohttp_trace_configs() -> list:
 # ---------------------------------------------------------------------------
 
 def bind_finding_exchanges(recon: Any, ledger: TrafficLedger) -> int:
-    """Attach ``metadata['exchange_ids']`` to findings by URL match."""
+    """Bind findings to recorded exchanges; enforce VERIFIED binding.
+
+    Proof-gated VERIFIED HTTP findings must bind by receipt (quote
+    verbatim in a bound exchange, or captured-response hash identical
+    to it) or by an explicitly claimed, corroborating exchange --
+    a same-URL exchange alone never binds them, and unbound claims
+    downgrade to POSSIBLE here, at ledger finalization.  Other
+    findings keep URL association.  Claimed IDs that are not in the
+    ledger are dropped as bindings and preserved under
+    ``invalid_exchange_ids``.  Returns how many findings carry valid
+    ``exchange_ids`` afterwards.
+    """
+    from .validation.receipt import (
+        claimed_exchange_ids, enforce_exchange_binding,
+        exchange_binding_required)
+
     bound = 0
     for result in getattr(recon, "scan_results", []) or []:
         source = getattr(result, "scanner_name", "") or ""
         for finding in getattr(result, "findings", []) or []:
             if not isinstance(getattr(finding, "metadata", None), dict):
                 finding.metadata = {}
-            if finding.metadata.get("exchange_ids"):
-                bound += 1
-                continue
-            ids = ledger.ids_for_url(getattr(finding, "url", "") or "", source=source)
-            if ids:
-                finding.metadata["exchange_ids"] = ids
+            meta = finding.metadata
+            claimed = claimed_exchange_ids(finding)
+            valid_claimed = [c for c in claimed if c in ledger]
+            invalid = [c for c in claimed if c not in ledger]
+            if invalid:
+                meta["invalid_exchange_ids"] = invalid
+            url_ids = ledger.ids_for_url(
+                getattr(finding, "url", "") or "", source=source)
+
+            if exchange_binding_required(finding):
+                is_bound, _reason, _ids, _kind = enforce_exchange_binding(
+                    finding, ledger, mutate=True)
+                if not is_bound and url_ids:
+                    # Same-URL traffic exists but does not carry the
+                    # receipt: keep it as a debug trail, never as IDs
+                    # that would imply the claim is exchange-bound.
+                    meta["associated_exchange_ids"] = url_ids
+            else:
+                conf = str(getattr(finding, "confidence", "") or "").upper()
+                if conf == "VERIFIED":
+                    # Exempt tier / non-HTTP: stamp not-applicable.
+                    enforce_exchange_binding(finding, ledger, mutate=True)
+                ids = valid_claimed or url_ids
+                if ids:
+                    meta["exchange_ids"] = ids
+                    if conf != "VERIFIED":
+                        meta["exchange_bound"] = True
+                        meta["exchange_binding"] = (
+                            "claimed" if valid_claimed else "url")
+                else:
+                    meta.pop("exchange_ids", None)
+                    if conf != "VERIFIED":
+                        meta["exchange_bound"] = False
+                        meta["exchange_binding"] = "unbound"
+            if meta.get("exchange_ids"):
                 bound += 1
     return bound
 

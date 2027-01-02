@@ -127,6 +127,13 @@ def test_worker_twin_poisoning_lane_runs_after_cf_confirms(
             def scan(self):
                 order.append("vulns")
                 state["poisoned"] = True
+                # Exchange-bound evidence: a real lane's VERIFIED
+                # claim binds to the ledger exchange that carried
+                # its receipt, so the fake records + claims one.
+                from app.ledger import record_exchange
+                exchange_id = record_exchange(
+                    method="GET", url=base + "/profile/202", status=200,
+                    source="vulns", response_body=b"userId=202")
                 return ScanResult(
                     scanner_name="vulns", description="fake",
                     findings=[Finding(
@@ -137,6 +144,7 @@ def test_worker_twin_poisoning_lane_runs_after_cf_confirms(
                         confidence="VERIFIED", tier="proof-gated",
                         metadata={
                             "assignment_proof": True,
+                            "exchange_ids": [exchange_id] if exchange_id else [],
                             "proof": {
                                 "validator": "assignment_proof",
                                 "evidence_quote": "userId=202",

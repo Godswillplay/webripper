@@ -23,7 +23,11 @@ from .ledger import is_sensitive_name, redact_url, strip_controls
 from .models import Finding, ReconReport, ScanResult, Severity, _format_size, resolve_output_dir
 from .cvss import score_finding, CVSSScore
 from .sarif import generate_sarif_report, save_sarif_report
-from .validation.receipt import extract_captured_blobs, verify_receipt_evidence
+from .validation.receipt import (
+    claimed_exchange_ids, exchange_binding_required,
+    extract_captured_blobs, verify_exchange_binding,
+    verify_receipt_evidence,
+)
 
 # ---------------------------------------------------------------------------
 # Color scheme
@@ -260,16 +264,53 @@ _CONFIDENCE_CACHE: contextvars.ContextVar = contextvars.ContextVar(
     "webripper_confidence_cache", default=None)
 
 
+# Authoritative exchange rows for the report being generated, when the
+# recon carries an exchange ledger.  ``None`` = no ledger to verify
+# against (binding flagged unverified, confidence unchanged); a list
+# (even empty) = binding enforced, unbound VERIFIED downgrades.
+_EXCHANGE_ROWS: contextvars.ContextVar = contextvars.ContextVar(
+    "webripper_exchange_rows", default=None)
+
+
+def _ledger_rows(ledger: Any) -> Optional[List[Dict[str, Any]]]:
+    if isinstance(ledger, dict):
+        rows = ledger.get("exchanges")
+        return rows if isinstance(rows, list) else None
+    if isinstance(ledger, (list, tuple)):
+        return list(ledger)
+    rows = getattr(ledger, "rows", None)
+    return list(rows) if rows is not None else None
+
+
+@contextlib.contextmanager
+def _exchange_context(ledger: Any = None) -> Iterator[None]:
+    rows = _ledger_rows(ledger)
+    if rows is None:
+        yield
+        return
+    token = _EXCHANGE_ROWS.set(rows)
+    try:
+        yield
+    finally:
+        _EXCHANGE_ROWS.reset(token)
+
+
+_BINDING_CACHE: contextvars.ContextVar = contextvars.ContextVar(
+    "webripper_binding_cache", default=None)
+
+
 @contextlib.contextmanager
 def _confidence_cache() -> Iterator[None]:
     if _CONFIDENCE_CACHE.get() is not None:
         yield
         return
     token = _CONFIDENCE_CACHE.set({})
+    binding_token = _BINDING_CACHE.set({})
     try:
         yield
     finally:
         _CONFIDENCE_CACHE.reset(token)
+        _BINDING_CACHE.reset(binding_token)
 
 
 # Offline EPSS/KEV enrichment cache, keyed by intel DB identity
@@ -374,6 +415,12 @@ def _effective_confidence_uncached(finding: Finding) -> Tuple[str, bool, bool, O
         ok, reason = verify_receipt_evidence(finding)
         if not ok:
             return "POSSIBLE", proof_attached, True, reason, False
+        rows = _EXCHANGE_ROWS.get()
+        if rows is not None:
+            bound, bind_reason, _ids, _kind = verify_exchange_binding(
+                finding, rows)
+            if bound is False:
+                return "POSSIBLE", proof_attached, True, bind_reason, False
         meta = getattr(finding, "metadata", None)
         has_quote = False
         if isinstance(meta, dict):
@@ -393,6 +440,53 @@ def _effective_confidence(finding: Finding) -> Tuple[str, bool, bool]:
     """
     conf, proof_attached, downgraded, _reason, _rv = _effective_confidence_with_reason(finding)
     return conf, proof_attached, downgraded
+
+
+def _binding_info(finding: Finding) -> Tuple[Optional[bool], str, List[str], List[str]]:
+    cache = _BINDING_CACHE.get()
+    if cache is not None and id(finding) in cache:
+        return cache[id(finding)]
+    result = _binding_info_uncached(finding)
+    if cache is not None:
+        cache[id(finding)] = result
+    return result
+
+
+def _binding_info_uncached(finding: Finding) -> Tuple[Optional[bool], str, List[str], List[str]]:
+    """``(exchange_bound, kind, exchange_ids, invalid_ids)`` for reporting.
+
+    With an authoritative ledger in context, IDs are validated against
+    it (forged IDs dropped to ``invalid``); without one, a VERIFIED
+    HTTP claim is flagged ``unverified_no_ledger`` rather than implied
+    bound.  Never mutates the finding.
+    """
+    claimed = claimed_exchange_ids(finding)
+    rows = _EXCHANGE_ROWS.get()
+    meta = _meta_dict(finding)
+    if rows is None:
+        if exchange_binding_required(finding):
+            return False, "unverified_no_ledger", claimed, []
+        conf = str(getattr(finding, "confidence", "") or "").upper()
+        if conf == "VERIFIED":
+            return None, "not_applicable", claimed, []
+        return bool(claimed), ("claimed" if claimed else "unbound"), claimed, []
+    known = {str(r.get("id") or r.get("row_id") or "")
+             if isinstance(r, dict) else
+             str(getattr(r, "row_id", "") or getattr(r, "id", ""))
+             for r in rows}
+    invalid = [c for c in claimed if c not in known]
+    bound, _reason, ids, kind = verify_exchange_binding(finding, rows)
+    if bound is not None:
+        return bound, kind, ids, invalid
+    # Not required (non-VERIFIED or exempt): association only.
+    valid = [c for c in claimed if c in known]
+    conf = str(getattr(finding, "confidence", "") or "").upper()
+    if conf == "VERIFIED":
+        return None, "not_applicable", valid, invalid
+    if valid:
+        prior = str(meta.get("exchange_binding") or "")
+        return True, prior if prior in ("url", "claimed", "receipt") else "claimed", valid, invalid
+    return False, "unbound", [], invalid
 
 
 def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -> Dict[str, Any]:
@@ -458,12 +552,20 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
     }
     if proof_attached:
         item["proof"] = proof
-    exchange_ids = meta.get("exchange_ids")
+    exchange_bound, exchange_binding, exchange_ids, invalid_ids = \
+        _binding_info(finding)
+    item["exchange_bound"] = exchange_bound
+    item["exchange_binding"] = exchange_binding
+    meta["exchange_bound"] = exchange_bound
+    meta["exchange_binding"] = exchange_binding
     if exchange_ids:
-        if isinstance(exchange_ids, (list, tuple, set)):
-            item["exchange_ids"] = [_clean_text(x) for x in exchange_ids]
-        else:
-            item["exchange_ids"] = [_clean_text(exchange_ids)]
+        item["exchange_ids"] = [_clean_text(x) for x in exchange_ids]
+        meta["exchange_ids"] = item["exchange_ids"]
+    else:
+        meta.pop("exchange_ids", None)
+    if invalid_ids:
+        item["invalid_exchange_ids"] = [_clean_text(x) for x in invalid_ids]
+        meta["invalid_exchange_ids"] = item["invalid_exchange_ids"]
     intel = _finding_intel(finding)
     if intel is not None:
         item["intel"] = intel
@@ -476,17 +578,26 @@ def _normalize_finding_for_report(finding: Finding, evidence_max_len: int = 0) -
     return item
 
 
-def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
+def build_findings_summary(findings: List[Finding],
+                           exchange_ledger: Any = None) -> Dict[str, Any]:
     """Build findings summary grouped by confidence (VERIFIED first).
 
     Within a confidence group, findings order by deterministic offline
     intel priority (severity + CISA KEV + EPSS), then severity, then
-    title. Confidence grouping/proof discipline is unchanged.
+    title.  When ``exchange_ledger`` (or an enclosing report's ledger)
+    is present, unbound VERIFIED claims downgrade; without one they
+    are flagged ``unverified_no_ledger``.
     """
+    if exchange_ledger is not None and _EXCHANGE_ROWS.get() is None:
+        with _exchange_context(exchange_ledger), _confidence_cache():
+            return build_findings_summary(findings)
     _sev_rank = {"CRITICAL": 40, "HIGH": 20, "MEDIUM": 10, "LOW": 3, "INFO": 0}
     groups: Dict[str, List[Dict[str, Any]]] = {c: [] for c in _CONFIDENCE_ORDER}
     downgraded_count = 0
     proof_attached_count = 0
+    exchange_bound_count = 0
+    exchange_unbound_count = 0
+    exchange_unverified_count = 0
     intel_counts = {"cve_findings": 0, "kev": 0, "epss_scored": 0,
                     "ransomware": 0, "p1": 0}
     # One batch lookup for every CVE in the report.
@@ -532,8 +643,20 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
                 entry["priority"] = intel_priority(norm["severity"], [])
             except Exception:
                 entry["priority"] = {"score": 0, "band": "P4", "reasons": []}
+        entry["exchange_bound"] = norm.get("exchange_bound")
+        entry["exchange_binding"] = norm.get("exchange_binding", "unbound")
+        if norm.get("exchange_bound") is True:
+            exchange_bound_count += 1
+        elif norm.get("exchange_binding") == "unverified_no_ledger":
+            exchange_unverified_count += 1
+        elif norm.get("downgrade_reason") in (
+                "unbound_exchange", "unknown_exchange_id",
+                "evidence_not_in_bound_exchange"):
+            exchange_unbound_count += 1
         if norm.get("exchange_ids"):
             entry["exchange_ids"] = norm["exchange_ids"]
+        if norm.get("invalid_exchange_ids"):
+            entry["invalid_exchange_ids"] = norm["invalid_exchange_ids"]
         if norm.get("downgraded_from"):
             entry["downgraded_from"] = norm["downgraded_from"]
             entry["downgrade_reason"] = norm["downgrade_reason"]
@@ -556,6 +679,9 @@ def build_findings_summary(findings: List[Finding]) -> Dict[str, Any]:
         "counts_by_confidence": {c: len(groups[c]) for c in _CONFIDENCE_ORDER},
         "proof_attached_count": proof_attached_count,
         "downgraded_count": downgraded_count,
+        "exchange_bound_count": exchange_bound_count,
+        "exchange_unbound_count": exchange_unbound_count,
+        "exchange_unverified_count": exchange_unverified_count,
         "intel_counts": intel_counts,
         "groups": groups,
     }
@@ -762,7 +888,9 @@ def _lane_findings(report_or_findings: Any) -> List[Tuple[str, Finding]]:
 def build_priority_queue(report_or_findings: Any,
                          limit: int = 100) -> Dict[str, Any]:
     """All findings from all lanes in one ranked remediation queue."""
-    with _confidence_cache():
+    with _exchange_context(
+            getattr(report_or_findings, "exchange_ledger", None)), \
+            _confidence_cache():
         return _build_priority_queue(report_or_findings, limit)
 
 
@@ -907,7 +1035,8 @@ def build_executive_summary(report: ReconReport) -> Dict[str, Any]:
     """Deterministic executive summary: posture, narrative, top risks,
     remediation roadmap, coverage caveats and trend. No AI required;
     the optional AI narrative remains a separate, labelled section."""
-    with _confidence_cache():
+    with _exchange_context(getattr(report, "exchange_ledger", None)), \
+            _confidence_cache():
         return _build_executive_summary(report)
 
 
@@ -1849,7 +1978,8 @@ def _render_universal_html(report: ReconReport) -> str:
 
 def generate_html_report(report: ReconReport) -> str:
     """Generate a complete, self-contained HTML recon report with full detail."""
-    with _confidence_cache():
+    with _exchange_context(getattr(report, "exchange_ledger", None)), \
+            _confidence_cache():
         return _generate_html_report(report)
 
 
@@ -2517,7 +2647,8 @@ def _generate_html_report(report: ReconReport) -> str:
 
 def generate_json_report(report: ReconReport) -> str:
     """Generate JSON report with confidence-grouped summary, proof enforcement, and anomalies."""
-    with _confidence_cache():
+    with _exchange_context(getattr(report, "exchange_ledger", None)), \
+            _confidence_cache():
         return _generate_json_report(report)
 
 
@@ -2793,6 +2924,13 @@ def _render_proof_artifact(finding: Finding) -> str:
     delta_str = _dump(proof.get("observed_delta", ""))
     req_str = _dump(proof.get("request", {}))
     resp_str = _dump(proof.get("response", {}))
+    bound, kind, ids, _invalid = _binding_info(finding)
+    bound_label = ("bound" if bound is True else
+                   "not applicable" if bound is None else "UNBOUND")
+    exchange_line = (
+        f"Exchange-bound evidence: {_esc(bound_label)} "
+        f"({_esc(kind)})"
+        + (f" — {_esc(', '.join(ids))}" if ids else ""))
 
     return f"""
 <div class="proof-card" style="margin-top:8px;padding:8px 10px;background:#0f172a;border:1px solid #22c55e;border-radius:6px;font-size:11px">
@@ -2803,6 +2941,7 @@ def _render_proof_artifact(finding: Finding) -> str:
   <div style="background:#1e293b;border-left:3px solid #22c55e;padding:4px 8px;margin-bottom:6px;color:#f1f5f9;font-size:11px">
     <strong>Observed Delta:</strong> {_esc(delta_str)}
   </div>
+  <div class="dim" style="font-size:10px;margin-bottom:6px">{exchange_line}</div>
   <details style="margin-top:4px">
     <summary style="cursor:pointer;color:#38bdf8;font-size:10px">Inspect Raw Proof Artifact (Request & Response Hash)</summary>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px">

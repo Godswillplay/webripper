@@ -240,6 +240,12 @@ def _evidence_block(finding: Finding) -> str:
         else:
             refs = _single_line(exchange_ids)
         parts.append("Exchange ledger refs: " + refs)
+    if "exchange_bound" in meta:
+        bound = meta.get("exchange_bound")
+        label = ("bound" if bound is True else
+                 "not applicable" if bound is None else "UNBOUND")
+        parts.append(f"Exchange-bound evidence: {label} "
+                     f"({_single_line(meta.get('exchange_binding') or 'unbound')})")
     return "\n\n".join(parts) if parts else "_No evidence attached — do not file._"
 
 
@@ -425,6 +431,14 @@ def write_renderers(report: ReconReport, out_dir: str,
     ``csv``, ``github`` and ``jira`` (one issue file per finding).
     Files only — nothing is submitted or posted.
     """
+    from .report import _confidence_cache, _exchange_context
+    with _exchange_context(getattr(report, "exchange_ledger", None)), \
+            _confidence_cache():
+        return _write_renderers(report, out_dir, formats)
+
+
+def _write_renderers(report: ReconReport, out_dir: str,
+                     formats: Optional[Iterable[str]] = None) -> Dict[str, List[str]]:
     wanted = {str(f).strip().lower() for f in (formats or ["hackerone", "csv", "github", "jira"])}
     findings = list(getattr(report, "all_findings", []) or [])
     target = _clean(getattr(report, "url", ""))

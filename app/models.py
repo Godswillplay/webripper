@@ -931,6 +931,10 @@ class Finding:
             d["metadata"] = self.metadata
             if self.metadata.get("exchange_ids"):
                 d["exchange_ids"] = list(self.metadata["exchange_ids"])
+            if "exchange_bound" in self.metadata:
+                d["exchange_bound"] = self.metadata["exchange_bound"]
+                d["exchange_binding"] = self.metadata.get(
+                    "exchange_binding", "unbound")
         if self.confidence:
             d["confidence"] = self.confidence.value if hasattr(self.confidence, "value") else str(self.confidence)
         d["tier"] = _normalize_tier(getattr(self, "tier", ""), str(self.confidence or ""))

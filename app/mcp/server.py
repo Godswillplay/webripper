@@ -491,6 +491,31 @@ TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {}
         }
+    },
+    {
+        "name": "opplan_validate",
+        "description": "Validate an OPPLAN task DAG (deps, cycles, budgets) and return its deterministic execution order. Dry-run only: never executes tasks.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "plan": {"type": "object", "description": "Plan object: {name, budget, fail_fast, tasks:[{id, deps, priority, cost, command}]}"}
+            },
+            "required": ["plan"]
+        }
+    },
+    {
+        "name": "sandbox_check",
+        "description": "Check whether an argv command would be allowed by the execution sandbox policy (allowlist, cwd jail, env scrubbing). Dry-run only: never spawns the command.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "argv": {"type": "array", "items": {"type": "string"}, "description": "Command argv to check"},
+                "allowlist": {"type": "array", "items": {"type": "string"}, "description": "Allowed program basenames or absolute paths (empty denies all)"},
+                "jail_root": {"type": "string", "description": "Optional cwd jail root"},
+                "cwd": {"type": "string", "description": "Optional working directory to check against the jail"}
+            },
+            "required": ["argv"]
+        }
     }
 ]
 
@@ -1072,6 +1097,45 @@ def _handle_get_feedback_stats(args: Dict[str, Any]) -> str:
     stats = get_feedback_stats()
     return json.dumps(stats, indent=2, default=str)
 
+
+def _handle_opplan_validate(args: Dict[str, Any]) -> str:
+    """Dry-run OPPLAN validation; execution is CLI/operator-only."""
+    from ..opplan import OpPlan, OpPlanError
+    plan_data = args.get("plan")
+    if not isinstance(plan_data, dict):
+        return "Error: 'plan' object is required."
+    try:
+        plan = OpPlan.from_dict(plan_data)
+        errors = plan.validate()
+        order = [] if errors else plan.order()
+    except (OpPlanError, ValueError, TypeError) as exc:
+        return json.dumps({"valid": False, "errors": [str(exc)]}, indent=2)
+    return json.dumps({
+        "valid": not errors, "errors": errors, "plan": plan.name,
+        "order": order, "budget": plan.budget.to_dict(),
+        "tasks": len(plan.tasks), "dry_run": True,
+    }, indent=2, default=str)
+
+
+def _handle_sandbox_check(args: Dict[str, Any]) -> str:
+    """Dry-run sandbox policy check; never spawns the command."""
+    from ..sandbox import Sandbox, SandboxPolicy
+    argv = args.get("argv")
+    if not isinstance(argv, list) or not argv:
+        return "Error: 'argv' non-empty array is required."
+    policy = SandboxPolicy(
+        allowlist=tuple(str(a) for a in (args.get("allowlist") or [])),
+        jail_root=str(args.get("jail_root") or ""))
+    sandbox = Sandbox(policy, dry_run=True)
+    cwd = str(args.get("cwd") or "")
+    ok, reason = sandbox.check([str(a) for a in argv], cwd)
+    planned = sandbox.run([str(a) for a in argv], cwd=cwd)
+    return json.dumps({
+        "allowed": ok, "reason": reason, "decision": planned.decision,
+        "env_keys": planned.env_keys, "env_dropped": planned.env_dropped,
+        "policy": policy.to_dict(), "dry_run": True,
+    }, indent=2, default=str)
+
 def _load_report_json(args: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], str]:
     path = str(args.get("report_path") or "").strip()
     if not path:
@@ -1450,6 +1514,10 @@ def process_request(request: Any) -> Optional[Union[Dict[str, Any], List[Dict[st
                 content_text = _handle_steer_scan(args)
             elif tool_name == "get_feedback_stats":
                 content_text = _handle_get_feedback_stats(args)
+            elif tool_name == "opplan_validate":
+                content_text = _handle_opplan_validate(args)
+            elif tool_name == "sandbox_check":
+                content_text = _handle_sandbox_check(args)
             else:
                 return {
                     "jsonrpc": "2.0",

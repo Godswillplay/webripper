@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from ..models import Finding
 from .base import BaseValidator, HTTPResponse
+from .negative_control import silent_control
 
 
 _EXTERNAL_TARGET = "https://attacker.example.com/defense-proof"
@@ -269,6 +270,9 @@ class OpenRedirectValidator(BaseValidator):
                             "external_host": target_netloc or _EXTERNAL_HOST,
                         },
                         evidence_quote=loc_line or None,
+                        negative_control=silent_control(
+                            "baseline_location",
+                            baseline_location=baseline_loc or "<none>"),
                     )
                     return finding
 

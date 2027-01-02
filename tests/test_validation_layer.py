@@ -598,7 +598,7 @@ def test_planted_xss_verifies_with_proof(fixture_server):
         mock_pw.return_value.__enter__.return_value.chromium.launch.return_value = mock_browser
         mock_ctx = mock_browser.new_context.return_value
         mock_page = mock_ctx.new_page.return_value
-        mock_page.evaluate.return_value = 1337
+        mock_page.evaluate.side_effect = [None, 1337]  # baseline, probe
 
         validated = validator.validate(finding)
 

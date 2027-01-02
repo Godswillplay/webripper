@@ -82,7 +82,9 @@ def test_xss_validator_mocked_browser_success():
     )
 
     mock_page = MagicMock()
-    mock_page.evaluate.return_value = 1337  # Canary value detected!
+    # Negative control first: canary absent on baseline page, then
+    # present after payload execution.
+    mock_page.evaluate.side_effect = [None, 1337]
     mock_context = MagicMock()
     mock_context.new_page.return_value = mock_page
     mock_browser = MagicMock()
@@ -362,6 +364,7 @@ def test_report_proof_card_rendering():
                 "request": {"method": "GET", "url": "http://127.0.0.1/search?id=1'"},
                 "response": {"status": 500, "matched_error": "syntax error near quote"},
                 "observed_delta": "SQL syntax error signature detected in probe response ('syntax error').",
+                "negative_control": {"kind": "baseline", "status": "silent", "signal_present": False},
             },
         },
     )

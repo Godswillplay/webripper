@@ -91,6 +91,7 @@ def test_receipt_gate_accepts_verbatim_body_and_header_quotes():
             "proof": {
                 "validator": "sqli",
                 "observed_delta": "SQL error appeared",
+                "negative_control": {"kind": "baseline", "status": "silent", "signal_present": False},
                 "response": {
                     "status": 500,
                     "body_snippet": "<html>Error: You have an error in your SQL syntax near ''</html>",
@@ -119,6 +120,7 @@ def test_receipt_gate_accepts_verbatim_body_and_header_quotes():
             "proof": {
                 "validator": "cors",
                 "observed_delta": "Origin reflected with credentials",
+                "negative_control": {"kind": "baseline", "status": "silent", "signal_present": False},
                 "response": {
                     "status": 200,
                     "headers": {
@@ -505,6 +507,7 @@ def test_sarif_export_filtering_mapping_and_cli(tmp_path, monkeypatch):
             "proof": {
                 "validator": "sqli",
                 "observed_delta": "SQL error emerged",
+                "negative_control": {"kind": "baseline", "status": "silent", "signal_present": False},
                 "response": {"status": 500, "body_snippet": "DB: You have an error in your SQL syntax"},
             },
         },

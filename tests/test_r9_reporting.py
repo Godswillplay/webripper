@@ -41,7 +41,8 @@ def F(**kw):
 def verified(**kw):
     kw.setdefault("confidence", "VERIFIED")
     meta = dict(kw.pop("metadata", {}) or {})
-    meta.setdefault("proof", {"validator": "v", "observed_delta": "evidence"})
+    meta.setdefault("proof", {"validator": "v", "observed_delta": "evidence",
+                              "negative_control": {"kind": "baseline", "status": "silent", "signal_present": False}})
     return F(metadata=meta, **kw)
 
 

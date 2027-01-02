@@ -508,14 +508,30 @@ class JWTScanner(BaseScanner):
         weak = weak_secret_match(token, header, payload=payload,
                                  context=[host] if host else [])
         if weak is not None:
+            # Negative control: a wrong secret must not reproduce the
+            # signature (guards against a broken comparison oracle).
+            wrong = "wr-wrong-secret-control-zz9"
+            digestmod = {"HS256": hashlib.sha256,
+                         "HS384": hashlib.sha384,
+                         "HS512": hashlib.sha512}[
+                             str(header.get("alg") or "").upper()]
+            signing_input, _, signature = token.rpartition(".")
+            control_silent = not hmac.compare_digest(
+                hmac.new(wrong.encode(), signing_input.encode(),
+                         digestmod).digest(),
+                _b64url_decode(signature))
             finding(
                 Severity.CRITICAL, "JWT Signed With Weak Dictionary Secret",
                 "Offline bounded-dictionary verification reproduced the token "
                 "signature locally (no forged token was sent); anyone can "
                 "forge tokens with the same well-known secret.",
-                "VERIFIED", alg,
+                "VERIFIED" if control_silent else "LIKELY", alg,
                 {"weak_secret_dictionary_entry": weak,
-                 "offline_dictionary_size": len(_WEAK_SECRETS)},
+                 "offline_dictionary_size": len(_WEAK_SECRETS),
+                 "negative_control": {
+                     "kind": "wrong_secret",
+                     "status": "silent" if control_silent else "fired",
+                     "signal_present": not control_silent}},
             )
 
         if "exp" not in payload:

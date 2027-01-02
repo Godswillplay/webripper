@@ -139,6 +139,10 @@ def test_worker_twin_poisoning_lane_runs_after_cf_confirms(
                             "assignment_proof": True,
                             "proof": {
                                 "validator": "assignment_proof",
+                                "negative_control": {
+                                    "kind": "own_and_far_id",
+                                    "status": "silent",
+                                    "signal_present": False},
                                 "evidence_quote": "userId=202",
                                 "captured_response": {
                                     "body": "userId=202"}}})])

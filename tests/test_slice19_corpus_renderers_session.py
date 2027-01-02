@@ -138,7 +138,8 @@ def _verified_finding():
         confidence="VERIFIED",
         metadata={
             "proof": {"observed_delta": "control 404, probe 200",
-                      "evidence_quote": "APP_KEY"},
+                      "evidence_quote": "APP_KEY",
+                      "negative_control": {"kind": "baseline", "status": "silent", "signal_present": False}},
             "evidence_quote": "APP_KEY",
             "captured_response": {"body": "APP_KEY=x DB_PASSWORD=y"},
             "cwe": "CWE-538",

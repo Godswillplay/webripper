@@ -452,6 +452,7 @@ class BaseValidator:
         observed_delta: Any,
         extra: Optional[Dict[str, Any]] = None,
         evidence_quote: Optional[str] = None,
+        negative_control: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Package machine-checkable proof into finding.metadata["proof"]
@@ -462,6 +463,10 @@ class BaseValidator:
           - Proof must contain request, response or hash, and observed delta.
           - When an evidence_quote or captured response body/headers are present,
             the receipt-verbatim evidence gate enforces exact substring matching.
+          - A negative control must have run and stayed silent: pass
+            ``negative_control=silent_control(kind, ...)`` (or record one
+            in ``extra``); missing/fired controls downgrade to POSSIBLE
+            in the truth kernel, for every validator alike.
         """
         proof: Dict[str, Any] = {
             "validator": self.name,
@@ -472,6 +477,11 @@ class BaseValidator:
         }
         if extra:
             proof["extra"] = extra
+        if negative_control is None and isinstance(extra, dict):
+            negative_control = extra.get("negative_control") or \
+                extra.get("negative_controls")
+        if negative_control is not None:
+            proof["negative_control"] = negative_control
         if evidence_quote is not None:
             proof["evidence_quote"] = evidence_quote
 

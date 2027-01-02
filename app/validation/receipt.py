@@ -1,15 +1,21 @@
 """
-Receipt-verbatim evidence gate for WebRipper Recon.
+Receipt-verbatim evidence gate for WebRipper Recon (the truth kernel).
 
-Enforces the invariant that a VERIFIED finding's evidence quote must appear as
-an exact (case-sensitive) substring of a captured response body or headers
-stored with the finding.
+Enforces the invariants every proof-gated VERIFIED claim must satisfy,
+whatever scanner or validator produced it:
+  - its evidence quote appears as an exact (case-sensitive) substring of a
+    captured response body or headers stored with the finding, and
+  - a negative control ran and stayed silent (see
+    ``app.validation.negative_control``): a benign/random/bogus/twin control
+    must not have produced the signal.
 
-If a quote fails verification, the finding is downgraded to POSSIBLE with a
-machine-readable reason:
+Failures downgrade the finding to POSSIBLE with a machine-readable reason:
   - ``missing_proof``: VERIFIED without a non-empty proof artifact
   - ``missing_captured_response``: explicit evidence_quote without captured body/headers
   - ``evidence_not_verbatim``: quote is not an exact substring of captured body/headers
+  - ``missing_negative_control``: no negative control recorded
+  - ``negative_control_fired``: the control produced the signal too
+  - ``negative_control_inconclusive``: control errored/skipped/unconfigured
 """
 
 from __future__ import annotations
@@ -152,17 +158,24 @@ def verify_receipt_evidence(finding: Any) -> Tuple[bool, Optional[str]]:
             return False, "evidence_not_verbatim"
         if not blobs:
             return False, "missing_captured_response"
-        if any(explicit_quote in blob for blob in blobs):
-            return True, None
-        return False, "evidence_not_verbatim"
+        if not any(explicit_quote in blob for blob in blobs):
+            return False, "evidence_not_verbatim"
+    else:
+        # When no explicit evidence_quote is provided, check
+        # finding.evidence verbatim whenever captured response material
+        # is stored with the finding.
+        evidence_str = str(getattr(finding, "evidence", "") or "")
+        if blobs and evidence_str and not any(
+                evidence_str in blob for blob in blobs):
+            return False, "evidence_not_verbatim"
 
-    # When no explicit evidence_quote is provided, check finding.evidence verbatim
-    # whenever captured response material is stored with the finding.
-    evidence_str = str(getattr(finding, "evidence", "") or "")
-    if blobs and evidence_str:
-        if any(evidence_str in blob for blob in blobs):
-            return True, None
-        return False, "evidence_not_verbatim"
+    # Universal negative control: VERIFIED is a differential claim, so a
+    # control must have run and stayed silent. Missing, inconclusive, or
+    # fired controls downgrade exactly like a failed receipt.
+    from .negative_control import evaluate_negative_control
+    _status, nc_reason, _record = evaluate_negative_control(finding)
+    if nc_reason is not None:
+        return False, nc_reason
 
     return True, None
 
@@ -185,6 +198,8 @@ def enforce_receipt_gate(finding: Any, mutate: bool = True) -> Tuple[str, Option
         return conf, None, False
 
     ok, reason = verify_receipt_evidence(finding)
+    from .negative_control import evaluate_negative_control
+    nc_status, _nc_reason, _nc_record = evaluate_negative_control(finding)
     blobs = extract_captured_blobs(finding)
     explicit_quote = _get_explicit_quote(finding)
     evidence_str = str(getattr(finding, "evidence", "") or "")
@@ -200,6 +215,8 @@ def enforce_receipt_gate(finding: Any, mutate: bool = True) -> Tuple[str, Option
             meta["downgraded_from"] = "VERIFIED"
             meta["downgrade_reason"] = reason
             meta["receipt_verified"] = False
+            meta["negative_control_verdict"] = nc_status
+            meta.setdefault("negative_control_status", nc_status)
             if reason == "missing_proof":
                 meta["proof_attached"] = False
             meta["validation_note"] = (
@@ -207,11 +224,14 @@ def enforce_receipt_gate(finding: Any, mutate: bool = True) -> Tuple[str, Option
             )
         return "POSSIBLE", reason, False
 
-    if mutate and checked_quote:
+    if mutate:
         meta = getattr(finding, "metadata", None)
         if not isinstance(meta, dict):
             meta = {}
             finding.metadata = meta
-        meta["receipt_verified"] = True
+        if checked_quote:
+            meta["receipt_verified"] = True
+        meta["negative_control_verdict"] = nc_status
+        meta.setdefault("negative_control_status", nc_status)
 
     return "VERIFIED", None, checked_quote

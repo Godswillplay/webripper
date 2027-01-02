@@ -25,6 +25,7 @@ from urllib.parse import urljoin, urlparse
 
 from ..models import Finding
 from .base import BaseValidator, HTTPResponse
+from .negative_control import fired_control, silent_control
 
 
 _RANDOM_BASELINE_PATH = "/wr_probe_nonexistent_catchall_404_test_7f9b8c"
@@ -174,6 +175,14 @@ class ExposedFilesValidator(BaseValidator):
                 "signature_name": sig_name,
             },
             evidence_quote=verbatim_quote,
+            negative_control=(
+                fired_control if verbatim_quote
+                and verbatim_quote in baseline.body
+                else silent_control)(
+                    "nonexistent_path_baseline",
+                    baseline_status=baseline.status,
+                    baseline_url=baseline_url,
+                    soft_404=is_soft_404),
         )
         return finding
 

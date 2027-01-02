@@ -127,6 +127,8 @@ def _build_proof(
     }
     if extra:
         proof["extra"] = extra
+        if extra.get("negative_control") is not None:
+            proof["negative_control"] = extra["negative_control"]
     return proof
 
 

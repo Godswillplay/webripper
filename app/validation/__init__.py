@@ -19,6 +19,12 @@ from .secrets import SecretsValidator
 from .canaries import CanaryValidator
 from .engine import ValidationEngine
 from .receipt import extract_captured_blobs, verify_receipt_evidence, enforce_receipt_gate
+from .negative_control import (
+    attach_negative_control,
+    evaluate_negative_control,
+    fired_control,
+    silent_control,
+)
 
 __all__ = [
     "BaseValidator",
@@ -35,4 +41,8 @@ __all__ = [
     "extract_captured_blobs",
     "verify_receipt_evidence",
     "enforce_receipt_gate",
+    "attach_negative_control",
+    "evaluate_negative_control",
+    "fired_control",
+    "silent_control",
 ]

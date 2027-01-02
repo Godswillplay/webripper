@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from ..models import Finding
 from .base import BaseValidator, DifferentialDelta, HTTPResponse
+from .negative_control import silent_control
 
 
 _KNOWN_SQL_ERRORS = [
@@ -175,6 +176,10 @@ class SQLiValidator(BaseValidator):
                     f"HTTP {control.status}, TRUE probe {true_payload!r} "
                     f"returned a record (HTTP 200), FALSE control "
                     f"{false_payload!r} HTTP {false_resp.status}."),
+                negative_control=silent_control(
+                    "nonexistent_and_false_condition",
+                    control_status=control.status,
+                    false_status=false_resp.status),
             )
             return finding
         finding.confidence = "POSSIBLE"
@@ -397,6 +402,10 @@ class SQLiValidator(BaseValidator):
                             f"FALSE control {fp!r} stayed denied "
                             f"(HTTP {f_resp.status} {f_resp.path})."
                         ),
+                        negative_control=silent_control(
+                            "benign_user_and_false_condition",
+                            baseline_status=auth_baseline.status,
+                            false_status=f_resp.status),
                     )
                     return finding
 
@@ -445,6 +454,10 @@ class SQLiValidator(BaseValidator):
                                 f"escaped-quote negative control."
                             ),
                             evidence_quote=verbatim if verbatim in snippet else None,
+                            negative_control=silent_control(
+                                "escaped_quote_control",
+                                control_status=c_resp.status,
+                                baseline_status=baseline.status),
                         )
                         return finding
 
@@ -523,6 +536,9 @@ class SQLiValidator(BaseValidator):
                         f"probe {tp!r} returned {t_count} records, FALSE "
                         f"control {fp!r} returned {f_count}, nonsense "
                         f"literal returned {c_count}."),
+                    negative_control=silent_control(
+                        "false_condition_and_nonsense_literal",
+                        false_records=f_count, control_records=c_count),
                 )
                 return finding
 
@@ -600,6 +616,10 @@ class SQLiValidator(BaseValidator):
                         "true_delta": true_delta.to_dict(),
                         "false_delta": false_delta.to_dict(),
                     },
+                    negative_control=silent_control(
+                        "false_condition",
+                        false_status=false_resp.status,
+                        baseline_status=baseline.status),
                 )
                 return finding
 
@@ -671,6 +691,10 @@ class SQLiValidator(BaseValidator):
                         ),
                         extra={"delta": delta.to_dict()},
                         evidence_quote=verbatim_err if verbatim_err in err_snippet else None,
+                        negative_control=silent_control(
+                            "baseline_without_error_signature",
+                            baseline_status=baseline.status,
+                            baseline_signature_present=False),
                     )
                     return finding
 
@@ -752,6 +776,11 @@ class SQLiValidator(BaseValidator):
                             f"{seq.result.cliffs_delta:.2f})."
                         ),
                         extra={"diff_stats": seq.to_dict()},
+                        negative_control=silent_control(
+                            "interleaved_baseline_timing",
+                            baseline_elapsed_ms=round(
+                                baseline.elapsed_ms, 1),
+                            rounds=seq.rounds),
                     )
                     return finding
 

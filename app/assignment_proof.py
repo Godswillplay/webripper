@@ -108,6 +108,28 @@ def build_proof(*, method: str, url: str, page_url: str, payload: str,
         "observed_delta": delta,
         "evidence_quote": evidence_quote,
         "controls": controls,
+        # Assignment proof is differential by construction: benign /
+        # false / garbage controls ran and stayed silent, or the
+        # caller would not emit. A control that itself succeeded
+        # (false/garbage/wrong *_success) fired.
+        "negative_control": {
+            "kind": "assignment_controls",
+            "status": (
+                "missing" if not controls else
+                "fired" if any(
+                    k.endswith("_success") and v is True and any(
+                        neg in k for neg in (
+                            "false", "garbage", "wrong", "benign",
+                            "control", "escaped", "nonexistent"))
+                    for k, v in controls.items())
+                else "silent"),
+            "signal_present": bool(controls) and any(
+                k.endswith("_success") and v is True and any(
+                    neg in k for neg in (
+                        "false", "garbage", "wrong", "benign",
+                        "control", "escaped", "nonexistent"))
+                for k, v in controls.items()),
+        },
     }
 
 

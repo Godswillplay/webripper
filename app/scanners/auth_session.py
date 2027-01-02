@@ -912,42 +912,56 @@ class AuthSessionScanner(BaseScanner):
         # 3a. Token leaked directly in reset initiation response
         leaked_tok, leaked_key = _extract_reset_token(b_body)
         if leaked_tok and leaked_key:
-            tok_fp = _fingerprint(leaked_tok)
-            safe_body = _redact_secrets_in_text(b_body[:2000], [leaked_tok])
-            quote = f'"{leaked_key}"' if f'"{leaked_key}"' in safe_body else leaked_key
-            self._add_finding(Finding(
-                severity=Severity.HIGH,
-                confidence="VERIFIED",
-                category="auth_session",
-                title="Password Reset Token Leaked in API Response",
-                description=(
-                    f"POST {reset_url} returned a password reset token directly inside "
-                    f"the response field '{leaked_key}' ({tok_fp}), enabling account takeover "
-                    "without access to the victim's email."
-                ),
-                evidence=quote,
-                url=reset_url,
-                remediation=(
-                    "Deliver password reset tokens exclusively via out-of-band verified "
-                    "channels (email/SMS) and never return them in HTTP responses."
-                ),
-                metadata={
-                    "cwe": "CWE-640",
-                    "owasp": "A07:2021 Identification and Authentication Failures",
-                    "leaked_field": leaked_key,
-                    "token_fingerprint": tok_fp,
-                    "proof_attached": True,
-                    "evidence_quote": quote,
-                    "proof": _proof(
-                        {"method": "POST", "url": reset_url},
-                        {"status": b_status, "body": safe_body},
-                        f"response includes reset token field '{leaked_key}' ({tok_fp})",
-                        quote=quote,
-                        captured=safe_body,
-                        check_name="password_reset_token_leak",
+            # Negative control: a nonexistent account must not be
+            # issued a reset token in the response either.
+            _c_status, _c_hdrs, c_body, _ = await self._req(
+                session, "POST", reset_url, headers=json_hdrs,
+                json_body={"email":
+                           f"wr-noexist-{_secrets.token_hex(5)}"
+                           "@example.invalid"})
+            ctrl_tok, _ctrl_key = _extract_reset_token(c_body)
+            if not ctrl_tok:  # control silent: account-specific leak
+                tok_fp = _fingerprint(leaked_tok)
+                safe_body = _redact_secrets_in_text(b_body[:2000], [leaked_tok])
+                quote = f'"{leaked_key}"' if f'"{leaked_key}"' in safe_body else leaked_key
+                self._add_finding(Finding(
+                    severity=Severity.HIGH,
+                    confidence="VERIFIED",
+                    category="auth_session",
+                    title="Password Reset Token Leaked in API Response",
+                    description=(
+                        f"POST {reset_url} returned a password reset token directly inside "
+                        f"the response field '{leaked_key}' ({tok_fp}), enabling account takeover "
+                        "without access to the victim's email."
                     ),
-                },
-            ))
+                    evidence=quote,
+                    url=reset_url,
+                    remediation=(
+                        "Deliver password reset tokens exclusively via out-of-band verified "
+                        "channels (email/SMS) and never return them in HTTP responses."
+                    ),
+                    metadata={
+                        "cwe": "CWE-640",
+                        "owasp": "A07:2021 Identification and Authentication Failures",
+                        "leaked_field": leaked_key,
+                        "token_fingerprint": tok_fp,
+                        "negative_controls": {
+                            "kind": "nonexistent_account",
+                            "status": "silent",
+                            "signal_present": False,
+                            "control_status": _c_status},
+                        "proof_attached": True,
+                        "evidence_quote": quote,
+                        "proof": _proof(
+                            {"method": "POST", "url": reset_url},
+                            {"status": b_status, "body": safe_body},
+                            f"response includes reset token field '{leaked_key}' ({tok_fp})",
+                            quote=quote,
+                            captured=safe_body,
+                            check_name="password_reset_token_leak",
+                        ),
+                    },
+                ))
 
         # 3b. Host header / X-Forwarded-Host poisoning
         poison_hdrs = dict(json_hdrs)
@@ -1174,6 +1188,27 @@ class AuthSessionScanner(BaseScanner):
                         leaked_keys.append(hk)
                         safe_captured = (safe_captured + f"\n{hk}: <redacted>").strip()
                 if leaked_keys:
+                    # Negative control: a nonexistent account's login
+                    # response must not leak OTP material either.
+                    _cu = f"wr-noexist-{_secrets.token_hex(5)}@example.invalid"
+                    c_status, c_hdrs, c_body, _ = await self._req(
+                        session, "POST", login_url, headers=lh,
+                        json_body={"email": _cu, "username": _cu,
+                                   "password": "WrControl!99"})
+                    ctrl_keys: List[str] = []
+                    try:
+                        c_parsed = json.loads(c_body)
+                        if isinstance(c_parsed, dict):
+                            _r, ctrl_keys = _redact_json_keys(
+                                c_parsed, _OTP_SECRET_KEYS)
+                    except (ValueError, TypeError, RecursionError):
+                        pass
+                    ctrl_keys += [hk for hk, hv in c_hdrs.items()
+                                  if hk.lower() in _OTP_DEBUG_HEADERS
+                                  and hv and any(x.strip() for x in hv)]
+                    if ctrl_keys:
+                        leaked_keys = []  # control fired
+                if leaked_keys:
                     first_key = leaked_keys[0]
                     quote = f'"{first_key}"' if f'"{first_key}"' in safe_captured else first_key
                     self._add_finding(Finding(
@@ -1195,6 +1230,11 @@ class AuthSessionScanner(BaseScanner):
                             "cwe": "CWE-200",
                             "owasp": "A07:2021 Identification and Authentication Failures",
                             "leaked_fields": sorted(set(leaked_keys)),
+                            "negative_controls": {
+                                "kind": "nonexistent_account_login",
+                                "status": "silent",
+                                "signal_present": False,
+                                "control_status": c_status},
                             "proof_attached": True,
                             "evidence_quote": quote,
                             "proof": _proof(
@@ -1503,7 +1543,10 @@ class AuthSessionScanner(BaseScanner):
                 "cwe": "CWE-208",
                 "owasp": "A07:2021 Identification and Authentication Failures",
                 "timing_stats": stats,
-                "negative_controls": ctrl_stats,
+                "negative_controls": {
+                    "kind": "nonexistent_vs_nonexistent",
+                    "status": "silent", "signal_present": False,
+                    **ctrl_stats},
                 "proof_attached": True,
                 "evidence_quote": quote,
                 "proof": _proof(

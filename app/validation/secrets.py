@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..models import Finding, Severity
 from .base import BaseValidator
+from .negative_control import silent_control
 
 
 _DOCUMENTATION_BAIT_BLACKLIST = {
@@ -332,6 +333,10 @@ class SecretsValidator(BaseValidator):
                 "masked_token": masked,
                 "entropy": round(entropy, 3),
             },
+            negative_control=silent_control(
+                "bait_placeholder_decoys",
+                bait_patterns_checked=len(_BAIT_SUBSTRINGS),
+                bait_matched=False, placeholder_matched=False),
         )
         return finding
 

@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..models import Finding
 from .base import BaseValidator, HTTPResponse
+from .negative_control import silent_control
 
 
 def build_xml_body(elements: List[str], field_value: str,
@@ -141,6 +142,10 @@ class LFIValidator(_ReplayMixin, BaseValidator):
                     f"{signature!r}; benign original {original!r} and "
                     f"nonexistent-file control {control_value!r} did not."),
                 evidence_quote=signature,
+                negative_control=silent_control(
+                    "benign_and_nonexistent_file",
+                    benign_status=benign.status,
+                    control_status=control.status),
             )
             return finding
         finding.confidence = "POSSIBLE"
@@ -208,6 +213,10 @@ class SSRFValidator(_ReplayMixin, BaseValidator):
                     f"{sig!r}; benign original and invalid-URL control "
                     f"did not."),
                 evidence_quote=sig,
+                negative_control=silent_control(
+                    "benign_and_invalid_url",
+                    benign_status=benign.status,
+                    control_status=control.status),
             )
             return finding
         finding.confidence = "POSSIBLE"
@@ -300,6 +309,10 @@ class XXEValidator(BaseValidator):
                     f"benign and undefined-entity controls produced "
                     f"none. No external entity was sent."),
                 evidence_quote=unit,
+                negative_control=silent_control(
+                    "benign_and_undefined_entity",
+                    benign_status=benign.status,
+                    undefined_status=undefined.status),
             )
             return finding
 
@@ -380,6 +393,11 @@ class XXEValidator(BaseValidator):
                         + "; internal canary expanded, expansion "
                           "limit held, no file entity sent and no "
                           "target data exfiltrated."),
+                    negative_control=silent_control(
+                        "benign_and_internal_entity",
+                        benign_status=benign.status,
+                        internal_status=internal.status,
+                        control_elapsed_ms=round(control_ms, 1)),
                 )
                 return finding
         finding.confidence = "POSSIBLE"
@@ -454,6 +472,10 @@ class StoredXSSValidator(_ReplayMixin, BaseValidator):
                     f"absent from {render_url} before submission and "
                     f"present unencoded on the bare render page after."),
                 evidence_quote=payload,
+                negative_control=silent_control(
+                    "render_page_before_submission",
+                    baseline_status=before.status,
+                    baseline_canary_present=False),
             )
             return finding
         finding.confidence = "POSSIBLE"

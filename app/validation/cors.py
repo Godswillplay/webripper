@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 
 from ..models import Finding
 from .base import BaseValidator, HTTPResponse
+from .negative_control import silent_control
 
 
 _TEST_ORIGIN = "https://attacker-controlled.example.com"
@@ -219,6 +220,9 @@ class CORSValidator(BaseValidator):
                     "credentials_allowed": True,
                 },
                 evidence_quote=acao_line or None,
+                negative_control=silent_control(
+                    "baseline_no_origin", baseline_status=baseline.status,
+                    baseline_acao=base_acao_display),
             )
             return finding
 

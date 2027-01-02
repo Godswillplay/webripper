@@ -68,6 +68,8 @@ def test_proof_artifact_with_bytes_and_sets_renders():
     finding = F(confidence="VERIFIED", metadata={"proof": {
         "validator": "v",
         "observed_delta": {"raw": b"\x00\xff", "tags": {1, 2}},
+        "negative_control": {"kind": "baseline", "status": "silent",
+                             "signal_present": False},
         "request": {"body": b"abc"}, "response": {"status": 200}}})
     html = generate_html_report(R([finding]))
     assert "Machine-Checkable Proof" in html

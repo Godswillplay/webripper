@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from ..models import Finding
 from .base import BaseValidator, HTTPResponse
+from .negative_control import silent_control
 
 
 _DOM_CANARY_VAR = "__wr_xss_proof"
@@ -442,6 +443,33 @@ class XSSValidator(BaseValidator):
                         dialog_messages: List[str] = []
                         page.on("dialog", lambda d: (dialog_messages.append(d.message), d.dismiss()))
 
+                        # Negative control: the canary variable must
+                        # be absent from the target page loaded
+                        # without the payload, or execution proof is
+                        # ambiguous (ambient/stored canary).
+                        baseline_params = dict(params)
+                        if param in baseline_params:
+                            baseline_params[param] = ["wrbaseline"]
+                        baseline_url = urllib.parse.urlunparse(
+                            parsed._replace(query=urlencode(
+                                baseline_params, doseq=True)))
+                        baseline_canary_present = False
+                        try:
+                            page.goto(baseline_url, timeout=timeout_ms,
+                                      wait_until="domcontentloaded")
+                        except Exception:
+                            pass
+                        try:
+                            baseline_canary_present = (
+                                page.evaluate(
+                                    f"() => window.{_DOM_CANARY_VAR}")
+                                == _DOM_CANARY_VALUE)
+                        except Exception:
+                            baseline_canary_present = False
+                        execution_details[
+                            "baseline_canary_present"] = \
+                            baseline_canary_present
+
                         base_post_params: Dict[str, str] = {}
                         if is_post:
                             all_p = meta.get("all_params")
@@ -450,7 +478,8 @@ class XSSValidator(BaseValidator):
                             else:
                                 base_post_params = {k: (v[0] if v else "") for k, v in params.items()}
 
-                        for payload in _CANARY_PAYLOADS:
+                        for payload in (() if baseline_canary_present
+                                        else _CANARY_PAYLOADS):
                             target_param = param or "xss"
                             encoded_body = ""
                             if is_post:
@@ -550,6 +579,9 @@ class XSSValidator(BaseValidator):
                     f"window.{_DOM_CANARY_VAR} set to {execution_details.get('canary_value')}."
                 ),
                 extra=execution_details,
+                negative_control=silent_control(
+                    "baseline_page_without_payload",
+                    baseline_canary_present=False),
             )
             return finding
 
@@ -594,6 +626,10 @@ class XSSValidator(BaseValidator):
                 ),
                 extra=diff_details,
                 evidence_quote=diff_details["canary"],
+                negative_control=silent_control(
+                    "baseline_without_canary",
+                    baseline_status=diff_details["baseline_status"],
+                    baseline_canary_present=False),
             )
             return finding
 

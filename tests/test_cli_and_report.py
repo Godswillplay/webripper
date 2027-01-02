@@ -314,7 +314,9 @@ def test_cli_acceptance_scan_exit_codes_and_json_report(tmp_path, monkeypatch):
             title="Verified SQLi",
             description="SQL syntax error",
             confidence=Confidence.VERIFIED,
-            metadata={"proof": "error returned", "method": "GET"},
+            metadata={"proof": {"observed_delta": "error returned",
+                                "negative_control": {"kind": "baseline", "status": "silent", "signal_present": False}},
+                      "method": "GET"},
         )
     ]
     mock_report = ReconReport(

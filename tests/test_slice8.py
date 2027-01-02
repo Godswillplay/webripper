@@ -282,6 +282,7 @@ def _make_sample_report() -> ReconReport:
                 "observed_delta": "ACAO reflected https://attacker.example with ACAC: true",
                 "request": {"method": "GET", "url": "https://app.local/api/profile"},
                 "response": {"status": 200},
+                "negative_control": {"kind": "baseline", "status": "silent", "signal_present": False},
             }
         },
     )

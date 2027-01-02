@@ -24,6 +24,7 @@ from urllib.parse import urljoin, urlparse
 
 from ..models import Finding, Severity
 from .base import BaseValidator, HTTPResponse
+from .negative_control import silent_control
 
 
 _WILDCARD_REGEXES = {"", ".*", "^.*$", "^.*", ".*$"}
@@ -239,5 +240,12 @@ class CanaryValidator(BaseValidator):
                 "probe_status": probe.status,
             },
             evidence_quote=verbatim_quote,
+            negative_control=silent_control(
+                "baseline_without_canary" if marker_confirmed
+                else "baseline_timing",
+                baseline_status=baseline.status,
+                baseline_elapsed_ms=round(baseline.elapsed_ms, 1),
+                **({"baseline_marker_present": False}
+                   if marker_confirmed else {})),
         )
         return finding

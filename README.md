@@ -537,6 +537,8 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--hypothesis-max` | `250` | Cap on tracked planner hypotheses (default: 250) |
 | `--budget-requests` | — | Hard HTTP request cap enforced in the HTTP layer incl. discovery (0 = unlimited); external tools/browser capture disabled while set |
 | `--budget-discovery-requests` | — | Hard discovery sub-cap within `--budget-requests` (0 = global cap only) |
+| `--voi-planner` | off | Price hypotheses by value of information (expected verified value per expected request, Bayesian per-family posteriors, marginal-value stop) instead of static priority when ordering scanners and selecting under `--budget-requests` |
+| `--voi-threshold` | `0.0015` | VOI marginal-value floor: stop selecting hypotheses below this expected verified value per request |
 | `--budget-seconds` | — | Hard HTTP time cap in seconds enforced in the HTTP layer (0 = unlimited) |
 | `--chain-executor` | — | Stateful leaked-creds -> login -> authenticated re-crawl -> authz chain executor (dry-run plan unless `--chain-execute`) |
 | `--counterfactual` | — | Twin-calibrated counterfactual authorization experiments over a disposable identity universe (dry-run plan unless `--counterfactual-execute`; without `--counterfactual-spec` the universe is auto-discovered from the OpenAPI spec / captured session and manufactured) |

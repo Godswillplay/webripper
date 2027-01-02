@@ -411,6 +411,8 @@ class RipperSettings:
     hypothesis_request_budget: int = 0        # 0 = unlimited planned requests
     hypothesis_time_budget_seconds: float = 0.0  # 0 = unlimited planner time
     enable_llm_hypothesis_proposer: bool = False  # model may propose, never judge
+    voi_planner_enabled: bool = False         # Wave56: price hypotheses by expected verified/request, Bayesian family posteriors, marginal-value stop (opt-in until real-target A/B earns default-on)
+    voi_marginal_threshold: float = 0.0015    # stop selecting below this expected verified value per request
     budget_discovery_requests: int = 0  # hard discovery sub-cap (0 = global cap only)
     chain_executor: bool = False     # stateful creds->login->authz chain (dry-run default)
     chain_execute: bool = False      # actually execute chain steps (needs authorized+allowlist)
@@ -650,6 +652,8 @@ class RipperSettings:
             "hypothesis_request_budget": self.hypothesis_request_budget,
             "hypothesis_time_budget_seconds": self.hypothesis_time_budget_seconds,
             "enable_llm_hypothesis_proposer": self.enable_llm_hypothesis_proposer,
+            "voi_planner_enabled": self.voi_planner_enabled,
+            "voi_marginal_threshold": self.voi_marginal_threshold,
             "budget_discovery_requests": self.budget_discovery_requests,
             "seeded_perf_cache": self.seeded_perf_cache,
             "chain_executor": self.chain_executor,

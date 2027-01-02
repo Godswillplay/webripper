@@ -1602,7 +1602,8 @@ class RipperWorker(threading.Thread):
             try:
                 if planner is not None and planner.enabled:
                     orchestrator.dispatch(
-                        planner.ledger.hypotheses, target_url=recon.url)
+                        planner.ledger.hypotheses, target_url=recon.url,
+                        voi_planner=getattr(planner, "voi", None))
                 orchestrator.cancel_unfinished(
                     "cancelled" if self._is_cancelled else "scan complete")
                 # Late objectives (generated from findings) are now
@@ -2664,7 +2665,8 @@ class RipperWorker(threading.Thread):
                 and planner.enabled:
             try:
                 dispatched = orchestrator.dispatch(
-                    planner.ledger.hypotheses, target_url=cfg.url)
+                    planner.ledger.hypotheses, target_url=cfg.url,
+                    voi_planner=getattr(planner, "voi", None))
                 self._on_progress(ProgressEvent(
                     event_type=EventType.LOG,
                     message=(
@@ -2986,7 +2988,8 @@ class RipperWorker(threading.Thread):
                     planner.resolve(recon, getattr(self, "_traffic_ledger", None))
                     if orchestrator is not None and orchestrator.enabled:
                         orchestrator.dispatch(
-                            planner.ledger.hypotheses, target_url=cfg.url)
+                            planner.ledger.hypotheses, target_url=cfg.url,
+                            voi_planner=getattr(planner, "voi", None))
                     recon.hypothesis_ledger = planner.ledger.to_dict()
                 except Exception:
                     pass

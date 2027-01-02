@@ -715,6 +715,21 @@ class IntentPlanner:
                 self.proposer = NullProposer()
         else:
             self.proposer = NullProposer()
+        # Wave 56 VOI pricing (opt-in): order/select by expected
+        # verified value per expected request with Bayesian family
+        # posteriors, instead of static priority.  Off by default
+        # until a real-target A/B earns default-on; when off, every
+        # path below is byte-for-byte the old behaviour.
+        self.voi_enabled = bool(getattr(settings, "voi_planner_enabled", False))
+        self.voi = None
+        if self.voi_enabled:
+            from .voi_planner import DEFAULT_THRESHOLD, VOIPlanner
+            threshold = getattr(settings, "voi_marginal_threshold", None)
+            self.voi = VOIPlanner(
+                threshold=DEFAULT_THRESHOLD if threshold is None
+                else float(threshold),
+                budget_requests=self.request_budget)
+        self._voi_settled: set = set()
         self.started_at = time.monotonic()
         self.ledger = HypothesisLedger(max_hypotheses=self.max_hypotheses)
         self._refresh_budget_record()
@@ -726,6 +741,8 @@ class IntentPlanner:
             "time_budget_seconds": self.time_budget or None,
             "planner_enabled": self.enabled,
             "model_proposer_enabled": self.proposer_enabled,
+            "voi_planner_enabled": self.voi_enabled,
+            "voi": self.voi.summary() if self.voi is not None else None,
         }
 
     def ingest(self, recon: Any, rip_report: Any = None,
@@ -773,8 +790,30 @@ class IntentPlanner:
                             if h.state in ("testing", "confirmed",
                                            "refuted", "inconclusive"))
         selected = 0
-        for hyp in self.ledger.hypotheses:
+        ordered = self.ledger.hypotheses
+        voi_skip: Dict[str, str] = {}
+        if self.voi is not None:
+            # A hypothesis skipped only for low marginal value is not
+            # dead: posteriors move as scanners settle, so revive it
+            # and let this round's prices decide again.
+            for hyp in ordered:
+                if hyp.state == "skipped" and \
+                        hyp.outcome_reason == "voi marginal below threshold":
+                    hyp.state = "pending"
+                    hyp.outcome_reason = ""
+            pending = [h for h in ordered if h.state == "pending"]
+            chosen, skipped = self.voi.select(
+                pending, budget_requests=0)  # budget enforced below
+            voi_skip = {id(ph.hyp): reason for ph, reason in skipped}
+            ordered = [ph.hyp for ph in chosen] + \
+                [ph.hyp for ph, _ in skipped] + \
+                [h for h in ordered if h.state != "pending"]
+        for hyp in ordered:
             if hyp.state != "pending":
+                continue
+            if id(hyp) in voi_skip:
+                hyp.state = "skipped"
+                hyp.outcome_reason = voi_skip[id(hyp)]
                 continue
             if self.request_budget and \
                     spent_requests + hyp.estimated_requests > self.request_budget:
@@ -810,6 +849,11 @@ class IntentPlanner:
         signals actually rank one check family above another.
         """
         indexed = list(enumerate(scanners))
+        voi_scores = None
+        if self.voi is not None:
+            voi_scores = self.voi.scanner_scores(
+                [h for h in self.ledger.hypotheses
+                 if h.state in ("pending", "testing")])
 
         def sort_key(pair: Tuple[int, Any]) -> Tuple[float, float, int]:
             index, scanner = pair
@@ -818,6 +862,8 @@ class IntentPlanner:
             if tier != _ACTIVE_TIER or name in _LATE_TIER:
                 return (tier, 0.0, index)
             pending = self.ledger.pending_for_scanner(name)
+            if voi_scores is not None:
+                return (tier, -voi_scores.get(name, 0.0), index)
             best = max((h.priority for h in pending), default=0.0)
             return (tier, -best, index)
 
@@ -926,6 +972,14 @@ class IntentPlanner:
                 if final and hyp.state not in _TERMINAL:
                     hyp.state = "inconclusive"
                     hyp.outcome_reason = f"wrap-up error: {exc}"[:256]
+
+        if self.voi is not None:
+            for hyp in self.ledger.hypotheses:
+                if hyp.state in ("confirmed", "refuted") and \
+                        hyp.hyp_id not in self._voi_settled:
+                    self._voi_settled.add(hyp.hyp_id)
+                    self.voi.observe(hyp.check_family, hyp.state)
+            self._refresh_budget_record()
 
         if final:
             # Forced wrap-up: nothing may reach the report non-terminal.

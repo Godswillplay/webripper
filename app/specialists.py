@@ -310,7 +310,8 @@ class SpecialistOrchestrator:
     # -- dispatch ----------------------------------------------------------
 
     def dispatch(self, hypotheses: Sequence[Any], *,
-                 target_url: str = "") -> Dict[str, Any]:
+                 target_url: str = "",
+                 voi_planner: Any = None) -> Dict[str, Any]:
         """Assign pending hypotheses to owning lanes within lane budgets.
 
         Deterministic order (priority, then lane/endpoint/family),
@@ -318,23 +319,52 @@ class SpecialistOrchestrator:
         re-ingest only prices genuinely new objectives, so budgets are
         never double-spent.  Over-budget objectives are marked skipped
         on the hypothesis itself with the lane reason.
+
+        With a VOI planner (Wave 56, opt-in) objectives are priced by
+        expected verified value per expected request instead of static
+        priority, so a binding lane budget is spent on the best-value
+        experiments first; objectives below the VOI marginal threshold
+        are skipped with that reason rather than consuming lane budget.
         """
         if not self.enabled:
             return {"assigned": 0, "skipped": 0}
         scope_host = urlsplit(target_url or "").netloc.lower()
-        ordered = sorted(
-            hypotheses,
-            key=lambda h: (-float(getattr(h, "priority", 0.0) or 0.0),
-                           str(getattr(h, "endpoint", "")),
-                           str(getattr(h, "check_family", "")),
-                           str(getattr(h, "param", ""))))
+        voi_skip: Dict[str, str] = {}
+        if voi_planner is not None:
+            ranked = voi_planner.rank(list(hypotheses))
+            ordered = [ph.hyp for ph in ranked]
+            voi_skip = {str(getattr(ph.hyp, "hyp_id", "")):
+                        "voi marginal below threshold"
+                        for ph in ranked
+                        if ph.voi_per_request < voi_planner.threshold}
+        else:
+            ordered = sorted(
+                hypotheses,
+                key=lambda h: (-float(getattr(h, "priority", 0.0) or 0.0),
+                               str(getattr(h, "endpoint", "")),
+                               str(getattr(h, "check_family", "")),
+                               str(getattr(h, "param", ""))))
         assigned = skipped = 0
         with self._lock:
             for hyp in ordered:
                 objective_id = str(getattr(hyp, "hyp_id", "") or "")
-                if not objective_id or objective_id in self._assignments \
-                        or objective_id in self._skipped:
+                if not objective_id or objective_id in self._assignments:
                     continue
+                if objective_id in self._skipped:
+                    # A VOI-threshold skip is provisional: posteriors
+                    # move, so re-price it on each dispatch round.
+                    if voi_planner is not None and \
+                            self._skipped[objective_id] == \
+                            "voi marginal below threshold" and \
+                            objective_id not in voi_skip:
+                        del self._skipped[objective_id]
+                        if getattr(hyp, "state", "") == "skipped" and \
+                                getattr(hyp, "outcome_reason", "") == \
+                                "voi marginal below threshold":
+                            hyp.state = "pending"
+                            hyp.outcome_reason = ""
+                    else:
+                        continue
                 state = str(getattr(hyp, "state", "pending"))
                 accounting_only = state not in ("pending", "testing")
                 lane = self.registry.lane_for_family(
@@ -348,7 +378,9 @@ class SpecialistOrchestrator:
                 planned_req = self._lane_planned_requests.get(lane.name, 0)
                 planned_sec = self._lane_planned_seconds.get(lane.name, 0.0)
                 reason = ""
-                if accounting_only:
+                if not accounting_only and objective_id in voi_skip:
+                    reason = voi_skip[objective_id]
+                elif accounting_only:
                     pass  # already settled: no budget gate, no execution
                 elif lane.request_budget and \
                         planned_req + est_requests > lane.request_budget:

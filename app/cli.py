@@ -997,6 +997,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--chain-execute", dest="chain_execute", action="store_true", help="Execute chain steps; requires --authorized and --live-allowlist/--scope-hosts plus state-changing approval")
     p.add_argument("--steering-file", dest="steering_file", default="", help="Steering directives JSON (MCP steer_scan; tighten-only budgets/approvals/skip/prioritise)")
     p.add_argument("--no-planner", dest="no_planner", action="store_true", help="Disable the deterministic hypothesis planner")
+    p.add_argument("--voi-planner", dest="voi_planner", action="store_true", help="Price hypotheses by value of information (expected verified value per expected request, Bayesian per-family posteriors updated on confirm/refute, marginal-value stop) instead of static priority when ordering scanners and selecting under --budget-requests")
+    p.add_argument("--voi-threshold", dest="voi_marginal_threshold", type=_float_range(0.0, 1.0, "--voi-threshold"), default=0.0015, help="VOI marginal-value floor: stop selecting hypotheses below this expected verified value per request (default: 0.0015)")
     p.add_argument("--no-specialists", dest="no_specialists", action="store_true", help="Disable specialist lane dispatch")
     p.add_argument("--lane-budgets", dest="specialist_lane_budgets", default="", help="Per-lane planned-request budgets, e.g. auth=100,api=50")
     p.add_argument("--graph-db", dest="graph_db_path", default="", help="Persist asset/exploration graph to this SQLite path")
@@ -3911,6 +3913,8 @@ def _scan_target(
         hypothesis_max=max(1, int(getattr(opts, "hypothesis_max", 250) or 250)),
         hypothesis_request_budget=max(0, int(getattr(opts, "hypothesis_request_budget", 0) or 0)),
         hypothesis_time_budget_seconds=max(0.0, float(getattr(opts, "hypothesis_time_budget_seconds", 0.0) or 0.0)),
+        voi_planner_enabled=bool(getattr(opts, "voi_planner", False)),
+        voi_marginal_threshold=max(0.0, float(getattr(opts, "voi_marginal_threshold", 0.0015) or 0.0)),
         specialist_orchestration_enabled=not bool(getattr(opts, "no_specialists", False)),
         specialist_lane_budgets=getattr(opts, "specialist_lane_budgets", "") or "",
         graph_db_path=getattr(opts, "graph_db_path", "") or "",

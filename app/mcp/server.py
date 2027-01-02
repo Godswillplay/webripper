@@ -512,7 +512,13 @@ TOOLS: List[Dict[str, Any]] = [
                 "argv": {"type": "array", "items": {"type": "string"}, "description": "Command argv to check"},
                 "allowlist": {"type": "array", "items": {"type": "string"}, "description": "Allowed program basenames or absolute paths (empty denies all)"},
                 "jail_root": {"type": "string", "description": "Optional cwd jail root"},
-                "cwd": {"type": "string", "description": "Optional working directory to check against the jail"}
+                "cwd": {"type": "string", "description": "Optional working directory to check against the jail"},
+                "backend": {"type": "string", "enum": ["host", "docker", "podman", "vm"], "description": "Isolation backend to validate (default: host)"},
+                "image": {"type": "string", "description": "Container image name (required for docker/podman backends)"},
+                "network_mode": {"type": "string", "description": "Container network mode (default: none; host denied unless allow_host_network)"},
+                "workspace_writable": {"type": "boolean", "description": "Mount jail_root read-write inside container (default: false / read-only)"},
+                "container_user": {"type": "string", "description": "Non-root UID:GID for docker/podman backend (default: 65534:65534)"},
+                "vm_command": {"type": "array", "items": {"type": "string"}, "description": "Runner argv prefix required when backend is vm"}
             },
             "required": ["argv"]
         }
@@ -1107,31 +1113,50 @@ def _handle_opplan_validate(args: Dict[str, Any]) -> str:
     try:
         plan = OpPlan.from_dict(plan_data)
         errors = plan.validate()
-        order = [] if errors else plan.order()
+        summary = {} if errors else plan.summary()
     except (OpPlanError, ValueError, TypeError) as exc:
         return json.dumps({"valid": False, "errors": [str(exc)]}, indent=2)
     return json.dumps({
         "valid": not errors, "errors": errors, "plan": plan.name,
-        "order": order, "budget": plan.budget.to_dict(),
+        "order": summary.get("order", []),
+        "waves": summary.get("waves", []),
+        "max_parallelism": summary.get("max_parallelism", 0),
+        "critical_path": summary.get("critical_path", []),
+        "critical_path_cost": summary.get("critical_path_cost", 0.0),
+        "budget": plan.budget.to_dict(),
         "tasks": len(plan.tasks), "dry_run": True,
     }, indent=2, default=str)
 
 
 def _handle_sandbox_check(args: Dict[str, Any]) -> str:
     """Dry-run sandbox policy check; never spawns the command."""
-    from ..sandbox import Sandbox, SandboxPolicy
+    from ..sandbox import Sandbox, SandboxPolicy, detect_isolation_backends
     argv = args.get("argv")
     if not isinstance(argv, list) or not argv:
         return "Error: 'argv' non-empty array is required."
-    policy = SandboxPolicy(
-        allowlist=tuple(str(a) for a in (args.get("allowlist") or [])),
-        jail_root=str(args.get("jail_root") or ""))
+    try:
+        policy = SandboxPolicy(
+            allowlist=tuple(str(a) for a in (args.get("allowlist") or [])),
+            jail_root=str(args.get("jail_root") or ""),
+            backend=str(args.get("backend") or "host"),
+            image=str(args.get("image") or ""),
+            network_mode=str(args.get("network_mode") or "none"),
+            workspace_writable=bool(args.get("workspace_writable", False)),
+            container_user=str(args.get("container_user") or "65534:65534"),
+            vm_command=tuple(str(a) for a in (args.get("vm_command") or ())),
+        )
+    except ValueError as exc:
+        return json.dumps({"allowed": False, "reason": str(exc),
+                           "decision": "denied", "dry_run": True}, indent=2)
     sandbox = Sandbox(policy, dry_run=True)
     cwd = str(args.get("cwd") or "")
     ok, reason = sandbox.check([str(a) for a in argv], cwd)
     planned = sandbox.run([str(a) for a in argv], cwd=cwd)
     return json.dumps({
         "allowed": ok, "reason": reason, "decision": planned.decision,
+        "backend": planned.backend,
+        "wrapped_argv": planned.to_dict()["wrapped_argv"],
+        "backends_available": detect_isolation_backends(),
         "env_keys": planned.env_keys, "env_dropped": planned.env_dropped,
         "policy": policy.to_dict(), "dry_run": True,
     }, indent=2, default=str)

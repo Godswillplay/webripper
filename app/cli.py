@@ -1882,12 +1882,12 @@ def _handle_opplan_subcommand(subargs: List[str]) -> int:
         return 1
     order = plan.order()
     if opts.opplan_command == "validate":
+        summary = plan.summary()
         if opts.json:
-            print(_json.dumps({"valid": True, "plan": plan.name,
-                               "order": order,
-                               "budget": plan.budget.to_dict()}, indent=2))
+            print(_json.dumps({"valid": True, **summary}, indent=2))
         else:
-            print(f"OPPLAN '{plan.name}' valid: {len(order)} task(s)")
+            print(f"OPPLAN '{plan.name}' valid: {len(order)} task(s), "
+                  f"{len(summary['waves'])} wave(s)")
             for i, tid in enumerate(order, 1):
                 task = plan.tasks[tid]
                 deps = f" (after {', '.join(task.deps)})" if task.deps else ""

@@ -502,3 +502,225 @@ def test_mcp_opplan_and_sandbox_tools_are_dry_run():
     out = call("sandbox_check", {"argv": ["rm", "-rf", "/"],
                                  "allowlist": ["echo"]})
     assert out["allowed"] is False and out["decision"] == "denied"
+
+
+# --- regression tests: shell gate bypass, large stdin, deduped deps -----------
+
+def test_sandbox_shell_command_blocks_midline_bg_and_grouping():
+    sb = Sandbox(SandboxPolicy(allowlist=("echo", "pwd", "id")))
+    assert sb.check_shell_command("echo hi & evil")[0] is False
+    assert sb.check_shell_command("echo hi &&& evil")[0] is False
+    assert sb.check_shell_command("(id)")[0] is False
+    assert sb.check_shell_command("{ id; }")[0] is False
+    assert sb.check_shell_command("echo ok &")[0] is False
+    # Legitimate chaining still passes.
+    assert sb.check_shell_command("echo ok && pwd")[0] is True
+
+
+def test_sandbox_large_stdin_does_not_deadlock(tmp_path):
+    sb = live_sandbox(tmp_path, timeout_seconds=5.0)
+    payload = b"a" * 200_000
+    res = sb.run([PY, "-c", "import sys; print(len(sys.stdin.read()))"],
+                 stdin_data=payload)
+    assert res.ok and int(res.stdout.strip()) == 200_000
+
+
+def test_opplan_deduplicates_deps():
+    plan = OpPlan("dedup", [OpTask("a"), OpTask("b", deps=("a", "a", "a"))])
+    assert plan.tasks["b"].deps == ("a",)
+    assert plan.order() == ["a", "b"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only executable normalization")
+def test_sandbox_windows_allowlist_basename_case_and_exe():
+    sb = Sandbox(SandboxPolicy(allowlist=("PYTHON",)), dry_run=False)
+    assert sb.check(["python.exe", "-c", "print(1)"])[0] is True
+    assert sb.check(["PYTHON.EXE", "-c", "print(1)"])[0] is True
+    sb2 = Sandbox(SandboxPolicy(allowlist=("python.exe",)), dry_run=False)
+    assert sb2.check(["python", "-c", "print(1)"])[0] is True
+
+
+def test_opplan_waves_critical_path_and_mcp_cli_surface(tmp_path, capsys):
+    from app.cli import run_cli
+    from app.mcp.server import process_request
+
+    plan = OpPlan("dag", [
+        OpTask("recon", cost=2),
+        OpTask("headers", deps=("recon",), cost=1, priority=1),
+        OpTask("deep", deps=("recon",), cost=10, priority=5),
+        OpTask("report", deps=("headers", "deep"), cost=3),
+    ])
+    summary = plan.summary()
+    assert summary["waves"] == [["recon"], ["deep", "headers"], ["report"]]
+    assert summary["max_parallelism"] == 2
+    assert summary["critical_path"] == ["recon", "deep", "report"]
+    assert summary["critical_path_cost"] == 15.0
+
+    # CLI opplan validate --json exposes waves and critical_path.
+    pf = tmp_path / "dag.json"
+    pf.write_text(json.dumps({
+        "name": "dag",
+        "tasks": [t.to_dict() for t in plan.tasks.values()],
+    }))
+    assert run_cli(["opplan", "validate", str(pf), "--json"]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["valid"] is True
+    assert cli_out["waves"] == summary["waves"]
+    assert cli_out["critical_path"] == summary["critical_path"]
+
+    # MCP opplan_validate exposes waves and critical_path.
+    resp = process_request({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "opplan_validate", "arguments": {
+            "plan": {"name": "dag", "tasks": [t.to_dict() for t in plan.tasks.values()]}
+        }}})
+    mcp_out = json.loads(resp["result"]["content"][0]["text"])
+    assert mcp_out["waves"] == summary["waves"]
+    assert mcp_out["critical_path"] == summary["critical_path"]
+    assert mcp_out["max_parallelism"] == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects are Windows-only")
+def test_sandbox_windows_job_object_support(tmp_path):
+    sb = live_sandbox(tmp_path, memory_bytes=256 * 1024 * 1024, max_processes=8)
+    assert sb.policy.to_dict()["job_objects_supported"] is True
+    res = sb.run([PY, "-c", "print('job-ok')"])
+    assert res.ok and res.stdout.strip() == "job-ok"
+
+
+def test_subfinder_refuses_flag_like_host():
+    from app.tools.runner import run_subfinder
+
+    msgs = []
+    assert run_subfinder("-evil-flag", "", progress_cb=msgs.append) == []
+
+
+# --- isolation backends: docker / podman / vm --------------------------------
+
+def test_sandbox_docker_and_podman_hardened_commands(tmp_path):
+    from app.sandbox import detect_isolation_backends
+
+    avail = detect_isolation_backends()
+    assert avail["host"]["available"] is True
+    assert "docker" in avail and "podman" in avail and "vm" in avail
+
+    policy = SandboxPolicy(
+        allowlist=("python3", "/usr/bin/nmap"),
+        jail_root=str(tmp_path),
+        backend="docker",
+        image="python:3.11-slim",
+        memory_bytes=256 * 1024 * 1024,
+        max_processes=32,
+        cpus=1.5,
+        extra_env={"APP_MODE": "audit"},
+    )
+    sb = Sandbox(policy, dry_run=True)
+    res = sb.run(["python3", "-c", "print(1)"], env={"APP_MODE": "audit", "API_TOKEN": "s3cr3t"})
+    assert res.decision == "planned" and res.backend == "docker"
+    cmd = res.wrapped_argv
+    assert cmd[:4] == ["docker", "run", "--rm", "-i"]
+    assert "--network" in cmd and cmd[cmd.index("--network") + 1] == "none"
+    assert "--cap-drop" in cmd and cmd[cmd.index("--cap-drop") + 1] == "ALL"
+    assert "--security-opt" in cmd and "no-new-privileges" in cmd
+    assert "--read-only" in cmd
+    assert "--pids-limit" in cmd and cmd[cmd.index("--pids-limit") + 1] == "32"
+    assert "--memory" in cmd and cmd[cmd.index("--memory") + 1] == str(256 * 1024 * 1024)
+    assert "--cpus" in cmd and cmd[cmd.index("--cpus") + 1] == "1.5"
+    assert "--user" in cmd and cmd[cmd.index("--user") + 1] == "65534:65534"
+    # Bind mount is read-only by default.
+    assert any(part.endswith(":/work:ro") for part in cmd)
+    # Secret env dropped; non-host-OS extra_env passed; host PATH not leaked into Linux container.
+    assert "-e" in cmd and "APP_MODE=audit" in cmd
+    assert all("s3cr3t" not in part for part in cmd)
+    assert all(not part.startswith("PATH=") for part in cmd)
+    assert cmd[-3:] == ["python3", "-c", "print(1)"]
+
+    # Podman uses exact same hardened posture with podman runtime.
+    pod = Sandbox(SandboxPolicy(
+        allowlist=("python3",), jail_root=str(tmp_path),
+        backend="podman", image="python:3.11-slim", workspace_writable=True,
+    ), dry_run=True)
+    pres = pod.run(["python3", "-V"])
+    assert pres.decision == "planned" and pres.wrapped_argv[0] == "podman"
+    assert any(part.endswith(":/work:rw") for part in pres.wrapped_argv)
+
+    # Linux exact-path allowlist entry works inside container backend even on Windows host.
+    assert sb.check(["/usr/bin/nmap", "-sV", "127.0.0.1"])[0] is True
+    assert sb.check(["/bin/rm", "-rf", "/"])[0] is False
+
+
+def test_sandbox_isolation_backends_fail_closed(tmp_path):
+    # Unknown backend rejected eagerly.
+    with pytest.raises(ValueError, match="unknown sandbox backend"):
+        SandboxPolicy(allowlist=("python3",), backend="invalid")
+
+    # Missing image or flag-like image denied.
+    sb_no_img = Sandbox(SandboxPolicy(allowlist=("python3",), backend="docker"))
+    res = sb_no_img.run(["python3", "-V"])
+    assert res.decision == "denied" and "image" in res.reason
+
+    sb_flag_img = Sandbox(SandboxPolicy(
+        allowlist=("python3",), backend="docker", image="--privileged"))
+    assert sb_flag_img.run(["python3", "-V"]).decision == "denied"
+
+    # network_mode='host' denied unless explicitly opted in.
+    sb_hostnet = Sandbox(SandboxPolicy(
+        allowlist=("python3",), backend="docker",
+        image="python:3.11-slim", network_mode="host"))
+    res_hn = sb_hostnet.run(["python3", "-V"])
+    assert res_hn.decision == "denied" and "host" in res_hn.reason
+
+    sb_hostnet_ok = Sandbox(SandboxPolicy(
+        allowlist=("python3",), backend="docker",
+        image="python:3.11-slim", network_mode="host", allow_host_network=True))
+    assert sb_hostnet_ok.run(["python3", "-V"]).decision == "planned"
+
+    # VM backend requires vm_command; missing runtime fails closed on execute.
+    sb_vm_empty = Sandbox(SandboxPolicy(allowlist=("python3",), backend="vm"))
+    assert sb_vm_empty.run(["python3", "-V"]).decision == "denied"
+
+    sb_vm_missing = Sandbox(SandboxPolicy(
+        allowlist=("python3",), backend="vm",
+        vm_command=("nonexistent-vm-runner-wr", "--vm", "lab")),
+        dry_run=False)
+    res_vm = sb_vm_missing.run(["python3", "-V"])
+    assert res_vm.decision == "denied" and "runtime not found" in res_vm.reason
+
+
+def test_sandbox_vm_backend_executes_via_runner_and_mcp_check(tmp_path):
+    from app.mcp.server import process_request
+
+    # Exercise the real VM backend execution path using Python as the runner shim.
+    sb = Sandbox(SandboxPolicy(
+        allowlist=("hello",),
+        jail_root=str(tmp_path),
+        backend="vm",
+        vm_command=(PY, "-c", "import sys; print('vm:' + ' '.join(sys.argv[1:]))"),
+    ), dry_run=False)
+    res = sb.run(["hello", "world"])
+    assert res.ok and res.backend == "vm"
+    assert res.stdout.strip() == "vm:-- hello world"
+
+    # Audit redaction masks -e KEY=VALUE secrets cleanly.
+    sb_red = Sandbox(SandboxPolicy(
+        allowlist=("python3",), backend="docker", image="python:3.11-slim",
+        env_allowlist=("MY_CUSTOM_FLAG",), allow_secret_env=True,
+    ), dry_run=True)
+    r = sb_red.run(["python3", "-V"], env={"MY_CUSTOM_FLAG": "top-secret-val"})
+    assert "top-secret-val" not in " ".join(r.to_dict()["wrapped_argv"])
+    assert "MY_CUSTOM_FLAG=[redacted]" in r.to_dict()["wrapped_argv"]
+
+    # MCP sandbox_check supports dry-run docker/podman/vm validation.
+    resp = process_request({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "sandbox_check", "arguments": {
+            "argv": ["python3", "-c", "print(1)"],
+            "allowlist": ["python3"],
+            "backend": "docker",
+            "image": "python:3.11-slim",
+            "network_mode": "none",
+        }}})
+    out = json.loads(resp["result"]["content"][0]["text"])
+    assert out["allowed"] is True and out["backend"] == "docker"
+    assert out["dry_run"] is True and "--cap-drop" in out["wrapped_argv"]
+    assert "backends_available" in out

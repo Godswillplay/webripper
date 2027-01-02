@@ -299,7 +299,8 @@ class TaskLeaseStore:
             row = self._get_row(str(item_id))
             if row is None or row["state"] in _TERMINAL:
                 return row is not None and row["state"] == "failed"
-            if row["state"] == "leased" and row["owner"] != str(owner):
+            if row["state"] != "leased" or row["owner"] != str(owner) \
+                    or float(row["lease_expires_at"]) <= stamp:
                 return False
             exhausted = not retry or int(row["attempts"]) >= max(1, int(max_attempts))
             state = "failed" if exhausted else "queued"

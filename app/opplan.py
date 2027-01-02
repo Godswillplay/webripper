@@ -79,7 +79,9 @@ class OpTask:
 
     def __post_init__(self) -> None:
         self.id = str(self.id or "").strip()
-        self.deps = tuple(str(d).strip() for d in self.deps if str(d).strip())
+        # Preserve order while deduplicating dependency IDs.
+        self.deps = tuple(dict.fromkeys(
+            str(d).strip() for d in self.deps if str(d).strip()))
         self.command = tuple(str(c) for c in self.command)
 
     @classmethod
@@ -280,6 +282,70 @@ class OpPlan:
 
     def dependents_of(self, task_id: str) -> List[str]:
         return sorted(t.id for t in self.tasks.values() if task_id in t.deps)
+
+    def waves(self) -> List[List[str]]:
+        """Deterministic topological layers (tasks in a wave share no deps)."""
+        errors = self.validate()
+        if errors:
+            raise OpPlanError("; ".join(errors))
+        indegree = {tid: len(self.tasks[tid].deps) for tid in self.tasks}
+        dependents: Dict[str, List[str]] = {tid: [] for tid in self.tasks}
+        for task in self.tasks.values():
+            for dep in task.deps:
+                dependents[dep].append(task.id)
+        current = [tid for tid, deg in indegree.items() if deg == 0]
+        layers: List[List[str]] = []
+        while current:
+            current.sort(key=lambda tid: (-self.tasks[tid].priority, tid))
+            layers.append(list(current))
+            nxt: List[str] = []
+            for node in current:
+                for child in dependents[node]:
+                    indegree[child] -= 1
+                    if indegree[child] == 0:
+                        nxt.append(child)
+            current = nxt
+        return layers
+
+    def critical_path(self) -> List[str]:
+        """Longest cost-weighted dependency chain (deterministic tie-break)."""
+        ordered = self.order()
+        if not ordered:
+            return []
+        best_cost: Dict[str, float] = {}
+        best_path: Dict[str, Tuple[str, ...]] = {}
+        for tid in ordered:
+            task = self.tasks[tid]
+            if not task.deps:
+                best_cost[tid] = task.cost
+                best_path[tid] = (tid,)
+                continue
+            pred = max(
+                task.deps,
+                key=lambda d: (best_cost[d], -len(best_path[d]), d),
+            )
+            best_cost[tid] = best_cost[pred] + task.cost
+            best_path[tid] = best_path[pred] + (tid,)
+        end = max(
+            ordered,
+            key=lambda tid: (best_cost[tid], len(best_path[tid]), tid),
+        )
+        return list(best_path[end])
+
+    def summary(self) -> Dict[str, Any]:
+        layers = self.waves()
+        crit = self.critical_path()
+        return {
+            "plan": self.name,
+            "tasks": len(self.tasks),
+            "order": self.order(),
+            "waves": layers,
+            "max_parallelism": max((len(w) for w in layers), default=0),
+            "critical_path": crit,
+            "critical_path_cost": round(
+                sum(self.tasks[tid].cost for tid in crit), 4),
+            "budget": self.budget.to_dict(),
+        }
 
     # -- ledger --------------------------------------------------------------
 
@@ -533,7 +599,6 @@ class OpPlan:
                           self._runtime.items() if rt.state == "completed"}
         result.errors = {tid: rt.error for tid, rt in self._runtime.items()
                          if rt.error}
-        result.ledger = list(self.ledger)
         self._record("plan_finished", "",
                      {"states": result.states,
                       "halted_reason": result.halted_reason,

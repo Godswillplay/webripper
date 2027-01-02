@@ -515,6 +515,26 @@ def test_mcp_steering_tools(fx, tmp_path):
     assert data["budget_requests"] == 50
     assert data["skip_scanners"] == ["vulns", "bola"]
 
+    # Second steering call must tighten-merge approval_policy, never relax/drop.
+    call("steer_scan", {"steering_file": str(steer),
+                        "approval_policy": "active-probe=ask"})
+    merged = json.loads(steer.read_text())["approval_policy"]
+    assert "state-changing=deny" in merged
+    assert "active-probe=ask" in merged
+
+    # apply_steering must preserve existing CLI deny/ask entries omitted by steering.
+    from types import SimpleNamespace
+    from app.steering import apply_steering
+    settings = SimpleNamespace(
+        hypothesis_request_budget=100,
+        hypothesis_time_budget_seconds=60.0,
+        approval_policy="state-changing=deny,passive=auto",
+    )
+    applied = apply_steering(settings, {"approval_policy": "active-probe=ask"})
+    assert "state-changing=deny" in settings.approval_policy
+    assert "active-probe=ask" in settings.approval_policy
+    assert "state-changing=deny" in applied["approval_policy"]
+
     # Lease steering against a real lease DB.
     from app.task_leases import TaskLeaseStore
     db = str(tmp_path / "leases.db")

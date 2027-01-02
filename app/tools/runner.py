@@ -761,6 +761,9 @@ def run_subfinder(target: str, output_dir: str, timeout: int = 120,
         return []
 
     host, _, _ = _extract_host_port_and_ipv6(target)
+    if not _is_safe_positional_host(host):
+        cb("subfinder: refusing target host that looks like a CLI flag")
+        return []
     try:
         ipaddress.ip_address(host.strip("[]"))
         cb("subfinder: target is an IP address; skipping subdomain enumeration")

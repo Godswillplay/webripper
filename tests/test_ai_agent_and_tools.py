@@ -682,3 +682,68 @@ class TestZAPToolRegistryIntegration:
         assert findings[0].confidence == "POSSIBLE"
         assert findings[1].confidence == "POSSIBLE"
         assert findings[2].confidence == "INFO"
+
+
+class TestOllamaClientFallbackAndRetry:
+    """Verify multi-model fallback, multi-endpoint failover, and transient retries."""
+
+    def test_fallback_models_and_tracking(self, monkeypatch):
+        calls = []
+        client = OllamaClient(
+            base_url="http://127.0.0.1:11434",
+            model="primary-model",
+            fallback_models=["backup-model"],
+        )
+
+        def fake_chat_once(model_name, messages, system_prompt=None, temperature=0.2):
+            calls.append(model_name)
+            if model_name == "primary-model":
+                raise RuntimeError("model not found")
+            return "recovered from backup"
+
+        monkeypatch.setattr(client, "_chat_once", fake_chat_once)
+        out = client.chat([{"role": "user", "content": "hi"}])
+        assert out == "recovered from backup"
+        assert calls == ["primary-model", "backup-model"]
+        assert client.last_used_model == "backup-model"
+        assert client.last_used_endpoint == "http://127.0.0.1:11434"
+
+    def test_fallback_endpoints_failover(self, monkeypatch):
+        backup = OllamaClient(base_url="http://127.0.0.1:1234/v1", model="local-oai")
+        monkeypatch.setattr(backup, "_chat_once", lambda *a, **kw: "from oai fallback")
+
+        primary = OllamaClient(
+            base_url="http://127.0.0.1:11434",
+            model="down-model",
+            fallback_endpoints=[backup],
+        )
+        monkeypatch.setattr(primary, "_chat_once", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("down")))
+
+        out = primary.chat([{"role": "user", "content": "ping"}])
+        assert out == "from oai fallback"
+        assert primary.last_used_model == "local-oai"
+        assert primary.last_used_endpoint == "http://127.0.0.1:1234/v1"
+
+    def test_transient_http_503_retries_and_succeeds(self, monkeypatch):
+        import io
+        from urllib.error import HTTPError
+        import app.ai.client as client_mod
+
+        attempts = {"n": 0}
+
+        class _Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1):
+                return b'{"message": {"content": "ok-after-retry"}}'
+
+        def fake_urlopen(req, timeout=120):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"busy"))
+            return _Resp()
+
+        monkeypatch.setattr(client_mod, "urlopen", fake_urlopen)
+        client = OllamaClient(base_url="http://127.0.0.1:11434", model="m", max_retries=1, retry_backoff=0.0)
+        assert client.chat([{"role": "user", "content": "hi"}]) == "ok-after-retry"
+        assert attempts["n"] == 2

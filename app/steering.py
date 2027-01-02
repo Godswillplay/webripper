@@ -47,8 +47,22 @@ def write_steering(path: str, directives: Dict[str, Any]) -> Dict[str, Any]:
     if directives.get("approval_policy"):
         from .approvals import parse_approval_policy
         # Validate eagerly; invalid policy is refused, not stored.
-        parse_approval_policy(str(directives["approval_policy"]))
-        current["approval_policy"] = str(directives["approval_policy"])
+        wanted = parse_approval_policy(str(directives["approval_policy"]))
+        try:
+            existing = parse_approval_policy(current.get("approval_policy") or None)
+        except ValueError:
+            existing = {}
+        # Tighten-only merge: never relax an existing ask/deny in the file.
+        merged = dict(existing)
+        for cls, pol in wanted.items():
+            prev = merged.get(cls, "auto")
+            merged[cls] = pol if _POLICY_RANK[pol] >= _POLICY_RANK[prev] else prev
+        # Persist only non-default (tightened) entries deterministically.
+        tightened = {k: v for k, v in sorted(merged.items()) if v != "auto"}
+        current["approval_policy"] = (
+            ",".join(f"{k}={v}" for k, v in tightened.items())
+            if tightened else str(directives["approval_policy"])
+        )
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     tmp = path + ".tmp"
@@ -90,14 +104,15 @@ def apply_steering(settings: Any, directives: Dict[str, Any]) -> Dict[str, Any]:
         except ValueError:
             wanted = {}
             existing = {}
-        merged = {}
+        merged = dict(existing)
         for cls, pol in wanted.items():
-            # Tighten only: never relax an existing ask/deny.
+            # Tighten only: never relax an existing ask/deny, and never
+            # drop existing classes that the steering directive omitted.
             merged[cls] = pol if _POLICY_RANK[pol] >= _POLICY_RANK[
                 existing.get(cls, "auto")] else existing[cls]
         if merged:
             settings.approval_policy = ",".join(
-                f"{cls}={pol}" for cls, pol in merged.items())
+                f"{cls}={pol}" for cls, pol in sorted(merged.items()))
             applied["approval_policy"] = settings.approval_policy
     skip = directives.get("skip_scanners") or []
     if skip:

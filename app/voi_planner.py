@@ -335,3 +335,91 @@ class VOIPlanner:
             "observations": self.observations,
             "families": families,
         }
+
+    # -- persistence (cross-engagement posterior warm-start) ----------------
+
+    def export_state(self) -> Dict[str, Any]:
+        """Serialize learned family posteriors for cross-run reuse."""
+        with self._lock:
+            return {
+                "version": 1,
+                "observations": self.observations,
+                "families": {
+                    name: {
+                        "alpha": round(s.alpha, 6),
+                        "beta": round(s.beta, 6),
+                        "confirmed": s.confirmed,
+                        "refuted": s.refuted,
+                    }
+                    for name, s in sorted(self._families.items())
+                },
+            }
+
+    def import_state(self, state: Dict[str, Any],
+                     *, max_pseudo_count: float = 500.0) -> int:
+        """Load validated posterior counts from a prior run; returns loaded count."""
+        if not isinstance(state, dict):
+            return 0
+        raw_families = state.get("families")
+        if not isinstance(raw_families, dict):
+            return 0
+        cap = max(1.0, float(max_pseudo_count))
+        loaded = 0
+        with self._lock:
+            for name, entry in raw_families.items():
+                if not isinstance(entry, dict):
+                    continue
+                fam = str(name or "").strip().lower()
+                if not fam:
+                    continue
+                try:
+                    alpha = float(entry.get("alpha", 0.0))
+                    beta = float(entry.get("beta", 0.0))
+                    confirmed = max(0, int(entry.get("confirmed", 0) or 0))
+                    refuted = max(0, int(entry.get("refuted", 0) or 0))
+                except (TypeError, ValueError):
+                    continue
+                if (not math.isfinite(alpha) or not math.isfinite(beta)
+                        or alpha <= 0.0 or beta <= 0.0):
+                    continue
+                # Clamp extreme pseudo-counts so stale/corrupt snapshots cannot
+                # freeze learning indefinitely.
+                total = alpha + beta
+                if total > cap:
+                    scale = cap / total
+                    alpha *= scale
+                    beta *= scale
+                self._families[fam] = _FamilyState(
+                    alpha=alpha, beta=beta,
+                    confirmed=confirmed, refuted=refuted,
+                )
+                loaded += 1
+            if loaded:
+                self.observations = sum(
+                    s.confirmed + s.refuted for s in self._families.values()
+                )
+        return loaded
+
+    def save_state(self, path: str) -> None:
+        """Atomically persist posterior state to JSON."""
+        import json
+        import os
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(self.export_state(), fh, indent=2)
+        os.replace(tmp, path)
+
+    def load_state(self, path: str) -> int:
+        """Load posterior state from JSON if present; returns loaded family count."""
+        import json
+        import os
+        if not path or not os.path.isfile(path):
+            return 0
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return 0
+        return self.import_state(data)

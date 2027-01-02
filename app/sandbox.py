@@ -61,7 +61,140 @@ try:  # POSIX only
 except ImportError:  # pragma: no cover - Windows
     resource = None  # type: ignore[assignment]
 
+
+def _win_job_objects_supported() -> bool:
+    return os.name == "nt"
+
+
+def _create_windows_job(policy: "SandboxPolicy") -> Optional[int]:
+    """Create a Windows Job Object with kill-on-close and optional limits."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_ulonglong) for n in (
+                "ReadOperationCount", "WriteOperationCount",
+                "OtherOperationCount", "ReadTransferCount",
+                "WriteTransferCount", "OtherTransferCount",
+            )]
+
+        class _BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _EXTENDED_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BASIC_LIMIT),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x0100
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x0008
+        JobObjectExtendedLimitInformation = 9
+
+        info = _EXTENDED_LIMIT()
+        flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if policy.memory_bytes is not None:
+            flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            info.ProcessMemoryLimit = int(policy.memory_bytes)
+        if policy.max_processes is not None:
+            flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            info.BasicLimitInformation.ActiveProcessLimit = int(policy.max_processes)
+        info.BasicLimitInformation.LimitFlags = flags
+
+        ok = kernel32.SetInformationJobObject(
+            job, JobObjectExtendedLimitInformation,
+            ctypes.byref(info), ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _assign_windows_job(job: Optional[int], proc: "subprocess.Popen[bytes]") -> bool:
+    if not job or os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        return bool(kernel32.AssignProcessToJobObject(
+            wintypes.HANDLE(job), wintypes.HANDLE(int(proc._handle))))  # type: ignore[attr-defined]
+    except Exception:
+        return False
+
+
+def _close_windows_job(job: Optional[int]) -> None:
+    if not job or os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(wintypes.HANDLE(job))
+    except Exception:
+        pass
+
 DECISIONS = ("planned", "executed", "denied", "timeout", "failed")
+BACKENDS = ("host", "docker", "podman", "vm")
+_HOST_OS_ENV_KEYS = frozenset({
+    "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "HOME",
+})
+_DEFAULT_PIDS_LIMIT = 64
+
+
+def detect_isolation_backends() -> Dict[str, Dict[str, Any]]:
+    """Probe available isolation backends without spawning containers/VMs."""
+    docker_bin = shutil.which("docker")
+    podman_bin = shutil.which("podman")
+    return {
+        "host": {
+            "available": True,
+            "rlimits": resource is not None,
+            "job_objects": _win_job_objects_supported(),
+        },
+        "docker": {"available": bool(docker_bin), "binary": docker_bin or ""},
+        "podman": {"available": bool(podman_bin), "binary": podman_bin or ""},
+        "vm": {"available": False, "configured_via": "policy.vm_command"},
+    }
 
 _DEFAULT_ENV_ALLOWLIST = (
     "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "HOME",
@@ -75,7 +208,7 @@ _SECRET_ARG_RE = re.compile(
     r"(\s*[:=]\s*)(\S+)")
 # Shell constructs that would let a session command escape a per-program
 # allowlist check (redirection, substitution, backgrounding, grouping).
-_SHELL_ESCAPE_RE = re.compile(r"[<>`$\n\r]|&\s*$|\(\s*\)")
+_SHELL_ESCAPE_RE = re.compile(r"[<>`$\n\r(){}]|&&&|(?<!&)&(?!&)")
 
 
 class SandboxDenied(PermissionError):
@@ -87,8 +220,23 @@ def _now() -> str:
 
 
 def _redact_argv(argv: Sequence[str]) -> List[str]:
-    return [_SECRET_ARG_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]",
-                               str(a))[:500] for a in argv]
+    out: List[str] = []
+    redact_next_env = False
+    for raw in argv:
+        text = str(raw)
+        if redact_next_env:
+            redact_next_env = False
+            if "=" in text:
+                key, _ = text.split("=", 1)
+                out.append(f"{key}=[redacted]")
+                continue
+        if text in ("-e", "--env"):
+            redact_next_env = True
+            out.append(text)
+            continue
+        out.append(_SECRET_ARG_RE.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)[:500])
+    return out
 
 
 @dataclass
@@ -108,14 +256,38 @@ class SandboxPolicy:
     file_size_bytes: Optional[int] = None
     max_open_files: Optional[int] = None
     max_processes: Optional[int] = None
+    # Isolation backend: "host" (default), "docker", "podman", or "vm".
+    backend: str = "host"
+    image: str = ""
+    network_mode: str = "none"
+    allow_host_network: bool = False
+    container_user: str = "65534:65534"
+    workspace_writable: bool = False
+    tmpfs_size_mb: int = 64
+    cpus: Optional[float] = None
+    vm_command: Tuple[str, ...] = ()
+    container_runtime_path: str = ""
 
     def __post_init__(self) -> None:
         self.allowlist = tuple(str(a).strip() for a in self.allowlist if str(a).strip())
         self.env_allowlist = tuple(str(k) for k in self.env_allowlist)
+        self.backend = str(self.backend or "host").strip().lower()
+        if self.backend not in BACKENDS:
+            raise ValueError(
+                f"unknown sandbox backend {self.backend!r}; expected one of {BACKENDS}")
+        self.image = str(self.image or "").strip()
+        self.network_mode = str(self.network_mode or "none").strip().lower()
+        self.container_user = str(self.container_user or "").strip()
+        self.container_runtime_path = str(self.container_runtime_path or "").strip()
+        self.vm_command = tuple(str(x) for x in (self.vm_command or ()) if str(x))
         if self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         if self.max_output_bytes <= 0:
             raise ValueError("max_output_bytes must be positive")
+        if int(self.tmpfs_size_mb) <= 0:
+            raise ValueError("tmpfs_size_mb must be positive")
+        if self.cpus is not None and float(self.cpus) <= 0:
+            raise ValueError("cpus must be positive when set")
         for name in ("cpu_seconds", "memory_bytes", "file_size_bytes",
                      "max_open_files", "max_processes"):
             value = getattr(self, name)
@@ -130,6 +302,8 @@ class SandboxPolicy:
             kw["allowlist"] = tuple(kw["allowlist"] or ())
         if "env_allowlist" in kw:
             kw["env_allowlist"] = tuple(kw["env_allowlist"] or ())
+        if "vm_command" in kw:
+            kw["vm_command"] = tuple(kw["vm_command"] or ())
         return cls(**kw)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -146,7 +320,19 @@ class SandboxPolicy:
             "file_size_bytes": self.file_size_bytes,
             "max_open_files": self.max_open_files,
             "max_processes": self.max_processes,
+            "backend": self.backend,
+            "image": self.image,
+            "network_mode": self.network_mode,
+            "allow_host_network": self.allow_host_network,
+            "container_user": self.container_user,
+            "workspace_writable": self.workspace_writable,
+            "tmpfs_size_mb": self.tmpfs_size_mb,
+            "cpus": self.cpus,
+            "vm_command": list(self.vm_command),
+            "container_runtime_path": self.container_runtime_path,
             "rlimits_supported": resource is not None,
+            "job_objects_supported": _win_job_objects_supported(),
+            "backends_available": detect_isolation_backends(),
         }
 
 
@@ -164,6 +350,8 @@ class SandboxResult:
     reason: str = ""
     env_keys: List[str] = field(default_factory=list)
     env_dropped: List[str] = field(default_factory=list)
+    backend: str = "host"
+    wrapped_argv: List[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -183,6 +371,8 @@ class SandboxResult:
             "duration": round(self.duration, 3), "cwd": self.cwd,
             "reason": self.reason, "env_keys": list(self.env_keys),
             "env_dropped": list(self.env_dropped),
+            "backend": self.backend,
+            "wrapped_argv": _redact_argv(self.wrapped_argv),
         }
 
 
@@ -217,12 +407,31 @@ class Sandbox:
             return False, "empty or invalid program"
         if not self.policy.allowlist:
             return False, "sandbox allowlist is empty (deny all)"
-        resolved = self._resolve_program(program)
+        resolved = self._resolve_program(program) if self.policy.backend == "host" else None
         base = os.path.basename(program)
+        is_nt = os.name == "nt" and self.policy.backend == "host"
+        base_norm = base.lower() if is_nt else base
+        base_stem = (base_norm[:-4] if (is_nt and base_norm.endswith(".exe"))
+                     else base_norm)
         for entry in self.policy.allowlist:
-            if os.path.sep in entry or (os.path.altsep and os.path.altsep in entry):
+            has_sep = os.path.sep in entry or (os.path.altsep and os.path.altsep in entry) or "/" in entry
+            if has_sep:
+                if self.policy.backend != "host":
+                    if program == entry:
+                        return True, ""
+                    continue
                 entry_resolved = str(Path(entry).expanduser().resolve())
-                if resolved is not None and resolved == entry_resolved:
+                if resolved is not None:
+                    if is_nt:
+                        if resolved.lower() == entry_resolved.lower():
+                            return True, ""
+                    elif resolved == entry_resolved:
+                        return True, ""
+            elif is_nt:
+                entry_norm = entry.lower()
+                if entry_norm == base_norm or entry_norm == base_stem:
+                    return True, ""
+                if entry_norm.endswith(".exe") and entry_norm[:-4] == base_stem:
                     return True, ""
             elif entry == base:
                 return True, ""
@@ -280,6 +489,80 @@ class Sandbox:
         out.setdefault("PATH", os.defpath)
         return out, sorted(set(dropped))
 
+    def check_backend(self) -> Tuple[bool, str]:
+        """Validate isolation backend configuration (pure, never spawns)."""
+        p = self.policy
+        if p.backend == "host":
+            return True, ""
+        if p.backend in ("docker", "podman"):
+            if not p.image or p.image.startswith("-") or any(
+                    ch.isspace() or ch == "\x00" for ch in p.image):
+                return False, f"{p.backend} backend requires a valid non-flag image name"
+            if not p.network_mode or p.network_mode.startswith("-") or any(
+                    ch.isspace() or ch == "\x00" for ch in p.network_mode):
+                return False, f"invalid network_mode: {p.network_mode!r}"
+            if p.network_mode == "host" and not p.allow_host_network:
+                return False, "network_mode='host' denied unless allow_host_network=True"
+            if p.container_user and (
+                    p.container_user.startswith("-")
+                    or any(ch.isspace() or ch == "\x00" for ch in p.container_user)):
+                return False, f"invalid container_user: {p.container_user!r}"
+            return True, ""
+        if p.backend == "vm":
+            if not p.vm_command or not p.vm_command[0].strip() or any(
+                    "\x00" in part for part in p.vm_command):
+                return False, "vm backend requires a non-empty vm_command runner prefix"
+            return True, ""
+        return False, f"unsupported sandbox backend: {p.backend}"
+
+    def build_command(self, argv: Sequence[str], *, cwd: str = "",
+                      env: Optional[Mapping[str, str]] = None
+                      ) -> Tuple[Optional[List[str]], str]:
+        """Build the final argv for the configured isolation backend."""
+        argv = [str(a) for a in (argv or [])]
+        ok, reason = self.check_backend()
+        if not ok:
+            return None, reason
+        p = self.policy
+        if p.backend == "host":
+            return list(argv), ""
+        if p.backend == "vm":
+            return list(p.vm_command) + ["--"] + list(argv), ""
+
+        # docker / podman hardened container command
+        runtime = p.container_runtime_path or p.backend
+        cmd: List[str] = [
+            runtime, "run", "--rm", "-i",
+            "--network", p.network_mode,
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--read-only",
+            "--tmpfs", f"/tmp:rw,noexec,nosuid,size={int(p.tmpfs_size_mb)}m",
+            "--pids-limit", str(int(p.max_processes or _DEFAULT_PIDS_LIMIT)),
+        ]
+        if p.container_user:
+            cmd.extend(["--user", p.container_user])
+        if p.memory_bytes is not None:
+            cmd.extend(["--memory", str(int(p.memory_bytes)),
+                        "--memory-swap", str(int(p.memory_bytes))])
+        if p.cpus is not None:
+            cmd.extend(["--cpus", str(float(p.cpus))])
+        resolved_cwd, cwd_reason = self.resolve_cwd(cwd)
+        if cwd_reason:
+            return None, cwd_reason
+        if resolved_cwd:
+            mode = "rw" if p.workspace_writable else "ro"
+            cmd.extend(["-v", f"{resolved_cwd}:/work:{mode}", "-w", "/work"])
+        # Forward only scrubbed non-host-OS env vars into the container so the
+        # host's Windows/POSIX PATH never breaks the container's own PATH.
+        for key in sorted(env or {}):
+            if key.upper() in _HOST_OS_ENV_KEYS and key not in p.extra_env:
+                continue
+            cmd.extend(["-e", f"{key}={env[key]}"])  # type: ignore[index]
+        cmd.append(p.image)
+        cmd.extend(argv)
+        return cmd, ""
+
     def check(self, argv: Sequence[str], cwd: str = "") -> Tuple[bool, str]:
         """Pure pre-flight: would this argv be allowed to spawn?"""
         argv = [str(a) for a in (argv or [])]
@@ -287,6 +570,9 @@ class Sandbox:
             return False, "empty argv"
         if any("\x00" in a for a in argv):
             return False, "argv contains NUL byte"
+        ok, reason = self.check_backend()
+        if not ok:
+            return False, reason
         ok, reason = self.check_program(argv[0])
         if not ok:
             return False, reason
@@ -423,17 +709,33 @@ class Sandbox:
         resolved_cwd, cwd_reason = self.resolve_cwd(cwd)
         result = SandboxResult(argv=argv, cwd=resolved_cwd or "",
                                env_keys=sorted(child_env),
-                               env_dropped=dropped)
+                               env_dropped=dropped,
+                               backend=self.policy.backend)
         ok, reason = self.check(argv, cwd)
         if not ok:
             result.decision, result.reason = "denied", reason or cwd_reason
             self._audit(result)
             return result
+        wrapped_argv, build_reason = self.build_command(
+            argv, cwd=cwd, env=child_env)
+        if wrapped_argv is None:
+            result.decision, result.reason = "denied", build_reason
+            self._audit(result)
+            return result
+        result.wrapped_argv = list(wrapped_argv)
         should_execute = (not self.dry_run) if execute is None else bool(execute)
         if not should_execute:
             result.decision, result.reason = "planned", "dry-run (not executed)"
             self._audit(result)
             return result
+        if self.policy.backend != "host":
+            if self._resolve_program(wrapped_argv[0]) is None:
+                result.decision = "denied"
+                result.reason = (
+                    f"isolation runtime not found for backend "
+                    f"{self.policy.backend!r}: {wrapped_argv[0]}")
+                self._audit(result)
+                return result
         if self.kill_switch is not None:
             check = getattr(self.kill_switch, "check", None)
             try:
@@ -458,15 +760,21 @@ class Sandbox:
             kwargs["preexec_fn"] = preexec
         if os.name == "posix":
             kwargs["start_new_session"] = True
+        elif os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        job_handle: Optional[int] = _create_windows_job(self.policy) if os.name == "nt" else None
         try:
             proc = subprocess.Popen(
-                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                wrapped_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, **kwargs)
         except OSError as exc:
+            _close_windows_job(job_handle)
             result.decision, result.reason = "failed", f"spawn failed: {exc}"
             result.duration = self._clock() - started
             self._audit(result)
             return result
+        if job_handle is not None:
+            _assign_windows_job(job_handle, proc)
 
         cap = self.policy.max_output_bytes
         buffers: Dict[str, Dict[str, Any]] = {
@@ -493,6 +801,18 @@ class Sandbox:
                 except Exception:
                     pass
 
+        def _feed_stdin() -> None:
+            try:
+                if stdin_data:
+                    proc.stdin.write(stdin_data)  # type: ignore[union-attr]
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()  # type: ignore[union-attr]
+                except Exception:
+                    pass
+
         readers = [
             threading.Thread(target=_drain, args=(proc.stdout, buffers["stdout"]),
                              daemon=True),
@@ -501,17 +821,17 @@ class Sandbox:
         ]
         for reader in readers:
             reader.start()
-        timed_out = False
-        try:
-            if stdin_data:
-                try:
-                    proc.stdin.write(stdin_data)  # type: ignore[union-attr]
-                except (OSError, ValueError):
-                    pass
+        stdin_thread: Optional[threading.Thread] = None
+        if stdin_data:
+            stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+            stdin_thread.start()
+        else:
             try:
                 proc.stdin.close()  # type: ignore[union-attr]
             except Exception:
                 pass
+        timed_out = False
+        try:
             proc.wait(timeout=limit)
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -522,6 +842,9 @@ class Sandbox:
                 pass
         for reader in readers:
             reader.join(timeout=2)
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=1)
+        _close_windows_job(job_handle)
         result.duration = self._clock() - started
         result.stdout = bytes(buffers["stdout"]["data"]).decode("utf-8", "replace")
         result.stderr = bytes(buffers["stderr"]["data"]).decode("utf-8", "replace")
@@ -544,6 +867,19 @@ class Sandbox:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 return
             except (ProcessLookupError, PermissionError, OSError):
+                pass
+        elif os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+                if proc.poll() is not None:
+                    return
+            except Exception:
                 pass
         try:
             proc.kill()

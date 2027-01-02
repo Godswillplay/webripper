@@ -7,10 +7,13 @@ Communicates with Ollama (native API) or any OpenAI-compatible local endpoint
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, List, Optional
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+
+_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
 
 
 _MAX_LLM_RESPONSE_BYTES = 10 * 1024 * 1024  # 10MB safety cap
@@ -34,11 +37,23 @@ class OllamaClient:
         model: str = "dolphin3-cyber:8b",
         timeout: int = 120,
         api_key: Optional[str] = None,
+        fallback_models: Optional[Sequence[str]] = None,
+        fallback_endpoints: Optional[Sequence[Any]] = None,
+        max_retries: int = 0,
+        retry_backoff: float = 0.25,
     ):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
         self.api_key = api_key
+        self.fallback_models: List[str] = [
+            str(m).strip() for m in (fallback_models or ()) if str(m).strip()
+        ]
+        self.fallback_endpoints: List[Any] = list(fallback_endpoints or ())
+        self.max_retries = max(0, int(max_retries or 0))
+        self.retry_backoff = max(0.0, float(retry_backoff or 0.0))
+        self.last_used_model: str = ""
+        self.last_used_endpoint: str = ""
 
     @property
     def is_ollama(self) -> bool:
@@ -223,20 +238,21 @@ class OllamaClient:
         except Exception:
             return f"HTTP {exc.code}: {exc.reason}"
 
-    def chat(
+    def _chat_once(
         self,
+        model_name: str,
         messages: List[Dict[str, str]],
         system_prompt: Optional[str] = None,
         temperature: float = 0.2,
     ) -> str:
-        """Send chat messages and return the assistant response string."""
+        """Execute one chat call for a specific model (with transient retry)."""
         formatted_messages = []
         if system_prompt:
             formatted_messages.append({"role": "system", "content": system_prompt})
         formatted_messages.extend(messages)
 
         req_headers = self._build_headers(include_json=True)
-        resolved_model = self._resolve_model_name(self.model) if self.is_ollama else self.model
+        resolved_model = self._resolve_model_name(model_name) if self.is_ollama else model_name
 
         if self.is_ollama:
             url = f"{self.base_url}/api/chat"
@@ -266,11 +282,28 @@ class OllamaClient:
             method="POST",
         )
 
-        try:
-            with urlopen(req, timeout=self.timeout) as resp:
-                raw_text = _read_capped(resp, _MAX_LLM_RESPONSE_BYTES).decode("utf-8", errors="ignore")
-        except HTTPError as exc:
-            raise RuntimeError(f"LLM API error ({exc.code}): {self._extract_error_detail(exc)}") from exc
+        last_exc: Optional[BaseException] = None
+        raw_text = ""
+        for attempt in range(self.max_retries + 1):
+            try:
+                with urlopen(req, timeout=self.timeout) as resp:
+                    raw_text = _read_capped(resp, _MAX_LLM_RESPONSE_BYTES).decode("utf-8", errors="ignore")
+                last_exc = None
+                break
+            except HTTPError as exc:
+                err = RuntimeError(f"LLM API error ({exc.code}): {self._extract_error_detail(exc)}")
+                err.__cause__ = exc
+                last_exc = err
+                if exc.code not in _TRANSIENT_HTTP_CODES or attempt >= self.max_retries:
+                    raise err from exc
+            except (URLError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt >= self.max_retries:
+                    raise
+            if self.retry_backoff > 0:
+                time.sleep(min(self.retry_backoff * (2 ** attempt), 5.0))
+        if last_exc is not None:
+            raise last_exc
 
         try:
             data = json.loads(raw_text)
@@ -296,6 +329,56 @@ class OllamaClient:
             msg = first.get("message")
             return str(msg.get("content", "")) if isinstance(msg, dict) else ""
         return ""
+
+    def _iter_fallback_clients(self) -> List["OllamaClient"]:
+        clients: List[OllamaClient] = []
+        for spec in self.fallback_endpoints:
+            if isinstance(spec, OllamaClient):
+                clients.append(spec)
+            elif isinstance(spec, dict) and spec.get("base_url"):
+                clients.append(OllamaClient(
+                    base_url=str(spec["base_url"]),
+                    model=str(spec.get("model") or self.model),
+                    timeout=int(spec.get("timeout") or self.timeout),
+                    api_key=spec.get("api_key"),
+                    fallback_models=spec.get("fallback_models"),
+                    max_retries=int(spec.get("max_retries", self.max_retries)),
+                    retry_backoff=float(spec.get("retry_backoff", self.retry_backoff)),
+                ))
+        return clients
+
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        system_prompt: Optional[str] = None,
+        temperature: float = 0.2,
+    ) -> str:
+        """Send chat messages with optional fallback models and endpoints."""
+        models_to_try = list(dict.fromkeys([self.model] + list(self.fallback_models)))
+        last_err: Optional[BaseException] = None
+        for model_name in models_to_try:
+            try:
+                out = self._chat_once(
+                    model_name, messages,
+                    system_prompt=system_prompt, temperature=temperature,
+                )
+                self.last_used_model = model_name
+                self.last_used_endpoint = self.base_url
+                return out
+            except Exception as exc:
+                last_err = exc
+        for fb_client in self._iter_fallback_clients():
+            try:
+                out = fb_client.chat(
+                    messages, system_prompt=system_prompt, temperature=temperature,
+                )
+                self.last_used_model = fb_client.last_used_model or fb_client.model
+                self.last_used_endpoint = fb_client.last_used_endpoint or fb_client.base_url
+                return out
+            except Exception as exc:
+                last_err = exc
+        assert last_err is not None
+        raise last_err
 
     def generate(
         self,

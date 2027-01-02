@@ -236,3 +236,34 @@ def test_dispatch_voi_order_spends_lane_budget_on_best_value():
     voi_assigned = {h.check_family for h in hyps if h.state != "skipped"}
     assert "ssrf" in voi_assigned and len(voi_assigned) >= 1
     assert voi_assigned != base_assigned
+
+
+def test_voi_state_persistence_and_clamping(tmp_path):
+    import pytest
+    p1 = VOIPlanner()
+    p1.observe("sqli", "confirmed")
+    p1.observe("sqli", "confirmed")
+    p1.observe("xss", "refuted")
+    state_file = tmp_path / "voi_state.json"
+    p1.save_state(str(state_file))
+
+    p2 = VOIPlanner()
+    assert p2.load_state(str(state_file)) == 2
+    assert p2.posterior("sqli") == pytest.approx(p1.posterior("sqli"))
+    assert p2.posterior("xss") == pytest.approx(p1.posterior("xss"))
+    assert p2.observations == 3
+
+    # Corrupt/invalid entries are ignored and huge pseudo-counts are clamped.
+    p3 = VOIPlanner()
+    loaded = p3.import_state({
+        "families": {
+            "bad_neg": {"alpha": -1.0, "beta": 2.0},
+            "bad_nan": {"alpha": float("nan"), "beta": 1.0},
+            "huge": {"alpha": 10000.0, "beta": 10000.0, "confirmed": 50, "refuted": 50},
+        }
+    }, max_pseudo_count=100.0)
+    assert loaded == 1
+    a, b, mean = p3.posterior("huge")
+    assert abs((a + b) - 100.0) < 1e-6
+    assert abs(mean - 0.5) < 1e-6
+    assert p3.load_state(str(tmp_path / "missing.json")) == 0

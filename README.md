@@ -22,7 +22,31 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-JSON--RPC%202.0-purple.svg)](app/mcp/)
 [![Intelligence: 34K+ Records](https://img.shields.io/badge/Intel%20DB-34%2C825%20Records-orange.svg)](app/intelligence/)
 
-> **WebRipper Recon 6.5** is an authorized-use, pure-CLI, proof-based briefing engine and web security reconnaissance platform. Its intelligence database is local (SQLite FTS5, no lookup service needed at scan time), but scanning itself talks to the target over the network, and opt-in features (`intel update`, external tools, the local-AI endpoint) may make their own network calls. Default scanner probes are designed to be non-destructive; explicitly opt-in state-changing lanes (`--business-logic`, `--redteam`, `--live-execute`) are not — see §7 and §21. It combines proof-verified vulnerability validation (zero `VERIFIED` without cryptographic or differential proof), SimHash cluster deduplication, dual-identity differential authorization auditing (BOLA/BFLA), attack chain verification, continuous diff briefings ("watch" mode), AI/MCP target auditing, and an embedded JSON-RPC 2.0 Model Context Protocol (MCP) server for autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**) and CI/CD pipelines.
+> **WebRipper Recon 6.5** is an authorized-use, pure-CLI, proof-based briefing engine and web security reconnaissance platform. Its intelligence database is local (SQLite FTS5, no lookup service needed at scan time), but scanning itself talks to the target over the network, and opt-in features (`intel update`, external tools, the local-AI endpoint) may make their own network calls. Default scanner probes are designed to be non-destructive; explicitly opt-in state-changing lanes (`--business-logic`, `--redteam`, `--live-execute`) are not — see §7 and §21. It combines proof-verified vulnerability validation (zero `VERIFIED` without cryptographic or differential proof, universal negative-control gating, and exchange-bound HTTP evidence), SimHash cluster deduplication, dual-identity differential authorization auditing (BOLA/BFLA), counterfactual authorization experiments, attack chain verification, continuous diff briefings ("watch" mode), AI/MCP target auditing, and an embedded JSON-RPC 2.0 Model Context Protocol (MCP) server for autonomous AI coding agents (**Claude Code**, **Cursor**, **Antigravity**) and CI/CD pipelines.
+
+### Table of Contents
+
+1. [Executive Summary & Purpose](#1-executive-summary--purpose)
+2. [High-Level Architectural Flow & Repository Layout](#2-high-level-architectural-flow--repository-layout)
+3. [The Scanner Matrix (37 scanners)](#3-the-scanner-matrix-37-scanners)
+4. [Local Vulnerability Scenario Intelligence Engine](#4-local-vulnerability-scenario-intelligence-engine)
+5. [Correlated Attack Chains (Chains 1–23)](#5-correlated-attack-chains-chains-123)
+6. [Installation & Prerequisites](#6-installation--prerequisites)
+7. [Command-Line Reference & Invocations](#7-command-line-reference--invocations)
+8. [Semantic Exit Codes](#8-semantic-exit-codes)
+9. [Model Context Protocol (MCP) Integration](#9-model-context-protocol-mcp-integration)
+10. [Proof-Based Validation & Confidence Model](#10-proof-based-validation--confidence-model)
+11. [Submission-Quality Guard & SimHash Deduplication](#11-submission-quality-guard--simhash-deduplication)
+12. [Dual-Identity Differential Engine (BOLA/IDOR & BFLA)](#12-dual-identity-differential-engine-bolaidor--bfla)
+13. [Validated Attack Chains (Weakest-Link Evaluation)](#13-validated-attack-chains-weakest-link-evaluation)
+14. [Continuous Diff Briefings ("Watch" Mode)](#14-continuous-diff-briefings-watch-mode)
+15. [AI / LLM Application & MCP Target Testing](#15-ai--llm-application--mcp-target-testing)
+16. [GraphQL Security Auditing (`--graphql`)](#16-graphql-security-auditing---graphql)
+17. [Local Feedback Loop & Live Intel Updates](#17-local-feedback-loop--live-intel-updates)
+18. [Public Benchmark Harness & Ground Truth Scorecard](#18-public-benchmark-harness--ground-truth-scorecard)
+19. [CI/CD Pipeline Integration (GitHub Actions)](#19-cicd-pipeline-integration-github-actions)
+20. [Security & Legal Notice](#20-security--legal-notice)
+21. [Live-Execution Red-Team Core](#live-redteam)
 
 ---
 
@@ -63,7 +87,7 @@ Designed for DevSecOps engineers, security researchers, and autonomous AI coding
 
 ---
 
-## 2. High-Level Architectural Flow
+## 2. High-Level Architectural Flow & Repository Layout
 
 ```mermaid
 flowchart TD
@@ -107,6 +131,37 @@ flowchart TD
     end
 ```
 
+```text
+webripper2.0/
+├── main.py                      # Root entry point delegating to app.main.main()
+├── pyproject.toml               # Package metadata (version from app.__version__, console script: webripper)
+├── requirements.txt             # Runtime dependencies (playwright, bs4, lxml, aiohttp, brotli, packaging, yarl)
+├── app/
+│   ├── main.py / cli.py         # CLI entry point, argparse parser, subcommand dispatch, interactive wizard
+│   ├── scanners/                # 37 dispatched scanners + discovery.py, cart_stateful.py, base.py
+│   ├── *_diff.py / <lane>.py    # 29 D4 specialist modules + corpus discovery / differential / deepening modules
+│   ├── specialist_registry.py   # Single registry describing all 29 specialist lanes
+│   ├── check_catalog.py         # 2,862 catalogued check definitions (CLI: checks list)
+│   ├── lane_depth.py            # Per-lane D4 depth ratings and verification basis
+│   ├── benchmark_mapping.py     # CWE / MITRE ATT&CK / framework-family mappings
+│   ├── intelligence/            # Local SQLite FTS5 intel DB (34,825 records), updater, feedback store
+│   ├── validation/              # Proof validators, receipt gate, universal negative-control gate
+│   ├── chains/                  # Attack-chain verifier (read-only weakest-link evaluation)
+│   ├── correlator.py            # 23 correlated attack-chain rules (incl. cross-lane chains 18–23)
+│   ├── dedup/                   # 64-bit SimHash clustering & cross-scanner deduplication
+│   ├── mcp/                     # Native stdio JSON-RPC 2.0 MCP server (19 tools)
+│   ├── templates/               # Built-in 192-check YAML HTTP template corpus
+│   ├── tools/                   # External CLI tool orchestration (honest version-check detection)
+│   ├── watch/                   # Continuous watch & change-only diff briefing engine
+│   ├── voi_planner.py           # Value-of-Information hypothesis planner (opt-in --voi-planner)
+│   ├── opplan.py / sandbox.py   # Deterministic DAG task planner & fail-closed execution sandbox
+│   ├── ledger.py / report.py    # Exchange-bound HTTP ledger, HTML/JSON reports, SARIF & draft renderers
+│   └── ...                      # Core crawler, auth contexts, counterfactual engines, red-team core
+├── benchmarks/                  # Deterministic fixture & live benchmark harness (runner.py)
+├── docs/                        # Detailed architecture, MCP, chain & intelligence specifications
+└── tests/                       # pytest suite (incl. test_docs_cli_accuracy.py & specialist ground truth)
+```
+
 ---
 
 ## 3. The Scanner Matrix (37 scanners)
@@ -143,7 +198,6 @@ flowchart TD
 | — | `mcptarget.py` | Agent Sec | Model Context Protocol (MCP) endpoint tool enumeration & security audit (`--mcp-target`). |
 | — | `cold_proof.py` | Cold Proof | Bounded unauthenticated GET-only proof conversion from discovered surface: robots.txt/security.txt chains to exposed file directories (listing + listed-file download + extension-allowlist NUL bypass), excessive-data exposure when `--api-security` is off, Prometheus metrics, stack-trace error disclosure (`--cold-proof`/`--no-cold-proof`; on by default, skipped in `quick`; hard 45-request cap, no auth headers sent). |
 | — | `spa_catalog.py` | SPA Catalog | Authenticated SPA catalog/menu enumeration: catalog JSON walk, content-page form/API extraction (`--no-spa-catalog`). |
-| `--no-spa-catalog` | — | Disable authenticated SPA catalog/menu enumeration |
 | — | `access.py` | Access Control | Forwarding-header trust and SSRF canary checks (`--access`/`--no-access`; on by default, skipped in `quick`). |
 | — | `business.py` (+ `cart_stateful.py` helper) | Business Logic | Coupon reuse, negative values, price/total tampering, mass assignment, and the stateful cart differential (authorized + disposable session only: own item, valid/fake-item controls, negative/zero/fractional/huge quantity (update/PATCH/string/add-path variants) + price/total-field persistence read-back via nested basket price/total, restore/delete, never checkout) (`--business-logic`; state-changing, opt-in only). |
 | — | `client_discovery.py` | Client-Side | Client-side JS/source-map discovery feeding the scan surface: Angular/React/Vue route tables incl. nested `children`, hash routes (`#/…`, `#!/…`), `routerLink` arrays, template-literal/concatenated routes and API calls normalized to `:param` (`--no-client-discovery` opts out). |
@@ -220,7 +274,7 @@ python -m app.main --intel-query "Next.js Server Actions"
 
 ## 5. Correlated Attack Chains (Chains 1–23)
 
-The correlation engine ([`app/correlator.py`](app/correlator.py)) synthesizes isolated low- and medium-severity findings into actionable multi-step attack scenarios. The 17 chain rules, in code order:
+The correlation engine ([`app/correlator.py`](app/correlator.py)) synthesizes isolated low- and medium-severity findings into actionable multi-step attack scenarios. The 23 chain rules, in code order:
 
 * **Chain 1**: Source Code Leak → Credential Theft → Database Access.
 * **Chain 2**: XSS → Session Hijack → Account Takeover.
@@ -364,8 +418,8 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `-w`, `--wizard`, `-i`, `--interactive` | — | Launch interactive terminal wizard |
 | `--mcp` | — | Launch native stdio JSON-RPC 2.0 MCP server |
 | `--headless` | — | Explicit headless mode for AI agents and CI/CD |
-| `--profile` | `standard` | Scan intensity profile Choices: `quick`, `standard`, `aggressive`. |
-| `--mode` | `scanner` | Toolkit mode: scanner (default), redteam, audit, simulate Choices: `scanner`, `redteam`, `audit`, `simulate`. |
+| `--profile` | `standard` | Scan intensity profile. Choices: `quick`, `standard`, `aggressive`. |
+| `--mode` | `scanner` | Toolkit mode: scanner (default), redteam, audit, simulate. Choices: `scanner`, `redteam`, `audit`, `simulate`. |
 | `--authorized` | — | Explicit target authorization scope for active modules |
 | `--redteam` | — | Opt-in authorized red-team module pack (requires --authorized and state-changing approval) |
 
@@ -385,7 +439,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--stream-file` | — | Write real-time NDJSON telemetry stream to file |
 | `-q`, `--quiet` | — | Minimal output (agent/pipeline friendly) |
 | `-v`, `--verbose` | — | Verbose real-time progress logging |
-| `-h`, `--help` | `==SUPPRESS==` | show this help message and exit |
+| `-h`, `--help` | — | Show this help message and exit |
 | `--version` | — | Show version and exit |
 
 #### Crawl & request controls
@@ -405,7 +459,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--proxy` | — | HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080) |
 | `--user-agent` | — | Custom User-Agent header string |
 | `--ua-rotation` | — | Rotate User-Agent between requests (default: off, stable identity) |
-| `--noise` | `normal` | Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens --delay Choices: `quiet`, `normal`, `loud`. |
+| `--noise` | `normal` | Noise profile: quiet (delay>=1s, 1 worker), normal, loud (higher concurrency cap); never loosens `--delay`. Choices: `quiet`, `normal`, `loud`. |
 | `--wordlist` | — | Custom wordlist file path for path/directory discovery |
 | `--header` | — | Custom request header (Format: 'Key: Value') |
 | `--cookie` | — | Cookie header value for authenticated scans |
@@ -451,6 +505,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--no-template-clustering` | `on` | Disable deduplication of identical safe template requests |
 | `--no-template-calibration` | `on` | Disable random-path host calibration for template soft-404 suppression |
 | `--no-seeded-cache` | `on` | Disable seeded `--urls` shared crawl/surface/candidate caches (full rescan per seeded URL) |
+| `--no-spa-catalog` | `on` | Disable authenticated SPA catalog/menu enumeration |
 | `--source-dir`, `--whitebox-source-dir` | — | Opt-in local source tree for white-box route/guard/sink candidates (target optional) |
 | `--mobile-artifact`, `--mobile` | — | Opt-in Android/iOS package, directory, or config file for offline static analysis (target optional) |
 | `--container-k8s-dir`, `--container-dir` | — | Opt-in local directory/file for offline container & Kubernetes audit (Dockerfile, image config JSON, docker-compose, K8s manifests incl. RBAC/NetworkPolicy; Wave 31 D4 corpus discovery over cluster/workload snapshots + activity aggregates and snapshot differential in `app/container_diff.py`, corpus-seeded offline, aggregates provided data never VERIFIED, no cluster/registry calls or credentials; target optional) |
@@ -547,7 +602,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--counterfactual-budget` | base `24` | Probe budget across counterfactual experiments; unset scales (auto-discovery) to the priced modelled universe, any explicit value is a hard cap |
 | `--counterfactual-budget-ceiling` | `96` | Hard ceiling for adaptive counterfactual budget scaling (pin equal to the budget for a flat cap) |
 | `--no-counterfactual-severity-probe` | — | Skip the extra anonymous probe after a stranger-confirmed leak that splits stranger vs anonymous severity |
-| `--no-counterfactual-auto`, `--no-counterfactual-live-recon` | — | Disable counterfactual universe auto-discovery (require an explicit `--counterfactual-spec`) |
+| `--no-counterfactual-auto` | — | Disable counterfactual universe auto-discovery (require an explicit `--counterfactual-spec`) |
 | `--no-counterfactual-live-recon` | — | Disable live recon auto-discovery (shell/JS/catalog/content/OpenAPI walk inside the counterfactual budget+rails) when the captured surface cannot build a universe |
 | `--counterfactual-max-resources` | `2` | Owned-object resources modelled/manufactured per auto-discovery run |
 | `--counterfactual-corpus` | — | Opt-in provided experiment/authorization-test snapshot corpus or bundle JSON file for offline counterfactual analysis (Wave 40 D4 corpus discovery over experiment snapshots + activity aggregates and snapshot differential in app.counterfactual_diff, corpus-seeded offline, aggregates provided data never VERIFIED, session/secret fingerprints hashed only; repeatable; target optional; no target/network contact or probes; live proof stays in `--counterfactual-execute`) |
@@ -585,7 +640,7 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 | `--live-allowlist` | — | Comma-separated live target allowlist: hosts, *.domains, IPs, CIDRs, filesystem roots |
 | `--live-root` | — | Allowlisted filesystem root for live persistence/credential lanes |
 | `--live-actions` | — | Comma list: session,privesc,credentials,persistence,lateral,c2,evasion |
-| `--live-session` | `local` | Live session transport Choices: `local`, `ssh`, `winrm`. |
+| `--live-session` | `local` | Live session transport. Choices: `local`, `ssh`, `winrm`. |
 | `--live-host` | — | Allowlisted SSH/WinRM/lateral host |
 | `--live-user` | — | Live session user |
 | `--live-ssh-port` | `22` | SSH port for live session/lateral |
@@ -632,7 +687,8 @@ Every flag accepted by the main parser (`app/cli.py: build_parser()`), grouped b
 * **SARIF & renderers**: `--sarif <path>` writes SARIF 2.1.0 (VERIFIED + LIKELY by default; `--sarif-all` adds POSSIBLE/INFO). `--renderers-dir <dir>` writes human-review drafts (HackerOne-style, CSV, GitHub/Jira issues; `--renderer-formats` selects) and never auto-submits.
 * **Sessions, auth, plans, skills, browser session**: `--session-db`/`--session-id`/`--resume` persist and resume scan state in SQLite without redoing completed scanner families. `--auth-context` + `--auth-contexts-file` define named auth contexts, validated via `--auth-probe-url`/`--auth-probe-marker`; `--browser-session <file>` imports an exported browser session (cookie-editor/EditThisCookie/Playwright storage state) as auth contexts, with values never written to reports. `--plan <file>` runs a YAML/JSON automation plan; `--skills-dir`, `--auto-skills` and `--list-skills` manage markdown skill packs that suggest/enable scanners.
 * **Template corpus**: `--template-dir` runs your YAML HTTP check templates; `--template-corpus` runs the built-in original corpus (192 checks), filtered by `--template-tags`, `--template-severity`, `--template-kev-only` and capped by `--template-budget`. `--no-template-clustering`/`--no-template-calibration` opt out of request deduplication and soft-404 host calibration.
-* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); the 29 specialist modules (provided-data, plus authorized live checks for cloud/mobile/container/crypto-TLS/email/OSINT-defense and the opt-in counterfactual authorization experiments) (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT (firmware unpacking + OT protocol packs), wireless (pcap correlation), OSINT defense, physical, privacy, Web3, database, email security, identity/SSO, host/endpoint, CI/CD pipeline, API security, SaaS posture, IaC, SAST white-box, network infrastructure, detection engineering & SOC, binary/malware triage, backup/DR resilience, AI/LLM/MCP security, VoIP/UC, counterfactual authorization experiments) are described by one registry (`app/specialist_registry.py`), can be combined without a target, and every report carries a `specialist_coverage` summary (ran / skipped / no-input per lane); the check catalog holds 2862 catalogued check definitions (`checks list [--lane X]`) and the specialist ground-truth harness measures 3016/3016 planted issues found with 0 clean/trap false positives; `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.* **JWT / OAuth / access / business-logic**: `--jwt`/`--no-jwt` and `--oauth`/`--no-oauth` are on by default (their active replays/probes need `--authorized`); `--access`/`--no-access` controls forwarding-header trust + SSRF canary checks; `--business-logic` is state-changing and opt-in only.
+* **Planner, specialists, graph, leases**: the deterministic hypothesis planner (`--hypothesis-max`, `--budget-requests`, `--budget-seconds`, `--no-planner`) prices and orders active checks; opt-in `--voi-planner` (`--voi-threshold`) prices hypotheses by value of information (expected verified value per expected request with Bayesian per-family posteriors); specialist lanes dispatch under `--lane-budgets` (`--no-specialists` opts out); the 29 specialist modules (provided-data, plus authorized live checks for cloud/mobile/container/crypto-TLS/email/OSINT-defense and the opt-in counterfactual authorization experiments) (cloud, mobile, supply chain, network/AD, container/K8s, crypto/TLS, forensics, IoT/OT (firmware unpacking + OT protocol packs), wireless (pcap correlation), OSINT defense, physical, privacy, Web3, database, email security, identity/SSO, host/endpoint, CI/CD pipeline, API security, SaaS posture, IaC, SAST white-box, network infrastructure, detection engineering & SOC, binary/malware triage, backup/DR resilience, AI/LLM/MCP security, VoIP/UC, counterfactual authorization experiments) are described by one registry (`app/specialist_registry.py`), can be combined without a target, and every report carries a `specialist_coverage` summary (ran / skipped / no-input per lane); the check catalog holds 2862 catalogued check definitions (`checks list [--lane X]`) and the specialist ground-truth harness measures 3016/3016 planted issues found with 0 clean/trap false positives; `--graph-db` persists the asset/exploration graph and `--lease-db`/`--lease-seconds` the resumable leased objective queue.
+* **JWT / OAuth / access / business-logic**: `--jwt`/`--no-jwt` and `--oauth`/`--no-oauth` are on by default (their active replays/probes need `--authorized`); `--access`/`--no-access` controls forwarding-header trust + SSRF canary checks; `--business-logic` is state-changing and opt-in only.
 * **Engagement memory, approvals, noise, import, client discovery**: runs are recorded per target in engagement memory (`--engagement-db`, `--no-engagement-memory` opts out; see `history` below). `--approval-policy` sets per-action-class policy (`passive`, `active-probe`, `state-changing` × `auto`/`ask`/`deny`) with `--approval-decider` recorded on decisions. `--noise {quiet,normal,loud}` and `--ua-rotation` shape request footprint (noise never loosens an explicit `--delay`). `--import <file>` (repeatable) imports HAR/raw-HTTP recorded traffic as scan surface; `--no-client-discovery` disables client-side JS/source-map discovery.
 * **Universal & live flags**: `--universal-input`, `--snapshot-dir`, `--scope-hosts`, `--audit-log`, `--kill-switch`/`--kill-switch-file`, `--beacon-*` and `--evasion-*` drive the universal lanes; the `--live-*` family plus `--cleanup` drives live execution (§21).
 
@@ -746,6 +802,13 @@ python -m app.main watch [target] [-t TARGET|--target TARGET]
     [-o OUTPUT_DIR|--output-dir OUTPUT_DIR]
     [--profile PROFILE] [--once] [--no-auth-check] [-q] [--json]
 
+# Check catalog inspection
+python -m app.main checks list [--lane LANE]
+
+# OPPLAN deterministic DAG planner (dry-run by default)
+python -m app.main opplan validate PLAN.json
+python -m app.main opplan run PLAN.json [--execute] [--ledger-out PATH] [--audit-out PATH]
+
 # Local intel & false-positive feedback
 python -m app.main intel update [--offline] [--db PATH] [--version-tag TAG]
     [--timeout SECONDS] [--sources cisa_kev,hackerone,nuclei,epss]
@@ -805,6 +868,7 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 * **`webripper_diff_scans`**: Computes an attack-surface diff between two historical scans, surfacing new, resolved, or mutated findings.
 * **`dismiss_finding`**: Locally dismisses a finding or rule ID as a known false positive to suppress or downrank it in future audits.
 * **`get_feedback_stats`**: Retrieves statistical telemetry on active local false-positive suppression rules.
+
 ### Agent steering tools (planner / leases / retest / approvals)
 
 * **`get_planner_state`**: Read hypothesis planner state, measured hard HTTP budget, chain execution and counterfactual summary from a report JSON (`report_path`, `limit`).
@@ -815,7 +879,7 @@ WebRipper Recon provides an embedded stdio JSON-RPC 2.0 server ([`app/mcp/server
 * **`get_approval_gates`**: Read approval-gate decisions from a report (`report_path`).
 * **`steer_scan`**: Write tighten-only steering directives (`steering_file`, `budget_requests`, `budget_seconds`, `skip_scanners`, `approval_policy`, `prioritize_families`) consumed by the next scan via `--steering-file`. Steering can only shrink budgets, tighten approvals, skip scanners or prioritise families — it cannot widen scope, grant authorization, or enable execution.
 * **`opplan_validate`**: Validate an OPPLAN task DAG (`plan` object: tasks with deps/priority/cost/command, budget, fail_fast) and return its deterministic execution order. Dry-run only; execution is CLI/operator-only (`opplan run PLAN.json`, dry-run unless `--execute`, with `--ledger-out` for the hash-chained ledger and `--audit-out` for the sandbox audit log).
-* **`sandbox_check`**: Check whether an `argv` command would be allowed by the execution sandbox (`allowlist`, `jail_root`, `cwd`); dry-run only, never spawns. The sandbox (`app/sandbox.py`) fences local tool/red-team commands with a fail-closed allowlist, argv-only exec, timeout + process-group kill, POSIX rlimits, env scrubbing, cwd jail, output caps and an audit log; OPPLAN (`app/opplan.py`) is the DAG planner over it (leases, budgets, kill switch, failure propagation, replayable hash-chained ledger).
+* **`sandbox_check`**: Check whether an `argv` command would be allowed by the execution sandbox (`allowlist`, `jail_root`, `cwd`, `backend`, `image`, `network_mode`, `workspace_writable`, `container_user`, `vm_command`); dry-run only, never spawns. The sandbox (`app/sandbox.py`) supports `host`, `docker`, `podman`, and pluggable `vm` isolation backends with a fail-closed allowlist, argv-only exec, timeout + process-group/tree kill, POSIX rlimits / Windows Job Objects, env scrubbing, cwd jail, output caps and an audit log; OPPLAN (`app/opplan.py`) is the DAG planner over it (waves, critical path, leases, budgets, kill switch, failure propagation, replayable hash-chained ledger).
 * `webripper_scan` also accepts `budget_requests`, `budget_discovery_requests`, `budget_seconds` (hard HTTP caps), `ai_proposer`/`ai_endpoint`/`ai_model` (Ollama proposer behind the sanitiser), `chain_executor`/`chain_execute`/`live_allowlist` (stateful chain, dry-run unless execute + authorized + allowlist), `counterfactual`/`counterfactual_execute`/`counterfactual_spec` (inline disposable identity universe object; spec files are CLI-only)/`counterfactual_budget`/`counterfactual_budget_ceiling`/`counterfactual_severity_probe`/`counterfactual_auto`/`counterfactual_max_resources`/`counterfactual_live_recon` plus `identity_a_cookie`/`identity_b_cookie`/`identity_a_token`/`identity_b_token`, and `steering_file`.
 * Steering property reference: report_path, limit, lease_db_path, item_id, action, owner, reason, authorized, allow_state_changing, identity_a_cookie, identity_b_cookie, identity_a_token, identity_b_token, steering_file, budget_requests, budget_discovery_requests, budget_seconds, skip_scanners, approval_policy, prioritize_families, ai_proposer, ai_endpoint, ai_model, chain_executor, chain_execute, live_allowlist.
 * **`list_specialist_lanes`**: Enumerates specialist lanes (provided-data registry, dispatch lanes, gated universal/live lanes) and how each is reached; artifact-path/live-target inputs stay CLI-only.
@@ -882,6 +946,8 @@ Every verified finding contains a machine-checkable proof object:
 * **Executive Summary, Priority Queue & Trend**: every HTML/JSON report carries a deterministic `executive_summary` (posture, narrative, top risks, P1-P5 remediation roadmap with SLAs, coverage caveats — an unreachable or incompletely-covered target is never called clean), a cross-lane `priority_queue` (0-100 score from CVSS, effective post-gate confidence, tier, known-exploited/EPSS/public-exploit signals, attack-chain membership, exposure, breadth and age, with per-factor rationale; also in CSV exports and issue/disclosure drafts), and a `trend` section diffing against the previous engagement-memory run (new/fixed/persisting, severity transitions, multi-run risk-weight series; `history` shows the same). No AI is required; the optional AI narrative stays separate and labelled.
 * **Confidence-Grouped Report Summary**: Both HTML (`#findings-summary`) and JSON (`findings_summary`) reports start with a summary grouped by confidence (`VERIFIED` → `LIKELY` → `POSSIBLE` → `INFO`) with an explicit `proof_attached` indicator on every entry.
 * **Proof Enforcement at Report Time**: A finding is reported as `VERIFIED` only when a non-empty `metadata["proof"]` artifact is attached (and `VERIFIED` findings always include both `proof` and non-empty `evidence` fields). Any finding claiming `VERIFIED` without proof is downgraded to `POSSIBLE` in the report with `downgraded_from: "VERIFIED"` and `downgrade_reason: "missing_proof"`.
+* **Universal Negative-Control Gate (`app/validation/negative_control.py`)**: Proof-gated `VERIFIED` claims must record a negative control that ran and stayed silent (missing, inconclusive, or fired controls downgrade to `POSSIBLE` with `missing_negative_control`, `negative_control_inconclusive`, or `negative_control_fired`). Contradictions resolve to fired; positive controls alone never satisfy the gate.
+* **Exchange-Bound `VERIFIED` Evidence (`app/validation/receipt.py`, `app/ledger.py`)**: Proof-gated `VERIFIED` HTTP findings must bind to real ledger exchange IDs (receipt quote verbatim in a bound exchange snippet/headers, matching captured-response hash, or explicitly claimed exchange corroborating host/status). Unbound or forged claims downgrade to `POSSIBLE` at ledger finalization and in HTML/JSON/SARIF/renderer outputs.
 * **Honest External Tool Detection (`app/tools/detector.py`)**: Tools with a `check_args` version command are reported as `installed` **only** when that version command executes and exits with code `0` within 5 seconds (resolving interpreters for `.py`/`.pl`/`.jar`/`.bat`/`.cmd` scripts). Failures (missing binary, timeout, missing interpreter, non-zero exit) record the exact reason in `ToolStatus.reason`. Portable files without `check_args` (e.g., Burp JAR) only verify file existence.
 
 ### Validator Capabilities:
@@ -1031,7 +1097,7 @@ graph/path analysis, live checks, or differential proof; **D4** =
 dedicated-tool parity (own discovery, own intel, own ground truth of at
 least 100 planted cases); **D5** = measurably better than the reference
 tool. Half steps mark lanes part-way to the next rung. Honest current
-state: **twenty-three lanes are D4** -- `osint_defense` (Wave 12: own
+state: **all 29 specialist lanes are D4** (`database`, `iac`, `binary_malware`, `backup_resilience`, `ai_llm_mcp`, and `counterfactual` completed D4 in Waves 35–40 alongside the 23 lanes listed below) -- `osint_defense` (Wave 12: own
 offline seed-corpus discovery + permutation watchlist, own
 takeover/exfil intel, snapshot differential proof, 104 planted GT
 cases), `mobile` (Wave 13: own offline corpus discovery over app
@@ -1150,8 +1216,7 @@ planted GT cases; activity aggregates are provided data,
 never VERIFIED, key material is redacted/hashed only, and
 discovery contacts no chain, node, RPC endpoint or wallet).
 All discoveries are corpus-seeded offline, not internet/store/DNS/gateway/directory/site/network/forge/tenant/registrar/device/cloud-organisation/registry/cluster/directory/consent-flow/chain-wide.
-Every other lane remains below 100 planted cases and mostly analyses
-provided data. Ratings live in `app/lane_depth.py`;
+Ratings live in `app/lane_depth.py`;
 catalog counts are derived from the check catalog and GT counts are
 guard-checked against `tests/groundtruth_specialists.py`, so this table
 cannot silently go stale.
@@ -1264,8 +1329,8 @@ Unauthorized scanning, probing, or testing of third-party systems without prior 
 > **License**: this repository currently contains **no `LICENSE` file**, so no license terms are granted by this README; do not assume MIT or any other license until one is added.
 
 ---
-*WebRipper Recon 6.5 — Pure-CLI & Agent-Native Security Engineering.*
 
+<a id="live-redteam"></a>
 ## 21. Live-Execution Red-Team Core
 
 For operator-owned, lab, or explicitly authorized systems. Live actions
@@ -1343,3 +1408,6 @@ python -m app.main --live-container-target http://127.0.0.1:2375 \
   --authorized --live-allowlist 127.0.0.1 --json report.json
 #   ... same flags plus --live-execute
 ```
+
+---
+*WebRipper Recon 6.5 — Pure-CLI & Agent-Native Security Engineering.*

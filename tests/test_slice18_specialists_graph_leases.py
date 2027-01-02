@@ -206,6 +206,25 @@ def test_lease_fail_retry_cancel_and_resume(tmp_path):
     assert reopened.claim("api:cors", lane="api").item_id == "a"
 
 
+def test_lease_fail_refuses_zombie_and_unleased():
+    now = [1000.0]
+    store = TaskLeaseStore(clock=lambda: now[0])
+    store.enqueue("x", "objective", lane="api")
+    # Cannot fail a queued item nobody holds.
+    assert store.fail("x", "worker-1", error="nope") is False
+    item = store.claim_item("x", "worker-1", lease_seconds=10)
+    assert item is not None
+    now[0] += 15  # lease expired
+    # Zombie worker cannot fail after lease expiration.
+    assert store.fail("x", "worker-1", error="late") is False
+    assert store.get("x").state == "leased"
+    # Fresh claim reclaims it and can legitimately fail it.
+    reclaimed = store.claim_item("x", "worker-2", lease_seconds=10)
+    assert reclaimed is not None and reclaimed.reclaims == 1
+    assert store.fail("x", "worker-2", error="real", retry=False) is True
+    assert store.get("x").state == "failed"
+
+
 # -- dual graph --------------------------------------------------------------------
 
 def test_graph_ingest_anchors_coverage_export_and_redaction(tmp_path):
